@@ -1,4 +1,10 @@
-import { conceptsAt, type HistoricalConcept, resolveAsOf } from "../concepts/asof.js";
+import {
+  conceptsAt,
+  fallbackPublicConcepts,
+  type HistoricalConcept,
+  publicConceptsAt,
+  resolveAsOf,
+} from "../concepts/asof.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import {
@@ -259,16 +265,22 @@ export class SearchService {
     ];
   }
 
-  async search(input: SearchInput): Promise<SearchResult> {
+  async search(
+    input: SearchInput,
+    options: { excludeDrafts?: boolean } = {},
+  ): Promise<SearchResult> {
+    const excludeDrafts = options.excludeDrafts ?? false;
     const terms = parseQuery(input.query);
     if (terms.length === 0) return { hits: [] };
     const limit = Math.min(
       Math.max(Math.trunc(input.limit ?? DEFAULT_SEARCH_LIMIT), 1),
       MAX_SEARCH_LIMIT,
     );
-    // ASSUMPTION: archived concepts never appear in search; include_drafts adds drafts.
+    // ASSUMPTION: archived concepts never appear in search; include_drafts adds drafts
+    // (ignored when excludeDrafts is set for anonymous public-read callers).
+    const includeDrafts = excludeDrafts ? false : (input.include_drafts ?? false);
     const filters: SearchFilters = {
-      statuses: input.include_drafts ? ["published", "draft"] : ["published"],
+      statuses: includeDrafts ? ["published", "draft"] : ["published"],
       tags: input.tags ?? [],
     };
     if (input.type !== undefined) filters.type = input.type;
@@ -282,10 +294,31 @@ export class SearchService {
     ) => Promise<Map<string, { type: string; title?: string; description?: string; body: string }>>;
     if (input.as_of !== undefined) {
       const changeId = await resolveAsOf(this.#storage, input.as_of);
-      const past = await conceptsAt(this.#storage, changeId);
+      const past = excludeDrafts
+        ? await publicConceptsAt(this.#storage, changeId)
+        : await conceptsAt(this.#storage, changeId);
       retrievers = memoryRetrievers(past);
       const byId = new Map(past.map((c) => [c.id, c.state]));
       lookup = async () => byId;
+    } else if (excludeDrafts) {
+      const fallbacks = (await fallbackPublicConcepts(this.#storage)).filter(
+        (c) => c.state.status === "published",
+      );
+      if (fallbacks.length > 0) {
+        retrievers = [...this.#retrievers, ...memoryRetrievers(fallbacks)];
+        const fallbackById = new Map(fallbacks.map((c) => [c.id, c.state]));
+        lookup = async (ids) => {
+          const currentIds = ids.filter((id) => !fallbackById.has(id));
+          const map = await this.#currentDocs(currentIds);
+          for (const id of ids) {
+            const fb = fallbackById.get(id);
+            if (fb) map.set(id, fb);
+          }
+          return map;
+        };
+      } else {
+        lookup = (ids) => this.#currentDocs(ids);
+      }
     } else {
       lookup = (ids) => this.#currentDocs(ids);
     }

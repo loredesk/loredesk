@@ -2,6 +2,7 @@ import {
   type Desk,
   GraphQuerySchema,
   InboxInputSchema,
+  isPublicReadTool,
   ListChangesQuerySchema,
   ListConceptsQuerySchema,
   ListEventsQuerySchema,
@@ -9,6 +10,7 @@ import {
   LoredeskError,
   mapError,
   ProjectCreateInputSchema,
+  PUBLIC_READ_ONLY_MESSAGE,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -19,10 +21,16 @@ import {
   TagInputSchema,
   TaskClaimInputSchema,
   TaskCreateInputSchema,
+  type ToolName,
 } from "@loredesk/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveHttpActor } from "../actor.js";
+import {
+  type AuthMode,
+  DEFAULT_LOCAL_ACTOR,
+  resolveHttpActor,
+  resolveHttpPrincipal,
+} from "../actor.js";
 import { createTarGz } from "./tar.js";
 
 export interface RegisterRestOptions {
@@ -127,6 +135,12 @@ function normalizeTaskIdParam(raw: string): string {
   return decoded;
 }
 
+function assertPublicReadAllowed(tool: ToolName): void {
+  if (!isPublicReadTool(tool)) {
+    throw new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE);
+  }
+}
+
 /**
  * Registers the v0.1 REST API routes from docs/spec.md under `/api/v1`.
  * Webhooks and sleeps arrive in v0.2.
@@ -136,13 +150,43 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
 
+  const principalOf = (c: Context) =>
+    resolveHttpPrincipal(c.req.raw, desk, { authMode, defaultActor });
   const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, { authMode, defaultActor });
+
+  if (authMode === "public-read") {
+    app.use("/api/v1/*", async (c, next) => {
+      if (c.req.path === "/api/v1/health") {
+        await next();
+        return;
+      }
+      const method = c.req.method.toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        try {
+          const principal = await principalOf(c);
+          if (principal.kind === "anonymous") {
+            return errorResponse(
+              c,
+              new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE),
+            );
+          }
+        } catch (error) {
+          return errorResponse(c, error);
+        }
+      }
+      await next();
+    });
+  }
 
   // GET /api/v1/orient
   app.get("/api/v1/orient", async (c) => {
     try {
-      const actor = await actorOf(c);
-      return c.json(await desk.inbox.orient(actor));
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("orient");
+        return c.json(await desk.publicRead.orient());
+      }
+      return c.json(await desk.inbox.orient(principal.actor));
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -151,7 +195,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/search?q=
   app.get("/api/v1/search", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const q = url.searchParams.get("q") ?? url.searchParams.get("query") ?? "";
       const rawTags = url.searchParams.getAll("tags").flatMap((t) =>
@@ -169,6 +213,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
         as_of: url.searchParams.get("as_of") ?? undefined,
       });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("search");
+        return c.json(await desk.publicRead.search(stripUndefined(input)));
+      }
       return c.json(await desk.search.search(stripUndefined(input)));
     } catch (error) {
       return errorResponse(c, error);
@@ -178,7 +226,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/concepts?under=&type=&status=&include_archived=&limit=
   app.get("/api/v1/concepts", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const query = ListConceptsQuerySchema.parse({
         under: nonEmptyParam(url.searchParams.get("under")),
@@ -187,6 +235,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("concept_list");
+        const concepts = await desk.publicRead.listConcepts(stripUndefined(query));
+        return c.json({ concepts });
+      }
       const concepts = await desk.changes.listConcepts(stripUndefined(query));
       return c.json({ concepts });
     } catch (error) {
@@ -197,7 +250,8 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/concepts/{id} (?view=history | ?view=diff&from=&to=), /api/v1/concepts/{id}/history, /api/v1/concepts/{id}/diff
   app.get("/api/v1/concepts/*", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
+      const isAnonymous = principal.kind === "anonymous";
       const rawTail = extractRawTail(c.req.url, "/api/v1/concepts/");
       if (rawTail === "") {
         throw new LoredeskError("NOT_FOUND", "Concept id is required");
@@ -207,23 +261,38 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const fullId = decodePathParam(rawTail);
       const view = nonEmptyParam(url.searchParams.get("view"));
 
+      const readHistory = async (id: string) => {
+        if (isAnonymous) {
+          assertPublicReadAllowed("history");
+          return desk.publicRead.history(id);
+        }
+        return desk.changes.history(id);
+      };
+
       const serveDiff = async (id: string) => {
+        if (isAnonymous) {
+          assertPublicReadAllowed("diff");
+        }
         const from = parseIntParam("from", url.searchParams.get("from") ?? undefined);
         const to = parseIntParam("to", url.searchParams.get("to") ?? undefined);
         if (from === undefined || to === undefined || from < 1 || to < 1) {
           // Verify concept has history first so missing concepts return 404 NOT_FOUND
           // rather than 400 INVALID_INPUT when diff parameters are missing.
-          await desk.changes.history(id);
+          await readHistory(id);
           throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
         }
-        return c.json(await desk.changes.diff(id, from, to));
+        return c.json(
+          isAnonymous
+            ? await desk.publicRead.diff(id, from, to)
+            : await desk.changes.diff(id, from, to),
+        );
       };
 
       // Explicit ?view=history or ?view=diff always addresses the full concept id in the path,
       // even when a child concept named `{id}/history` or `{id}/diff` exists.
       if (view !== undefined) {
         if (view === "history") {
-          const revisions = await desk.changes.history(fullId);
+          const revisions = await readHistory(fullId);
           return c.json({ id: fullId, revisions });
         }
         if (view === "diff") {
@@ -238,15 +307,19 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const hasDiffSuffix = rawTail.endsWith("/diff") && rawTail.length > "/diff".length;
 
       const tryReadConcept = async (id: string) => {
+        if (isAnonymous) {
+          assertPublicReadAllowed("read");
+        }
         const withBacklinks = parseBoolParam(url.searchParams.get("with_backlinks") ?? undefined);
         const asOf = url.searchParams.get("as_of") ?? undefined;
-        const result = await desk.changes.read(
-          stripUndefined({
-            ids: [id],
-            with_backlinks: withBacklinks,
-            as_of: asOf,
-          }),
-        );
+        const input = stripUndefined({
+          ids: [id],
+          with_backlinks: withBacklinks,
+          as_of: asOf,
+        });
+        const result = isAnonymous
+          ? await desk.publicRead.read(input)
+          : await desk.changes.read(input);
         return result.concepts[0];
       };
 
@@ -265,11 +338,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         }
         if (hasHistorySuffix) {
           const id = decodePathParam(rawTail.slice(0, -"/history".length));
-          const revisions = await desk.changes.history(id);
+          const revisions = await readHistory(id);
           return c.json({ id, revisions });
         }
         const id = decodePathParam(rawTail.slice(0, -"/diff".length));
-        await desk.changes.history(id);
+        await readHistory(id);
         throw new TypeError("Query parameters 'from' and 'to' must be positive integers");
       }
 
@@ -328,7 +401,12 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/projects
   app.get("/api/v1/projects", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("project_list");
+        const projects = await desk.publicRead.listProjects();
+        return c.json({ projects });
+      }
       const projects = await desk.projects.listProjects();
       return c.json({ projects });
     } catch (error) {
@@ -351,7 +429,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=
   app.get("/api/v1/tasks", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const query = ListTasksQuerySchema.parse({
         project: nonEmptyParam(url.searchParams.get("project")),
@@ -362,6 +440,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         blocks: nonEmptyParam(url.searchParams.get("blocks")),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("task_list");
+        const tasks = await desk.publicRead.listTasks(stripUndefined(query));
+        return c.json({ tasks });
+      }
       const tasks = await desk.tasks.listTasks(stripUndefined(query));
       return c.json({ tasks });
     } catch (error) {
@@ -418,7 +501,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/inbox?since=&limit=
   app.get("/api/v1/inbox", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("inbox");
+      }
+      const actor = principal.kind === "actor" ? principal.actor : await actorOf(c);
       const url = new URL(c.req.url);
       const input = InboxInputSchema.parse({
         since: parseIntParam("since", url.searchParams.get("since") ?? undefined),
@@ -444,7 +531,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/changes?actor=&kind=&before=&limit=
   app.get("/api/v1/changes", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const query = ListChangesQuerySchema.parse({
         actor: url.searchParams.get("actor") ?? undefined,
@@ -452,6 +539,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         before: url.searchParams.get("before") ?? undefined,
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("changes");
+        return c.json(await desk.publicRead.listChangesPage(stripUndefined(query)));
+      }
       const result = await desk.changes.listChangesPage(stripUndefined(query));
       return c.json(result);
     } catch (error) {
@@ -479,13 +570,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/events?concept_id=&kind=&limit=
   app.get("/api/v1/events", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const query = ListEventsQuerySchema.parse({
         concept_id: nonEmptyParam(url.searchParams.get("concept_id")),
         kind: nonEmptyParam(url.searchParams.get("kind")),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("events");
+        const events = await desk.publicRead.listEvents(stripUndefined(query));
+        return c.json({ events });
+      }
       const events = await desk.changes.listEvents(stripUndefined(query));
       return c.json({ events });
     } catch (error) {
@@ -496,7 +592,12 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/actors
   app.get("/api/v1/actors", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("actors");
+        const actors = await desk.publicRead.listActors();
+        return c.json({ actors });
+      }
       const actors = await desk.actors.listActors();
       return c.json({ actors });
     } catch (error) {
@@ -507,7 +608,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=
   app.get("/api/v1/graph", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
       const url = new URL(c.req.url);
       const query = GraphQuerySchema.parse({
         center: nonEmptyParam(url.searchParams.get("center")),
@@ -518,6 +619,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
       });
+      if (principal.kind === "anonymous") {
+        return c.json(await desk.publicRead.getGraph(stripUndefined(query)));
+      }
       return c.json(await desk.graph.getGraph(stripUndefined(query)));
     } catch (error) {
       return errorResponse(c, error);
@@ -539,7 +643,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // GET /api/v1/export?as_of=&include_drafts=
   app.get("/api/v1/export", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("export");
+      }
       const url = new URL(c.req.url);
       const asOf = url.searchParams.get("as_of") ?? undefined;
       const includeDrafts = parseBoolParam(url.searchParams.get("include_drafts") ?? undefined);
@@ -567,7 +674,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // JSON 404 for unknown /api/v1 routes (requires auth in token mode so unauthenticated probes get 401)
   app.all("/api/v1/*", async (c) => {
     try {
-      await actorOf(c);
+      const principal = await principalOf(c);
+      const method = c.req.method.toUpperCase();
+      if (principal.kind === "anonymous" && method !== "GET" && method !== "HEAD") {
+        return errorResponse(c, new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE));
+      }
       return errorResponse(
         c,
         new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`),

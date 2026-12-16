@@ -140,7 +140,7 @@ Every write records its author, so you always know whether a fact came from a pe
 
 #### HTTP auth modes (REST and `/mcp`)
 
-REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver with two modes:
+REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver with three modes:
 
 - **`local` (default on loopback):** active **only** when the server binds to a loopback host (`127.0.0.1`, `::1`, `localhost`) and `--require-token` / `LOREDESK_REQUIRE_TOKEN` is not set. Resolution order:
   1. `Authorization: Bearer <token>` — always wins (even if `X-Loredesk-Actor` is also sent).
@@ -156,7 +156,20 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   - A valid `Authorization: Bearer <token>` is required on all `/api/v1/*` data routes and `/mcp`.
   - `X-Loredesk-Actor` is ignored (never sets identity, never causes an error on its own) and requests never fall back to `human:local`.
   - Missing, malformed, or invalid/revoked tokens fail with HTTP `401` and `{ "error": { "code": "UNAUTHORIZED", "message": "..." } }`. (In `local` mode, malformed or invalid Bearer tokens also fail with `401 UNAUTHORIZED`; `403 FORBIDDEN` is used for authenticated authorization denials such as publishing in draft-only mode and for local-mode HTTP security rejections.)
-  - `GET /api/v1/health` stays public in both modes and reports `{ ok: true, db, auth: "local" | "token" }` so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token. In `token` mode, the built-in web UI checks `/api/v1/health`, prompts for an actor token, keeps it in `sessionStorage` for the browser tab (never in the URL or `localStorage`), and sends it as `Authorization: Bearer <token>`; `local` mode needs no login. Foreign `Host` and reverse-proxy headers are allowed in `token` mode so desks work behind reverse proxies and custom domains.
+  - `GET /api/v1/health` stays public in all modes and reports `{ ok: true, db, auth: "local" | "token" | "public-read" }` (omitting `db` for anonymous requests in `public-read` mode) so clients can detect auth requirements without exposing desk data. Static web UI assets (`/`, `/assets/*`, SPA fallback) remain public while all `/api/v1/*` data routes require a token in `token` mode. In `token` mode, the built-in web UI checks `/api/v1/health`, prompts for an actor token, keeps it in `sessionStorage` for the browser tab (never in the URL or `localStorage`), and sends it as `Authorization: Bearer <token>`; `local` mode needs no login. Foreign `Host` and reverse-proxy headers are allowed in `token` and `public-read` modes so desks work behind reverse proxies and custom domains.
+- **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
+  - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
+  - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/actors`, `/api/v1/graph`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox` and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
+  - **Redaction and draft visibility:** anonymous reads never expose:
+    - scratchpad content (`scratch` table);
+    - tokens or token hashes;
+    - actor fields beyond `{ id, name }` (`actors` is redacted to `{ id, name }`);
+    - drafts: `include_drafts` is always forced to `false`; draft-only concepts are excluded from `search`, `concept_list`, `orient`, `graph`, `projects`, and `tasks`, and return `NOT_FOUND` on `read`, `history`, and `diff`; changes and events referencing only draft concepts are excluded. If a published concept has a pending draft revision, anonymous visitors see only the latest published (non-draft) revision;
+    - host config or paths: `GET /api/v1/health` returns `{ ok: true, auth: "public-read" }` without `db` for anonymous requests (authenticated Bearer requests receive `db` as usual).
+  - **Anonymous rate limiting:** in-memory fixed-window limit per client socket IP on `/api/v1/*` and `/mcp` for anonymous requests only. Defaults to `120` requests/minute (`--public-rate-limit` / `LOREDESK_PUBLIC_RATE_LIMIT`; `0` disables). Exceeding the limit returns HTTP `429` `{ "error": { "code": "RATE_LIMITED", "message": "..." } }` with a `Retry-After` header. Requests with a valid Bearer token are never rate-limited, and static UI assets are not counted. `X-Forwarded-For` is **not** trusted; behind a reverse proxy all anonymous visitors share the proxy IP (a trusted-proxy option is future work).
+  - **Web UI:** when `/api/v1/health` reports `auth: "public-read"` and no token is stored in `sessionStorage`, the web UI renders the desk read-only without forcing a login screen, hides all write controls and draft toggles, and shows a discreet `"Read-only public desk"` banner with a `"Sign in"` action to enter an actor token. Once signed in with a Bearer token, the UI works identically to `token` mode.
 
 #### External agent connect contract (OSS & Cloud)
 
@@ -179,7 +192,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 
 While every desk-level decision (reading, writing, publishing drafts, answering tasks, viewing history/diffs/events, reverting, tagging) is available over MCP, host-level operations require running the `loredesk` CLI on the desk host (never the web UI):
 
-- **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--agent-writes draft|published`): controls process lifecycle, bind address, auth mode, and write policy.
+- **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--public-read`, `--public-rate-limit`, `--agent-writes draft|published`): controls process lifecycle, bind address, auth mode, rate limit, and write policy.
 - **Issuing or rotating actor tokens in OSS** (`loredesk connect <actor> --url <base> [--rotate]`, `loredesk actor add <id> --print-token`): writes the token hash directly to the local SQLite database so unauthenticated remote token issuance is impossible.
 - **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
 - **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
@@ -540,7 +553,7 @@ Twenty-one tools for every agent, three more for the sleeper. Every desk decisio
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`.
 
 ### `orient`
 
@@ -964,9 +977,9 @@ Webhooks receive `POST { seq, at, kind, actor, concept_id, payload }` with heade
 
 The same operations over HTTP for your own runtime or scripts.
 
-- **Auth:** `Authorization: Bearer <actor token>` is always honoured and required in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`). In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (present loopback `Host`, no rejected reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`; these guards are not a network boundary, so always use `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` behind a reverse proxy or tunnel). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
+- **Auth:** `Authorization: Bearer <actor token>` is always honoured, required for all data routes in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`), and required for writes, `inbox`, and `export` in `public-read` mode (`--public-read` / `LOREDESK_PUBLIC_READ=1`). In `public-read` mode, anonymous `GET`/`HEAD` reads on allow-listed endpoints succeed with drafts/scratch/actor metadata redacted, while anonymous writes, `GET /api/v1/inbox`, and `GET /api/v1/export` return HTTP `403` (`PUBLIC_READ_ONLY`), and anonymous traffic over `--public-rate-limit` returns HTTP `429` (`RATE_LIMITED`) with `Retry-After`. In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (present loopback `Host`, no rejected reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`; these guards are not a network boundary, so always use `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` behind a reverse proxy or tunnel). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
 - **Content-Type:** REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a request body must use `Content-Type: application/json` (or `+json`); other media types return HTTP `415` (`INVALID_INPUT`).
-- **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, db, auth: "local" | "token" }`.
+- **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, db, auth: "local" | "token" | "public-read" }` (`db` is omitted for anonymous requests in `public-read` mode).
 
 | Method | Path | Maps to |
 |---|---|---|
@@ -996,7 +1009,7 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |
 
-MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in `token` mode, and the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls (`local` mode needs no login).
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
 
 Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id}` returns the concept when `{id}` itself is an existing concept (or when `as_of` / `with_backlinks` is passed), and treats trailing `/history` or `/diff` as the history or diff sub-route otherwise (supplying `from` and `to` always selects the diff sub-route; calling `/diff` without `from` and `to` returns `404 NOT_FOUND` when the concept does not exist and `400 INVALID_INPUT` when it does). To unambiguously request a concept's history or diff even when a child concept named `{id}/history` or `{id}/diff` exists, pass `?view=history` or `?view=diff&from=<v1>&to=<v2>` on `GET /api/v1/concepts/{id}`.
 
@@ -1066,6 +1079,8 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--port <port>` | `LOREDESK_PORT` | `4747` | HTTP port |
 | `--host <host>` | `LOREDESK_HOST` | `127.0.0.1` | HTTP bind host (non-loopback enables `token` auth automatically) |
 | `--require-token` | `LOREDESK_REQUIRE_TOKEN` | `0` | Require Bearer token auth even on loopback (for `serve` and `mcp`, e.g. behind a reverse proxy or tunnel) |
+| `--public-read` | `LOREDESK_PUBLIC_READ` | `0` | Allow anonymous read-only access (redacted, no drafts/scratch); writes require Bearer tokens (wins over `--require-token` / non-loopback `token`) |
+| `--public-rate-limit <rpm>` | `LOREDESK_PUBLIC_RATE_LIMIT` | `120` | Anonymous requests per minute per socket IP in `public-read` mode (`0` disables; token requests and static UI assets are never limited) |
 | `--as <actor>` | `LOREDESK_AS` | – | Actor id (`agent:*` or `human:*`) for local stdio and CLI commands |
 | `--agent-writes <mode>` | `LOREDESK_AGENT_WRITES` | `published` | `draft` or `published` |
 | `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` or `mcp` stdio proxy |

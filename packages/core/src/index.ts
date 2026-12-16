@@ -12,7 +12,10 @@ export { type Clock, createFakeClock, type FakeClock, systemClock } from "./cloc
 export {
   conceptAt,
   conceptsAt,
+  fallbackPublicConcepts,
   type HistoricalConcept,
+  publicConceptAt,
+  publicConceptsAt,
   resolveAsOf,
 } from "./concepts/asof.js";
 export {
@@ -108,6 +111,7 @@ export {
   type RenderBundleOptions,
   type RenderedBundle,
 } from "./okf/types.js";
+export { type PublicActorSummary, PublicReadService } from "./public-read.js";
 export {
   DEFAULT_SCRATCH_MAX_BYTES,
   DEFAULT_SCRATCH_MAX_KEYS,

@@ -100,6 +100,14 @@ The web UI is optional. The same loop is available from the agent, over MCP or t
 
 ![Knowledge graph of concepts and the tasks linked to them.](docs/ui-graph.png)
 
+## Public read-only desk
+
+To share a desk publicly while keeping your agents and team writing with Bearer tokens, start Loredesk with `--public-read`. Anonymous visitors can browse published knowledge, search, view history, and explore the graph over the web UI, REST, and read-only MCP tools; drafts, scratchpads, tokens, and all writes stay hidden or require `Authorization: Bearer <token>`.
+
+```bash
+npx loredesk serve --host 0.0.0.0 --public-read
+```
+
 ## Specification
 
 The full product specification, including the data model, MCP tools, REST API, and CLI, is in [docs/spec.md](docs/spec.md).

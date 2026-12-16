@@ -135,6 +135,10 @@ export interface StartStdioMcpOptions {
   token?: string;
   /** Require Bearer token auth (fails without a token; embedded HTTP server runs in token mode). */
   requireToken?: boolean;
+  /** Enable public read-only mode on the embedded HTTP server (still requires a token for the MCP actor). */
+  publicRead?: boolean;
+  /** Anonymous requests-per-minute limit when `publicRead` is enabled. */
+  publicRateLimit?: number;
   agentWrites?: AgentWriteMode;
   clock?: Clock;
   /** Override transport (for in-memory tests). Defaults to StdioServerTransport. */
@@ -164,6 +168,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
       ? parseActorId(options.actor).id
       : undefined;
   const requireToken = options.requireToken ?? false;
+  const publicRead = options.publicRead ?? false;
   const dbPath = options.dbPath ?? "./lore.db";
   const transport = options.transport ?? new StdioServerTransport();
 
@@ -177,7 +182,10 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
   }
 
   if (running !== undefined) {
-    if ((running.auth === "token" || requireToken) && token === undefined) {
+    if (
+      (running.auth === "token" || running.auth === "public-read" || requireToken || publicRead) &&
+      token === undefined
+    ) {
       throw tokenRequiredError(running.url, actor);
     }
     if (token === undefined && actor === undefined) {
@@ -197,7 +205,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
   }
 
   const localHintUrl = `http://127.0.0.1:${options.port ?? 4747}`;
-  if (requireToken && token === undefined) {
+  if ((requireToken || publicRead) && token === undefined) {
     throw tokenRequiredError(localHintUrl, actor);
   }
   if (token === undefined && actor === undefined) {
@@ -209,6 +217,8 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     host: "127.0.0.1",
     port: 0,
     ...(requireToken ? { requireToken: true } : {}),
+    ...(publicRead ? { publicRead: true } : {}),
+    ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
     ...(options.agentWrites !== undefined ? { agentWrites: options.agentWrites } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
   });

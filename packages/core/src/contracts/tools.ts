@@ -589,6 +589,38 @@ export const TOOL_NAMES = [
 
 export type ToolName = (typeof TOOL_NAMES)[number];
 
+/**
+ * Read-only tools allowed for anonymous callers in `public-read` mode.
+ * Deny-by-default: any tool not listed here (including future tools) is rejected
+ * with `PUBLIC_READ_ONLY` for anonymous visitors.
+ */
+export const PUBLIC_READ_TOOLS = [
+  "orient",
+  "search",
+  "read",
+  "history",
+  "diff",
+  "concept_list",
+  "project_list",
+  "task_list",
+  "changes",
+  "events",
+  "actors",
+] as const satisfies readonly ToolName[];
+
+export type PublicReadToolName = (typeof PUBLIC_READ_TOOLS)[number];
+
+const PUBLIC_READ_TOOL_SET: ReadonlySet<string> = new Set(PUBLIC_READ_TOOLS);
+
+/** Returns true iff `name` is in the anonymous `public-read` tool allow-list. */
+export function isPublicReadTool(name: string): name is PublicReadToolName {
+  return PUBLIC_READ_TOOL_SET.has(name);
+}
+
+/** Standard error message for anonymous write/disallowed requests in `public-read` mode. */
+export const PUBLIC_READ_ONLY_MESSAGE =
+  "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'.";
+
 export interface ToolContract<
   TInput extends z.ZodType = z.ZodType,
   TOutput extends z.ZodType = z.ZodType,

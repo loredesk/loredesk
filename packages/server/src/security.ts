@@ -123,8 +123,10 @@ async function requestCarriesBody(request: Request): Promise<boolean> {
  *   (DNS rebinding) and reverse-proxy / tunnel forwarding headers.
  * - In `local` mode (`/api/v1/*`, `/mcp`): rejects cross-origin / cross-site unsafe
  *   methods (CSRF via `Origin` and `Sec-Fetch-Site`).
- * - In both modes (`/api/v1/*`): requires JSON `Content-Type` (`application/json` or
+ * - In all modes (`/api/v1/*`): requires JSON `Content-Type` (`application/json` or
  *   `+json`) on unsafe methods carrying a body (HTTP 415).
+ *   `token` and `public-read` modes skip local-mode Host/proxy/CSRF checks so desks
+ *   work behind reverse proxies and custom domains.
  */
 export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void {
   if (authMode === "local") {

@@ -24,6 +24,7 @@ export interface ConceptPageProps {
   initialEdit?: boolean;
   initialAsOf?: string;
   isDark?: boolean;
+  readOnly?: boolean;
 }
 
 type ConceptMode = "view" | "edit" | "history";
@@ -42,13 +43,14 @@ export function ConceptPage({
   initialEdit = false,
   initialAsOf,
   isDark = false,
+  readOnly = false,
 }: ConceptPageProps) {
   const [concept, setConcept] = useState<Concept | null>(null);
   const [graphData, setGraphData] = useState<GraphOutput | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [mode, setMode] = useState<ConceptMode>(initialEdit ? "edit" : "view");
+  const [mode, setMode] = useState<ConceptMode>(!readOnly && initialEdit ? "edit" : "view");
   const [asOf, setAsOf] = useState<string | undefined>(initialAsOf);
 
   // View as of popover
@@ -152,13 +154,13 @@ export function ConceptPage({
   }, [api, conceptId]);
 
   useEffect(() => {
-    setMode(initialEdit ? "edit" : "view");
+    setMode(!readOnly && initialEdit ? "edit" : "view");
     setAsOf(initialAsOf);
     setAsOfInput(initialAsOf ?? "");
     setNotice(null);
     setShowTagForm(false);
     setShowAllBacklinks(false);
-  }, [conceptId, initialEdit, initialAsOf]);
+  }, [conceptId, initialEdit, initialAsOf, readOnly]);
 
   useEffect(() => {
     void loadConcept();
@@ -182,6 +184,7 @@ export function ConceptPage({
 
   // Keyboard shortcut: 'e' toggles edit mode when not focused in an input
   useEffect(() => {
+    if (readOnly) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
@@ -201,7 +204,7 @@ export function ConceptPage({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [concept, asOf]);
+  }, [concept, asOf, readOnly]);
 
   const handleSave = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -365,7 +368,7 @@ export function ConceptPage({
 
   const topbarActions = concept ? (
     <>
-      {concept.status === "draft" && !asOf && (
+      {!readOnly && concept.status === "draft" && !asOf && (
         <button
           type="button"
           class="btn btn-success"
@@ -447,7 +450,7 @@ export function ConceptPage({
         )}
       </div>
 
-      {!asOf && (
+      {!readOnly && !asOf && (
         <button
           type="button"
           class={mode === "edit" ? "btn" : "btn btn-primary"}
@@ -557,7 +560,7 @@ export function ConceptPage({
               </>
             )}
 
-            {mode === "edit" && (
+            {!readOnly && mode === "edit" && (
               <form class="stack" onSubmit={handleSave}>
                 <div class="space-between">
                   <h2 style={{ margin: 0, fontSize: "18px" }}>
@@ -763,7 +766,7 @@ export function ConceptPage({
                                   Diff
                                 </button>
                               )}
-                              {!rev.deleted && rev.version !== concept.version && (
+                              {!readOnly && !rev.deleted && rev.version !== concept.version && (
                                 <button
                                   type="button"
                                   class="btn btn-sm"
@@ -1059,64 +1062,66 @@ export function ConceptPage({
             </section>
           )}
 
-          <div class="stack" style={{ gap: "8px" }}>
-            <div class="row">
-              {prevVersionForRestore !== undefined && !asOf && (
+          {!readOnly && (
+            <div class="stack" style={{ gap: "8px" }}>
+              <div class="row">
+                {prevVersionForRestore !== undefined && !asOf && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={reverting}
+                    onClick={() => void handleRevertVersion(prevVersionForRestore)}
+                  >
+                    {reverting ? "Restoring..." : `Restore v${prevVersionForRestore}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   class="btn btn-sm"
-                  disabled={reverting}
-                  onClick={() => void handleRevertVersion(prevVersionForRestore)}
+                  disabled={Boolean(asOf)}
+                  title={
+                    asOf
+                      ? "Tags apply to the current desk state (return to latest first)"
+                      : "Tag the current desk state"
+                  }
+                  onClick={() => setShowTagForm((v) => !v)}
                 >
-                  {reverting ? "Restoring..." : `Restore v${prevVersionForRestore}`}
+                  Tag current state
                 </button>
-              )}
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={Boolean(asOf)}
-                title={
-                  asOf
-                    ? "Tags apply to the current desk state (return to latest first)"
-                    : "Tag the current desk state"
-                }
-                onClick={() => setShowTagForm((v) => !v)}
-              >
-                Tag current state
-              </button>
-            </div>
+              </div>
 
-            {showTagForm && !asOf && (
-              <form
-                class="card stack"
-                style={{ padding: "10px", gap: "8px" }}
-                onSubmit={handleCreateTag}
-              >
-                <div class="muted" style={{ fontSize: "11.5px" }}>
-                  Tags the current desk state
-                  {latestRevision ? ` (${latestRevision.change})` : ""}.
-                </div>
-                <div class="row" style={{ flexWrap: "nowrap" }}>
-                  <input
-                    class="input mono"
-                    style={{ fontSize: "12px", padding: "5px 8px" }}
-                    placeholder="e.g. before-q2"
-                    aria-label="Tag name"
-                    value={tagName}
-                    onInput={(e) => setTagName(e.currentTarget.value)}
-                    required
-                  />
-                  <button
-                    type="submit"
-                    class="btn btn-primary btn-sm"
-                    disabled={tagging || tagName.trim() === ""}
-                  >
-                    {tagging ? "..." : "Tag"}
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
+              {showTagForm && !asOf && (
+                <form
+                  class="card stack"
+                  style={{ padding: "10px", gap: "8px" }}
+                  onSubmit={handleCreateTag}
+                >
+                  <div class="muted" style={{ fontSize: "11.5px" }}>
+                    Tags the current desk state
+                    {latestRevision ? ` (${latestRevision.change})` : ""}.
+                  </div>
+                  <div class="row" style={{ flexWrap: "nowrap" }}>
+                    <input
+                      class="input mono"
+                      style={{ fontSize: "12px", padding: "5px 8px" }}
+                      placeholder="e.g. before-q2"
+                      aria-label="Tag name"
+                      value={tagName}
+                      onInput={(e) => setTagName(e.currentTarget.value)}
+                      required
+                    />
+                    <button
+                      type="submit"
+                      class="btn btn-primary btn-sm"
+                      disabled={tagging || tagName.trim() === ""}
+                    >
+                      {tagging ? "..." : "Tag"}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
         </aside>
       </div>
     </div>

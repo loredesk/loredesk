@@ -3,6 +3,7 @@ import { type Clock, systemClock } from "./clock.js";
 import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js";
 import { GraphService } from "./graph/graph-service.js";
 import type { RandomBytes } from "./ids.js";
+import { PublicReadService } from "./public-read.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
 import { openDatabase } from "./storage/open.js";
@@ -36,6 +37,7 @@ export interface Desk {
   readonly inbox: InboxService;
   readonly scratch: ScratchService;
   readonly graph: GraphService;
+  readonly publicRead: PublicReadService;
   close(): Promise<void>;
 }
 
@@ -57,6 +59,13 @@ export function createDesk(options: DeskOptions): Desk {
     ...options.scratch,
   });
   const graph = new GraphService({ storage: options.storage });
+  const publicRead = new PublicReadService({
+    storage: options.storage,
+    clock,
+    changes,
+    search,
+    graph,
+  });
 
   return {
     storage: options.storage,
@@ -70,6 +79,7 @@ export function createDesk(options: DeskOptions): Desk {
     inbox,
     scratch,
     graph,
+    publicRead,
     close: () => options.storage.close(),
   };
 }

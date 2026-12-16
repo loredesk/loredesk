@@ -213,10 +213,10 @@ export interface EventItem {
 
 export interface ActorSummary {
   id: string;
-  kind: "agent" | "human";
+  kind?: "agent" | "human";
   name: string;
-  has_token: boolean;
-  created_at: string;
+  has_token?: boolean;
+  created_at?: string;
 }
 
 export interface GraphNode {
@@ -323,6 +323,6 @@ export interface TagOutput {
 
 export interface HealthOutput {
   ok: boolean;
-  db: string;
-  auth: "local" | "token";
+  db?: string;
+  auth: "local" | "token" | "public-read";
 }

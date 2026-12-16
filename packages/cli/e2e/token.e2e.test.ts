@@ -220,4 +220,102 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
 
     await expectUnauthorized(await fetch(`${server.url}/api/v1/concepts`));
   });
+
+  it("serves anonymous read-only access with --public-read while requiring Bearer tokens for writes", async () => {
+    if (!packed) throw new Error("Expected packed CLI in beforeAll");
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-public-read-e2e-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "public-read.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const actorOut = runNpx(
+      packed.tarball,
+      ["actor", "add", "agent:pub-writer", "--print-token", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+    const actorJson = JSON.parse(actorOut) as { id: string; token?: string };
+    const validToken = actorJson.token as string;
+
+    const server = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+      extraArgs: ["--public-read"],
+    });
+    cleanups.push(() => server.stop());
+
+    expect(server.banner).toContain(
+      "Auth:     public-read (anonymous read-only; writes require Bearer token)",
+    );
+
+    // Health shows auth: "public-read" and hides db for anonymous, includes db for valid token
+    const anonHealth = (await (await fetch(`${server.url}/api/v1/health`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(anonHealth).toEqual({ ok: true, auth: "public-read" });
+    expect("db" in anonHealth).toBe(false);
+
+    const authedHealth = (await (
+      await fetch(`${server.url}/api/v1/health`, {
+        headers: { authorization: `Bearer ${validToken}` },
+      })
+    ).json()) as Record<string, unknown>;
+    expect(authedHealth).toMatchObject({ ok: true, auth: "public-read", db: dbPath });
+
+    // Anonymous read -> 200
+    const anonConceptsRes = await fetch(`${server.url}/api/v1/concepts`);
+    expect(anonConceptsRes.status).toBe(200);
+    const anonConcepts = (await anonConceptsRes.json()) as { concepts: { id: string }[] };
+    expect(anonConcepts.concepts.map((c) => c.id)).toContain("company/pricing-policy");
+
+    // Anonymous write -> 403 PUBLIC_READ_ONLY
+    const anonWriteRes = await fetch(`${server.url}/api/v1/concepts/company/anon-attempt`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "Note", body: "Should fail" }),
+    });
+    expect(anonWriteRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await anonWriteRes.json()).error.code).toBe(
+      "PUBLIC_READ_ONLY",
+    );
+
+    // Token write -> 201 (both published and draft)
+    const tokenWriteRes = await fetch(`${server.url}/api/v1/concepts/company/public-note`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${validToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "Note",
+        title: "Published Public Note",
+        body: "Visible publicly.",
+        status: "published",
+      }),
+    });
+    expect(tokenWriteRes.status).toBe(201);
+
+    const tokenDraftRes = await fetch(`${server.url}/api/v1/concepts/internal/private-draft`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${validToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "Note",
+        title: "Private Draft",
+        body: "Must remain hidden from anonymous visitors.",
+        status: "draft",
+      }),
+    });
+    expect(tokenDraftRes.status).toBe(201);
+
+    // Anonymous sees published concept, never sees draft
+    expect((await fetch(`${server.url}/api/v1/concepts/company/public-note`)).status).toBe(200);
+    expect((await fetch(`${server.url}/api/v1/concepts/internal/private-draft`)).status).toBe(404);
+  });
 });

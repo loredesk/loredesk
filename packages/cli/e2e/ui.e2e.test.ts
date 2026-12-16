@@ -385,4 +385,134 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 60_000);
+
+  it("renders read-only public desk UI in --public-read mode with banner, zero write controls, and optional token sign-in", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-public-read-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "business-public-read.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const actorOut = runNpx(
+      packed.tarball,
+      ["actor", "add", "human:owner", "--print-token", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+    const actorJson = JSON.parse(actorOut) as { id: string; token?: string };
+    const validToken = actorJson.token as string;
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+      extraArgs: ["--public-read"],
+    });
+    testCleanups.push(() => server.stop());
+
+    // Seed a draft concept with the valid token to confirm it stays hidden in the anonymous UI
+    const authedClient = createClient({ baseUrl: server.url, token: validToken });
+    await authedClient.write({
+      id: "internal/hidden-draft",
+      type: "Note",
+      title: "Top Secret Draft",
+      body: "Do not show this draft publicly.",
+      status: "draft",
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    // (a) Opens directly into read-only Knowledge view without forcing token login
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor({ state: "visible" });
+    const banner = page.getByTestId("public-read-banner");
+    await banner.waitFor({ state: "visible" });
+    expect(await banner.textContent()).toContain("Read-only public desk");
+    expect(await page.getByLabel("Actor token").count()).toBe(0);
+
+    // Home page hides write controls and draft toggles, and excludes draft-only sections
+    await page.getByText("company/", { exact: true }).first().waitFor({ state: "visible" });
+    expect(await page.getByText("internal/", { exact: true }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "New concept" }).count()).toBe(0);
+    expect(await page.getByText("Include drafts").count()).toBe(0);
+    expect(await page.getByTitle("Switch acting actor").count()).toBe(0);
+
+    // (b) Concept page renders published content with no Edit / Restore / Tag controls
+    await page.goto(`${server.url}/concepts/company/pricing-policy`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .getByRole("heading", { level: 1, name: "Pricing and Discount Policy" })
+      .waitFor({ state: "visible" });
+    await page.getByTestId("public-read-banner").waitFor({ state: "visible" });
+    expect(await page.getByRole("button", { name: "Edit" }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Tag current state" }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: /^Restore v/ }).count()).toBe(0);
+
+    // (c) Tasks page shows tasks read-only with no decision form or comment form
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "Tasks" }).waitFor({ state: "visible" });
+    await page.getByText("Approve 12% discount for ACME").first().waitFor({ state: "visible" });
+    expect(await page.getByRole("button", { name: "Send answer" }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Reassign" }).count()).toBe(0);
+    expect(await page.getByRole("button", { name: "Comment" }).count()).toBe(0);
+
+    // (d) Projects & History hide New project, Add task, Tag current state, and Revert
+    await page.goto(`${server.url}/projects`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "Projects" }).waitFor({ state: "visible" });
+    expect(await page.getByRole("button", { name: "New project" }).count()).toBe(0);
+
+    await page.goto(`${server.url}/history`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "History" }).waitFor({ state: "visible" });
+    expect(await page.getByRole("button", { name: "Tag current state" }).count()).toBe(0);
+    // Use exact match so the lowercase "revert" kind filter tab does not match the "Revert" action button
+    expect(await page.getByRole("button", { name: "Revert", exact: true }).count()).toBe(0);
+
+    // Graph page hides the Drafts toggle
+    await page.goto(`${server.url}/graph`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("explore-node-count").waitFor({ state: "visible" });
+    expect(await page.getByLabel("Drafts").count()).toBe(0);
+
+    // (e) Clicking "Sign in" opens token login, and authenticating restores full write UI
+    await page.getByTestId("public-read-banner").getByRole("button", { name: "Sign in" }).click();
+    await page
+      .getByRole("heading", { level: 1, name: "Sign in with an actor token" })
+      .waitFor({ state: "visible" });
+    await page.getByLabel("Actor token").fill(validToken);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByRole("button", { name: "Sign out" }).waitFor({ state: "visible" });
+    expect(await page.getByTestId("public-read-banner").count()).toBe(0);
+
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("link", { name: "Knowledge" })
+      .click();
+    await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor({ state: "visible" });
+    expect(await page.getByTestId("public-read-banner").count()).toBe(0);
+    await page.getByRole("button", { name: "New concept" }).waitFor({ state: "visible" });
+    await page.getByText("Acting as human:owner").waitFor({ state: "visible" });
+
+    // Signing out returns cleanly to the read-only public desk
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByTestId("public-read-banner").waitFor({ state: "visible" });
+    expect(await page.getByRole("button", { name: "New concept" }).count()).toBe(0);
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 60_000);
 });
