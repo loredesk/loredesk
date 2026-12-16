@@ -954,6 +954,35 @@ describe("public-read auth mode contract tests", () => {
       ).status,
     ).toBe(200);
 
+    // 6b. Seed a published concept under a separate folder containing UI-route, folder-relative,
+    // image, autolink, titled, and code-block references to DRAFT_ID for table-driven audit.
+    const refMatrixBody = [
+      `Folder-relative [Rel Draft](${DRAFT_ID}.md) and UI [UI Draft](/concepts/${DRAFT_ID}?as_of=c-1#top) and encoded [Enc](/concepts/${encodeURIComponent(DRAFT_ID)}).`,
+      `Image ![Diagram](../${DRAFT_ID}.md), autolink <../${DRAFT_ID}.md>, titled [Titled](../${DRAFT_ID}.md "secret"), wiki [[/concepts/${DRAFT_ID}|UI Wiki]] and [[/concepts/${DRAFT_ID}]].`,
+      `Inline code: \`[in](../${DRAFT_ID}.md) [[${DRAFT_ID}|W]] ${DRAFT_ID}\`.`,
+      "",
+      "```md",
+      `[fenced](../${DRAFT_ID}.md) and [fenced ui](/concepts/${DRAFT_ID})`,
+      `[[${DRAFT_ID}]] and ${DRAFT_ID}`,
+      "```",
+      "",
+      `    [indented](../${DRAFT_ID}.md) and [[${DRAFT_ID}|Ind]] and ${DRAFT_ID}`,
+    ].join("\n");
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/knowledge/ref-matrix", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Guide",
+            title: "Reference Matrix",
+            body: refMatrixBody,
+            status: "published",
+            log: "publish reference matrix",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
     // Record latest change id for as_of queries
     const authedChanges = (await (
       await authedFetch(ownerToken, "/api/v1/changes?limit=50")
@@ -1132,6 +1161,16 @@ describe("public-read auth mode contract tests", () => {
       {
         route: "concepts/{id}",
         path: `/api/v1/concepts/${draftRefTaskId}?with_backlinks=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/knowledge/ref-matrix?with_backlinks=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/knowledge/ref-matrix?as_of=${latestChangeId}&with_backlinks=true`,
         expectedStatus: 200,
       },
       {
@@ -1323,13 +1362,23 @@ describe("public-read auth mode contract tests", () => {
       {
         tool: "read",
         args: {
-          ids: ["company/pricing", "company/handbook", "company/release-notes", draftRefTaskId],
+          ids: [
+            "company/pricing",
+            "company/handbook",
+            "company/release-notes",
+            "knowledge/ref-matrix",
+            draftRefTaskId,
+          ],
           with_backlinks: true,
         },
       },
       {
         tool: "read",
-        args: { ids: ["company/handbook"], as_of: latestChangeId, with_backlinks: true },
+        args: {
+          ids: ["company/handbook", "knowledge/ref-matrix"],
+          as_of: latestChangeId,
+          with_backlinks: true,
+        },
       },
       {
         tool: "read",
@@ -2633,5 +2682,436 @@ describe("public-read auth mode contract tests", () => {
       })
     ).json()) as { body: string };
     expect(authedLinks.body).toBe(linkedV2);
+  });
+
+  it("filters folder-relative draft targets in anonymous current and as_of links across REST and MCP without changing token reads", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const writer = await desk.actors.addActor("agent:writer", {
+      name: "Writer Bot",
+      withToken: true,
+    });
+    const owner = await desk.actors.addActor("human:owner", {
+      name: "Desk Owner",
+      withToken: true,
+    });
+    const ownerToken = owner.token as string;
+    expect(writer.token).toBeDefined();
+
+    // c-1: knowledge/alpha v1 with folder-relative targets (without leading "/" or "./")
+    const c1 = (
+      await desk.changes.write("agent:writer", {
+        id: "knowledge/alpha",
+        type: "Note",
+        title: "Alpha",
+        body: "Published alpha body links to [secret](secret/draftonly.md) and [pricing](knowledge/pricing.md). ALPHAWORD",
+        status: "published",
+        log: "publish alpha v1",
+      })
+    ).change;
+
+    // c-2: draft-only concept secret/draftonly
+    const c2 = (
+      await desk.changes.write("agent:writer", {
+        id: "secret/draftonly",
+        type: "Note",
+        title: "Draft Only",
+        body: "Confidential draft body.",
+        status: "draft",
+        log: "create secret draftonly",
+      })
+    ).change;
+
+    // c-3: published knowledge/pricing
+    await desk.changes.write("agent:writer", {
+      id: "knowledge/pricing",
+      type: "Policy",
+      title: "Pricing",
+      body: "Public pricing.",
+      status: "published",
+      log: "publish pricing",
+    });
+
+    // c-4: unrelated published concept to mirror multi-change desk history
+    await desk.changes.write("agent:writer", {
+      id: "knowledge/other",
+      type: "Note",
+      title: "Other",
+      body: "Unrelated note.",
+      status: "published",
+      log: "publish other",
+    });
+
+    // c-5: pending draft v2 of knowledge/alpha
+    const cPending1 = (
+      await desk.changes.write("agent:writer", {
+        id: "knowledge/alpha",
+        type: "Note",
+        title: "Alpha Draft v2",
+        body: "Pending draft v2 body referencing [secret](secret/draftonly.md).",
+        status: "draft",
+        expected_version: 1,
+        log: "draft alpha v2",
+      })
+    ).change;
+
+    // c-6: another draft edit before republish (still falls back to v1 for anonymous)
+    const cBeforeRepublish = (
+      await desk.changes.write("agent:writer", {
+        id: "secret/draftonly",
+        type: "Note",
+        title: "Draft Only v2",
+        body: "Updated confidential draft body.",
+        status: "draft",
+        expected_version: 1,
+        log: "update secret draftonly",
+      })
+    ).change;
+
+    // c-7: republish knowledge/alpha v3 using sibling relative pricing.md
+    const cRepublish = (
+      await desk.changes.write("human:owner", {
+        id: "knowledge/alpha",
+        type: "Note",
+        title: "Alpha v3",
+        body: "Republished alpha body links to [pricing](pricing.md).",
+        status: "published",
+        expected_version: 2,
+        log: "republish alpha v3",
+      })
+    ).change;
+
+    // c-8: pending draft v4 on top of republished v3
+    const cPending2 = (
+      await desk.changes.write("agent:writer", {
+        id: "knowledge/alpha",
+        type: "Note",
+        title: "Alpha Draft v4",
+        body: "Pending draft v4 body.",
+        status: "draft",
+        expected_version: 3,
+        log: "draft alpha v4",
+      })
+    ).change;
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-asof-links", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    // At c-1, c-2, c-5 (pending draft v2), and c-6 (before republish), anonymous sees v1:
+    // draft link is stripped in BOTH body AND links array, while non-draft resolved id stays stable.
+    const expectedV1Body =
+      "Published alpha body links to secret and [pricing](knowledge/pricing.md). ALPHAWORD";
+    for (const asOf of [c1, c2, cPending1, cBeforeRepublish]) {
+      const restConcept = (await (
+        await fetch(`${server.url}/api/v1/concepts/knowledge/alpha?as_of=${asOf}`)
+      ).json()) as { version: number; body: string; links: string[] };
+      expect(restConcept.version, `REST as_of=${asOf}`).toBe(1);
+      expect(restConcept.body, `REST as_of=${asOf}`).toBe(expectedV1Body);
+      expect(restConcept.links, `REST as_of=${asOf}`).toEqual(["knowledge/knowledge/pricing"]);
+      expect(restConcept.links).not.toContain("secret/draftonly");
+      expect(restConcept.links).not.toContain("knowledge/secret/draftonly");
+
+      const mcpRead = parseToolJson(
+        (await anonClient.callTool({
+          name: "read",
+          arguments: { ids: ["knowledge/alpha"], as_of: asOf },
+        })) as ToolCallResult,
+      ) as { concepts: { version: number; body: string; links: string[] }[] };
+      const mcpConcept = mcpRead.concepts[0];
+      expect(mcpConcept?.version, `MCP as_of=${asOf}`).toBe(1);
+      expect(mcpConcept?.body, `MCP as_of=${asOf}`).toBe(expectedV1Body);
+      expect(mcpConcept?.links, `MCP as_of=${asOf}`).toEqual(["knowledge/knowledge/pricing"]);
+    }
+
+    // At c-7 (republish), c-8 (pending draft v4), and current, anonymous sees v3 with ["knowledge/pricing"].
+    for (const asOf of [cRepublish, cPending2, undefined]) {
+      const url = asOf
+        ? `${server.url}/api/v1/concepts/knowledge/alpha?as_of=${asOf}`
+        : `${server.url}/api/v1/concepts/knowledge/alpha`;
+      const restConcept = (await (await fetch(url)).json()) as {
+        version: number;
+        body: string;
+        links: string[];
+      };
+      expect(restConcept.version).toBe(3);
+      expect(restConcept.links).toEqual(["knowledge/pricing"]);
+
+      const mcpArgs: Record<string, unknown> = { ids: ["knowledge/alpha"] };
+      if (asOf) mcpArgs.as_of = asOf;
+      const mcpRead = parseToolJson(
+        (await anonClient.callTool({ name: "read", arguments: mcpArgs })) as ToolCallResult,
+      ) as { concepts: { version: number; links: string[] }[] };
+      expect(mcpRead.concepts[0]?.version).toBe(3);
+      expect(mcpRead.concepts[0]?.links).toEqual(["knowledge/pricing"]);
+    }
+
+    // Token-authenticated as_of reads remain completely unchanged (standard Markdown resolution)
+    for (const asOf of [c1, c2]) {
+      const authedConcept = (await (
+        await fetch(`${server.url}/api/v1/concepts/knowledge/alpha?as_of=${asOf}`, {
+          headers: { authorization: `Bearer ${ownerToken}` },
+        })
+      ).json()) as { version: number; body: string; links: string[] };
+      expect(authedConcept.version).toBe(1);
+      expect(authedConcept.body).toBe(
+        "Published alpha body links to [secret](secret/draftonly.md) and [pricing](knowledge/pricing.md). ALPHAWORD",
+      );
+      expect(authedConcept.links).toEqual([
+        "knowledge/secret/draftonly",
+        "knowledge/knowledge/pricing",
+      ]);
+    }
+  });
+
+  it("redacts /concepts/<id> UI-route draft links in body, links array, wiki-links, and code while leaving token mode unchanged", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { ownerToken } = await seedPublicDesk(desk);
+
+    await desk.changes.write("agent:writer", {
+      id: "secret/plan",
+      type: "Plan",
+      title: "Secret Plan",
+      body: "Confidential plan.",
+      status: "draft",
+      log: "draft secret plan",
+    });
+
+    const uiBody = [
+      "Draft UI links: [ui](/concepts/secret/plan), [with query](/concepts/secret/plan?as_of=c-1#sec), [encoded](/concepts/secret%2Fplan), [api](/api/v1/concepts/secret/plan).",
+      "Wiki UI links: [[/concepts/secret/plan|UI Plan]] and label-less [[/concepts/secret/plan]].",
+      "Public UI link: [pub ui](/concepts/company/pricing) and external [ext](https://example.com/concepts/secret/plan).",
+      'Inline code: `[code ui](/concepts/secret/plan)` and `[[/concepts/secret/plan|Code UI]]` and `const p = "/concepts/secret/plan";` and `https://example.com/concepts/secret/plan`.',
+      "",
+      "```md",
+      "[fenced ui](/concepts/secret/plan?edit=1)",
+      "[[/concepts/secret/plan]]",
+      'const apiUrl = "/api/v1/concepts/secret/plan";',
+      'const extUrl = "https://example.com/concepts/secret/plan";',
+      "```",
+    ].join("\n");
+
+    const expectedAnonBody = [
+      "Draft UI links: ui, with query, encoded, api.",
+      "Wiki UI links: UI Plan and label-less .",
+      "Public UI link: [pub ui](/concepts/company/pricing) and external [ext](https://example.com/concepts/secret/plan).",
+      'Inline code: `code ui` and `Code UI` and `const p = "[redacted]";` and `https://example.com/concepts/secret/plan`.',
+      "",
+      "```md",
+      "fenced ui",
+      "",
+      'const apiUrl = "[redacted]";',
+      'const extUrl = "https://example.com/concepts/secret/plan";',
+      "```",
+    ].join("\n");
+
+    const writeRes = await desk.changes.write("agent:writer", {
+      id: "company/ui-links",
+      type: "Guide",
+      title: "UI Links Guide",
+      body: uiBody,
+      status: "published",
+      log: "publish ui links guide",
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous REST read (current and as_of)
+    for (const suffix of ["", `?as_of=${writeRes.change}`]) {
+      const anonConcept = (await (
+        await fetch(`${server.url}/api/v1/concepts/company/ui-links${suffix}`)
+      ).json()) as { body: string; links: string[] };
+      expect(anonConcept.body).toBe(expectedAnonBody);
+      expect(anonConcept.links).toEqual(["concepts/company/pricing"]);
+      expect(anonConcept.links).not.toContain("concepts/secret/plan");
+      expect(anonConcept.links).not.toContain("api/v1/concepts/secret/plan");
+    }
+
+    // Anonymous MCP read (current and as_of)
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-ui-route", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    for (const args of [
+      { ids: ["company/ui-links"] },
+      { ids: ["company/ui-links"], as_of: writeRes.change },
+    ]) {
+      const mcpRead = parseToolJson(
+        (await anonClient.callTool({ name: "read", arguments: args })) as ToolCallResult,
+      ) as { concepts: { body: string; links: string[] }[] };
+      expect(mcpRead.concepts[0]?.body).toBe(expectedAnonBody);
+      expect(mcpRead.concepts[0]?.links).toEqual(["concepts/company/pricing"]);
+    }
+
+    // Token-authenticated read keeps original body and links unchanged
+    const authedConcept = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/ui-links`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { body: string; links: string[] };
+    expect(authedConcept.body).toBe(uiBody);
+    expect(authedConcept.links).toContain("concepts/secret/plan");
+    expect(authedConcept.links).toContain("concepts/company/pricing");
+  });
+
+  it("redacts draft links, wiki-links, and full draft ids inside fenced, indented, and inline code plus images, autolinks, titled, and collapsed refs", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { ownerToken } = await seedPublicDesk(desk);
+
+    await desk.changes.write("agent:writer", {
+      id: "secret/plan",
+      type: "Plan",
+      title: "plan",
+      body: "Private plan.",
+      status: "draft",
+      log: "draft secret plan",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "hr/notes",
+      type: "Note",
+      title: "notes",
+      body: "Private notes.",
+      status: "draft",
+      log: "draft hr notes",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "hr/review",
+      type: "Note",
+      title: "review",
+      body: "Private review.",
+      status: "draft",
+      log: "draft hr review",
+    });
+
+    const richBody = [
+      'Outside code: image ![Arch diagram](../secret/plan.md), ref image ![Ref img][img], autolink <../hr/notes.md>, ui autolink </concepts/secret/plan>, titled [titled](../hr/review.md "Secret title"), collapsed [ref2][].',
+      "Safe outside: <https://example.com/hr/notes>, <div>notes</div>, [public](./pricing.md), and [pub ref][p].",
+      "Inline code: `[x](../secret/plan.md)`, `[[secret/plan|Plan]]`, `[[secret/plan]]`, `secret/plan`, `notes and review at https://example.com/hr/notes`.",
+      "",
+      "```md",
+      'const msg = "read notes and review in hr";',
+      'const ext = "https://example.com/hr/notes";',
+      '[x](../secret/plan.md) and [titled](../hr/review.md "Title") and ![img alt](../secret/plan.md)',
+      "[code ref][r] and [ref2][] and <../hr/notes.md>",
+      "[[secret/plan|Code Plan]] and [[secret/plan]] and plain secret/plan",
+      "[pub](./pricing.md) and [[company/pricing|Pricing]]",
+      "[r]: ../secret/plan.md",
+      "```",
+      "",
+      "    // indented code block with notes and https://example.com/hr/notes",
+      "    const a = '[ind](../secret/plan.md)';",
+      "    const b = '[[secret/plan|Ind Plan]] [[secret/plan]]';",
+      "    const c = 'secret/plan';",
+      "    const d = '<../hr/notes.md>';",
+      "",
+      "[img]: ../secret/plan.md",
+      "[ref2]: ../hr/notes.md",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    const expectedAnonRichBody = [
+      "Outside code: image Arch diagram, ref image Ref img, autolink , ui autolink , titled titled, collapsed ref2.",
+      "Safe outside: <https://example.com/hr/notes>, <div>notes</div>, [public](./pricing.md), and [pub ref][p].",
+      "Inline code: `x`, `Plan`, ``, `[redacted]`, `notes and review at https://example.com/hr/notes`.",
+      "",
+      "```md",
+      'const msg = "read notes and review in hr";',
+      'const ext = "https://example.com/hr/notes";',
+      "x and titled and img alt",
+      "code ref and ref2 and ",
+      "Code Plan and  and plain [redacted]",
+      "[pub](./pricing.md) and [[company/pricing|Pricing]]",
+      "```",
+      "",
+      "    // indented code block with notes and https://example.com/hr/notes",
+      "    const a = 'ind';",
+      "    const b = 'Ind Plan ';",
+      "    const c = '[redacted]';",
+      "    const d = '';",
+      "",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    await desk.changes.write("agent:writer", {
+      id: "company/code-and-syntax",
+      type: "Guide",
+      title: "Code and Syntax Guide",
+      body: richBody,
+      status: "published",
+      log: "publish code and syntax guide",
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const anonRest = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/code-and-syntax`)
+    ).json()) as { body: string; links: string[] };
+    expect(anonRest.body).toBe(expectedAnonRichBody);
+    expect(anonRest.links).toEqual(["company/pricing"]);
+
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-code-syntax", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/code-and-syntax"] },
+      })) as ToolCallResult,
+    ) as { concepts: { body: string; links: string[] }[] };
+    expect(mcpRead.concepts[0]?.body).toBe(expectedAnonRichBody);
+    expect(mcpRead.concepts[0]?.links).toEqual(["company/pricing"]);
+
+    // Token-authenticated caller still sees verbatim body and all standard links
+    const authedRest = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/code-and-syntax`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { body: string; links: string[] };
+    expect(authedRest.body).toBe(richBody);
+    expect(authedRest.links).toEqual(["hr/review", "hr/notes", "company/pricing"]);
   });
 });

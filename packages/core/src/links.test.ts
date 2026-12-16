@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { extractLinks, resolveLinkTarget } from "./links.js";
+import {
+  extractLinks,
+  extractPublicLinks,
+  resolveDraftLinkTarget,
+  resolveLinkTarget,
+} from "./links.js";
 
 describe("resolveLinkTarget", () => {
   it.each([
@@ -69,6 +74,54 @@ describe("extractLinks", () => {
     expect(extractLinks("", "a")).toEqual([]);
     expect(extractLinks("Zażółć [gęślą jaźń](./polski.md)", "pl/a")).toEqual([
       { dst: "pl/polski", label: "gęślą jaźń" },
+    ]);
+  });
+});
+
+describe("resolveDraftLinkTarget and extractPublicLinks", () => {
+  const drafts = new Set(["secret/draftonly", "secret/plan", "secret/my-plan"]);
+  const publics = new Set(["knowledge/alpha", "knowledge/pricing", "company/pricing"]);
+  const ctx = {
+    isDraft: (id: string) => drafts.has(id),
+    isPublic: (id: string) => publics.has(id),
+  };
+
+  it.each([
+    ["../secret/draftonly.md", "knowledge/alpha", "secret/draftonly"],
+    ["secret/draftonly.md", "knowledge/alpha", "secret/draftonly"],
+    ["secret/draftonly", "knowledge/alpha", "secret/draftonly"],
+    ["/secret/draftonly", "knowledge/alpha", "secret/draftonly"],
+    ["/concepts/secret/plan", "knowledge/alpha", "secret/plan"],
+    ["/concepts/secret/plan?as_of=c-1#top", "knowledge/alpha", "secret/plan"],
+    ["/concepts/secret%2Fplan", "knowledge/alpha", "secret/plan"],
+    ["/concepts/secret%2Fmy%2Dplan?edit=1", "knowledge/alpha", "secret/my-plan"],
+    ["/api/v1/concepts/secret/plan", "knowledge/alpha", "secret/plan"],
+    ["/concepts/secret/plan/history", "knowledge/alpha", "secret/plan"],
+    ["concepts/secret/plan", "knowledge/alpha", "secret/plan"],
+    ["./secret/draftonly.md", "knowledge/alpha", undefined],
+    ["knowledge/pricing.md", "knowledge/alpha", undefined],
+    ["/concepts/knowledge/pricing", "knowledge/alpha", undefined],
+    ["https://example.com/concepts/secret/plan", "knowledge/alpha", undefined],
+    ["//cdn.example.com/secret/plan", "knowledge/alpha", undefined],
+    ["#secret/plan", "knowledge/alpha", undefined],
+  ])("resolveDraftLinkTarget(%s, %s) -> %s", (url, from, expected) => {
+    expect(resolveDraftLinkTarget(url, from, ctx)).toBe(expected);
+  });
+
+  it("drops draft targets (including root fallback and UI routes) while keeping non-draft resolved ids unchanged", () => {
+    const body =
+      "Links to [secret](secret/draftonly.md), [ui](/concepts/secret/plan?as_of=c-1), " +
+      "[pricing](knowledge/pricing.md), and [pub ui](/concepts/knowledge/pricing).";
+    expect(extractPublicLinks(body, "knowledge/alpha", ctx)).toEqual([
+      { dst: "knowledge/knowledge/pricing", label: "pricing" },
+      { dst: "concepts/knowledge/pricing", label: "pub ui" },
+    ]);
+    // Standard extractLinks (token/local mode) is unchanged
+    expect(extractLinks(body, "knowledge/alpha")).toEqual([
+      { dst: "knowledge/secret/draftonly", label: "secret" },
+      { dst: "concepts/secret/plan", label: "ui" },
+      { dst: "knowledge/knowledge/pricing", label: "pricing" },
+      { dst: "concepts/knowledge/pricing", label: "pub ui" },
     ]);
   });
 });

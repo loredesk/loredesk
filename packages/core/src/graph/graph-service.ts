@@ -3,7 +3,7 @@ import { decodeMeta, loadRevisionState } from "../concepts/revisions.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId } from "../ids.js";
-import { extractLinks } from "../links.js";
+import { extractLinks, extractLinksWithUrls } from "../links.js";
 import type { Storage } from "../storage/types.js";
 
 export const DEFAULT_GRAPH_LIMIT = 2000;
@@ -104,9 +104,13 @@ export class GraphService {
 
   async getGraph(
     query: GraphQuery = {},
-    options: { excludeDrafts?: boolean } = {},
+    options: {
+      excludeDrafts?: boolean;
+      isHiddenLink?: (url: string, fromId: string) => boolean;
+    } = {},
   ): Promise<GraphResult> {
     const excludeDrafts = options.excludeDrafts ?? false;
+    const isHiddenLink = options.isHiddenLink;
     const includeArchived = query.include_archived ?? false;
     const limit = Math.min(
       Math.max(Math.trunc(query.limit ?? DEFAULT_GRAPH_LIMIT), 1),
@@ -119,8 +123,8 @@ export class GraphService {
 
     const { rawNodes, rawEdges, resolvedAsOf } =
       query.as_of !== undefined
-        ? await this.#loadAsOf(query.as_of, includeArchived, excludeDrafts)
-        : await this.#loadCurrent(includeArchived, excludeDrafts);
+        ? await this.#loadAsOf(query.as_of, includeArchived, excludeDrafts, isHiddenLink)
+        : await this.#loadCurrent(includeArchived, excludeDrafts, isHiddenLink);
 
     const nodeById = new Map<string, RawNode>();
     const folderSet = new Set<string>();
@@ -266,6 +270,7 @@ export class GraphService {
   async #loadCurrent(
     includeArchived: boolean,
     excludeDrafts: boolean,
+    isHiddenLink?: (url: string, fromId: string) => boolean,
   ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
@@ -314,14 +319,27 @@ export class GraphService {
         };
         if (fb.state.title !== undefined) node.title = fb.state.title;
         rawNodes.push(node);
-        for (const link of extractLinks(fb.state.body, fb.id)) {
-          const edge: RawEdge = {
-            source: fb.id,
-            target: link.dst,
-            weight: DEFAULT_EDGE_WEIGHT,
-          };
-          if (link.label !== "") edge.label = link.label;
-          addDedupedEdge(edgeMap, edge);
+        if (isHiddenLink) {
+          for (const link of extractLinksWithUrls(fb.state.body, fb.id)) {
+            if (isHiddenLink(link.url, fb.id)) continue;
+            const edge: RawEdge = {
+              source: fb.id,
+              target: link.dst,
+              weight: DEFAULT_EDGE_WEIGHT,
+            };
+            if (link.label !== "") edge.label = link.label;
+            addDedupedEdge(edgeMap, edge);
+          }
+        } else {
+          for (const link of extractLinks(fb.state.body, fb.id)) {
+            const edge: RawEdge = {
+              source: fb.id,
+              target: link.dst,
+              weight: DEFAULT_EDGE_WEIGHT,
+            };
+            if (link.label !== "") edge.label = link.label;
+            addDedupedEdge(edgeMap, edge);
+          }
         }
       }
       if (fallbackIds.size > 0) {
@@ -339,6 +357,7 @@ export class GraphService {
 
     for (const row of linkRows) {
       if (fallbackIds.has(row.src)) continue;
+      if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
       const edge: RawEdge = {
         source: row.src,
         target: row.dst,
@@ -356,6 +375,7 @@ export class GraphService {
     asOf: string,
     includeArchived: boolean,
     excludeDrafts: boolean,
+    isHiddenLink?: (url: string, fromId: string) => boolean,
   ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
@@ -434,6 +454,7 @@ export class GraphService {
       }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
       for (const row of linkRows) {
         if (!unchangedIds.has(row.src)) continue;
+        if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
         const edge: RawEdge = {
           source: row.src,
           target: row.dst,
@@ -449,14 +470,27 @@ export class GraphService {
     for (const rev of changedRevisions) {
       const state = await loadRevisionState(this.#storage, rev.id, rev.version);
       if (!state) continue;
-      for (const link of extractLinks(state.body, rev.id)) {
-        const edge: RawEdge = {
-          source: rev.id,
-          target: link.dst,
-          weight: DEFAULT_EDGE_WEIGHT,
-        };
-        if (link.label !== "") edge.label = link.label;
-        addDedupedEdge(edgeMap, edge);
+      if (isHiddenLink) {
+        for (const link of extractLinksWithUrls(state.body, rev.id)) {
+          if (isHiddenLink(link.url, rev.id)) continue;
+          const edge: RawEdge = {
+            source: rev.id,
+            target: link.dst,
+            weight: DEFAULT_EDGE_WEIGHT,
+          };
+          if (link.label !== "") edge.label = link.label;
+          addDedupedEdge(edgeMap, edge);
+        }
+      } else {
+        for (const link of extractLinks(state.body, rev.id)) {
+          const edge: RawEdge = {
+            source: rev.id,
+            target: link.dst,
+            weight: DEFAULT_EDGE_WEIGHT,
+          };
+          if (link.label !== "") edge.label = link.label;
+          addDedupedEdge(edgeMap, edge);
+        }
       }
     }
 

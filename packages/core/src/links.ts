@@ -9,8 +9,108 @@ export interface ExtractedLink {
   label: string;
 }
 
+export interface ExtractedLinkWithUrl extends ExtractedLink {
+  /** Raw link target URL as written in Markdown. */
+  url: string;
+}
+
+export interface DraftResolutionContext {
+  isDraft: (id: string) => boolean;
+  isPublic: (id: string) => boolean;
+}
+
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const EXTENSION = /\.([a-z0-9]+)$/i;
+const UI_CONCEPTS_ROUTE_RE = /^(\/?)(?:api\/v1\/)?concepts\/(.+)$/i;
+
+function decodeLinkPath(rawPath: string): string | undefined {
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    try {
+      return decodeURI(rawPath);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function resolveUiRouteDraft(
+  rest: string,
+  fromId: string,
+  ctx: DraftResolutionContext,
+): string | undefined {
+  const target = resolveLinkTarget(`/${rest}`, fromId);
+  if (target === undefined) return undefined;
+  if (ctx.isDraft(target)) return target;
+  if (!ctx.isPublic(target) && (target.endsWith("/history") || target.endsWith("/diff"))) {
+    const base = target.replace(/\/(?:history|diff)$/, "");
+    if (base !== "" && ctx.isDraft(base)) return base;
+  }
+  return undefined;
+}
+
+/**
+ * Shared anonymous `public-read` target resolver for draft detection.
+ *
+ * Maps a raw link target (`url`) from `fromId` to a hidden draft concept id when
+ * the target resolves to a draft under:
+ * 1. Explicit UI/API routes (`/concepts/<id>`, `/api/v1/concepts/<id>`, including
+ *    query strings, fragments, and percent-encoded segments/slashes),
+ * 2. Standard Markdown resolution (`resolveLinkTarget`, case-insensitive & decoded),
+ * 3. Bundle-root relative fallback for folder-relative targets without leading `/` or `.`,
+ * 4. Relative UI/API routes (`concepts/<id>`, `api/v1/concepts/<id>`).
+ *
+ * External URLs (with a scheme or `//`), pure anchors (`#...`), and empty targets
+ * always return `undefined`. Used only for anonymous draft detection; standard
+ * link resolution for token/local callers (`resolveLinkTarget`) is unchanged.
+ */
+export function resolveDraftLinkTarget(
+  url: string,
+  fromId: string,
+  ctx: DraftResolutionContext,
+): string | undefined {
+  const trimmed = url.trim();
+  if (
+    trimmed === "" ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") ||
+    SCHEME.test(trimmed)
+  ) {
+    return undefined;
+  }
+  const withoutQuery = trimmed.replace(/[?#].*$/, "");
+  const decoded = decodeLinkPath(withoutQuery);
+  if (decoded === undefined) return undefined;
+  const lower = decoded.toLowerCase();
+
+  const uiMatch = UI_CONCEPTS_ROUTE_RE.exec(lower);
+  if (uiMatch?.[1] === "/" && uiMatch[2]) {
+    const uiDraft = resolveUiRouteDraft(uiMatch[2], fromId, ctx);
+    if (uiDraft !== undefined) return uiDraft;
+  }
+
+  const rel = resolveLinkTarget(lower, fromId);
+  if (rel !== undefined) {
+    if (ctx.isDraft(rel)) return rel;
+    if (ctx.isPublic(rel)) return undefined;
+  }
+
+  if (!lower.startsWith("/") && !lower.startsWith(".")) {
+    const rootRel = resolveLinkTarget(`/${lower}`, fromId);
+    if (rootRel !== undefined) {
+      if (ctx.isDraft(rootRel)) return rootRel;
+      if (ctx.isPublic(rootRel)) return undefined;
+    }
+  }
+
+  if (uiMatch?.[2] && uiMatch[1] !== "/") {
+    const uiDraft = resolveUiRouteDraft(uiMatch[2], fromId, ctx);
+    if (uiDraft !== undefined) return uiDraft;
+  }
+
+  return undefined;
+}
 
 /**
  * Resolves a Markdown link target against the concept that contains it.
@@ -54,10 +154,11 @@ export function textOf(node: Nodes): string {
 }
 
 /**
- * Extracts links to concepts from a Markdown body, in document order, without
- * duplicates. Parsed with mdast, so links inside code are never picked up.
+ * Extracts raw Markdown links (`link` and `linkReference`) along with their
+ * standard resolved concept id (`dst`) and raw `url`, in document order.
+ * Parsed with mdast, so links inside code are never picked up.
  */
-export function extractLinks(body: string, fromId: string): ExtractedLink[] {
+export function extractLinksWithUrls(body: string, fromId: string): ExtractedLinkWithUrl[] {
   const tree = fromMarkdown(body);
   const definitions = new Map<string, Definition>();
   const visit = (node: Nodes, fn: (n: Nodes) => void): void => {
@@ -70,8 +171,7 @@ export function extractLinks(body: string, fromId: string): ExtractedLink[] {
     }
   });
 
-  const links: ExtractedLink[] = [];
-  const seen = new Set<string>();
+  const links: ExtractedLinkWithUrl[] = [];
   visit(tree, (node) => {
     let url: string | undefined;
     if (node.type === "link") url = node.url;
@@ -79,11 +179,45 @@ export function extractLinks(body: string, fromId: string): ExtractedLink[] {
     if (url === undefined) return;
     const dst = resolveLinkTarget(url, fromId);
     if (dst === undefined) return;
-    const label = textOf(node).trim();
+    links.push({ dst, label: textOf(node).trim(), url });
+  });
+  return links;
+}
+
+/**
+ * Extracts links to concepts from a Markdown body, in document order, without
+ * duplicates. Parsed with mdast, so links inside code are never picked up.
+ */
+export function extractLinks(body: string, fromId: string): ExtractedLink[] {
+  const links: ExtractedLink[] = [];
+  const seen = new Set<string>();
+  for (const { dst, label } of extractLinksWithUrls(body, fromId)) {
     const key = `${dst}\u0000${label}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) continue;
     seen.add(key);
     links.push({ dst, label });
-  });
+  }
+  return links;
+}
+
+/**
+ * Extracts concept links from a Markdown body for anonymous `public-read` output.
+ * Drops any link whose raw target resolves to a hidden draft under `resolveDraftLinkTarget`,
+ * while preserving the standard `resolveLinkTarget` destination ids for non-draft links.
+ */
+export function extractPublicLinks(
+  body: string,
+  fromId: string,
+  ctx: DraftResolutionContext,
+): ExtractedLink[] {
+  const links: ExtractedLink[] = [];
+  const seen = new Set<string>();
+  for (const { dst, label, url } of extractLinksWithUrls(body, fromId)) {
+    if (resolveDraftLinkTarget(url, fromId, ctx) !== undefined) continue;
+    const key = `${dst}\u0000${label}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    links.push({ dst, label });
+  }
   return links;
 }
