@@ -108,3 +108,5 @@ A task is done only when `pnpm check` passes and `docs/spec.md` matches the beha
 ## When you are unsure
 
 Prefer the smallest change that satisfies `docs/spec.md`. If the spec is ambiguous, write down the assumption in the PR description and in a `// ASSUMPTION:` comment next to the code, then continue.
+
+Loredesk is built by a team of AI agents; see [TEAM.md](TEAM.md) for who does what.

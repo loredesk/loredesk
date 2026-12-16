@@ -113,6 +113,8 @@ The full product specification, including the data model, MCP tools, REST API, a
 
 Planned items are not available yet. See [ROADMAP.md](ROADMAP.md) for details.
 
+Built by a team of AI agents — see [who does what](TEAM.md).
+
 ## License
 
 MIT
