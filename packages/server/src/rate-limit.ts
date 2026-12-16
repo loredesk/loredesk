@@ -1,3 +1,4 @@
+import { isIPv4, isIPv6 } from "node:net";
 import type { Context } from "hono";
 
 /** Default anonymous requests-per-minute limit in `public-read` mode. */
@@ -5,6 +6,8 @@ export const DEFAULT_PUBLIC_RATE_LIMIT = 120;
 
 const DEFAULT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_BUCKETS = 10_000;
+const BRACKETED_IPV6_RE = /^\[([^\]]+)\](?::(\d{1,5}))?$/;
+const IPV4_WITH_PORT_RE = /^([^:]+):(\d{1,5})$/;
 
 export interface RateLimitResult {
   readonly allowed: boolean;
@@ -28,17 +31,54 @@ export interface RateLimiter {
   readonly size: number;
 }
 
+export interface GetClientIpOptions {
+  /**
+   * When true, honours `CF-Connecting-IP` first, then the left-most valid IP entry of
+   * `X-Forwarded-For`, falling back to the direct socket IP. Off by default.
+   */
+  trustProxy?: boolean;
+}
+
 interface Bucket {
   count: number;
   resetAt: number;
 }
 
+function isValidPort(rawPort: string): boolean {
+  const port = Number.parseInt(rawPort, 10);
+  return Number.isSafeInteger(port) && port >= 0 && port <= 65535;
+}
+
 /**
- * Extracts the direct socket remote IP from `@hono/node-server` bindings.
- * Intentionally ignores `X-Forwarded-For` / `Forwarded` headers (never trusted);
- * falls back to `"unknown"` when socket info is unavailable (e.g. `app.request()` tests).
+ * Validates and normalizes a candidate client IPv4/IPv6 string (optionally with
+ * port and/or IPv6 brackets). Returns `undefined` for invalid values.
  */
-export function getClientIp(c: Context): string {
+export function normalizeIpCandidate(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+
+  const bracketed = BRACKETED_IPV6_RE.exec(trimmed);
+  if (bracketed?.[1] !== undefined) {
+    if (bracketed[2] !== undefined && !isValidPort(bracketed[2])) {
+      return undefined;
+    }
+    const host = bracketed[1];
+    return isIPv6(host) ? host.toLowerCase() : undefined;
+  }
+
+  if (isIPv4(trimmed)) return trimmed;
+  if (isIPv6(trimmed)) return trimmed.toLowerCase();
+
+  const ipv4Port = IPV4_WITH_PORT_RE.exec(trimmed);
+  if (ipv4Port?.[1] !== undefined && ipv4Port[2] !== undefined) {
+    if (!isValidPort(ipv4Port[2])) return undefined;
+    return isIPv4(ipv4Port[1]) ? ipv4Port[1] : undefined;
+  }
+
+  return undefined;
+}
+
+function getSocketIp(c: Context): string {
   const env = c.env as
     | {
         server?: { incoming?: { socket?: { remoteAddress?: string } } };
@@ -51,6 +91,36 @@ export function getClientIp(c: Context): string {
     return address.trim();
   }
   return "unknown";
+}
+
+/**
+ * Extracts the client IP used to key anonymous rate-limit buckets.
+ *
+ * When `trustProxy` is off (the default), proxy headers are ignored and only the
+ * direct socket IP from `@hono/node-server` bindings is used (falling back to
+ * `"unknown"` when socket info is unavailable, e.g. `app.request()` tests).
+ *
+ * When `trustProxy` is on, checks `CF-Connecting-IP` first (if valid IP), then
+ * the left-most valid IP entry of `X-Forwarded-For`, falling back to the socket IP.
+ */
+export function getClientIp(c: Context, options: GetClientIpOptions = {}): string {
+  if (options.trustProxy) {
+    const cfConnectingIp = c.req.raw.headers.get("cf-connecting-ip");
+    if (cfConnectingIp !== null) {
+      const normalized = normalizeIpCandidate(cfConnectingIp);
+      if (normalized !== undefined) return normalized;
+    }
+
+    const xff = c.req.raw.headers.get("x-forwarded-for");
+    if (xff !== null) {
+      for (const entry of xff.split(",")) {
+        const normalized = normalizeIpCandidate(entry);
+        if (normalized !== undefined) return normalized;
+      }
+    }
+  }
+
+  return getSocketIp(c);
 }
 
 /**

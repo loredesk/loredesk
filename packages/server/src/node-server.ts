@@ -23,6 +23,11 @@ export interface StartNodeServerOptions {
   publicRead?: boolean;
   /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
   publicRateLimit?: number;
+  /**
+   * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
+   * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
+   */
+  trustProxy?: boolean;
   /** Explicit auth mode (`publicRead: true` wins; non-loopback hosts and `requireToken: true` force `"token"`). */
   authMode?: AuthMode;
   /** Directory containing built static web UI (`index.html`), or `false` to disable. */
@@ -93,6 +98,7 @@ export async function startNodeServer(
     authMode,
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
+    ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
     ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
   });
 

@@ -248,6 +248,48 @@ export function memoryRetrievers(concepts: readonly HistoricalConcept[]): Retrie
   ];
 }
 
+export interface SearchDocSnapshot {
+  type: string;
+  title?: string;
+  description?: string;
+  tags: string[];
+  body: string;
+}
+
+export interface SearchOptions {
+  excludeDrafts?: boolean;
+  /**
+   * Optional per-doc sanitizer applied before post-redaction match verification and
+   * snippet generation (used by `PublicReadService` to strip draft references).
+   */
+  sanitizeDoc?: (id: string, doc: SearchDocSnapshot) => SearchDocSnapshot;
+}
+
+function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly string[]): boolean {
+  const fields = docText({
+    id,
+    title: doc.title ?? null,
+    description: doc.description ?? null,
+    tags: doc.tags,
+    body: doc.body,
+  });
+  for (const field of fields) {
+    const tokens = field.split(/[^\p{L}\p{N}]+/u);
+    for (const term of terms) {
+      const stem = stemPrefix(term);
+      for (const token of tokens) {
+        if (token === term) return true;
+        if (stem !== undefined && token.startsWith(stem)) return true;
+      }
+    }
+  }
+  const long = terms.filter((t) => [...t].length >= 3);
+  if (long.length > 0 && trigramCoverage(long, fields.join("\n")) >= TRIGRAM_MIN_COVERAGE) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Lexical search over two indexes (whole words and trigrams) fused with
  * Reciprocal Rank Fusion. Read-only, so it is not part of ChangeService.
@@ -265,11 +307,9 @@ export class SearchService {
     ];
   }
 
-  async search(
-    input: SearchInput,
-    options: { excludeDrafts?: boolean } = {},
-  ): Promise<SearchResult> {
+  async search(input: SearchInput, options: SearchOptions = {}): Promise<SearchResult> {
     const excludeDrafts = options.excludeDrafts ?? false;
+    const sanitizeDoc = options.sanitizeDoc;
     const terms = parseQuery(input.query);
     if (terms.length === 0) return { hits: [] };
     const limit = Math.min(
@@ -289,9 +329,7 @@ export class SearchService {
     const request: RetrievalRequest = { query: input.query, terms, filters, limit: CANDIDATES };
 
     let retrievers = this.#retrievers;
-    let lookup: (
-      ids: string[],
-    ) => Promise<Map<string, { type: string; title?: string; description?: string; body: string }>>;
+    let lookup: (ids: string[]) => Promise<Map<string, SearchDocSnapshot>>;
     if (input.as_of !== undefined) {
       const changeId = await resolveAsOf(this.#storage, input.as_of);
       const past = excludeDrafts
@@ -324,14 +362,18 @@ export class SearchService {
     }
 
     const lists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
-    const fused = [...reciprocalRankFusion(lists)]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, limit);
-    const docs = await lookup(fused.map(([id]) => id));
+    const allFused = [...reciprocalRankFusion(lists)].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    );
+    const candidates = sanitizeDoc ? allFused : allFused.slice(0, limit);
+    const docs = await lookup(candidates.map(([id]) => id));
     const hits: SearchHit[] = [];
-    for (const [id, score] of fused) {
-      const doc = docs.get(id);
-      if (!doc) continue;
+    for (const [id, score] of candidates) {
+      if (hits.length >= limit) break;
+      const rawDoc = docs.get(id);
+      if (!rawDoc) continue;
+      const doc = sanitizeDoc ? sanitizeDoc(id, rawDoc) : rawDoc;
+      if (sanitizeDoc && !docMatchesTerms(id, doc, terms)) continue;
       const hit: SearchHit = {
         id,
         type: doc.type,
@@ -345,21 +387,17 @@ export class SearchService {
     return { hits };
   }
 
-  async #currentDocs(
-    ids: string[],
-  ): Promise<Map<string, { type: string; title?: string; description?: string; body: string }>> {
-    const out = new Map<
-      string,
-      { type: string; title?: string; description?: string; body: string }
-    >();
+  async #currentDocs(ids: string[]): Promise<Map<string, SearchDocSnapshot>> {
+    const out = new Map<string, SearchDocSnapshot>();
     if (ids.length === 0) return out;
     const rows = await this.#storage.all<Doc>(
-      `SELECT id, type, title, description, body FROM concepts WHERE id IN (${ids.map(() => "?").join(", ")})`,
+      `SELECT id, type, title, description, tags, body FROM concepts WHERE id IN (${ids.map(() => "?").join(", ")})`,
       ids,
     );
     for (const row of rows) {
-      const doc: { type: string; title?: string; description?: string; body: string } = {
+      const doc: SearchDocSnapshot = {
         type: row.type,
+        tags: JSON.parse(row.tags) as string[],
         body: row.body,
       };
       if (row.title !== null) doc.title = row.title;

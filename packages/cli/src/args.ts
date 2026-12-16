@@ -13,6 +13,7 @@ export interface CliConfig {
   requireToken: boolean;
   publicRead: boolean;
   publicRateLimit: number;
+  trustProxy: boolean;
 }
 
 export interface ParsedCli {
@@ -106,6 +107,7 @@ export function parseCliArgs(
       "require-token": { type: "boolean", default: false },
       "public-read": { type: "boolean", default: false },
       "public-rate-limit": { type: "string" },
+      "trust-proxy": { type: "boolean", default: false },
       rotate: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "print-token": { type: "boolean", default: false },
@@ -141,6 +143,8 @@ export function parseCliArgs(
       values["public-rate-limit"] ?? env.LOREDESK_PUBLIC_RATE_LIMIT,
       DEFAULT_PUBLIC_RATE_LIMIT,
     ),
+    trustProxy:
+      values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
   };
 
   return {

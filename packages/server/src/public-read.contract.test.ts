@@ -1,26 +1,59 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   createDesk,
   createFakeClock,
   ErrorEnvelopeSchema,
+  hashActorToken,
   openDatabase,
   PUBLIC_READ_ONLY_MESSAGE,
   PUBLIC_READ_TOOLS,
+  type PublicReadToolName,
   TOOL_NAMES,
 } from "@loredesk/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_HEADER, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { startNodeServer } from "./node-server.js";
-import { createRateLimiter } from "./rate-limit.js";
+import { createRateLimiter, normalizeIpCandidate } from "./rate-limit.js";
 
 interface ToolCallResult {
   isError?: boolean;
   content?: { type: string; text?: string }[];
+}
+
+function normalizeRowValue(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return Buffer.from(value).toString("base64");
+  }
+  return value;
+}
+
+function snapshotDatabase(db: DatabaseSync): Record<string, Record<string, unknown>[]> {
+  const tables = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' ORDER BY name",
+    )
+    .all() as { name: string }[];
+  const snapshot: Record<string, Record<string, unknown>[]> = {};
+  for (const { name } of tables) {
+    const escaped = name.replaceAll('"', '""');
+    const stmt = db.prepare(`SELECT * FROM "${escaped}"`);
+    stmt.setReadBigInts(true);
+    const rows = stmt.all() as Record<string, unknown>[];
+    snapshot[name] = rows.map((row) => {
+      const normalized: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(row)) {
+        normalized[k] = normalizeRowValue(v);
+      }
+      return normalized;
+    });
+  }
+  return snapshot;
 }
 
 function parseToolJson(result: ToolCallResult): unknown {
@@ -665,5 +698,1655 @@ describe("public-read auth mode contract tests", () => {
     nowMs += 61_000;
     expect(limiter.consume("10.0.0.99").allowed).toBe(true);
     expect(limiter.size).toBe(1);
+  });
+
+  it("never leaks draft, scratch, inbox, or token markers across any anonymous REST GET route or MCP allow-list tool", async () => {
+    const clock = createFakeClock("2026-12-16T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const writer = await desk.actors.addActor("agent:writer", {
+      name: "Writer Bot",
+      withToken: true,
+    });
+    const owner = await desk.actors.addActor("human:owner", {
+      name: "Desk Owner",
+      withToken: true,
+    });
+    const writerToken = writer.token as string;
+    const ownerToken = owner.token as string;
+    const writerTokenHash = hashActorToken(writerToken);
+    const ownerTokenHash = hashActorToken(ownerToken);
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const authedFetch = (token: string, path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set("authorization", `Bearer ${token}`);
+      if (init.body !== undefined && !headers.has("content-type")) {
+        headers.set("content-type", "application/json");
+      }
+      return fetch(`${server.url}${path}`, { ...init, headers });
+    };
+
+    // Unique markers for every hidden/private data class
+    const DRAFT_FOLDER = "secretvaultfolder91";
+    const DRAFT_SLUG = "draftconceptid92";
+    const DRAFT_ID = `${DRAFT_FOLDER}/${DRAFT_SLUG}`;
+    const DRAFT_TITLE = "SecretDraftTitleMarker93";
+    const DRAFT_BODY = "SecretDraftBodyMarker94";
+    const DRAFT_ONLY_LOG = "DraftOnlyChangeLogMarker95";
+
+    const PENDING_DRAFT_TITLE = "PendingDraftTitleMarker96";
+    const PENDING_DRAFT_BODY = "PendingDraftBodyMarker97";
+    const PENDING_DRAFT_LOG = "PendingDraftChangeLogMarker98";
+
+    const PRE_PUBLISH_DRAFT_TITLE = "DraftBeforePublishTitle99";
+    const PRE_PUBLISH_DRAFT_BODY = "DraftBeforePublishBody100";
+    const PRE_PUBLISH_DRAFT_LOG = "DraftBeforePublishLog101";
+
+    const MIXED_CHANGE_LOG = `MixedChangeLogMarker102 touching ${DRAFT_ID} and ${DRAFT_TITLE}`;
+    const SCRATCH_AGENT_KEY = "scratch-key-marker103";
+    const SCRATCH_AGENT_VAL = "ScratchValueMarker104";
+    const SCRATCH_TASK_KEY = "task-scratch-key-marker105";
+    const SCRATCH_TASK_VAL = "TaskScratchValueMarker106";
+    const INBOX_COMMENT = "InboxCommentMarker107 handoff to owner";
+
+    // 1. Seed published concepts via token-authenticated REST API
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/company/pricing", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Policy",
+            title: "Pricing Policy",
+            body: "Public pricing policy v1.",
+            status: "published",
+            log: "publish pricing v1",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // 2. Seed draft-only concept with unique markers in folder, id, title, body, and log
+    expect(
+      (
+        await authedFetch(writerToken, `/api/v1/concepts/${DRAFT_ID}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Note",
+            title: DRAFT_TITLE,
+            body: `${DRAFT_BODY} referencing [Pricing](../company/pricing.md).`,
+            status: "draft",
+            log: DRAFT_ONLY_LOG,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // 3. Seed published concept with a pending draft revision (v1 published -> v2 draft)
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/company/handbook", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Guide",
+            title: "Public Handbook v1",
+            body: "Public handbook baseline alpha.",
+            status: "published",
+            log: "publish handbook v1",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/company/handbook", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Guide",
+            title: PENDING_DRAFT_TITLE,
+            body: PENDING_DRAFT_BODY,
+            status: "draft",
+            expected_version: 1,
+            log: PENDING_DRAFT_LOG,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 4. Seed draft-then-published concept (tests draft publish event + hidden v1 history/diff)
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/company/release-notes", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Note",
+            title: PRE_PUBLISH_DRAFT_TITLE,
+            body: PRE_PUBLISH_DRAFT_BODY,
+            status: "draft",
+            log: PRE_PUBLISH_DRAFT_LOG,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await authedFetch(ownerToken, "/api/v1/concepts/company/release-notes", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Note",
+            title: "Public Release Notes",
+            body: "Official public release notes.",
+            status: "published",
+            expected_version: 1,
+            log: "publish release notes v2",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 5. Seed a single atomic mixed change touching BOTH a published concept and a draft concept
+    const mixedBatch = await desk.changes.writeBatch(
+      "agent:writer",
+      [
+        {
+          id: "company/pricing",
+          type: "Policy",
+          title: "Pricing Policy",
+          body: "Public pricing policy v2 with updated terms.",
+          status: "published",
+          expected_version: 1,
+        },
+        {
+          id: DRAFT_ID,
+          type: "Note",
+          title: DRAFT_TITLE,
+          body: `${DRAFT_BODY} revised in mixed change.`,
+          status: "draft",
+          expected_version: 1,
+        },
+      ],
+      { log: MIXED_CHANGE_LOG },
+    );
+    const mixedChangeId = mixedBatch.change as string;
+    expect(mixedChangeId).toMatch(/^c-\d+$/);
+
+    // 6. Seed project and a task referencing the draft (body link, title, refs) + inbox comment + scratch
+    expect(
+      (
+        await authedFetch(ownerToken, "/api/v1/projects", {
+          method: "POST",
+          body: JSON.stringify({
+            slug: "launch-ops",
+            title: "Launch Ops",
+            goal: "Coordinate public launch.",
+            owner: "human:owner",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    const taskCreateRes = await authedFetch(writerToken, "/api/v1/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        title: `Review launch doc ${DRAFT_TITLE}`,
+        body: `Check [${DRAFT_TITLE}](../${DRAFT_ID}.md) and ${DRAFT_ID} before launch.`,
+        project: "projects/launch-ops",
+        assignee: "human:owner",
+        priority: 1,
+        refs: [
+          { type: "doc", url: `/concepts/${DRAFT_ID}`, name: DRAFT_TITLE },
+          { type: "pr", url: "https://github.com/example/loredesk/pull/42", name: "Public PR #42" },
+        ],
+      }),
+    });
+    expect(taskCreateRes.status).toBe(201);
+    const draftRefTaskId = ((await taskCreateRes.json()) as { id: string }).id;
+
+    // Create v2 of the task (add another ref) + post an inbox comment handoff to human:owner
+    expect(
+      (
+        await authedFetch(writerToken, `/api/v1/tasks/${draftRefTaskId}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            comment: INBOX_COMMENT,
+            refs_add: [{ type: "branch", name: "feat/public-launch" }],
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Seed agent-scoped and task-scoped scratch via token-authenticated API
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/scratch", {
+          method: "POST",
+          body: JSON.stringify({
+            op: "set",
+            key: SCRATCH_AGENT_KEY,
+            value: { secret: SCRATCH_AGENT_VAL },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/scratch", {
+          method: "POST",
+          body: JSON.stringify({
+            op: "set",
+            task: draftRefTaskId,
+            key: SCRATCH_TASK_KEY,
+            value: { note: SCRATCH_TASK_VAL },
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Record latest change id for as_of queries
+    const authedChanges = (await (
+      await authedFetch(ownerToken, "/api/v1/changes?limit=50")
+    ).json()) as { changes: { id: string }[] };
+    const latestChangeId = authedChanges.changes[0]?.id as string;
+
+    // Sanity-check: confirm token-authenticated reads DO see these markers (so the test genuinely catches leaks)
+    expect(await (await authedFetch(ownerToken, `/api/v1/concepts/${DRAFT_ID}`)).text()).toContain(
+      DRAFT_BODY,
+    );
+    expect(
+      await (
+        await authedFetch(ownerToken, "/api/v1/concepts/company/handbook?view=history")
+      ).text(),
+    ).toContain(PENDING_DRAFT_TITLE);
+    expect(await (await authedFetch(ownerToken, "/api/v1/changes")).text()).toContain(
+      MIXED_CHANGE_LOG,
+    );
+    expect(await (await authedFetch(ownerToken, "/api/v1/inbox")).text()).toContain(INBOX_COMMENT);
+    expect(await (await authedFetch(ownerToken, "/api/v1/events")).text()).toContain(INBOX_COMMENT);
+    expect(
+      await (
+        await authedFetch(writerToken, "/api/v1/scratch", {
+          method: "POST",
+          body: JSON.stringify({ op: "get", key: SCRATCH_AGENT_KEY }),
+        })
+      ).text(),
+    ).toContain(SCRATCH_AGENT_VAL);
+    expect(await (await authedFetch(ownerToken, "/api/v1/tasks")).text()).toContain(DRAFT_ID);
+
+    // Every secret marker that must NEVER appear in any anonymous 200 response
+    const ALL_SECRET_MARKERS = [
+      DRAFT_FOLDER,
+      DRAFT_SLUG,
+      DRAFT_ID,
+      DRAFT_TITLE,
+      DRAFT_BODY,
+      DRAFT_ONLY_LOG,
+      PENDING_DRAFT_TITLE,
+      PENDING_DRAFT_BODY,
+      PENDING_DRAFT_LOG,
+      PRE_PUBLISH_DRAFT_TITLE,
+      PRE_PUBLISH_DRAFT_BODY,
+      PRE_PUBLISH_DRAFT_LOG,
+      "MixedChangeLogMarker102",
+      SCRATCH_AGENT_KEY,
+      SCRATCH_AGENT_VAL,
+      SCRATCH_TASK_KEY,
+      SCRATCH_TASK_VAL,
+      INBOX_COMMENT,
+      writerToken,
+      ownerToken,
+      writerTokenHash,
+      ownerTokenHash,
+    ];
+    // For 404/missing responses that echo the caller's own queried draft id, none of the
+    // non-id secret markers (title, body, logs, scratch, inbox, tokens/hashes) may appear.
+    const NON_ECHOED_SECRET_MARKERS = ALL_SECRET_MARKERS.filter(
+      (m) => m !== DRAFT_FOLDER && m !== DRAFT_SLUG && m !== DRAFT_ID,
+    );
+
+    const assertNoMarkers = (label: string, text: string, markers: readonly string[]) => {
+      for (const marker of markers) {
+        expect(text, `${label} leaked marker '${marker}'`).not.toContain(marker);
+      }
+    };
+
+    // Canonical list of all REST GET routes in Loredesk (allow-listed + explicitly denied)
+    const ALL_REST_GET_ROUTE_KEYS = [
+      "health",
+      "orient",
+      "search",
+      "concepts",
+      "concepts/{id}",
+      "concepts/{id}?view=history",
+      "concepts/{id}?view=diff",
+      "projects",
+      "tasks",
+      "tasks/{id}",
+      "changes",
+      "events",
+      "actors",
+      "graph",
+      "inbox",
+      "export",
+    ] as const;
+    type RestGetRouteKey = (typeof ALL_REST_GET_ROUTE_KEYS)[number];
+
+    interface RestLeakCase {
+      route: RestGetRouteKey;
+      path: string;
+      expectedStatus: number;
+      /** True only when the path itself embeds DRAFT_ID and the error/missing payload echoes the caller's path. */
+      echoesRequestedDraftId?: boolean;
+    }
+
+    const restCases: RestLeakCase[] = [
+      { route: "health", path: "/api/v1/health", expectedStatus: 200 },
+      { route: "orient", path: "/api/v1/orient", expectedStatus: 200 },
+      // search variations
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(DRAFT_BODY)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(DRAFT_TITLE)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(DRAFT_SLUG)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(PENDING_DRAFT_BODY)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(PRE_PUBLISH_DRAFT_BODY)}&as_of=${latestChangeId}`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(INBOX_COMMENT)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=${encodeURIComponent(SCRATCH_AGENT_VAL)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: "/api/v1/search?q=launch&include_drafts=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?q=handbook&as_of=${latestChangeId}`,
+        expectedStatus: 200,
+      },
+      // concepts list variations
+      { route: "concepts", path: "/api/v1/concepts", expectedStatus: 200 },
+      { route: "concepts", path: "/api/v1/concepts?status=draft", expectedStatus: 200 },
+      { route: "concepts", path: "/api/v1/concepts?include_archived=true", expectedStatus: 200 },
+      {
+        route: "concepts",
+        path: `/api/v1/concepts?under=${encodeURIComponent(DRAFT_FOLDER)}`,
+        expectedStatus: 200,
+      },
+      // concept read variations (published, pending draft fallback, draft-then-published, task referencing draft, draft-only)
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/company/pricing?with_backlinks=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/company/handbook?with_backlinks=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/company/handbook?as_of=${latestChangeId}&with_backlinks=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/company/release-notes",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/${draftRefTaskId}?with_backlinks=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/${DRAFT_ID}`,
+        expectedStatus: 404,
+        echoesRequestedDraftId: true,
+      },
+      // history variations
+      {
+        route: "concepts/{id}?view=history",
+        path: "/api/v1/concepts/company/handbook?view=history",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=history",
+        path: "/api/v1/concepts/company/handbook/history",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=history",
+        path: "/api/v1/concepts/company/pricing?view=history",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=history",
+        path: "/api/v1/concepts/company/release-notes?view=history",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=history",
+        path: `/api/v1/concepts/${draftRefTaskId}?view=history`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=history",
+        path: `/api/v1/concepts/${DRAFT_ID}?view=history`,
+        expectedStatus: 404,
+        echoesRequestedDraftId: true,
+      },
+      // diff variations
+      {
+        route: "concepts/{id}?view=diff",
+        path: "/api/v1/concepts/company/pricing?view=diff&from=1&to=2",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=diff",
+        path: `/api/v1/concepts/${draftRefTaskId}?view=diff&from=1&to=2`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}?view=diff",
+        path: "/api/v1/concepts/company/handbook?view=diff&from=1&to=2",
+        expectedStatus: 404,
+      },
+      {
+        route: "concepts/{id}?view=diff",
+        path: "/api/v1/concepts/company/handbook/diff?from=1&to=2",
+        expectedStatus: 404,
+      },
+      {
+        route: "concepts/{id}?view=diff",
+        path: "/api/v1/concepts/company/release-notes?view=diff&from=1&to=2",
+        expectedStatus: 404,
+      },
+      {
+        route: "concepts/{id}?view=diff",
+        path: `/api/v1/concepts/${DRAFT_ID}?view=diff&from=1&to=1`,
+        expectedStatus: 404,
+        echoesRequestedDraftId: true,
+      },
+      // projects & tasks
+      { route: "projects", path: "/api/v1/projects", expectedStatus: 200 },
+      { route: "tasks", path: "/api/v1/tasks", expectedStatus: 200 },
+      { route: "tasks", path: "/api/v1/tasks?assignee=human:owner", expectedStatus: 200 },
+      { route: "tasks/{id}", path: `/api/v1/tasks/${draftRefTaskId}`, expectedStatus: 404 },
+      // changes & events
+      { route: "changes", path: "/api/v1/changes?limit=200", expectedStatus: 200 },
+      { route: "changes", path: "/api/v1/changes?kind=write", expectedStatus: 200 },
+      { route: "events", path: "/api/v1/events?limit=200", expectedStatus: 200 },
+      {
+        route: "events",
+        path: `/api/v1/events?concept_id=${encodeURIComponent(draftRefTaskId)}`,
+        expectedStatus: 200,
+      },
+      {
+        route: "events",
+        path: "/api/v1/events?concept_id=company/release-notes",
+        expectedStatus: 200,
+      },
+      {
+        route: "events",
+        path: `/api/v1/events?concept_id=${encodeURIComponent(DRAFT_ID)}`,
+        expectedStatus: 200,
+      },
+      { route: "events", path: "/api/v1/events?kind=task.commented", expectedStatus: 200 },
+      { route: "events", path: "/api/v1/events?kind=concept.status_changed", expectedStatus: 200 },
+      // actors & graph
+      { route: "actors", path: "/api/v1/actors", expectedStatus: 200 },
+      { route: "graph", path: "/api/v1/graph", expectedStatus: 200 },
+      { route: "graph", path: "/api/v1/graph?include_archived=true", expectedStatus: 200 },
+      { route: "graph", path: `/api/v1/graph?as_of=${latestChangeId}`, expectedStatus: 200 },
+      { route: "graph", path: "/api/v1/graph?center=company/pricing&depth=3", expectedStatus: 200 },
+      {
+        route: "graph",
+        path: `/api/v1/graph?center=${encodeURIComponent(DRAFT_ID)}`,
+        expectedStatus: 404,
+        echoesRequestedDraftId: true,
+      },
+      // explicitly denied GET routes
+      { route: "inbox", path: "/api/v1/inbox", expectedStatus: 403 },
+      { route: "export", path: "/api/v1/export", expectedStatus: 403 },
+      { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
+    ];
+
+    // Sanity check: table must cover every REST GET route in the canonical list
+    expect(new Set(restCases.map((c) => c.route))).toEqual(new Set(ALL_REST_GET_ROUTE_KEYS));
+
+    for (const tc of restCases) {
+      const res = await fetch(`${server.url}${tc.path}`);
+      expect(res.status, `GET ${tc.path}`).toBe(tc.expectedStatus);
+      const bodyText = await res.text();
+      assertNoMarkers(
+        `REST GET ${tc.path}`,
+        bodyText,
+        tc.echoesRequestedDraftId ? NON_ECHOED_SECRET_MARKERS : ALL_SECRET_MARKERS,
+      );
+    }
+
+    // Verify specific structural guarantees on REST responses
+    const anonChangesJson = (await (await fetch(`${server.url}/api/v1/changes`)).json()) as {
+      changes: { id: string; message?: string }[];
+    };
+    const mixedSummary = anonChangesJson.changes.find((c) => c.id === mixedChangeId);
+    expect(mixedSummary).toBeDefined();
+    expect(mixedSummary?.message).toBe("Pricing Policy");
+
+    const anonTaskConcept = (await (
+      await fetch(`${server.url}/api/v1/concepts/${draftRefTaskId}`)
+    ).json()) as {
+      links: string[];
+      task: { refs: { type: string; url?: string; name?: string }[] };
+    };
+    expect(anonTaskConcept.links).toEqual([]);
+    expect(anonTaskConcept.task.refs).toEqual([
+      { type: "pr", url: "https://github.com/example/loredesk/pull/42", name: "Public PR #42" },
+      { type: "branch", name: "feat/public-launch" },
+    ]);
+
+    const anonReleaseEvents = (await (
+      await fetch(`${server.url}/api/v1/events?kind=concept.status_changed`)
+    ).json()) as { events: unknown[] };
+    expect(anonReleaseEvents.events).toEqual([]);
+
+    const anonCommentEvents = (await (
+      await fetch(`${server.url}/api/v1/events?kind=task.commented`)
+    ).json()) as { events: unknown[] };
+    expect(anonCommentEvents.events).toEqual([]);
+
+    // Table-driven anonymous MCP allow-list matrix
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-leak-audit", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    interface McpLeakCase {
+      tool: PublicReadToolName;
+      args: Record<string, unknown>;
+      expectError?: boolean;
+      echoesRequestedDraftId?: boolean;
+    }
+
+    const mcpCases: McpLeakCase[] = [
+      { tool: "orient", args: {} },
+      { tool: "search", args: { query: DRAFT_BODY, include_drafts: true } },
+      { tool: "search", args: { query: DRAFT_TITLE, include_drafts: true } },
+      { tool: "search", args: { query: PENDING_DRAFT_BODY, include_drafts: true } },
+      { tool: "search", args: { query: INBOX_COMMENT, include_drafts: true } },
+      { tool: "search", args: { query: SCRATCH_AGENT_VAL, include_drafts: true } },
+      { tool: "search", args: { query: "launch", include_drafts: true } },
+      { tool: "search", args: { query: "handbook", as_of: latestChangeId } },
+      {
+        tool: "read",
+        args: {
+          ids: ["company/pricing", "company/handbook", "company/release-notes", draftRefTaskId],
+          with_backlinks: true,
+        },
+      },
+      {
+        tool: "read",
+        args: { ids: ["company/handbook"], as_of: latestChangeId, with_backlinks: true },
+      },
+      {
+        tool: "read",
+        args: { ids: [DRAFT_ID] },
+        echoesRequestedDraftId: true,
+      },
+      { tool: "history", args: { id: "company/handbook" } },
+      { tool: "history", args: { id: "company/pricing" } },
+      { tool: "history", args: { id: "company/release-notes" } },
+      { tool: "history", args: { id: draftRefTaskId } },
+      { tool: "history", args: { id: DRAFT_ID }, expectError: true, echoesRequestedDraftId: true },
+      { tool: "diff", args: { id: "company/pricing", from: 1, to: 2 } },
+      { tool: "diff", args: { id: draftRefTaskId, from: 1, to: 2 } },
+      { tool: "diff", args: { id: "company/handbook", from: 1, to: 2 }, expectError: true },
+      { tool: "diff", args: { id: "company/release-notes", from: 1, to: 2 }, expectError: true },
+      {
+        tool: "diff",
+        args: { id: DRAFT_ID, from: 1, to: 1 },
+        expectError: true,
+        echoesRequestedDraftId: true,
+      },
+      { tool: "concept_list", args: {} },
+      { tool: "concept_list", args: { status: "draft" } },
+      { tool: "concept_list", args: { include_archived: true } },
+      { tool: "concept_list", args: { under: DRAFT_FOLDER } },
+      { tool: "project_list", args: {} },
+      { tool: "task_list", args: {} },
+      { tool: "task_list", args: { assignee: "human:owner" } },
+      { tool: "changes", args: { limit: 200 } },
+      { tool: "events", args: { limit: 200 } },
+      { tool: "events", args: { concept_id: draftRefTaskId } },
+      { tool: "events", args: { concept_id: DRAFT_ID } },
+      { tool: "events", args: { kind: "task.commented" } },
+      { tool: "events", args: { kind: "concept.status_changed" } },
+      { tool: "actors", args: {} },
+    ];
+
+    // Sanity check: table must cover every tool in PUBLIC_READ_TOOLS
+    expect(new Set(mcpCases.map((c) => c.tool))).toEqual(new Set(PUBLIC_READ_TOOLS));
+
+    for (const tc of mcpCases) {
+      const res = (await anonClient.callTool({
+        name: tc.tool,
+        arguments: tc.args,
+      })) as ToolCallResult;
+      if (tc.expectError) {
+        expect(res.isError, `MCP ${tc.tool}(${JSON.stringify(tc.args)}) should error`).toBe(true);
+      } else {
+        expect(res.isError, `MCP ${tc.tool}(${JSON.stringify(tc.args)}) should succeed`).not.toBe(
+          true,
+        );
+      }
+      const serialized = JSON.stringify(res);
+      assertNoMarkers(
+        `MCP ${tc.tool}(${JSON.stringify(tc.args)})`,
+        serialized,
+        tc.echoesRequestedDraftId ? NON_ECHOED_SECRET_MARKERS : ALL_SECRET_MARKERS,
+      );
+    }
+  });
+
+  it("validates IP candidates and keys rate limits per forwarded IP only when trustProxy is enabled", async () => {
+    // Unit checks for normalizeIpCandidate
+    expect(normalizeIpCandidate("203.0.113.10")).toBe("203.0.113.10");
+    expect(normalizeIpCandidate(" 203.0.113.10:54321 ")).toBe("203.0.113.10");
+    expect(normalizeIpCandidate("2001:DB8::1")).toBe("2001:db8::1");
+    expect(normalizeIpCandidate("[2001:DB8::1]")).toBe("2001:db8::1");
+    expect(normalizeIpCandidate("[2001:DB8::1]:8443")).toBe("2001:db8::1");
+    expect(normalizeIpCandidate("::ffff:192.0.2.1")).toBe("::ffff:192.0.2.1");
+    expect(normalizeIpCandidate("")).toBeUndefined();
+    expect(normalizeIpCandidate("unknown")).toBeUndefined();
+    expect(normalizeIpCandidate("not-an-ip")).toBeUndefined();
+    expect(normalizeIpCandidate("256.0.0.1")).toBeUndefined();
+    expect(normalizeIpCandidate("203.0.113.10:99999")).toBeUndefined();
+    expect(normalizeIpCandidate("[2001:db8::1]:99999")).toBeUndefined();
+    expect(normalizeIpCandidate("[not-ipv6]:443")).toBeUndefined();
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+    await seedPublicDesk(desk);
+
+    // 1. trustProxy OFF (default): CF-Connecting-IP and X-Forwarded-For are ignored
+    const untrustedApp = createApp({
+      desk,
+      authMode: "public-read",
+      publicRateLimit: 2,
+      uiDir: false,
+    });
+    expect(
+      (
+        await untrustedApp.request("/api/v1/concepts", {
+          headers: { "cf-connecting-ip": "198.51.100.1", "x-forwarded-for": "198.51.100.2" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await untrustedApp.request("/api/v1/concepts", {
+          headers: { "cf-connecting-ip": "198.51.100.3", "x-forwarded-for": "198.51.100.4" },
+        })
+      ).status,
+    ).toBe(200);
+    // 3rd request from a different spoofed header STILL hits the shared socket/unknown bucket
+    expect(
+      (
+        await untrustedApp.request("/api/v1/concepts", {
+          headers: { "cf-connecting-ip": "198.51.100.5", "x-forwarded-for": "198.51.100.6" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // 2. trustProxy ON: keyed per forwarded IP, CF-Connecting-IP wins over XFF, left-most valid XFF used, invalid falls back
+    const trustedServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 2,
+      trustProxy: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => trustedServer.close());
+
+    // Client A via CF-Connecting-IP (takes precedence over varying XFF)
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "cf-connecting-ip": "198.51.100.10", "x-forwarded-for": "203.0.113.1" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "cf-connecting-ip": "198.51.100.10:443", "x-forwarded-for": "203.0.113.2" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "cf-connecting-ip": "198.51.100.10", "x-forwarded-for": "203.0.113.3" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // Client B via X-Forwarded-For is unaffected by Client A's exhausted bucket;
+    // invalid CF-Connecting-IP and invalid leading XFF entry are skipped to pick left-most valid IPv6
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: {
+            "cf-connecting-ip": "not-an-ip",
+            "x-forwarded-for": "garbage, [2001:DB8::42]:5555, 203.0.113.99",
+          },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "x-forwarded-for": "2001:db8::42, 203.0.113.100" },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "x-forwarded-for": "[2001:db8::42]" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // All-invalid headers fall back to the direct socket IP (127.0.0.1)
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "cf-connecting-ip": "bad-cf", "x-forwarded-for": "bad-xff, 999.999.999.999" },
+        })
+      ).status,
+    ).toBe(200);
+    expect((await fetch(`${trustedServer.url}/api/v1/concepts`)).status).toBe(200);
+    // 3rd request hitting socket IP bucket -> 429
+    expect(
+      (
+        await fetch(`${trustedServer.url}/api/v1/concepts`, {
+          headers: { "x-forwarded-for": "still-invalid" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // 3. In local mode, proxy headers remain rejected with 403 FORBIDDEN even if trustProxy is true
+    const localApp = createApp({
+      desk,
+      authMode: "local",
+      trustProxy: true,
+      uiDir: false,
+    });
+    const localProxyRes = await localApp.request("/api/v1/concepts", {
+      headers: { host: "127.0.0.1:4747", "cf-connecting-ip": "198.51.100.10" },
+    });
+    expect(localProxyRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await localProxyRes.json()).error.code).toBe("FORBIDDEN");
+  });
+
+  it("leaves the SQLite database completely unchanged across every anonymous REST route and MCP tool, even with expired task leases", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-readonly-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: dbPath, clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { ownerToken, taskId } = await seedPublicDesk(desk);
+
+    // Seed tasks with leases that will be expired before any anonymous read runs:
+    // 1. A leaf task claimed by agent:writer whose lease expires.
+    const expiredTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Expired Lease Leaf Task",
+      body: "Leaf task whose lease will expire.",
+      project: "projects/public-launch",
+      assignee: "agent:writer",
+      priority: 1,
+    });
+    await desk.tasks.taskClaim("agent:writer", {
+      id: expiredTask.id,
+      lease_seconds: 60,
+    });
+
+    // 2. A parent epic claimed by agent:writer with a finished child so that
+    //    expireExpiredLeases would both expire the claim AND auto-complete the parent.
+    await desk.projects.projectCreate("human:owner", {
+      slug: "epic-ops",
+      title: "Epic Ops",
+      goal: "Test parent lease expiry.",
+      owner: "human:owner",
+      kinds: ["epic", "task"],
+    });
+    const expiredParent = await desk.tasks.taskCreate("agent:writer", {
+      title: "Expired Lease Parent Epic",
+      body: "Parent epic with finished child.",
+      project: "projects/epic-ops",
+      kind: "epic",
+      assignee: "agent:writer",
+      priority: 1,
+    });
+    const finishedChild = await desk.tasks.taskCreate("agent:writer", {
+      title: "Finished Child Task",
+      body: "Already completed.",
+      project: "projects/epic-ops",
+      parent: expiredParent.id,
+      kind: "task",
+      assignee: "agent:writer",
+    });
+    await desk.tasks.taskClaim("agent:writer", {
+      id: expiredParent.id,
+      lease_seconds: 60,
+    });
+    await desk.tasks.taskClaim("agent:writer", {
+      id: finishedChild.id,
+      lease_seconds: 60,
+    });
+    await desk.tasks.taskUpdate("agent:writer", {
+      id: finishedChild.id,
+      state: "done",
+      result: "Completed before parent lease expired",
+    });
+
+    // Advance fake clock past the 60s lease TTL so both claims are expired in DB.
+    clock.advance(120_000);
+
+    const server = await startNodeServer({
+      desk,
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Open an independent SQLite observer connection to verify PRAGMA data_version + full row snapshot.
+    const observer = new DatabaseSync(dbPath);
+    cleanups.push(async () => observer.close());
+
+    // Sanity check: both expired tasks are still stored as 'claimed' before anonymous reads.
+    expect(
+      (
+        observer
+          .prepare("SELECT state, lease_until FROM tasks WHERE concept_id = ?")
+          .get(expiredTask.id) as { state: string; lease_until: string | null }
+      ).state,
+    ).toBe("claimed");
+    expect(
+      (
+        observer.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'lease.expired'").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(0);
+
+    const beforeSnapshot = snapshotDatabase(observer);
+    const beforeObserverDataVersion = (
+      observer.prepare("PRAGMA data_version").get() as { data_version: number }
+    ).data_version;
+    const beforeSameConnDataVersion = (
+      await storage.get<{ data_version: number }>("PRAGMA data_version")
+    )?.data_version;
+    const beforeTotalChanges = (await storage.get<{ tc: number }>("SELECT total_changes() AS tc"))
+      ?.tc;
+
+    // Also spy on storage write primitives (including transaction/BEGIN IMMEDIATE).
+    const runSpy = vi.spyOn(storage, "run");
+    const execSpy = vi.spyOn(storage, "exec");
+    const txSpy = vi.spyOn(storage, "transaction");
+
+    // Exercise EVERY allow-listed anonymous REST route (GET + HEAD).
+    const anonRestPaths = [
+      "/api/v1/health",
+      "/api/v1/orient",
+      "/api/v1/search?q=pricing",
+      "/api/v1/concepts",
+      "/api/v1/concepts/company/pricing?with_backlinks=true",
+      "/api/v1/concepts/company/roadmap?with_backlinks=true",
+      `/api/v1/concepts/${expiredTask.id}`,
+      `/api/v1/concepts/${expiredParent.id}`,
+      "/api/v1/concepts/company/pricing?view=history",
+      "/api/v1/concepts/company/pricing?view=diff&from=1&to=1",
+      "/api/v1/projects",
+      "/api/v1/tasks",
+      "/api/v1/tasks?state=open",
+      "/api/v1/tasks?state=claimed",
+      "/api/v1/changes",
+      "/api/v1/events",
+      "/api/v1/actors",
+      "/api/v1/graph",
+    ];
+    for (const path of anonRestPaths) {
+      const res = await fetch(`${server.url}${path}`);
+      expect(res.status, `GET ${path}`).toBe(200);
+    }
+    expect(
+      (await fetch(`${server.url}/api/v1/concepts/${expiredTask.id}`, { method: "HEAD" })).status,
+    ).toBe(200);
+
+    // Verify anonymous responses compute expired leases as 'open' without persisting.
+    const anonReadExpired = (await (
+      await fetch(`${server.url}/api/v1/concepts/${expiredTask.id}`)
+    ).json()) as { task: { state: string; lease_owner?: string; lease_until?: string } };
+    expect(anonReadExpired.task.state).toBe("open");
+    expect(anonReadExpired.task.lease_owner).toBeUndefined();
+    expect(anonReadExpired.task.lease_until).toBeUndefined();
+
+    const anonOpenTasks = (await (await fetch(`${server.url}/api/v1/tasks?state=open`)).json()) as {
+      tasks: { id: string; state: string; lease_owner?: string }[];
+    };
+    const expiredItem = anonOpenTasks.tasks.find((t) => t.id === expiredTask.id);
+    expect(expiredItem?.state).toBe("open");
+    expect(expiredItem?.lease_owner).toBeUndefined();
+    expect(anonOpenTasks.tasks.find((t) => t.id === expiredParent.id)?.state).toBe("open");
+
+    const anonClaimedTasks = (await (
+      await fetch(`${server.url}/api/v1/tasks?state=claimed`)
+    ).json()) as { tasks: unknown[] };
+    expect(anonClaimedTasks.tasks).toEqual([]);
+
+    const anonProjects = (await (await fetch(`${server.url}/api/v1/projects`)).json()) as {
+      projects: {
+        id: string;
+        task_counts: { open: number; claimed: number; done: number; total: number };
+      }[];
+    };
+    const launchProject = anonProjects.projects.find((p) => p.id === "projects/public-launch");
+    expect(launchProject?.task_counts.claimed).toBe(0);
+    // taskId (open) + expiredTask (effective open) = 2 open
+    expect(launchProject?.task_counts.open).toBe(2);
+    expect(launchProject?.task_counts.total).toBe(2);
+    const epicProject = anonProjects.projects.find((p) => p.id === "projects/epic-ops");
+    expect(epicProject?.task_counts.claimed).toBe(0);
+    expect(epicProject?.task_counts.open).toBe(1);
+    expect(epicProject?.task_counts.done).toBe(1);
+    expect(epicProject?.task_counts.total).toBe(2);
+
+    // Exercise EVERY allow-listed anonymous MCP tool.
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-readonly-check", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    const mcpToolCalls: [PublicReadToolName, Record<string, unknown>][] = [
+      ["orient", {}],
+      ["search", { query: "pricing" }],
+      [
+        "read",
+        { ids: ["company/pricing", expiredTask.id, expiredParent.id], with_backlinks: true },
+      ],
+      ["concept_list", {}],
+      ["project_list", {}],
+      ["task_list", {}],
+      ["history", { id: "company/pricing" }],
+      ["diff", { id: "company/pricing", from: 1, to: 1 }],
+      ["changes", {}],
+      ["events", {}],
+      ["actors", {}],
+    ];
+    expect(new Set(mcpToolCalls.map(([name]) => name))).toEqual(new Set(PUBLIC_READ_TOOLS));
+
+    for (const [name, args] of mcpToolCalls) {
+      const res = (await anonClient.callTool({ name, arguments: args })) as ToolCallResult;
+      expect(res.isError, `MCP ${name} should succeed`).not.toBe(true);
+    }
+
+    // Assert zero writes or write transactions occurred on any anonymous REST or MCP call.
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(txSpy).not.toHaveBeenCalled();
+
+    const afterObserverDataVersion = (
+      observer.prepare("PRAGMA data_version").get() as { data_version: number }
+    ).data_version;
+    const afterSameConnDataVersion = (
+      await storage.get<{ data_version: number }>("PRAGMA data_version")
+    )?.data_version;
+    const afterTotalChanges = (await storage.get<{ tc: number }>("SELECT total_changes() AS tc"))
+      ?.tc;
+    const afterSnapshot = snapshotDatabase(observer);
+
+    expect(afterObserverDataVersion).toBe(beforeObserverDataVersion);
+    expect(afterSameConnDataVersion).toBe(beforeSameConnDataVersion);
+    expect(afterTotalChanges).toBe(beforeTotalChanges);
+    expect(afterSnapshot).toEqual(beforeSnapshot);
+    expect(
+      (
+        observer.prepare("SELECT state FROM tasks WHERE concept_id = ?").get(expiredTask.id) as {
+          state: string;
+        }
+      ).state,
+    ).toBe("claimed");
+    expect(
+      (
+        observer.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'lease.expired'").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBe(0);
+
+    // Restore spies and verify token-authenticated reads still persist lease expiry as before.
+    runSpy.mockRestore();
+    execSpy.mockRestore();
+    txSpy.mockRestore();
+
+    const authedTasksRes = await fetch(`${server.url}/api/v1/tasks`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(authedTasksRes.status).toBe(200);
+    const authedTasks = (await authedTasksRes.json()) as {
+      tasks: { id: string; state: string }[];
+    };
+    expect(authedTasks.tasks.find((t) => t.id === expiredTask.id)?.state).toBe("open");
+    // Authenticated expiry also auto-completed expiredParent whose child was already done.
+    expect(authedTasks.tasks.find((t) => t.id === expiredParent.id)?.state).toBe("done");
+    expect(authedTasks.tasks.find((t) => t.id === taskId)?.state).toBe("open");
+
+    expect(
+      observer
+        .prepare("SELECT state, lease_owner, lease_until FROM tasks WHERE concept_id = ?")
+        .get(expiredTask.id) as {
+        state: string;
+        lease_owner: string | null;
+        lease_until: string | null;
+      },
+    ).toEqual({ state: "open", lease_owner: null, lease_until: null });
+    expect(
+      (
+        observer.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'lease.expired'").get() as {
+          n: number;
+        }
+      ).n,
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      (observer.prepare("PRAGMA data_version").get() as { data_version: number }).data_version,
+    ).toBeGreaterThan(beforeObserverDataVersion);
+    expect((await storage.get<{ tc: number }>("SELECT total_changes() AS tc"))?.tc).toBeGreaterThan(
+      beforeTotalChanges ?? 0,
+    );
+  });
+
+  it("shows the last published version of a published task with a pending draft across tasks, projects, read, concept_list, orient, and graph while hiding draft-only tasks", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const writer = await desk.actors.addActor("agent:writer", {
+      name: "Writer Bot",
+      withToken: true,
+    });
+    const owner = await desk.actors.addActor("human:owner", {
+      name: "Desk Owner",
+      withToken: true,
+    });
+    const ownerToken = owner.token as string;
+    expect(writer.token).toBeDefined();
+
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard pricing terms.",
+      status: "published",
+      log: "publish pricing",
+    });
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "alpha-launch",
+      title: "Alpha Launch",
+      goal: "Ship alpha.",
+      owner: "human:owner",
+      kinds: ["epic", "task"],
+    });
+
+    // Parent epic (published)
+    const parentTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Alpha Launch Epic",
+      body: "Tracks alpha milestones.",
+      project: "projects/alpha-launch",
+      kind: "epic",
+      priority: 1,
+    });
+
+    // Published child task that will receive a pending draft v2
+    const pendingDraftTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Published Child Task v1",
+      body: "Public child checklist linking to [Pricing](../company/pricing.md).",
+      project: "projects/alpha-launch",
+      parent: parentTask.id,
+      kind: "task",
+      assignee: "human:owner",
+      priority: 1,
+    });
+
+    // Dependent published task depending on pendingDraftTask
+    const dependentTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Dependent Published Task",
+      body: "Runs after the child task completes.",
+      project: "projects/alpha-launch",
+      kind: "task",
+      depends_on: [pendingDraftTask.id],
+      priority: 2,
+    });
+
+    // Draft-only task (never published), also under projects/alpha-launch and parentTask
+    const DRAFT_ONLY_TASK_ID = "tasks/t-drft01";
+    const DRAFT_ONLY_TASK_TITLE = "DraftOnlyTaskSecretTitle884";
+    const DRAFT_ONLY_TASK_BODY = "DraftOnlyTaskSecretBody885";
+    await desk.changes.transact("agent:writer", "task", "create draft-only task", async (scope) => {
+      await scope.put(DRAFT_ONLY_TASK_ID, {
+        type: "Task",
+        title: DRAFT_ONLY_TASK_TITLE,
+        tags: [],
+        extra: {},
+        status: "draft",
+        body: DRAFT_ONLY_TASK_BODY,
+        task: {
+          kind: "task",
+          state: "open",
+          created_by: "agent:writer",
+          project: "projects/alpha-launch",
+          parent: parentTask.id,
+          depends_on: [],
+          priority: 1,
+          refs: [],
+        },
+      });
+    });
+
+    // A published task depending on BOTH pendingDraftTask and the draft-only task
+    const mixedDepTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Mixed Dep Task",
+      body: "Depends on published-with-draft and draft-only tasks.",
+      project: "projects/alpha-launch",
+      kind: "task",
+      depends_on: [pendingDraftTask.id, DRAFT_ONLY_TASK_ID],
+      priority: 2,
+    });
+
+    // A published blocked task (gets a pending draft) and a published blocker task referencing it via `blocks`
+    const blockedTargetTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Blocked Target v1",
+      body: "Waiting on blocker decision.",
+      project: "projects/alpha-launch",
+      kind: "task",
+      priority: 2,
+    });
+    const blockerTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Blocker Decision Task",
+      body: "Answers the question for Blocked Target.",
+      project: "projects/alpha-launch",
+      kind: "task",
+      blocks: blockedTargetTask.id,
+      priority: 1,
+    });
+    const BLOCKED_TARGET_DRAFT_TITLE = "BlockedTargetDraftSecretTitle886";
+    await desk.changes.write("agent:writer", {
+      id: blockedTargetTask.id,
+      type: "Task",
+      title: BLOCKED_TARGET_DRAFT_TITLE,
+      body: "BlockedTargetDraftSecretBody887",
+      status: "draft",
+      expected_version: 2, // v1 create, v2 transition to blocked
+      log: "BlockedTargetDraftSecretLog888",
+    });
+
+    // Write pending draft v2 of pendingDraftTask (must NOT hide v1 and must NOT leak v2 markers)
+    const PENDING_TASK_TITLE = "PendingTaskDraftSecretTitle881";
+    const PENDING_TASK_BODY = "PendingTaskDraftSecretBody882";
+    const PENDING_TASK_LOG = "PendingTaskDraftSecretLog883";
+    await desk.changes.write("agent:writer", {
+      id: pendingDraftTask.id,
+      type: "Task",
+      title: PENDING_TASK_TITLE,
+      body: PENDING_TASK_BODY,
+      status: "draft",
+      expected_version: 1,
+      log: PENDING_TASK_LOG,
+    });
+
+    const latestChangeId = (await desk.changes.listChangesPage({ limit: 1 })).changes[0]
+      ?.id as string;
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const SECRET_MARKERS = [
+      PENDING_TASK_TITLE,
+      PENDING_TASK_BODY,
+      PENDING_TASK_LOG,
+      DRAFT_ONLY_TASK_ID,
+      DRAFT_ONLY_TASK_TITLE,
+      DRAFT_ONLY_TASK_BODY,
+      BLOCKED_TARGET_DRAFT_TITLE,
+      "BlockedTargetDraftSecretBody887",
+      "BlockedTargetDraftSecretLog888",
+    ];
+    const assertClean = (label: string, payload: unknown) => {
+      const text = typeof payload === "string" ? payload : JSON.stringify(payload);
+      for (const marker of SECRET_MARKERS) {
+        expect(text, `${label} leaked '${marker}'`).not.toContain(marker);
+      }
+    };
+
+    // 1. REST GET /api/v1/tasks
+    const restTasks = (await (await fetch(`${server.url}/api/v1/tasks`)).json()) as {
+      tasks: {
+        id: string;
+        title?: string;
+        body: string;
+        state: string;
+        project?: string;
+        parent?: string;
+        depends_on: string[];
+        ready: boolean;
+        children?: { total: number; by_state: Record<string, number>; percent_done: number };
+      }[];
+    };
+    assertClean("REST /api/v1/tasks", restTasks);
+    const listedPending = restTasks.tasks.find((t) => t.id === pendingDraftTask.id);
+    expect(listedPending).toBeDefined();
+    expect(listedPending?.title).toBe("Published Child Task v1");
+    expect(listedPending?.body).toContain("Public child checklist");
+    expect(listedPending?.parent).toBe(parentTask.id);
+    expect(listedPending?.project).toBe("projects/alpha-launch");
+    expect(restTasks.tasks.find((t) => t.id === DRAFT_ONLY_TASK_ID)).toBeUndefined();
+
+    const listedDep = restTasks.tasks.find((t) => t.id === dependentTask.id);
+    expect(listedDep?.depends_on).toEqual([pendingDraftTask.id]);
+    expect(listedDep?.ready).toBe(false);
+
+    const listedMixedDep = restTasks.tasks.find((t) => t.id === mixedDepTask.id);
+    expect(listedMixedDep?.depends_on).toEqual([pendingDraftTask.id]);
+    expect(listedMixedDep?.ready).toBe(false);
+
+    const listedParent = restTasks.tasks.find((t) => t.id === parentTask.id);
+    expect(listedParent?.children).toEqual({
+      total: 1,
+      by_state: { open: 1, claimed: 0, blocked: 0, done: 0, cancelled: 0 },
+      percent_done: 0,
+    });
+
+    // Filtering by parent returns pendingDraftTask (published v1) and omits draft-only task
+    const restChildren = (await (
+      await fetch(`${server.url}/api/v1/tasks?parent=${encodeURIComponent(parentTask.id)}`)
+    ).json()) as { tasks: { id: string; title?: string }[] };
+    assertClean("REST /api/v1/tasks?parent", restChildren);
+    expect(restChildren.tasks.map((t) => t.id)).toEqual([pendingDraftTask.id]);
+    expect(restChildren.tasks[0]?.title).toBe("Published Child Task v1");
+
+    // Filtering by blocks works when the blocked target has a pending draft
+    const restBlockers = (await (
+      await fetch(`${server.url}/api/v1/tasks?blocks=${encodeURIComponent(blockedTargetTask.id)}`)
+    ).json()) as { tasks: { id: string; blocks?: string }[] };
+    assertClean("REST /api/v1/tasks?blocks", restBlockers);
+    expect(restBlockers.tasks.map((t) => t.id)).toEqual([blockerTask.id]);
+    expect(restBlockers.tasks[0]?.blocks).toBe(blockedTargetTask.id);
+
+    // 2. REST GET /api/v1/projects counts pendingDraftTask and excludes draft-only task
+    const restProjects = (await (await fetch(`${server.url}/api/v1/projects`)).json()) as {
+      projects: {
+        id: string;
+        task_counts: { open: number; blocked: number; total: number };
+      }[];
+    };
+    assertClean("REST /api/v1/projects", restProjects);
+    const alphaProject = restProjects.projects.find((p) => p.id === "projects/alpha-launch");
+    // Open: parentTask + pendingDraftTask + dependentTask + mixedDepTask + blockerTask = 5
+    // Blocked: blockedTargetTask = 1; Total = 6 (DRAFT_ONLY_TASK_ID excluded)
+    expect(alphaProject?.task_counts.open).toBe(5);
+    expect(alphaProject?.task_counts.blocked).toBe(1);
+    expect(alphaProject?.task_counts.total).toBe(6);
+
+    // 3. REST GET /api/v1/concepts/{id} (current and as_of)
+    for (const suffix of ["", `?as_of=${latestChangeId}`]) {
+      const readPending = (await (
+        await fetch(`${server.url}/api/v1/concepts/${pendingDraftTask.id}${suffix}`)
+      ).json()) as {
+        id: string;
+        version: number;
+        status: string;
+        title: string;
+        body: string;
+        task: { parent?: string; project?: string };
+      };
+      assertClean(`REST read pendingDraftTask${suffix}`, readPending);
+      expect(readPending.version).toBe(1);
+      expect(readPending.status).toBe("published");
+      expect(readPending.title).toBe("Published Child Task v1");
+      expect(readPending.body).toContain("Public child checklist");
+      expect(readPending.task.parent).toBe(parentTask.id);
+      expect(readPending.task.project).toBe("projects/alpha-launch");
+
+      const readParent = (await (
+        await fetch(`${server.url}/api/v1/concepts/${parentTask.id}${suffix}`)
+      ).json()) as {
+        task: { children?: { total: number; by_state: Record<string, number> } };
+      };
+      assertClean(`REST read parentTask${suffix}`, readParent);
+      expect(readParent.task.children?.total).toBe(1);
+      expect(readParent.task.children?.by_state.open).toBe(1);
+
+      const readDep = (await (
+        await fetch(`${server.url}/api/v1/concepts/${dependentTask.id}${suffix}`)
+      ).json()) as {
+        task: { depends_on: string[]; ready: boolean };
+      };
+      assertClean(`REST read dependentTask${suffix}`, readDep);
+      expect(readDep.task.depends_on).toEqual([pendingDraftTask.id]);
+      expect(readDep.task.ready).toBe(false);
+
+      const readMixed = (await (
+        await fetch(`${server.url}/api/v1/concepts/${mixedDepTask.id}${suffix}`)
+      ).json()) as {
+        task: { depends_on: string[]; ready: boolean };
+      };
+      assertClean(`REST read mixedDepTask${suffix}`, readMixed);
+      expect(readMixed.task.depends_on).toEqual([pendingDraftTask.id]);
+      expect(readMixed.task.ready).toBe(false);
+
+      const readBlocker = (await (
+        await fetch(`${server.url}/api/v1/concepts/${blockerTask.id}${suffix}`)
+      ).json()) as {
+        task: { blocks?: string };
+      };
+      assertClean(`REST read blockerTask${suffix}`, readBlocker);
+      expect(readBlocker.task.blocks).toBe(blockedTargetTask.id);
+    }
+    expect((await fetch(`${server.url}/api/v1/concepts/${DRAFT_ONLY_TASK_ID}`)).status).toBe(404);
+
+    // 4. REST concept_list, orient, and graph
+    const restConcepts = (await (
+      await fetch(`${server.url}/api/v1/concepts?under=tasks`)
+    ).json()) as {
+      concepts: { id: string; title?: string; version: number; status: string }[];
+    };
+    assertClean("REST /api/v1/concepts", restConcepts);
+    const listedConcept = restConcepts.concepts.find((c) => c.id === pendingDraftTask.id);
+    expect(listedConcept?.title).toBe("Published Child Task v1");
+    expect(listedConcept?.version).toBe(1);
+    expect(listedConcept?.status).toBe("published");
+    expect(restConcepts.concepts.find((c) => c.id === DRAFT_ONLY_TASK_ID)).toBeUndefined();
+
+    const restOrient = (await (await fetch(`${server.url}/api/v1/orient`)).json()) as {
+      sections: { path: string; concepts: number }[];
+    };
+    assertClean("REST /api/v1/orient", restOrient);
+    expect(restOrient.sections.find((s) => s.path === "tasks")?.concepts).toBe(6);
+
+    const restGraph = (await (await fetch(`${server.url}/api/v1/graph`)).json()) as {
+      nodes: { id: string; title?: string; status: string }[];
+      edges: { source: string; target: string }[];
+    };
+    assertClean("REST /api/v1/graph", restGraph);
+    const graphNode = restGraph.nodes.find((n) => n.id === pendingDraftTask.id);
+    expect(graphNode?.title).toBe("Published Child Task v1");
+    expect(graphNode?.status).toBe("published");
+    expect(restGraph.nodes.find((n) => n.id === DRAFT_ONLY_TASK_ID)).toBeUndefined();
+    expect(restGraph.edges).toContainEqual(
+      expect.objectContaining({ source: pendingDraftTask.id, target: "company/pricing" }),
+    );
+
+    // 5. MCP task_list, project_list, read, concept_list, orient
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-pending-task", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    const mcpTasks = parseToolJson(
+      (await anonClient.callTool({ name: "task_list", arguments: {} })) as ToolCallResult,
+    ) as {
+      tasks: { id: string; title?: string; depends_on: string[]; children?: { total: number } }[];
+    };
+    assertClean("MCP task_list", mcpTasks);
+    expect(mcpTasks.tasks.find((t) => t.id === pendingDraftTask.id)?.title).toBe(
+      "Published Child Task v1",
+    );
+    expect(mcpTasks.tasks.find((t) => t.id === dependentTask.id)?.depends_on).toEqual([
+      pendingDraftTask.id,
+    ]);
+    expect(mcpTasks.tasks.find((t) => t.id === parentTask.id)?.children?.total).toBe(1);
+    expect(mcpTasks.tasks.find((t) => t.id === DRAFT_ONLY_TASK_ID)).toBeUndefined();
+
+    const mcpProjects = parseToolJson(
+      (await anonClient.callTool({ name: "project_list", arguments: {} })) as ToolCallResult,
+    ) as { projects: { id: string; task_counts: { total: number; open: number } }[] };
+    assertClean("MCP project_list", mcpProjects);
+    expect(
+      mcpProjects.projects.find((p) => p.id === "projects/alpha-launch")?.task_counts.total,
+    ).toBe(6);
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: {
+          ids: [pendingDraftTask.id, parentTask.id, dependentTask.id, DRAFT_ONLY_TASK_ID],
+        },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; title?: string }[]; missing: string[] };
+    expect(mcpRead.missing).toEqual([DRAFT_ONLY_TASK_ID]);
+    assertClean("MCP read concepts", mcpRead.concepts);
+    expect(mcpRead.concepts.find((c) => c.id === pendingDraftTask.id)?.title).toBe(
+      "Published Child Task v1",
+    );
+
+    // 6. Token-authenticated callers still see the pending draft and draft-only task
+    const authedTasks = (await (
+      await fetch(`${server.url}/api/v1/tasks`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { tasks: { id: string; title?: string }[] };
+    expect(authedTasks.tasks.find((t) => t.id === pendingDraftTask.id)?.title).toBe(
+      PENDING_TASK_TITLE,
+    );
+    expect(authedTasks.tasks.find((t) => t.id === DRAFT_ONLY_TASK_ID)?.title).toBe(
+      DRAFT_ONLY_TASK_TITLE,
+    );
+  });
+
+  it("omits draft-only concept ids from the links array on anonymous read, consistent with graph and backlinks", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { ownerToken } = await seedPublicDesk(desk);
+
+    // Concept that starts as a draft at an early change and is published later
+    await desk.changes.write("agent:writer", {
+      id: "company/future-pub",
+      type: "Note",
+      title: "Future Pub Draft",
+      body: "Not published yet.",
+      status: "draft",
+      log: "draft future-pub",
+    });
+
+    // Published concept linking to: published, published-with-pending-draft, draft-only, and draft-before-publish
+    await desk.changes.write("agent:writer", {
+      id: "company/overview",
+      type: "Guide",
+      title: "Company Overview",
+      body: [
+        "See [Pricing](./pricing.md) and [Roadmap](./roadmap.md).",
+        "Also internal [Secret Draft](../internal/secret-draft.md) and [Future](./future-pub.md).",
+        "Reference link: [Hidden Ref][h].",
+        "",
+        "[h]: ../internal/secret-draft.md",
+      ].join("\n"),
+      status: "published",
+      log: "publish overview",
+    });
+
+    const changeBeforeFuturePub = (await desk.changes.listChangesPage({ limit: 1 })).changes[0]
+      ?.id as string;
+
+    // Now publish company/future-pub
+    await desk.changes.write("human:owner", {
+      id: "company/future-pub",
+      type: "Note",
+      title: "Future Pub",
+      body: "Now published.",
+      status: "published",
+      expected_version: 1,
+      log: "publish future-pub",
+    });
+
+    const latestChangeId = (await desk.changes.listChangesPage({ limit: 1 })).changes[0]
+      ?.id as string;
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Current anonymous REST read omits draft-only id from links while keeping published & pending-draft targets
+    const anonOverview = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/overview`)
+    ).json()) as { links: string[]; body: string };
+    expect(anonOverview.links).toEqual([
+      "company/pricing",
+      "company/roadmap",
+      "company/future-pub",
+    ]);
+    expect(anonOverview.links).not.toContain("internal/secret-draft");
+    expect(anonOverview.body).not.toContain("internal/secret-draft");
+
+    // 2. Historical anonymous REST read (as_of before future-pub was published) omits BOTH draft-only and not-yet-published targets
+    const anonEarlyOverview = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/overview?as_of=${changeBeforeFuturePub}`)
+    ).json()) as { links: string[] };
+    expect(anonEarlyOverview.links).toEqual(["company/pricing", "company/roadmap"]);
+    expect(anonEarlyOverview.links).not.toContain("internal/secret-draft");
+    expect(anonEarlyOverview.links).not.toContain("company/future-pub");
+
+    // Historical anonymous REST read at latest change omits draft-only id
+    const anonLatestOverview = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/overview?as_of=${latestChangeId}`)
+    ).json()) as { links: string[] };
+    expect(anonLatestOverview.links).toEqual([
+      "company/pricing",
+      "company/roadmap",
+      "company/future-pub",
+    ]);
+
+    // 3. Anonymous MCP read matches REST (current and as_of)
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-links-check", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/overview"] },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; links: string[] }[] };
+    expect(mcpRead.concepts[0]?.links).toEqual([
+      "company/pricing",
+      "company/roadmap",
+      "company/future-pub",
+    ]);
+    expect(mcpRead.concepts[0]?.links).not.toContain("internal/secret-draft");
+
+    const mcpEarlyRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/overview"], as_of: changeBeforeFuturePub },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; links: string[] }[] };
+    expect(mcpEarlyRead.concepts[0]?.links).toEqual(["company/pricing", "company/roadmap"]);
+
+    // 4. Consistent with graph edges and backlinks
+    const anonGraph = (await (await fetch(`${server.url}/api/v1/graph`)).json()) as {
+      edges: { source: string; target: string }[];
+    };
+    const overviewTargets = anonGraph.edges
+      .filter((e) => e.source === "company/overview")
+      .map((e) => e.target)
+      .sort();
+    expect(overviewTargets).toEqual(["company/future-pub", "company/pricing", "company/roadmap"]);
+
+    const anonPricing = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/pricing?with_backlinks=true`)
+    ).json()) as { backlinks: string[] };
+    expect(anonPricing.backlinks).toContain("company/overview");
+    expect(anonPricing.backlinks).toContain("company/roadmap");
+    expect(anonPricing.backlinks).not.toContain("internal/secret-draft");
+
+    // 5. Token-authenticated read still sees all links including draft-only targets
+    const authedOverview = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/overview`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { links: string[] };
+    expect(authedOverview.links).toContain("internal/secret-draft");
   });
 });

@@ -746,7 +746,7 @@ async function planWrite(
   return { input, current, next, noop: previous !== undefined && sameState(previous, next) };
 }
 
-function frontmatterChanges(a: ConceptState | null, b: ConceptState | null): FieldChange[] {
+export function frontmatterChanges(a: ConceptState | null, b: ConceptState | null): FieldChange[] {
   const changes: FieldChange[] = [];
   const push = (field: string, from: unknown, to: unknown) => {
     if (JSON.stringify(from) === JSON.stringify(to)) return;

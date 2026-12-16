@@ -62,21 +62,32 @@ describe("loredesk CLI", () => {
       requireToken: true,
       publicRead: false,
       publicRateLimit: 120,
+      trustProxy: false,
     });
 
     const publicFromEnv = parseCliArgs(["serve"], {
       LOREDESK_PUBLIC_READ: "1",
       LOREDESK_PUBLIC_RATE_LIMIT: "60",
+      LOREDESK_TRUST_PROXY: "1",
     });
     expect(publicFromEnv.config.publicRead).toBe(true);
     expect(publicFromEnv.config.publicRateLimit).toBe(60);
+    expect(publicFromEnv.config.trustProxy).toBe(true);
 
-    const publicFromFlags = parseCliArgs(["serve", "--public-read", "--public-rate-limit", "0"], {
-      LOREDESK_PUBLIC_RATE_LIMIT: "60",
-    });
+    const publicFromFlags = parseCliArgs(
+      ["serve", "--public-read", "--public-rate-limit", "0", "--trust-proxy"],
+      {
+        LOREDESK_PUBLIC_RATE_LIMIT: "60",
+        LOREDESK_TRUST_PROXY: "0",
+      },
+    );
     expect(publicFromFlags.config.publicRead).toBe(true);
     expect(publicFromFlags.config.publicRateLimit).toBe(0);
+    expect(publicFromFlags.config.trustProxy).toBe(true);
 
+    expect(() => parseCliArgs(["serve"], { LOREDESK_TRUST_PROXY: "maybe" })).toThrow(
+      /Invalid LOREDESK_TRUST_PROXY/,
+    );
     expect(() => parseCliArgs(["serve", "--public-rate-limit=-5"])).toThrow(
       /Invalid --public-rate-limit/,
     );
@@ -88,6 +99,7 @@ describe("loredesk CLI", () => {
     );
     expect(formatHelp()).toContain("--public-read");
     expect(formatHelp()).toContain("--public-rate-limit");
+    expect(formatHelp()).toContain("--trust-proxy");
 
     const overridden = parseCliArgs(
       [

@@ -22,6 +22,11 @@ export interface CreateAppOptions {
   authMode?: AuthMode;
   /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
   publicRateLimit?: number;
+  /**
+   * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
+   * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
+   */
+  trustProxy?: boolean;
   /** Injectable epoch-ms clock for rate limiting (defaults to `desk.clock`). */
   rateLimitNow?: () => number;
   version?: string;
@@ -38,6 +43,7 @@ export function createApp(options: CreateAppOptions): Hono {
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
   const publicRateLimit = options.publicRateLimit ?? DEFAULT_PUBLIC_RATE_LIMIT;
+  const trustProxy = options.trustProxy ?? false;
 
   registerSecurityMiddleware(app, authMode);
 
@@ -69,7 +75,7 @@ export function createApp(options: CreateAppOptions): Hono {
         }
       }
 
-      const decision = limiter.consume(getClientIp(c));
+      const decision = limiter.consume(getClientIp(c, { trustProxy }));
       if (!decision.allowed) {
         const retryAfter = decision.retryAfterSeconds ?? 1;
         c.header("Retry-After", String(retryAfter));

@@ -49,7 +49,9 @@ export {
 export {
   createRateLimiter,
   DEFAULT_PUBLIC_RATE_LIMIT,
+  type GetClientIpOptions,
   getClientIp,
+  normalizeIpCandidate,
   type RateLimiter,
   type RateLimiterOptions,
   type RateLimitResult,
