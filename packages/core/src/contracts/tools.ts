@@ -603,7 +603,7 @@ export const TOOL_CONTRACTS = {
   orient: {
     name: "orient",
     description:
-      "Start here. Returns top-level knowledge sections with counts, your open/claimed tasks, inbox cursor, and recent changes.",
+      "Start here. Returns knowledge sections (top-level and nested) with concept counts and descriptions, your open/claimed tasks, inbox cursor, and recent changes.",
     input: OrientInputSchema,
     output: OrientOutputSchema,
   },
