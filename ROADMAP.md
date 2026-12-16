@@ -57,3 +57,35 @@ More: issues labelled [`good first issue`](https://github.com/loredesk/loredesk/
 ## Propose an idea
 
 Open a [feature request](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml) and describe the problem and your proposed change. Search [existing issues](https://github.com/loredesk/loredesk/issues) first. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute.
+
+## Feature ideas
+
+Ideas we are exploring, not commitments. Nothing here is scheduled or assigned to a version, and an idea can change or be dropped. This section is separate from the planned items above.
+
+### 1. Numbers and time series, with a simple stats engine
+
+**Why:** we want to run this project's own P&L in Loredesk, recording costs and revenue over time and computing simple statistics from them. The same store would hold other numbers, such as GitHub stars, npm downloads, signups or experiment results. It has to be very flexible: no fixed set of metrics, units or dimensions.
+
+**Sketch:**
+
+- **User-defined metrics (series):** any name, unit or currency, and optional tags or dimensions, for example `category=infra` or `channel=x`. A series can optionally belong to a project.
+- **Data points:** a timestamp, a value, and an optional note or source. A point can link to a concept or a task, so a number stays connected to the knowledge behind it.
+- **Agent-first:** every definition, write and query is possible through MCP, for example `metric_define`, `metric_record` and `metric_query`, with matching REST endpoints under `/api/v1`. Everything can be done without the UI.
+- **Stats:** sum, count, average, min and max; grouping by period (day, week, month) and by tag; running totals; period-over-period change; and simple derived series, such as revenue − costs = P&L, or ratios such as LTV/CAC.
+- **Same change model:** defining a metric, recording a point or correcting one is part of a change, so values are auditable and revertible, and readable `as_of` a change, like concepts today.
+- **Public-read:** a series is private or published. On a `--public-read` desk, anonymous visitors see only published series and their points, under the same redaction rules as drafts.
+- **Optional UI:** a small, read-only chart.
+
+**Open design question: compute in the database or in an engine?** The recommended direction is a hybrid: push basic aggregates and grouping down to SQLite SQL, and compute median, percentiles and derived formulas in a small TypeScript layer.
+
+**Other open questions:**
+
+- Are metric definitions concepts (versioned, linkable, part of the OKF export) or separate tables?
+- Do dimensions live on the series, on each point, or both?
+- Which time zone and week start define day, week and month buckets?
+- Are values in different currencies kept as recorded, or converted? Exchange rates would themselves be a series.
+- How does recording stay idempotent, so a retried write does not double-count?
+- Should there be bulk import, for example from CSV?
+- How do time-series revisions fit OKF export and git sync?
+
+Have another idea? Anyone can propose ideas and upvote them, for now through [GitHub issues](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml) and a 👍 reaction; a voting page may come later.
