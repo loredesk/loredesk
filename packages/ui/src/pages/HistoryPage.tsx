@@ -47,7 +47,7 @@ export function HistoryPage({
       setChanges(res.changes);
       setNextCursor(res.next_cursor);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -70,7 +70,7 @@ export function HistoryPage({
       setChanges((prev) => [...prev, ...res.changes]);
       setNextCursor(res.next_cursor);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoadingMore(false);
     }
@@ -190,6 +190,10 @@ export function HistoryPage({
             <div class="card muted ld-loading-state">
               <TurningPages mode="loop" size={26} />
               <span>Loading history...</span>
+            </div>
+          ) : error && changes.length === 0 ? (
+            <div class="card muted" data-testid="history-load-error">
+              Could not load history. See the error above.
             </div>
           ) : changes.length === 0 ? (
             <div class="card muted">No changes recorded yet.</div>

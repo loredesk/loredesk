@@ -34,7 +34,7 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
       const res = await api.listProjects();
       setProjects(res.projects);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -151,6 +151,10 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
             <div class="card muted ld-loading-state">
               <TurningPages mode="loop" size={26} />
               <span>Loading projects...</span>
+            </div>
+          ) : error && projects.length === 0 ? (
+            <div class="card muted" data-testid="projects-load-error">
+              Could not load projects. See the error above.
             </div>
           ) : projects.length === 0 ? (
             <div class="card muted">

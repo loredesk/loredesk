@@ -170,7 +170,7 @@ export function ProjectDetailPage({
         setKnowledgeLinks([]);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }

@@ -130,6 +130,8 @@ export function MyTasksPage({
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [eventsError, setEventsError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [answerSent, setAnswerSent] = useState(false);
 
@@ -148,6 +150,7 @@ export function MyTasksPage({
   const loadTasks = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setLoadError(null);
     try {
       const [tasksRes, actorsRes, projectsRes] = await Promise.all([
         api.listTasks({ limit: 500 }),
@@ -158,7 +161,7 @@ export function MyTasksPage({
       setActors(actorsRes.actors);
       setProjects(projectsRes.projects);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setLoadError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -264,6 +267,7 @@ export function MyTasksPage({
     }
     setReassignTo(selectedTask.assignee ?? "");
     setShowReassign(false);
+    setEventsError(null);
     let alive = true;
 
     api
@@ -271,8 +275,11 @@ export function MyTasksPage({
       .then((res) => {
         if (alive) setEvents([...res.events].reverse());
       })
-      .catch(() => {
-        if (alive) setEvents([]);
+      .catch((err: unknown) => {
+        if (alive) {
+          setEvents([]);
+          setEventsError(formatApiError(err, { includeCode: true }));
+        }
       });
 
     api
@@ -523,11 +530,13 @@ export function MyTasksPage({
         <div class="tasks-title-line">
           <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
           <span class="tasks-subline">
-            {readOnly
-              ? `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
-              : needsYouTasks.length > 0
-                ? `Agents are waiting for ${needsYouTasks.length} ${needsYouTasks.length === 1 ? "decision" : "decisions"}.`
-                : "No open decisions waiting on you."}
+            {loadError
+              ? "Tasks unavailable"
+              : readOnly
+                ? `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
+                : needsYouTasks.length > 0
+                  ? `Agents are waiting for ${needsYouTasks.length} ${needsYouTasks.length === 1 ? "decision" : "decisions"}.`
+                  : "No open decisions waiting on you."}
           </span>
         </div>
 
@@ -611,6 +620,15 @@ export function MyTasksPage({
             <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
               <TurningPages mode="loop" size={24} />
               <span>Loading tasks...</span>
+            </div>
+          ) : loadError ? (
+            <div
+              class="banner banner-error"
+              role="alert"
+              data-testid="tasks-load-error"
+              style={{ margin: "4px" }}
+            >
+              Could not load tasks. {loadError}
             </div>
           ) : tabTasks.length === 0 ? (
             <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
@@ -1004,7 +1022,11 @@ export function MyTasksPage({
               {/* Activity & Comment */}
               <div class="activity-section">
                 <div class="section-micro-label">Activity</div>
-                {events.length === 0 ? (
+                {eventsError ? (
+                  <div class="banner banner-error" role="alert" data-testid="task-events-error">
+                    Could not load activity. {eventsError}
+                  </div>
+                ) : events.length === 0 ? (
                   <div class="muted" style={{ fontSize: "12.5px" }}>
                     No recorded activity yet.
                   </div>

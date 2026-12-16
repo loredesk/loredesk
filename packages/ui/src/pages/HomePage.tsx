@@ -4,7 +4,7 @@ import { IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import { type ApiClient, formatApiError, isRateLimitError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatRelativeTimeLong,
   shortPriorityLabel,
@@ -38,10 +38,12 @@ export function HomePage({
   const [query, setQuery] = useState(initialQuery);
   const [includeDrafts, setIncludeDrafts] = useState(true);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
 
   const [selectedFolder, setSelectedFolder] = useState(initialFolder);
   const [folderConcepts, setFolderConcepts] = useState<ConceptListItem[] | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [loadingFolder, setLoadingFolder] = useState(false);
 
   const [showNewConcept, setShowNewConcept] = useState(false);
@@ -74,7 +76,7 @@ export function HomePage({
       })
       .catch((err: unknown) => {
         if (!active) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatApiError(err, { includeCode: true }));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -88,11 +90,13 @@ export function HomePage({
     const trimmed = query.trim();
     if (trimmed === "") {
       setHits(null);
+      setSearchError(null);
       return;
     }
     let active = true;
     const timer = setTimeout(() => {
       setSearching(true);
+      setSearchError(null);
       api
         .search({
           query: trimmed,
@@ -105,8 +109,8 @@ export function HomePage({
         })
         .catch((err: unknown) => {
           if (active) {
-            setHits([]);
-            if (isRateLimitError(err)) setError(formatApiError(err));
+            setHits(null);
+            setSearchError(formatApiError(err, { includeCode: true }));
           }
         })
         .finally(() => {
@@ -126,6 +130,7 @@ export function HomePage({
     }
     let active = true;
     setLoadingFolder(true);
+    setFolderError(null);
     api
       .listConcepts({ under: selectedFolder, limit: 100 })
       .then((res) => {
@@ -133,8 +138,8 @@ export function HomePage({
       })
       .catch((err: unknown) => {
         if (active) {
-          setFolderConcepts([]);
-          if (isRateLimitError(err)) setError(formatApiError(err));
+          setFolderConcepts(null);
+          setFolderError(formatApiError(err, { includeCode: true }));
         }
       })
       .finally(() => {
@@ -319,6 +324,11 @@ export function HomePage({
             </div>
 
             {searching && <div class="muted">Searching...</div>}
+            {searchError && !searching && (
+              <div class="banner banner-error" role="alert" data-testid="home-search-error">
+                Search failed. {searchError}
+              </div>
+            )}
             {hits !== null && !searching && (
               <div>
                 <div class="muted" style={{ fontSize: "12px", marginBottom: "6px" }}>
@@ -359,7 +369,7 @@ export function HomePage({
                 <div class="space-between">
                   <strong>Sections</strong>
                   <span class="muted" style={{ fontSize: "12px" }}>
-                    {orient?.sections.length ?? 0} section
+                    {orient ? orient.sections.length : "–"} section
                     {(orient?.sections.length ?? 0) === 1 ? "" : "s"}
                   </span>
                 </div>
@@ -367,6 +377,10 @@ export function HomePage({
                   <div class="muted ld-loading-state">
                     <TurningPages mode="loop" size={24} />
                     <span>Loading desk...</span>
+                  </div>
+                ) : !orient && error ? (
+                  <div class="muted" data-testid="home-sections-error">
+                    Could not load sections. See the error above.
                   </div>
                 ) : orient && orient.sections.length === 0 ? (
                   <div class="muted">
@@ -417,6 +431,10 @@ export function HomePage({
                       <TurningPages mode="loop" size={24} />
                       <span>Loading concepts...</span>
                     </div>
+                  ) : folderError ? (
+                    <div class="banner banner-error" role="alert" data-testid="home-folder-error">
+                      Could not load concepts. {folderError}
+                    </div>
                   ) : !folderConcepts || folderConcepts.length === 0 ? (
                     <div class="muted">No concepts in this section.</div>
                   ) : (
@@ -454,7 +472,11 @@ export function HomePage({
                       Open queue →
                     </Link>
                   </div>
-                  {orient && orient.my_open_tasks.length > 0 ? (
+                  {!orient && error ? (
+                    <div class="muted" style={{ fontSize: "13px" }}>
+                      Could not load tasks. See the error above.
+                    </div>
+                  ) : orient && orient.my_open_tasks.length > 0 ? (
                     <div>
                       {orient.my_open_tasks.slice(0, 6).map((t) => (
                         <div key={t.id} class="list-item">
@@ -491,7 +513,11 @@ export function HomePage({
                     All history →
                   </Link>
                 </div>
-                {orient && orient.recent_changes.length > 0 ? (
+                {!orient && error ? (
+                  <div class="muted" style={{ fontSize: "13px" }} data-testid="home-changes-error">
+                    Could not load recent changes. See the error above.
+                  </div>
+                ) : orient && orient.recent_changes.length > 0 ? (
                   <div>
                     {orient.recent_changes.map((ch) => (
                       <div key={ch.id} class="list-item">

@@ -4,7 +4,7 @@ import { Link } from "../components/Link.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { buildTimelineTicks, folderLabel } from "../lib/format.js";
 import {
   buildExploreGraph,
@@ -210,7 +210,7 @@ export function ExploreGraphPage({
       });
     } catch (err: unknown) {
       if (reqId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       if (reqId === requestIdRef.current) setLoading(false);
     }
@@ -606,6 +606,8 @@ export function ExploreGraphPage({
               <div class="explore-stats-text">
                 {loading && !graph ? (
                   "Loading..."
+                ) : error && !graph ? (
+                  "Graph unavailable"
                 ) : (
                   <>
                     <span data-testid="explore-node-count">
@@ -658,6 +660,16 @@ export function ExploreGraphPage({
                   controllerRef.current = ctrl;
                 }}
               />
+            ) : error && !loading ? (
+              <div
+                class="ld-loading-state-center"
+                data-testid="explore-graph-error"
+                style={{ padding: "64px 20px" }}
+              >
+                <div class="banner banner-error" role="alert">
+                  Could not load the desk graph. {error}
+                </div>
+              </div>
             ) : (
               <div
                 class="muted ld-loading-state ld-loading-state-center"

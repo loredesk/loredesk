@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import type { ApiClient } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { buildLocalGraph } from "../lib/graph-layout.js";
 import type { GraphOutput } from "../lib/types.js";
 import { Link } from "./Link.js";
@@ -34,7 +34,7 @@ export function LocalGraphPanel({
         if (alive) setData(res);
       })
       .catch((err: unknown) => {
-        if (alive) setError(err instanceof Error ? err.message : String(err));
+        if (alive) setError(formatApiError(err));
       })
       .finally(() => {
         if (alive) setLoading(false);
