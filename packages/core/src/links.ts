@@ -21,7 +21,9 @@ export interface DraftResolutionContext {
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const EXTENSION = /\.([a-z0-9]+)$/i;
-const UI_CONCEPTS_ROUTE_RE = /^(\/?)(?:api\/v1\/)?concepts\/(.+)$/i;
+const CONCEPT_ROUTE_PREFIX_RE = /^(?:api\/v1\/)?concepts\/(.+)$/;
+
+type DraftCandidateMatch = { kind: "draft"; id: string } | { kind: "public" } | { kind: "none" };
 
 function decodeLinkPath(rawPath: string): string | undefined {
   try {
@@ -35,35 +37,64 @@ function decodeLinkPath(rawPath: string): string | undefined {
   }
 }
 
-function resolveUiRouteDraft(
-  rest: string,
-  fromId: string,
-  ctx: DraftResolutionContext,
-): string | undefined {
-  const target = resolveLinkTarget(`/${rest}`, fromId);
-  if (target === undefined) return undefined;
-  if (ctx.isDraft(target)) return target;
-  if (!ctx.isPublic(target) && (target.endsWith("/history") || target.endsWith("/diff"))) {
-    const base = target.replace(/\/(?:history|diff)$/, "");
-    if (base !== "" && ctx.isDraft(base)) return base;
+function normalizeBundlePath(path: string, baseSegments: readonly string[]): string | undefined {
+  let clean = path;
+  const ext = EXTENSION.exec(clean.split("/").pop() ?? "");
+  if (ext) {
+    if (ext[1]?.toLowerCase() !== "md") return undefined;
+    clean = clean.slice(0, -3);
   }
-  return undefined;
+  // ASSUMPTION: a leading "/" means the bundle root; links without ".md" are also concepts.
+  const segments = clean.startsWith("/") ? [] : [...baseSegments];
+  for (const part of clean.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) return undefined; // above the bundle root
+      segments.pop();
+    } else segments.push(part);
+  }
+  return segments.length > 0 ? segments.join("/") : undefined;
+}
+
+function matchDraftCandidate(candidate: string, ctx: DraftResolutionContext): DraftCandidateMatch {
+  if (isValidConceptId(candidate)) {
+    if (ctx.isDraft(candidate)) return { kind: "draft", id: candidate };
+    if (ctx.isPublic(candidate)) return { kind: "public" };
+  }
+  const routeTarget = CONCEPT_ROUTE_PREFIX_RE.exec(candidate)?.[1];
+  if (routeTarget !== undefined) {
+    if (isValidConceptId(routeTarget)) {
+      if (ctx.isDraft(routeTarget)) return { kind: "draft", id: routeTarget };
+      if (ctx.isPublic(routeTarget)) return { kind: "public" };
+    }
+    if (routeTarget.endsWith("/history") || routeTarget.endsWith("/diff")) {
+      const base = routeTarget.replace(/\/(?:history|diff)$/, "");
+      if (base !== "" && isValidConceptId(base)) {
+        if (ctx.isDraft(base)) return { kind: "draft", id: base };
+        if (ctx.isPublic(base)) return { kind: "public" };
+      }
+    }
+  }
+  return { kind: "none" };
 }
 
 /**
  * Shared anonymous `public-read` target resolver for draft detection.
  *
- * Maps a raw link target (`url`) from `fromId` to a hidden draft concept id when
- * the target resolves to a draft under:
- * 1. Explicit UI/API routes (`/concepts/<id>`, `/api/v1/concepts/<id>`, including
- *    query strings, fragments, and percent-encoded segments/slashes),
- * 2. Standard Markdown resolution (`resolveLinkTarget`, case-insensitive & decoded),
- * 3. Bundle-root relative fallback for folder-relative targets without leading `/` or `.`,
- * 4. Relative UI/API routes (`concepts/<id>`, `api/v1/concepts/<id>`).
+ * First normalizes `url` to a bundle path (stripping query/fragment, decoding
+ * percent-encoding, resolving `./` and `../` with leading `/` as bundle root)
+ * under:
+ * 1. Standard relative Markdown resolution against `fromId`,
+ * 2. Bundle-root fallback for folder-relative targets without leading `/` or `.`.
+ *
+ * On each normalized candidate, checks whether the candidate itself or its
+ * remainder after stripping a leading `api/v1/concepts/` or `concepts/` prefix
+ * (including `/history` or `/diff` sub-routes) resolves to a hidden draft.
  *
  * External URLs (with a scheme or `//`), pure anchors (`#...`), and empty targets
- * always return `undefined`. Used only for anonymous draft detection; standard
- * link resolution for token/local callers (`resolveLinkTarget`) is unchanged.
+ * always return `undefined`. A candidate that resolves to a public concept is not
+ * treated as a draft. Used only for anonymous draft detection; standard link
+ * resolution for token/local callers (`resolveLinkTarget`) is unchanged.
  */
 export function resolveDraftLinkTarget(
   url: string,
@@ -84,29 +115,21 @@ export function resolveDraftLinkTarget(
   if (decoded === undefined) return undefined;
   const lower = decoded.toLowerCase();
 
-  const uiMatch = UI_CONCEPTS_ROUTE_RE.exec(lower);
-  if (uiMatch?.[1] === "/" && uiMatch[2]) {
-    const uiDraft = resolveUiRouteDraft(uiMatch[2], fromId, ctx);
-    if (uiDraft !== undefined) return uiDraft;
-  }
-
-  const rel = resolveLinkTarget(lower, fromId);
+  const baseSegments = fromId.split("/").slice(0, -1);
+  const rel = normalizeBundlePath(lower, baseSegments);
   if (rel !== undefined) {
-    if (ctx.isDraft(rel)) return rel;
-    if (ctx.isPublic(rel)) return undefined;
+    const match = matchDraftCandidate(rel, ctx);
+    if (match.kind === "draft") return match.id;
+    if (match.kind === "public") return undefined;
   }
 
-  if (!lower.startsWith("/") && !lower.startsWith(".")) {
-    const rootRel = resolveLinkTarget(`/${lower}`, fromId);
+  if (!lower.startsWith("/") && !lower.startsWith(".") && baseSegments.length > 0) {
+    const rootRel = normalizeBundlePath(lower, []);
     if (rootRel !== undefined) {
-      if (ctx.isDraft(rootRel)) return rootRel;
-      if (ctx.isPublic(rootRel)) return undefined;
+      const match = matchDraftCandidate(rootRel, ctx);
+      if (match.kind === "draft") return match.id;
+      if (match.kind === "public") return undefined;
     }
-  }
-
-  if (uiMatch?.[2] && uiMatch[1] !== "/") {
-    const uiDraft = resolveUiRouteDraft(uiMatch[2], fromId, ctx);
-    if (uiDraft !== undefined) return uiDraft;
   }
 
   return undefined;
@@ -127,23 +150,9 @@ export function resolveLinkTarget(url: string, fromId: string): string | undefin
   } catch {
     return undefined;
   }
-  const ext = EXTENSION.exec(path.split("/").pop() ?? "");
-  if (ext) {
-    if (ext[1]?.toLowerCase() !== "md") return undefined;
-    path = path.slice(0, -3);
-  }
-  // ASSUMPTION: a leading "/" means the bundle root; links without ".md" are also concepts.
-  const segments = path.startsWith("/") ? [] : fromId.split("/").slice(0, -1);
-  for (const part of path.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
-      if (segments.length === 0) return undefined; // above the bundle root
-      segments.pop();
-    } else segments.push(part);
-  }
-  const id = segments.join("/");
+  const id = normalizeBundlePath(path, fromId.split("/").slice(0, -1));
   // ASSUMPTION: targets that are not valid concept ids (e.g. "Foo Bar.md") are ignored.
-  return isValidConceptId(id) ? id : undefined;
+  return id !== undefined && isValidConceptId(id) ? id : undefined;
 }
 
 export function textOf(node: Nodes): string {

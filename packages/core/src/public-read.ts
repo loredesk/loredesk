@@ -203,14 +203,15 @@ function buildTextRedactor(options: {
   const hashRe = hashPatterns.length > 0 ? new RegExp(hashPatterns.join("|"), "gi") : undefined;
 
   // Redact only exact full `folder/slug` draft-only ids as whole tokens (including optional
-  // relative prefixes, `/concepts/` UI/API route prefixes, percent-encoded slashes, or `.md`);
-  // ordinary prose, draft titles, bare folder names, and external URLs are never redacted.
+  // relative prefixes and/or `concepts/` / `api/v1/concepts/` route prefixes, percent-encoded
+  // slashes, or `.md`); ordinary prose, draft titles, bare folder names, and external URLs
+  // are never redacted.
   const idPatterns = [...options.draftOnlyIds]
     .filter((id) => id.includes("/"))
     .sort((a, b) => b.length - a.length)
     .map((id) => {
       const escapedId = id.split("/").map(escapeRegex).join("(?:\\/|%2f)");
-      return `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/?(?:api\\/v1\\/)?concepts\\/|\\/)?${escapedId}(?:\\.md)?(?![a-zA-Z0-9_/-])`;
+      return `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/)?(?:(?:api\\/v1\\/)?concepts\\/)?${escapedId}(?:\\.md)?(?![a-zA-Z0-9_/-])`;
     });
   const idRe = idPatterns.length > 0 ? new RegExp(idPatterns.join("|"), "gi") : undefined;
 

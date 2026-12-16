@@ -983,6 +983,49 @@ describe("public-read auth mode contract tests", () => {
       ).status,
     ).toBe(201);
 
+    // 6c. Seed published concepts in docs/ and at bundle root containing relative UI/API route links
+    // (including ../api/v1/concepts/<draft>, ../concepts/<draft>, ./concepts/<draft>, bare route
+    // forms, percent-encoding, query/fragment, and /history & /diff suffixes) to DRAFT_ID.
+    const relRouteVariantsBody = [
+      `Relative routes: [relapi](../api/v1/concepts/${DRAFT_ID}), [relapi-enc](../api/v1/concepts/${encodeURIComponent(DRAFT_ID)}?as_of=c-1#top), [relapi-hist](../api/v1/concepts/${DRAFT_ID}/history), [relapi-diff](../api/v1/concepts/${DRAFT_ID}/diff?from=1&to=2).`,
+      `More relative routes: [relui](../concepts/${DRAFT_ID}), [bareui](concepts/${DRAFT_ID}), [bareapi](api/v1/concepts/${DRAFT_ID}).`,
+      `Plain relative API route in code: \`const u = "../api/v1/concepts/${DRAFT_ID}";\`.`,
+      "Public link: [Pricing](../company/pricing.md).",
+    ].join("\n");
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/docs/variants", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Guide",
+            title: "Relative Route Variants",
+            body: relRouteVariantsBody,
+            status: "published",
+            log: "publish relative route variants",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
+    const rootVariantsBody = [
+      `Root relative routes: [dotui](./concepts/${DRAFT_ID}), [dotapi](./api/v1/concepts/${DRAFT_ID}?as_of=c-1), [bareui](concepts/${DRAFT_ID}), [bareapi](api/v1/concepts/${DRAFT_ID}/history).`,
+      "Public link: [Pricing](company/pricing.md).",
+    ].join("\n");
+    expect(
+      (
+        await authedFetch(writerToken, "/api/v1/concepts/root-variants", {
+          method: "PUT",
+          body: JSON.stringify({
+            type: "Guide",
+            title: "Root Relative Route Variants",
+            body: rootVariantsBody,
+            status: "published",
+            log: "publish root relative route variants",
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
     // Record latest change id for as_of queries
     const authedChanges = (await (
       await authedFetch(ownerToken, "/api/v1/changes?limit=50")
@@ -1012,6 +1055,11 @@ describe("public-read auth mode contract tests", () => {
       ).text(),
     ).toContain(SCRATCH_AGENT_VAL);
     expect(await (await authedFetch(ownerToken, "/api/v1/tasks")).text()).toContain(DRAFT_ID);
+    const authedVariants = (await (
+      await authedFetch(ownerToken, "/api/v1/concepts/docs/variants")
+    ).json()) as { links: string[] };
+    expect(authedVariants.links).toContain(`api/v1/concepts/${DRAFT_ID}`);
+    expect(authedVariants.links).toContain(`concepts/${DRAFT_ID}`);
 
     // Every secret marker that must NEVER appear in any anonymous 200 response
     const ALL_SECRET_MARKERS = [
@@ -1171,6 +1219,26 @@ describe("public-read auth mode contract tests", () => {
       {
         route: "concepts/{id}",
         path: `/api/v1/concepts/knowledge/ref-matrix?as_of=${latestChangeId}&with_backlinks=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/docs/variants?with_backlinks=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/docs/variants?as_of=${latestChangeId}&with_backlinks=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: "/api/v1/concepts/root-variants?with_backlinks=true",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts/{id}",
+        path: `/api/v1/concepts/root-variants?as_of=${latestChangeId}&with_backlinks=true`,
         expectedStatus: 200,
       },
       {
@@ -1337,6 +1405,42 @@ describe("public-read auth mode contract tests", () => {
     ).json()) as { events: unknown[] };
     expect(anonCommentEvents.events).toEqual([]);
 
+    // Relative UI/API route links to DRAFT_ID are stripped in REST body, links array, and backlinks (current + as_of)
+    for (const suffix of ["?with_backlinks=true", `?as_of=${latestChangeId}&with_backlinks=true`]) {
+      const anonVariants = (await (
+        await fetch(`${server.url}/api/v1/concepts/docs/variants${suffix}`)
+      ).json()) as { body: string; links: string[]; backlinks: string[] };
+      expect(anonVariants.links).toEqual(["company/pricing"]);
+      expect(anonVariants.backlinks).toEqual([]);
+      expect(anonVariants.body).toContain(
+        "Relative routes: relapi, relapi-enc, relapi-hist, relapi-diff.",
+      );
+      expect(anonVariants.body).toContain("More relative routes: relui, bareui, bareapi.");
+      expect(anonVariants.body).toContain(
+        'Plain relative API route in code: `const u = "[redacted]";`.',
+      );
+      expect(anonVariants.body).not.toContain(`concepts/${DRAFT_ID}`);
+      expect(anonVariants.body).not.toContain(DRAFT_ID);
+
+      const anonRootVariants = (await (
+        await fetch(`${server.url}/api/v1/concepts/root-variants${suffix}`)
+      ).json()) as { body: string; links: string[]; backlinks: string[] };
+      expect(anonRootVariants.links).toEqual(["company/pricing"]);
+      expect(anonRootVariants.backlinks).toEqual([]);
+      expect(anonRootVariants.body).toContain(
+        "Root relative routes: dotui, dotapi, bareui, bareapi.",
+      );
+      expect(anonRootVariants.body).not.toContain(`concepts/${DRAFT_ID}`);
+      expect(anonRootVariants.body).not.toContain(DRAFT_ID);
+
+      const anonPricing = (await (
+        await fetch(`${server.url}/api/v1/concepts/company/pricing${suffix}`)
+      ).json()) as { backlinks: string[] };
+      expect(anonPricing.backlinks).toContain("docs/variants");
+      expect(anonPricing.backlinks).toContain("root-variants");
+      expect(anonPricing.backlinks).not.toContain(DRAFT_ID);
+    }
+
     // Table-driven anonymous MCP allow-list matrix
     const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
     const anonClient = new Client({ name: "anon-leak-audit", version: "0.1.0" });
@@ -1367,6 +1471,8 @@ describe("public-read auth mode contract tests", () => {
             "company/handbook",
             "company/release-notes",
             "knowledge/ref-matrix",
+            "docs/variants",
+            "root-variants",
             draftRefTaskId,
           ],
           with_backlinks: true,
@@ -1375,7 +1481,7 @@ describe("public-read auth mode contract tests", () => {
       {
         tool: "read",
         args: {
-          ids: ["company/handbook", "knowledge/ref-matrix"],
+          ids: ["company/handbook", "knowledge/ref-matrix", "docs/variants", "root-variants"],
           as_of: latestChangeId,
           with_backlinks: true,
         },
@@ -1437,6 +1543,34 @@ describe("public-read auth mode contract tests", () => {
         serialized,
         tc.echoesRequestedDraftId ? NON_ECHOED_SECRET_MARKERS : ALL_SECRET_MARKERS,
       );
+    }
+
+    // Explicitly verify MCP read structural guarantees for relative route variants (current + as_of)
+    for (const args of [
+      { ids: ["docs/variants", "root-variants", "company/pricing"], with_backlinks: true },
+      {
+        ids: ["docs/variants", "root-variants", "company/pricing"],
+        as_of: latestChangeId,
+        with_backlinks: true,
+      },
+    ]) {
+      const mcpRead = parseToolJson(
+        (await anonClient.callTool({ name: "read", arguments: args })) as ToolCallResult,
+      ) as {
+        concepts: { id: string; body: string; links: string[]; backlinks?: string[] }[];
+      };
+      const variants = mcpRead.concepts.find((c) => c.id === "docs/variants");
+      const rootVariants = mcpRead.concepts.find((c) => c.id === "root-variants");
+      const pricing = mcpRead.concepts.find((c) => c.id === "company/pricing");
+      expect(variants?.links).toEqual(["company/pricing"]);
+      expect(variants?.backlinks).toEqual([]);
+      expect(variants?.body).not.toContain(`concepts/${DRAFT_ID}`);
+      expect(rootVariants?.links).toEqual(["company/pricing"]);
+      expect(rootVariants?.backlinks).toEqual([]);
+      expect(rootVariants?.body).not.toContain(`concepts/${DRAFT_ID}`);
+      expect(pricing?.backlinks).toContain("docs/variants");
+      expect(pricing?.backlinks).toContain("root-variants");
+      expect(pricing?.backlinks).not.toContain(DRAFT_ID);
     }
   });
 
