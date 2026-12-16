@@ -42,7 +42,7 @@ import {
   type GraphService,
 } from "./graph/graph-service.js";
 import { formatChangeId, parseChangeId } from "./ids.js";
-import { extractLinks, resolveLinkTarget } from "./links.js";
+import { extractLinks, resolveLinkTarget, textOf } from "./links.js";
 import type {
   SearchDocSnapshot,
   SearchInput,
@@ -68,6 +68,9 @@ export interface PublicActorSummary {
 
 const REDACTED = "[redacted]";
 const TOKEN_LITERAL_RE = /\bld_[A-Za-z0-9_-]{20,}\b/g;
+const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
+const SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const CONCEPTS_URL_PREFIX_RE = /^\/?(?:api\/v1\/)?concepts\//i;
 
 /**
  * Explicit allow-list of event kinds visible to anonymous callers in `public-read` mode.
@@ -163,77 +166,142 @@ function escapeRegex(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function isWordChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[a-zA-Z0-9_]/.test(ch);
-}
-
 interface RedactionContext {
   readonly publicConceptIds: ReadonlySet<string>;
   readonly draftOnlyIds: ReadonlySet<string>;
-  readonly draftOnlyFolders: ReadonlySet<string>;
-  readonly draftOnlyTitles: readonly string[];
-  readonly tokenHashes: readonly string[];
   redactText(text: string): string;
   redactMarkdown(body: string, fromId: string): string;
-  redactUnknown(value: unknown): unknown;
   sanitizeTaskRefs(refs: readonly TaskRef[], fromId: string): TaskRef[];
   sanitizeState(id: string, state: ConceptState): ConceptState;
 }
 
+interface TextRedactor {
+  redact(text: string): string;
+  hasSecret(text: string): boolean;
+}
+
 function buildTextRedactor(options: {
-  draftOnlyIds: readonly string[];
-  draftOnlyFolders: readonly string[];
-  draftOnlyTitles: readonly string[];
+  draftOnlyIds: ReadonlySet<string>;
   tokenHashes: readonly string[];
-}): (text: string) => string {
+}): TextRedactor {
   const hashPatterns = options.tokenHashes
     .filter((h) => h.length > 0)
     .sort((a, b) => b.length - a.length)
     .map(escapeRegex);
   const hashRe = hashPatterns.length > 0 ? new RegExp(hashPatterns.join("|"), "gi") : undefined;
 
+  // Redact only exact full `folder/slug` draft-only ids as whole tokens; ordinary prose,
+  // draft titles, bare folder names, and external URLs are never redacted.
   const idPatterns = [...options.draftOnlyIds]
+    .filter((id) => id.includes("/"))
     .sort((a, b) => b.length - a.length)
     .map(
       (id) =>
-        `(?<![a-zA-Z0-9_-])(?:(?:\\.\\.?\\/)+|\\/)?${escapeRegex(id)}(?:\\.md)?(?![a-zA-Z0-9_-])`,
+        `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/)?${escapeRegex(id)}(?:\\.md)?(?![a-zA-Z0-9_/-])`,
     );
   const idRe = idPatterns.length > 0 ? new RegExp(idPatterns.join("|"), "gi") : undefined;
 
-  const folderPatterns = [...options.draftOnlyFolders]
-    .sort((a, b) => b.length - a.length)
-    .map((folder) => `(?<![a-zA-Z0-9_-])(?:(?:\\.\\.?\\/)+|\\/)?${escapeRegex(folder)}\\/`);
-  const folderRe =
-    folderPatterns.length > 0 ? new RegExp(folderPatterns.join("|"), "gi") : undefined;
+  const testRe = (re: RegExp, text: string): boolean => {
+    re.lastIndex = 0;
+    const hit = re.test(text);
+    re.lastIndex = 0;
+    return hit;
+  };
 
-  const titlePatterns = [...options.draftOnlyTitles]
-    .sort((a, b) => b.length - a.length)
-    .map((title) => {
-      const startBoundary = isWordChar(title[0]) ? "(?<![a-zA-Z0-9_])" : "";
-      const endBoundary = isWordChar(title[title.length - 1]) ? "(?![a-zA-Z0-9_])" : "";
-      return `${startBoundary}${escapeRegex(title)}${endBoundary}`;
-    });
-  const titleRe = titlePatterns.length > 0 ? new RegExp(titlePatterns.join("|"), "gi") : undefined;
-
-  return (text: string): string => {
-    if (text === "") return text;
-    let out = text.replace(TOKEN_LITERAL_RE, REDACTED);
-    if (hashRe) out = out.replace(hashRe, REDACTED);
-    if (idRe) out = out.replace(idRe, REDACTED);
-    if (folderRe) out = out.replace(folderRe, `${REDACTED}/`);
-    if (titleRe) out = out.replace(titleRe, REDACTED);
-    return out;
+  return {
+    redact(text: string): string {
+      if (text === "") return text;
+      let out = text.replace(TOKEN_LITERAL_RE, REDACTED);
+      if (hashRe) out = out.replace(hashRe, REDACTED);
+      if (idRe) out = out.replace(idRe, REDACTED);
+      return out;
+    },
+    hasSecret(text: string): boolean {
+      if (text === "") return false;
+      if (testRe(TOKEN_LITERAL_RE, text)) return true;
+      if (hashRe && testRe(hashRe, text)) return true;
+      if (idRe && testRe(idRe, text)) return true;
+      return false;
+    },
   };
 }
 
-function redactDraftMarkdownLinks(
+function resolvesToDraft(
+  url: string,
+  fromId: string,
+  draftOnlyIds: ReadonlySet<string>,
+  publicConceptIds: ReadonlySet<string>,
+): boolean {
+  const trimmed = url.trim();
+  if (
+    trimmed === "" ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") ||
+    SCHEME_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  const rel = resolveLinkTarget(lower, fromId);
+  if (rel !== undefined) {
+    if (draftOnlyIds.has(rel)) return true;
+    if (publicConceptIds.has(rel)) return false;
+  }
+  if (!lower.startsWith("/") && !lower.startsWith(".")) {
+    const rootRel = resolveLinkTarget(`/${lower}`, fromId);
+    if (rootRel !== undefined && draftOnlyIds.has(rootRel)) return true;
+  }
+  return false;
+}
+
+interface Span {
+  start: number;
+  end: number;
+}
+
+interface TextReplacement extends Span {
+  replacement: string;
+}
+
+function expandDefinitionLineSpan(body: string, start: number, end: number): Span {
+  let s = start;
+  let e = end;
+  while (s > 0 && (body[s - 1] === " " || body[s - 1] === "\t")) s--;
+  while (e < body.length && (body[e] === " " || body[e] === "\t")) e++;
+  if (body[e] === "\r" && body[e + 1] === "\n") {
+    e += 2;
+  } else if (body[e] === "\n") {
+    e += 1;
+  } else if (s > 0 && body[s - 1] === "\n") {
+    s -= 1;
+    if (s > 0 && body[s - 1] === "\r") s -= 1;
+  }
+  return { start: s, end: e };
+}
+
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+/**
+ * Strips link targets that resolve to draft-only concepts while preserving link labels:
+ * - Markdown inline/reference links `[label](draft)` -> `label`
+ * - Markdown definitions pointing to drafts -> line dropped
+ * - Wiki-links `[[draft|label]]` -> `label`; label-less `[[draft]]` -> `""` (outputs
+ *   nothing so the draft id is never revealed). Wiki-links inside code spans/fences are skipped.
+ */
+function redactDraftLinks(
   body: string,
   fromId: string,
   draftOnlyIds: ReadonlySet<string>,
+  publicConceptIds: ReadonlySet<string>,
 ): string {
   if (body === "" || draftOnlyIds.size === 0) return body;
   const tree = fromMarkdown(body);
   const definitions = new Map<string, Definition>();
+  const codeSpans: Span[] = [];
   const visit = (node: Nodes, fn: (n: Nodes) => void): void => {
     fn(node);
     if ("children" in node) {
@@ -244,44 +312,70 @@ function redactDraftMarkdownLinks(
     if (node.type === "definition") {
       const key = node.identifier.toLowerCase();
       if (!definitions.has(key)) definitions.set(key, node);
+    } else if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined && end > start) {
+        codeSpans.push({ start, end });
+      }
     }
   });
 
-  const spans: { start: number; end: number }[] = [];
+  const replacements: TextReplacement[] = [];
   visit(tree, (node) => {
-    let url: string | undefined;
-    if (node.type === "link" || node.type === "definition") {
-      url = node.url;
-    } else if (node.type === "linkReference") {
-      url = definitions.get(node.identifier.toLowerCase())?.url;
-    }
-    if (url === undefined) return;
-    const dst = resolveLinkTarget(url, fromId);
-    if (dst === undefined || !draftOnlyIds.has(dst)) return;
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;
-    if (start !== undefined && end !== undefined && end > start) {
-      spans.push({ start, end });
+    if (start === undefined || end === undefined || end <= start) return;
+    if (node.type === "definition") {
+      if (resolvesToDraft(node.url, fromId, draftOnlyIds, publicConceptIds)) {
+        replacements.push({ ...expandDefinitionLineSpan(body, start, end), replacement: "" });
+      }
+      return;
+    }
+    const url =
+      node.type === "link"
+        ? node.url
+        : node.type === "linkReference"
+          ? definitions.get(node.identifier.toLowerCase())?.url
+          : undefined;
+    if (url !== undefined && resolvesToDraft(url, fromId, draftOnlyIds, publicConceptIds)) {
+      replacements.push({ start, end, replacement: textOf(node) });
     }
   });
 
-  if (spans.length === 0) return body;
-  spans.sort((a, b) => a.start - b.start || b.end - a.end);
-  const merged: { start: number; end: number }[] = [];
-  for (const span of spans) {
+  const excluded: Span[] = [...codeSpans, ...replacements];
+  WIKI_LINK_RE.lastIndex = 0;
+  for (let match = WIKI_LINK_RE.exec(body); match !== null; match = WIKI_LINK_RE.exec(body)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isEscaped(body, start) || excluded.some((s) => start < s.end && end > s.start)) continue;
+    const inner = match[1] ?? "";
+    const pipe = inner.indexOf("|");
+    const target = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
+    const label = pipe === -1 ? "" : inner.slice(pipe + 1).trim();
+    if (resolvesToDraft(target, fromId, draftOnlyIds, publicConceptIds)) {
+      replacements.push({ start, end, replacement: label });
+    }
+  }
+  WIKI_LINK_RE.lastIndex = 0;
+
+  if (replacements.length === 0) return body;
+  replacements.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: TextReplacement[] = [];
+  for (const rep of replacements) {
     const prev = merged.at(-1);
-    if (prev && span.start < prev.end) {
-      if (span.end > prev.end) prev.end = span.end;
+    if (prev && rep.start < prev.end) {
+      if (rep.end > prev.end) prev.end = rep.end;
     } else {
-      merged.push({ ...span });
+      merged.push({ ...rep });
     }
   }
 
   let out = body;
   for (let i = merged.length - 1; i >= 0; i--) {
-    const span = merged[i];
-    if (!span) continue;
-    out = `${out.slice(0, span.start)}${REDACTED}${out.slice(span.end)}`;
+    const rep = merged[i];
+    if (!rep) continue;
+    out = `${out.slice(0, rep.start)}${rep.replacement}${out.slice(rep.end)}`;
   }
   return out;
 }
@@ -290,123 +384,51 @@ function refMentionsSecret(
   ref: TaskRef,
   fromId: string,
   draftOnlyIds: ReadonlySet<string>,
-  draftOnlyFolders: ReadonlySet<string>,
-  draftOnlyTitles: readonly string[],
-  tokenHashes: readonly string[],
+  publicConceptIds: ReadonlySet<string>,
+  textRedactor: TextRedactor,
 ): boolean {
   if (ref.url !== undefined) {
-    const directDst = resolveLinkTarget(ref.url, fromId);
-    if (directDst !== undefined && draftOnlyIds.has(directDst)) return true;
-    const conceptsStripped = ref.url.replace(/^\/?concepts\//i, "/");
-    const conceptsDst = resolveLinkTarget(conceptsStripped, fromId);
-    if (conceptsDst !== undefined && draftOnlyIds.has(conceptsDst)) return true;
-  }
-
-  const fields = [ref.type, ref.url ?? "", ref.name ?? ""].filter((s) => s !== "");
-  for (const raw of fields) {
-    if (TOKEN_LITERAL_RE.test(raw)) {
-      TOKEN_LITERAL_RE.lastIndex = 0;
-      return true;
-    }
-    TOKEN_LITERAL_RE.lastIndex = 0;
-    const lower = raw.toLowerCase();
-    for (const hash of tokenHashes) {
-      if (hash !== "" && lower.includes(hash.toLowerCase())) return true;
-    }
-    for (const id of draftOnlyIds) {
-      if (lower.includes(id.toLowerCase())) return true;
-    }
-    for (const folder of draftOnlyFolders) {
-      if (lower.includes(folder.toLowerCase())) return true;
-    }
-    for (const title of draftOnlyTitles) {
-      if (lower.includes(title.toLowerCase())) return true;
+    if (resolvesToDraft(ref.url, fromId, draftOnlyIds, publicConceptIds)) return true;
+    if (CONCEPTS_URL_PREFIX_RE.test(ref.url)) {
+      const stripped = ref.url.replace(CONCEPTS_URL_PREFIX_RE, "/");
+      if (resolvesToDraft(stripped, fromId, draftOnlyIds, publicConceptIds)) return true;
     }
   }
-  return false;
+  return (
+    textRedactor.hasSecret(ref.type) ||
+    (ref.url !== undefined && textRedactor.hasSecret(ref.url)) ||
+    (ref.name !== undefined && textRedactor.hasSecret(ref.name))
+  );
 }
 
 async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
-  const [publicIdRows, draftIdRows, publicTitleRows, draftTitleRows, tokenHashRows] =
-    await Promise.all([
-      db.all<{ concept_id: string }>(
-        `SELECT DISTINCT concept_id FROM concept_revisions
-         WHERE snapshot IS NOT NULL
-           AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
-      ),
-      db.all<{ concept_id: string }>(
-        `SELECT DISTINCT concept_id FROM concept_revisions
-         WHERE snapshot IS NOT NULL
-           AND json_extract(snapshot, '$.status') = 'draft'`,
-      ),
-      db.all<{ title: string }>(
-        `SELECT DISTINCT json_extract(snapshot, '$.title') AS title
-         FROM concept_revisions
-         WHERE snapshot IS NOT NULL
-           AND json_extract(snapshot, '$.title') IS NOT NULL
-           AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
-      ),
-      db.all<{ title: string }>(
-        `SELECT DISTINCT json_extract(snapshot, '$.title') AS title
-         FROM concept_revisions
-         WHERE snapshot IS NOT NULL
-           AND json_extract(snapshot, '$.title') IS NOT NULL
-           AND json_extract(snapshot, '$.status') = 'draft'`,
-      ),
-      db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
-    ]);
+  const [publicIdRows, draftIdRows, tokenHashRows] = await Promise.all([
+    db.all<{ concept_id: string }>(
+      `SELECT DISTINCT concept_id FROM concept_revisions
+       WHERE snapshot IS NOT NULL
+         AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
+    ),
+    db.all<{ concept_id: string }>(
+      `SELECT DISTINCT concept_id FROM concept_revisions
+       WHERE snapshot IS NOT NULL
+         AND json_extract(snapshot, '$.status') = 'draft'`,
+    ),
+    db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
+  ]);
 
   const publicConceptIds = new Set(publicIdRows.map((r) => r.concept_id));
   const draftOnlyIds = new Set<string>();
   for (const row of draftIdRows) {
-    if (!publicConceptIds.has(row.concept_id)) {
-      draftOnlyIds.add(row.concept_id);
-    }
+    if (!publicConceptIds.has(row.concept_id)) draftOnlyIds.add(row.concept_id);
   }
-
-  const publicFolders = new Set<string>();
-  for (const id of publicConceptIds) {
-    const folder = folderOf(id);
-    if (folder !== "") publicFolders.add(folder);
-  }
-  const draftOnlyFolders = new Set<string>();
-  for (const id of draftOnlyIds) {
-    const folder = folderOf(id);
-    if (folder !== "" && !publicFolders.has(folder)) {
-      draftOnlyFolders.add(folder);
-    }
-  }
-
-  const publicTitlesLower = new Set(
-    publicTitleRows
-      .map((r) => (typeof r.title === "string" ? r.title.trim().toLowerCase() : ""))
-      .filter((t) => t !== ""),
-  );
-  const draftOnlyTitles: string[] = [];
-  const seenDraftTitles = new Set<string>();
-  for (const row of draftTitleRows) {
-    if (typeof row.title !== "string") continue;
-    const trimmed = row.title.trim();
-    if (trimmed.length < 3) continue;
-    const lower = trimmed.toLowerCase();
-    if (publicTitlesLower.has(lower) || seenDraftTitles.has(lower)) continue;
-    seenDraftTitles.add(lower);
-    draftOnlyTitles.push(trimmed);
-  }
-
   const tokenHashes = tokenHashRows
     .map((r) => r.token_hash)
     .filter((h) => typeof h === "string" && h.length > 0);
 
-  const redactText = buildTextRedactor({
-    draftOnlyIds: [...draftOnlyIds],
-    draftOnlyFolders: [...draftOnlyFolders],
-    draftOnlyTitles,
-    tokenHashes,
-  });
-
+  const textRedactor = buildTextRedactor({ draftOnlyIds, tokenHashes });
+  const redactText = textRedactor.redact;
   const redactMarkdown = (body: string, fromId: string): string =>
-    redactText(redactDraftMarkdownLinks(body, fromId, draftOnlyIds));
+    redactText(redactDraftLinks(body, fromId, draftOnlyIds, publicConceptIds));
 
   const redactUnknown = (value: unknown): unknown => {
     if (typeof value === "string") return redactText(value);
@@ -421,21 +443,12 @@ async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
     return value;
   };
 
-  const sanitizeTaskRefs = (refs: readonly TaskRef[], fromId: string): TaskRef[] => {
-    const out: TaskRef[] = [];
-    for (const ref of refs) {
-      if (
-        refMentionsSecret(ref, fromId, draftOnlyIds, draftOnlyFolders, draftOnlyTitles, tokenHashes)
-      ) {
-        continue;
-      }
-      const clean: TaskRef = { type: redactText(ref.type) };
-      if (ref.url !== undefined) clean.url = redactText(ref.url);
-      if (ref.name !== undefined) clean.name = redactText(ref.name);
-      out.push(clean);
-    }
-    return out;
-  };
+  const sanitizeTaskRefs = (refs: readonly TaskRef[], fromId: string): TaskRef[] =>
+    refs
+      .filter(
+        (ref) => !refMentionsSecret(ref, fromId, draftOnlyIds, publicConceptIds, textRedactor),
+      )
+      .map((ref) => ({ ...ref }));
 
   const sanitizeState = (id: string, state: ConceptState): ConceptState => {
     const clean: ConceptState = {
@@ -457,15 +470,37 @@ async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
   return {
     publicConceptIds,
     draftOnlyIds,
-    draftOnlyFolders,
-    draftOnlyTitles,
-    tokenHashes,
     redactText,
     redactMarkdown,
-    redactUnknown,
     sanitizeTaskRefs,
     sanitizeState,
   };
+}
+
+function collectBacklinks(concepts: readonly HistoricalConcept[]): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  for (const c of concepts) {
+    for (const link of extractLinks(c.state.body, c.id)) {
+      let set = map.get(link.dst);
+      if (!set) {
+        set = new Set();
+        map.set(link.dst, set);
+      }
+      set.add(c.id);
+    }
+  }
+  return map;
+}
+
+async function filterPublicLinks(
+  rawDsts: readonly string[],
+  isHidden: (dst: string) => Promise<boolean>,
+): Promise<string[]> {
+  const publicLinks: string[] = [];
+  for (const dst of rawDsts) {
+    if (!(await isHidden(dst))) publicLinks.push(dst);
+  }
+  return publicLinks;
 }
 
 async function summarizePublicChange(
@@ -639,15 +674,9 @@ async function loadPublicTaskIndex(
     };
     if (row.title !== null) record.title = ctx.redactText(row.title);
     if (row.assignee !== null) record.assignee = row.assignee;
-    if (row.project_id !== null && !isHiddenDraft(row.project_id)) {
-      record.project = row.project_id;
-    }
-    if (row.parent_id !== null && !isHiddenDraft(row.parent_id)) {
-      record.parent = row.parent_id;
-    }
-    if (row.blocks !== null && !isHiddenDraft(row.blocks)) {
-      record.blocks = row.blocks;
-    }
+    if (row.project_id !== null && !isHiddenDraft(row.project_id)) record.project = row.project_id;
+    if (row.parent_id !== null && !isHiddenDraft(row.parent_id)) record.parent = row.parent_id;
+    if (row.blocks !== null && !isHiddenDraft(row.blocks)) record.blocks = row.blocks;
     if (row.due_at !== null) record.due = row.due_at;
     if (live && row.lease_owner !== null) record.leaseOwner = row.lease_owner;
     if (live && row.lease_until !== null) record.leaseUntil = row.lease_until;
@@ -687,15 +716,9 @@ async function loadPublicTaskIndex(
     };
     if (fb.state.title !== undefined) record.title = ctx.redactText(fb.state.title);
     if (task.assignee !== undefined) record.assignee = task.assignee;
-    if (task.project !== undefined && !isHiddenDraft(task.project)) {
-      record.project = task.project;
-    }
-    if (task.parent !== undefined && !isHiddenDraft(task.parent)) {
-      record.parent = task.parent;
-    }
-    if (task.blocks !== undefined && !isHiddenDraft(task.blocks)) {
-      record.blocks = task.blocks;
-    }
+    if (task.project !== undefined && !isHiddenDraft(task.project)) record.project = task.project;
+    if (task.parent !== undefined && !isHiddenDraft(task.parent)) record.parent = task.parent;
+    if (task.blocks !== undefined && !isHiddenDraft(task.blocks)) record.blocks = task.blocks;
     if (task.due !== undefined) record.due = task.due;
     if (leaseOwner !== undefined) record.leaseOwner = leaseOwner;
     if (leaseUntil !== undefined) record.leaseUntil = leaseUntil;
@@ -987,39 +1010,19 @@ export class PublicReadService {
         }
         return draftAtChangeIds.has(targetId) && !visibleAtChange.has(targetId);
       };
-      let backlinks: Map<string, Set<string>> | undefined;
-      if (input.with_backlinks) {
-        backlinks = new Map();
-        for (const c of await allAt()) {
-          for (const link of extractLinks(c.state.body, c.id)) {
-            let set = backlinks.get(link.dst);
-            if (!set) {
-              set = new Set();
-              backlinks.set(link.dst, set);
-            }
-            set.add(c.id);
-          }
-        }
-      }
+      const backlinks = input.with_backlinks ? collectBacklinks(await allAt()) : undefined;
       for (const id of ids) {
         const found = await publicConceptAt(db, id, changeId);
         if (!found) {
           missing.push(id);
           continue;
         }
-        const cleanState = ctx.sanitizeState(id, found.state);
         const rawDsts = uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst));
-        const publicLinks: string[] = [];
-        for (const dst of rawDsts) {
-          if (!(await isHiddenDraftAtChange(dst))) {
-            publicLinks.push(dst);
-          }
-        }
         const concept = conceptFromState(
           id,
-          cleanState,
+          ctx.sanitizeState(id, found.state),
           { author: found.author, version: found.version, updated_at: found.at },
-          publicLinks,
+          await filterPublicLinks(rawDsts, isHiddenDraftAtChange),
         );
         if (found.state.task) {
           concept.task = historicalPublicTaskFields(id, found.state.task, await allAt(), ctx);
@@ -1046,10 +1049,8 @@ export class PublicReadService {
       hiddenCurrentDraftIdsCache ??= await loadHiddenCurrentDraftIds(db, await getFallbacks());
       return hiddenCurrentDraftIdsCache;
     };
-    const isHiddenCurrentDraft = async (targetId: string): Promise<boolean> => {
-      if (ctx.draftOnlyIds.has(targetId)) return true;
-      return (await getHiddenCurrentDraftIds()).has(targetId);
-    };
+    const isHiddenCurrentDraft = async (targetId: string): Promise<boolean> =>
+      ctx.draftOnlyIds.has(targetId) || (await getHiddenCurrentDraftIds()).has(targetId);
     const getTaskIndex = async () => {
       taskIndexCache ??= await loadPublicTaskIndex(
         db,
@@ -1061,18 +1062,7 @@ export class PublicReadService {
       return taskIndexCache;
     };
     const getFallbackBacklinks = async () => {
-      if (fallbackBacklinks) return fallbackBacklinks;
-      fallbackBacklinks = new Map();
-      for (const fb of await getFallbacks()) {
-        for (const link of extractLinks(fb.state.body, fb.id)) {
-          let set = fallbackBacklinks.get(link.dst);
-          if (!set) {
-            set = new Set();
-            fallbackBacklinks.set(link.dst, set);
-          }
-          set.add(fb.id);
-        }
-      }
+      fallbackBacklinks ??= collectBacklinks(await getFallbacks());
       return fallbackBacklinks;
     };
 
@@ -1086,8 +1076,7 @@ export class PublicReadService {
         [targetId],
       );
       const set = new Set(rows.map((r) => r.src));
-      const fbMap = await getFallbackBacklinks();
-      for (const src of fbMap.get(targetId) ?? []) {
+      for (const src of (await getFallbackBacklinks()).get(targetId) ?? []) {
         set.add(src);
       }
       const hiddenCurrent = await getHiddenCurrentDraftIds();
@@ -1100,56 +1089,33 @@ export class PublicReadService {
         missing.push(id);
         continue;
       }
+      let state: ConceptState;
+      let meta: { author: string | null; version: number; updated_at: string };
+      let rawDsts: string[];
       if (row.status === "draft") {
         const fb = await publicConceptAt(db, id);
         if (!fb) {
           missing.push(id);
           continue;
         }
-        const cleanState = ctx.sanitizeState(id, fb.state);
-        const rawDsts = uniqueInOrder(extractLinks(fb.state.body, id).map((l) => l.dst));
-        const publicLinks: string[] = [];
-        for (const dst of rawDsts) {
-          if (!(await isHiddenCurrentDraft(dst))) {
-            publicLinks.push(dst);
-          }
-        }
-        const concept = conceptFromState(
-          id,
-          cleanState,
-          { author: fb.author, version: fb.version, updated_at: fb.at },
-          publicLinks,
+        state = fb.state;
+        meta = { author: fb.author, version: fb.version, updated_at: fb.at };
+        rawDsts = uniqueInOrder(extractLinks(fb.state.body, id).map((l) => l.dst));
+      } else {
+        state = await loadState(db, row);
+        meta = row;
+        const links = await db.all<{ dst: string }>(
+          "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
+          [id],
         );
-        if (fb.state.task) {
-          concept.task = await currentPublicTaskFields(
-            db,
-            id,
-            fb.state.task,
-            now,
-            ctx,
-            await getTaskIndex(),
-          );
-        }
-        if (input.with_backlinks) {
-          concept.backlinks = await computeBacklinks(id);
-        }
-        concepts.push(concept);
-        continue;
+        rawDsts = uniqueInOrder(links.map((l) => l.dst));
       }
-      const state = await loadState(db, row);
-      const cleanState = ctx.sanitizeState(id, state);
-      const links = await db.all<{ dst: string }>(
-        "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
-        [id],
+      const concept = conceptFromState(
+        id,
+        ctx.sanitizeState(id, state),
+        meta,
+        await filterPublicLinks(rawDsts, isHiddenCurrentDraft),
       );
-      const rawDsts = uniqueInOrder(links.map((l) => l.dst));
-      const publicLinks: string[] = [];
-      for (const dst of rawDsts) {
-        if (!(await isHiddenCurrentDraft(dst))) {
-          publicLinks.push(dst);
-        }
-      }
-      const concept = conceptFromState(id, cleanState, row, publicLinks);
       if (state.task) {
         concept.task = await currentPublicTaskFields(
           db,
@@ -1408,7 +1374,7 @@ export class PublicReadService {
         counts.total++;
       }
 
-      const projects: {
+      interface PublicProjectRecord {
         id: string;
         title?: string;
         description?: string;
@@ -1416,16 +1382,10 @@ export class PublicReadService {
         owner?: string;
         kinds: string[];
         updated_at: string;
-      }[] = rows.map((row) => {
-        const entry: {
-          id: string;
-          title?: string;
-          description?: string;
-          state: ProjectStateName;
-          owner?: string;
-          kinds: string[];
-          updated_at: string;
-        } = {
+      }
+
+      const projects: PublicProjectRecord[] = rows.map((row) => {
+        const entry: PublicProjectRecord = {
           id: row.concept_id,
           state: row.state,
           kinds: JSON.parse(row.kinds) as string[],
@@ -1439,15 +1399,7 @@ export class PublicReadService {
 
       for (const fb of fallbacks) {
         if (!fb.state.project) continue;
-        const entry: {
-          id: string;
-          title?: string;
-          description?: string;
-          state: ProjectStateName;
-          owner?: string;
-          kinds: string[];
-          updated_at: string;
-        } = {
+        const entry: PublicProjectRecord = {
           id: fb.id,
           state: fb.state.project.state,
           kinds: [...fb.state.project.kinds],

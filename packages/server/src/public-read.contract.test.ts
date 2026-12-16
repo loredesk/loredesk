@@ -900,8 +900,8 @@ describe("public-read auth mode contract tests", () => {
     const taskCreateRes = await authedFetch(writerToken, "/api/v1/tasks", {
       method: "POST",
       body: JSON.stringify({
-        title: `Review launch doc ${DRAFT_TITLE}`,
-        body: `Check [${DRAFT_TITLE}](../${DRAFT_ID}.md) and ${DRAFT_ID} before launch.`,
+        title: `Review launch doc ${DRAFT_ID}`,
+        body: `Check [Draft Spec](../${DRAFT_ID}.md), [[${DRAFT_ID}|Wiki Draft]], [[${DRAFT_ID}]] and ${DRAFT_ID} before launch.`,
         project: "projects/launch-ops",
         assignee: "human:owner",
         priority: 1,
@@ -1273,9 +1273,15 @@ describe("public-read auth mode contract tests", () => {
     const anonTaskConcept = (await (
       await fetch(`${server.url}/api/v1/concepts/${draftRefTaskId}`)
     ).json()) as {
+      title: string;
+      body: string;
       links: string[];
       task: { refs: { type: string; url?: string; name?: string }[] };
     };
+    expect(anonTaskConcept.title).toBe("Review launch doc [redacted]");
+    expect(anonTaskConcept.body).toBe(
+      "Check Draft Spec, Wiki Draft,  and [redacted] before launch.",
+    );
     expect(anonTaskConcept.links).toEqual([]);
     expect(anonTaskConcept.task.refs).toEqual([
       { type: "pr", url: "https://github.com/example/loredesk/pull/42", name: "Public PR #42" },
@@ -2278,6 +2284,11 @@ describe("public-read auth mode contract tests", () => {
     ]);
     expect(anonOverview.links).not.toContain("internal/secret-draft");
     expect(anonOverview.body).not.toContain("internal/secret-draft");
+    expect(anonOverview.body).toContain(
+      "Also internal Secret Draft and [Future](./future-pub.md).",
+    );
+    expect(anonOverview.body).toContain("Reference link: Hidden Ref.");
+    expect(anonOverview.body).not.toContain("[h]:");
 
     // 2. Historical anonymous REST read (as_of before future-pub was published) omits BOTH draft-only and not-yet-published targets
     const anonEarlyOverview = (await (
@@ -2348,5 +2359,279 @@ describe("public-read auth mode contract tests", () => {
       })
     ).json()) as { links: string[] };
     expect(authedOverview.links).toContain("internal/secret-draft");
+  });
+
+  it("preserves published prose, code, and URLs verbatim while stripping only draft link targets, full draft ids, and tokens across REST, MCP, and diff", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { writerToken, ownerToken } = await seedPublicDesk(desk);
+    const writerTokenHash = hashActorToken(writerToken);
+
+    // Draft-only concepts whose titles ("notes", "review") and folder ("hr") are ordinary words,
+    // plus a draft-only concept `drafts/x` for link and exact-id redaction checks.
+    await desk.changes.write("agent:writer", {
+      id: "hr/notes",
+      type: "Note",
+      title: "notes",
+      body: "Private HR notes draft.",
+      status: "draft",
+      log: "draft hr notes",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "hr/review",
+      type: "Note",
+      title: "review",
+      body: "Private HR review draft.",
+      status: "draft",
+      log: "draft hr review",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "drafts/x",
+      type: "Note",
+      title: "Secret Plan",
+      body: "Private draft x.",
+      status: "draft",
+      log: "draft x",
+    });
+
+    // 1. Published concept using draft titles, draft folder names, inline code, fenced code, and URLs
+    const verbatimBody = [
+      "Please read the notes and review them carefully.",
+      "Good notes-taking habits matter for hr teams.",
+      "Visit https://example.com/hr/notes and https://company.hr/notes or [HR Portal](https://example.com/hr/notes).",
+      'Inline code: `const topic = "notes-taking"; const url = "https://example.com/hr/notes"; const w = "[[notes|review]]";`',
+      "",
+      "```ts",
+      "// read the notes and review them in hr/public",
+      'const url = "https://example.com/hr/notes";',
+      'const habit = "notes-taking";',
+      "```",
+    ].join("\n");
+
+    await desk.changes.write("agent:writer", {
+      id: "company/prose-guide",
+      type: "Guide",
+      title: "Notes and review for hr",
+      description: "Good notes-taking at https://example.com/hr/notes",
+      tags: ["notes", "review", "hr"],
+      extra: {
+        ref_url: "https://example.com/hr/notes",
+        style: "notes-taking",
+      },
+      body: verbatimBody,
+      status: "published",
+      log: "publish prose guide",
+    });
+
+    // 2. Published concept with two versions containing prose + real draft links + wiki-links + full draft id + token
+    const linkedV1 = [
+      "Read the notes and review them (notes-taking at https://example.com/hr/notes).",
+      "Inline draft link: [secret](drafts/x) and relative [rel secret](../drafts/x.md).",
+      "Reference draft link: [ref secret][d], [collapsed secret][], [shortcut secret], and [public pricing][p].",
+      "Wiki links: [[drafts/x|secret]], label-less [[drafts/x]], public [[company/pricing|Pricing]].",
+      "Code wiki: `[[notes|review]]`",
+      "Plain draft id: drafts/x and ../drafts/x.md.",
+      "Token leak: ld_secretTokenLiteral1234567890.",
+      "",
+      "[d]: drafts/x",
+      "[collapsed secret]: drafts/x",
+      "[shortcut secret]: ../drafts/x.md",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    const expectedV1 = [
+      "Read the notes and review them (notes-taking at https://example.com/hr/notes).",
+      "Inline draft link: secret and relative rel secret.",
+      "Reference draft link: ref secret, collapsed secret, shortcut secret, and [public pricing][p].",
+      "Wiki links: secret, label-less , public [[company/pricing|Pricing]].",
+      "Code wiki: `[[notes|review]]`",
+      "Plain draft id: [redacted] and [redacted].",
+      "Token leak: [redacted].",
+      "",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    const linkedV2 = [
+      "Read the notes and review them (notes-taking at https://example.com/hr/notes).",
+      "Inline draft link: [updated secret](drafts/x) and relative [rel secret](../drafts/x.md).",
+      "Reference draft link: [ref secret][d], [collapsed secret][], [shortcut secret], and [public pricing][p].",
+      "Wiki links: [[drafts/x|updated wiki]], label-less [[drafts/x]], public [[company/pricing|Pricing]].",
+      "Code wiki: `[[notes|review]]`",
+      "Plain draft id: drafts/x and ../drafts/x.md.",
+      "Also read the notes at https://example.com/hr/notes and drafts/x.",
+      "",
+      "[d]: drafts/x",
+      "[collapsed secret]: drafts/x",
+      "[shortcut secret]: ../drafts/x.md",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    const expectedV2 = [
+      "Read the notes and review them (notes-taking at https://example.com/hr/notes).",
+      "Inline draft link: updated secret and relative rel secret.",
+      "Reference draft link: ref secret, collapsed secret, shortcut secret, and [public pricing][p].",
+      "Wiki links: updated wiki, label-less , public [[company/pricing|Pricing]].",
+      "Code wiki: `[[notes|review]]`",
+      "Plain draft id: [redacted] and [redacted].",
+      "Also read the notes at https://example.com/hr/notes and [redacted].",
+      "",
+      "[p]: ./pricing.md",
+    ].join("\n");
+
+    await desk.changes.write("agent:writer", {
+      id: "company/links-guide",
+      type: "Guide",
+      title: "Links Guide",
+      body: linkedV1,
+      status: "published",
+      log: "publish links guide v1",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/links-guide",
+      type: "Guide",
+      title: "Links Guide",
+      body: linkedV2,
+      status: "published",
+      expected_version: 1,
+      log: "publish links guide v2",
+    });
+
+    // 3. Task with refs testing that URLs/titles matching draft words survive while real draft/token refs drop
+    const refsTask = await desk.tasks.taskCreate("agent:writer", {
+      title: "Review notes-taking guide",
+      body: "Check https://example.com/hr/notes and [secret](drafts/x).",
+      project: "projects/public-launch",
+      refs: [
+        { type: "doc", url: "https://example.com/hr/notes", name: "Read the notes and review" },
+        { type: "doc", url: "/concepts/drafts/x", name: "Draft Link" },
+        { type: "note", name: "Mentions drafts/x directly" },
+        { type: "secret", name: `token ${writerToken}` },
+        { type: "secret", name: `hash ${writerTokenHash}` },
+      ],
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous REST read: prose-guide is 1:1 identical
+    const restProse = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/prose-guide`)
+    ).json()) as {
+      title: string;
+      description: string;
+      tags: string[];
+      extra: Record<string, unknown>;
+      body: string;
+    };
+    expect(restProse.body).toBe(verbatimBody);
+    expect(restProse.title).toBe("Notes and review for hr");
+    expect(restProse.description).toBe("Good notes-taking at https://example.com/hr/notes");
+    expect(restProse.tags).toEqual(["notes", "review", "hr"]);
+    expect(restProse.extra).toEqual({
+      ref_url: "https://example.com/hr/notes",
+      style: "notes-taking",
+    });
+
+    // Anonymous REST read: links-guide keeps labels, drops draft targets/definitions, redacts plain ids
+    const restLinks = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/links-guide`)
+    ).json()) as { body: string };
+    expect(restLinks.body).toBe(expectedV2);
+
+    // Anonymous REST read on task: keeps external URL/title ref, drops draft/token refs
+    const restRefsTask = (await (
+      await fetch(`${server.url}/api/v1/concepts/${refsTask.id}`)
+    ).json()) as {
+      title: string;
+      body: string;
+      task: { refs: { type: string; url?: string; name?: string }[] };
+    };
+    expect(restRefsTask.title).toBe("Review notes-taking guide");
+    expect(restRefsTask.body).toBe("Check https://example.com/hr/notes and secret.");
+    expect(restRefsTask.task.refs).toEqual([
+      { type: "doc", url: "https://example.com/hr/notes", name: "Read the notes and review" },
+    ]);
+
+    // Anonymous REST diff between v1 and v2
+    const restDiff = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/links-guide?view=diff&from=1&to=2`)
+    ).json()) as { patch: string };
+    expect(restDiff.patch).not.toContain("drafts/x");
+    expect(restDiff.patch).not.toContain("ld_secretTokenLiteral1234567890");
+    expect(restDiff.patch).not.toContain("([redacted])");
+    expect(restDiff.patch).toContain("-Inline draft link: secret and relative rel secret.");
+    expect(restDiff.patch).toContain("+Inline draft link: updated secret and relative rel secret.");
+    expect(restDiff.patch).toContain(
+      "-Wiki links: secret, label-less , public [[company/pricing|Pricing]].",
+    );
+    expect(restDiff.patch).toContain(
+      "+Wiki links: updated wiki, label-less , public [[company/pricing|Pricing]].",
+    );
+    expect(restDiff.patch).toContain(
+      "+Also read the notes at https://example.com/hr/notes and [redacted].",
+    );
+    expect(restDiff.patch).toContain("notes-taking at https://example.com/hr/notes");
+
+    // Anonymous MCP read & diff match REST 1:1
+    const anonTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    const anonClient = new Client({ name: "anon-prose-regression", version: "0.1.0" });
+    await anonClient.connect(anonTransport);
+    cleanups.push(() => anonClient.close());
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/prose-guide", "company/links-guide"] },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; body: string }[] };
+    expect(mcpRead.concepts.find((c) => c.id === "company/prose-guide")?.body).toBe(verbatimBody);
+    expect(mcpRead.concepts.find((c) => c.id === "company/links-guide")?.body).toBe(expectedV2);
+
+    const mcpDiff = parseToolJson(
+      (await anonClient.callTool({
+        name: "diff",
+        arguments: { id: "company/links-guide", from: 1, to: 2 },
+      })) as ToolCallResult,
+    ) as { patch: string };
+    expect(mcpDiff.patch).toBe(restDiff.patch);
+
+    // Sanity check: v1 read via as_of also matches expectedV1 verbatim
+    const v1ChangeId = (await desk.changes.history("company/links-guide")).find(
+      (h) => h.version === 1,
+    )?.change as string;
+    const restLinksV1 = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/links-guide?as_of=${v1ChangeId}`)
+    ).json()) as { body: string };
+    expect(restLinksV1.body).toBe(expectedV1);
+
+    // Anonymous search finds published prose containing draft title/folder words without returning drafts
+    const searchRes = (await (
+      await fetch(`${server.url}/api/v1/search?q=notes-taking&include_drafts=true`)
+    ).json()) as { hits: { id: string; snippet?: string }[] };
+    expect(searchRes.hits.map((h) => h.id)).toContain("company/prose-guide");
+    expect(searchRes.hits.map((h) => h.id)).not.toContain("hr/notes");
+    expect(searchRes.hits.map((h) => h.id)).not.toContain("hr/review");
+    expect(searchRes.hits.find((h) => h.id === "company/prose-guide")?.snippet).not.toContain(
+      "[redacted]",
+    );
+
+    // Token-authenticated caller still gets unredacted content and diff
+    const authedLinks = (await (
+      await fetch(`${server.url}/api/v1/concepts/company/links-guide`, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      })
+    ).json()) as { body: string };
+    expect(authedLinks.body).toBe(linkedV2);
   });
 });

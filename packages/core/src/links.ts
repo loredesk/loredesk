@@ -46,7 +46,7 @@ export function resolveLinkTarget(url: string, fromId: string): string | undefin
   return isValidConceptId(id) ? id : undefined;
 }
 
-function textOf(node: Nodes): string {
+export function textOf(node: Nodes): string {
   if ("value" in node && typeof node.value === "string") return node.value;
   if ("alt" in node && typeof node.alt === "string") return node.alt;
   if ("children" in node) return node.children.map((child) => textOf(child as Nodes)).join("");
