@@ -174,7 +174,7 @@ Benchmark on a 2-core machine with `node:sqlite`: 100k concepts of ~2 KB and 500
 
 ## Next: v0.2 (sleep and hybrid search), for orientation only
 
-1. Migration `002_sleep.sql`: `concept_stats`, `sleeps`, `links.weight`/`kind`, `webhooks`, `embeddings_queue`.
+1. Migrations starting at `007_` (`007_stats.sql` for `concept_stats`, `sections`, `link_meta`; `008_+` for `sleeps`, `webhooks`, `acl`, `embeddings_queue`; `001_init`..`006_event_lease_owner` shipped in v0.1 and `links.weight`/`kind` are already in `001_init.sql`).
 2. Usage tracking (reads, task citations) and ranking `lexical RRF × salience × recency × usage`.
 3. Dream packet computation (trigram near-duplicates, orphans, broken links, hot, stale, cold).
 4. `sleep_begin` / `sleep_apply` / `sleep_end`, guardrails, dream journal concept, `sleep.due` triggers.

@@ -4,11 +4,12 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { parseConceptFile } from "../frontmatter.js";
+import { InboxService } from "../tasks/inbox-service.js";
 import { ProjectService } from "../tasks/project-service.js";
 import { TaskService } from "../tasks/task-service.js";
 import { createTestDesk, errorCode } from "../testing.js";
 import { exportBundle, renderBundle } from "./export.js";
-import { importBundle, walkMarkdownFiles } from "./import.js";
+import { importBundle, importFiles, walkMarkdownFiles } from "./import.js";
 import { DEFAULT_CONCEPT_TYPE, OKF_VERSION } from "./types.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
@@ -451,5 +452,73 @@ describe("exportBundle features", () => {
         fileDiffs: [],
       });
     });
+  });
+
+  it("round-trips section descriptions through OKF import, orient, and export", async () => {
+    // 1. google-style fixture carries section descriptions in root index.md.
+    const desk1 = await createTestDesk("2026-12-16T09:00:00.000Z");
+    await importBundle(desk1.changes, ACTOR, { dir: resolve(FIXTURES_DIR, "google-style") });
+
+    const inbox1 = new InboxService({
+      storage: desk1.storage,
+      clock: desk1.clock,
+      changes: desk1.changes,
+    });
+    const oriented1 = await inbox1.orient(ACTOR);
+    expect(oriented1.sections).toEqual([
+      { path: "concepts", concepts: 1, description: "Core domain definitions." },
+      { path: "guides", concepts: 1, description: "Practical how-to guides." },
+      {
+        path: "references",
+        concepts: 2,
+        description: "External specifications and vendor documentation.",
+      },
+    ]);
+
+    // Export without explicit sectionDescriptions uses stored descriptions from DB.
+    const rendered1 = await renderBundle(desk1.storage, { clock: desk1.clock });
+    const exportedIndex1 = rendered1.files.get("index.md") ?? "";
+    expect(exportedIndex1).toContain("## concepts/\n\nCore domain definitions.\n");
+    expect(exportedIndex1).toContain("## guides/\n\nPractical how-to guides.\n");
+    expect(exportedIndex1).toContain(
+      "## references/\n\nExternal specifications and vendor documentation.\n",
+    );
+
+    // 2. Re-importing the exported files (plus a nested folder/index.md) preserves descriptions.
+    const desk2 = await createTestDesk("2026-12-16T10:00:00.000Z");
+    const filesForDesk2 = [
+      ...[...rendered1.files.entries()].map(([path, content]) => ({ path, content })),
+      {
+        path: "ops/index.md",
+        content: "---\ntitle: Operations\ndescription: Runbooks and on-call procedures.\n---\n",
+      },
+      {
+        path: "ops/runbook.md",
+        content: "---\ntype: Runbook\ntitle: DB Failover\n---\nSteps.\n",
+      },
+    ];
+    await importFiles(desk2.changes, ACTOR, filesForDesk2);
+
+    const inbox2 = new InboxService({
+      storage: desk2.storage,
+      clock: desk2.clock,
+      changes: desk2.changes,
+    });
+    const oriented2 = await inbox2.orient(ACTOR);
+    expect(oriented2.sections).toEqual([
+      { path: "concepts", concepts: 1, description: "Core domain definitions." },
+      { path: "guides", concepts: 1, description: "Practical how-to guides." },
+      { path: "ops", concepts: 1, description: "Runbooks and on-call procedures." },
+      {
+        path: "references",
+        concepts: 2,
+        description: "External specifications and vendor documentation.",
+      },
+    ]);
+
+    const rendered2 = await renderBundle(desk2.storage, { clock: desk2.clock });
+    expect(rendered2.files.get("index.md")).toContain(
+      "## ops/\n\nRunbooks and on-call procedures.\n",
+    );
   });
 });

@@ -181,13 +181,28 @@ export class InboxService {
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
     return this.#storage.transaction(async (tx) => {
-      // ASSUMPTION: sections are top-level folders counted without archived concepts;
-      // folder descriptions arrive with describe_section (sleep mode).
-      const sections = await tx.all<{ path: string; concepts: number }>(
-        `SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
-         FROM concepts WHERE instr(id, '/') > 0 AND status <> 'archived'
-         GROUP BY path ORDER BY path`,
+      // Top-level folders counted without archived concepts, enriched with stored section descriptions.
+      const sectionRows = await tx.all<{
+        path: string;
+        concepts: number;
+        description: string | null;
+      }>(
+        `SELECT sec.path, sec.concepts, s.description
+         FROM (
+           SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
+           FROM concepts WHERE instr(id, '/') > 0 AND status <> 'archived'
+           GROUP BY path
+         ) sec
+         LEFT JOIN sections s ON s.path = sec.path
+         ORDER BY sec.path`,
       );
+      const sections: OrientSection[] = sectionRows.map((row) => {
+        const section: OrientSection = { path: row.path, concepts: row.concepts };
+        if (row.description !== null && row.description.trim() !== "") {
+          section.description = row.description;
+        }
+        return section;
+      });
       const tasks = await tx.all<{
         concept_id: string;
         title: string | null;

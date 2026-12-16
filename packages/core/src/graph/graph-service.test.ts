@@ -345,4 +345,57 @@ describe("GraphService and read-only list queries", () => {
     expect(events).toHaveLength(1);
     expect(events[0]?.payload).toMatchObject({ comment: "Working on it" });
   });
+
+  it("returns real salience and reads from concept_stats (and defaults when missing)", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.changes.write("human:patryk", {
+      id: "company/hot",
+      type: "Policy",
+      title: "Hot Policy",
+      body: "Frequently read.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/cold",
+      type: "Policy",
+      title: "Cold Policy",
+      body: "Rarely read.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/no-stats",
+      type: "Policy",
+      title: "No Stats",
+      body: "Missing concept_stats row.",
+    });
+
+    // Simulate sleep salience update + real read calls.
+    await storage.run("UPDATE concept_stats SET salience = 0.92 WHERE concept_id = ?", [
+      "company/hot",
+    ]);
+    await storage.run("UPDATE concept_stats SET salience = 0.15 WHERE concept_id = ?", [
+      "company/cold",
+    ]);
+    await storage.run("DELETE FROM concept_stats WHERE concept_id = ?", ["company/no-stats"]);
+
+    await desk.changes.read({ ids: ["company/hot"] });
+    await desk.changes.read({ ids: ["company/hot"] });
+    await desk.changes.read({ ids: ["company/hot"] });
+
+    const graph = await desk.graph.getGraph();
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+    expect(byId.get("company/hot")).toMatchObject({ salience: 0.92, reads: 3 });
+    expect(byId.get("company/cold")).toMatchObject({ salience: 0.15, reads: 0 });
+    expect(byId.get("company/no-stats")).toMatchObject({ salience: 0.5, reads: 0 });
+
+    // Highest salience sorts first when truncating.
+    const top1 = await desk.graph.getGraph({ limit: 1 });
+    expect(top1.nodes[0]?.id).toBe("company/hot");
+
+    // as_of reflects current stats for surviving concepts and defaults for concepts deleted later.
+    await desk.changes.delete("human:patryk", { id: "company/cold" });
+    const atC3 = await desk.graph.getGraph({ as_of: "c-3" });
+    const asOfById = new Map(atC3.nodes.map((n) => [n.id, n]));
+    expect(asOfById.get("company/hot")).toMatchObject({ salience: 0.92, reads: 3 });
+    expect(asOfById.get("company/cold")).toMatchObject({ salience: 0.5, reads: 0 });
+  });
 });

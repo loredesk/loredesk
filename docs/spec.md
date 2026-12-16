@@ -47,7 +47,7 @@ It is built for **persistent business agents** (sales, ops, support, back office
 | 🪶 **Tiny** | One npm package, one SQLite file, Node's built-in `node:sqlite`. No Docker, no vector DB, no Postgres. |
 | 🔌 **Plug in anywhere** | MCP (stdio + HTTP) for Claude Code, Codex, Cursor, Claude Desktop; plain REST + webhooks for your own runtime. |
 | 🕰️ **Versioned by default, no PRs** | Every write is a change with full history, diff and one-command revert. Read any concept *as it was* at any change or tag. |
-| 😴 **Sleep mode** | Your knowledge base sleeps: a sleeper agent consolidates duplicates, links and weights in one atomic, revertible batch, and leaves a dream journal you can read in the morning. |
+| 😴 **Sleep mode** | Your knowledge base sleeps: a sleeper agent consolidates duplicates, links and weights in one single-transaction, revertible change, and leaves a dream journal you can read in the morning. |
 | 🧠 **Never calls an LLM** | Loredesk is a system of record, not an agent. No API keys, no token bills, deterministic behaviour. Sleep is done by *your* agent; Loredesk prepares the work and guarantees it is safe. |
 
 ---
@@ -94,7 +94,7 @@ npx loredesk init --template business    # small company: offer, clients, proces
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
 | `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders as plain tasks (real recurrence/reminders arrive in v0.2), access-boundary note for hiding `finance/` and `health/` from shopping agents (enforced path-prefix ACL arrives in v0.2) |
-| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (first-party webhook recipe arrives in v0.2) |
+| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation plus an example receiver in `examples/` arrives in v0.2; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
 
 Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
@@ -229,7 +229,7 @@ Loredesk does the bookkeeping, your agent does the thinking:
                         agent reasons, then sleep_apply(ops…)   (repeatable)
                                          │
                                          ▼
-                        sleep_end ─▶ one atomic change + dream journal concept
+                        sleep_end ─▶ one transaction (one change) + dream journal concept
                                    (or abort ─▶ nothing happened)
 ```
 
@@ -261,14 +261,14 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 | `retag` | replace tags |
 | `describe_section` | set the description of a folder, shown in `orient` and `index.md` |
 
-**4. Commit.** `sleep_end` writes all operations as **one change**, so a bad night is undone with a single `revert`. It also writes a `SleepReport` concept under `sleep/<date>`, the *dream journal*: what was merged, relinked and archived, and why. Humans read it with their morning coffee.
+**4. Commit.** `sleep_end` commits in **one transaction as one change**, so a bad night is undone with a single `revert`. Any staged op whose target concept changed meanwhile is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal); the remaining ops commit together in that same single change. It also writes a `SleepReport` concept under `sleep/<date>`, the *dream journal*: what was merged, relinked and archived, and why. Humans read it with their morning coffee.
 
 **Guardrails (enforced by the database, not by prompts):**
 
 - Never deletes, only archives. Everything is revertible.
 - `--sleep-protect human` (default): concepts last written by a human can only be changed as drafts the human approves.
 - Op limits per sleep (`--sleep-max-ops 200`); the sleep lease expires and auto-aborts if the agent dies mid-way.
-- Normal writes during sleep are allowed. If a sleep op touches a concept that changed meanwhile, that op fails with `VERSION_CONFLICT`, the rest still commits.
+- Normal writes during sleep are allowed. If a staged op touches a concept that changed meanwhile, that op is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal), and the rest commits together in that same single change.
 
 **How weights are used.** Search ranking is BM25 × salience × recency × usage, plus link weights when expanding context in `task_claim` and `read(with_backlinks)`. Agents see better knowledge first, without anyone hand-curating it.
 
@@ -278,7 +278,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by numbered SQL migrations in `packages/core/src/storage/migrations`; tables for sleep, access control and webhooks arrive with those features.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations`: v0.1 ships `001_init` through `006_event_lease_owner`, and v0.2 migrations start at `007_` (`007_stats` adds `concept_stats`, `sections`, and `link_meta`, backfilling `concept_stats` for existing concepts). Tables for sleep (`sleeps`), access control (`acl`), and webhooks (`webhooks`) arrive in subsequent `008_+` migrations.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -363,6 +363,16 @@ CREATE TABLE links (
 );
 CREATE INDEX links_dst ON links(dst);           -- backlinks
 
+-- Preserves non-default link weight/kind across link removals and concept tombstones
+-- so reverting to an earlier revision restores the link's metadata
+CREATE TABLE link_meta (
+  src         TEXT NOT NULL,
+  dst         TEXT NOT NULL,
+  weight      REAL NOT NULL DEFAULT 0.5,
+  kind        TEXT,
+  PRIMARY KEY (src, dst)
+);
+
 -- Usage and importance signals for ranking and for the dream packet
 CREATE TABLE concept_stats (
   concept_id    TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE,
@@ -371,6 +381,13 @@ CREATE TABLE concept_stats (
   last_read_at  TEXT,
   cited_by_tasks INTEGER NOT NULL DEFAULT 0,
   salience      REAL NOT NULL DEFAULT 0.5      -- 0..1, set during sleep
+);
+
+-- Folder/section descriptions shown in orient and regenerated index.md
+CREATE TABLE sections (
+  path        TEXT PRIMARY KEY,                 -- normalized folder path, e.g. 'company'
+  description TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
 );
 
 -- Sleep cycles
@@ -488,6 +505,15 @@ CREATE TABLE webhooks (
   kinds       TEXT NOT NULL DEFAULT '["*"]'
 );
 ```
+
+### Usage stats, link metadata & section descriptions
+
+- **`concept_stats`:** operational usage and importance signals, not historically versioned.
+  - **Reads:** every current-state `read` increments `reads` and `reads_since_sleep` and sets `last_read_at` via a single upsert for each concept returned (this includes the task and context concepts returned by `task_claim`). Historical `as_of` reads and missing (`NOT_FOUND`) ids are **not** counted. Counting reads never creates a `changes` row, revision, or event, and never bumps a concept's `version` or `updated_at`.
+  - **`cited_by_tasks`:** the number of distinct tasks (`tasks.concept_id`) whose Markdown body links to the concept (excluding self-links). Recomputed within the same transaction whenever a task is created, updated, deleted, or reverted, and when a concept is created that existing tasks already link to.
+  - **`salience`:** defaults to `0.5` and is updated during sleep. Missing `concept_stats` rows are treated as defaults (`salience = 0.5`, `reads = 0`).
+- **Link metadata preservation:** rewriting a concept body diffs `links` rather than wiping them. Links that remain keep their existing `weight` and `kind` untouched; links that disappear (or belong to a deleted concept) have any non-default `(weight, kind)` snapshotted into `link_meta(src, dst, weight, kind)` first. When a link is added back — including by `revert` after link removal or tombstone deletion — it restores its saved `(weight, kind)` from `link_meta` (or defaults to `0.5` / `NULL`).
+- **`sections`:** stores optional folder descriptions keyed by normalised folder path (no leading or trailing slashes). Returned in `orient` (`sections[].description`), populated from `index.md` on OKF `import` (and by sleep `describe_section`), and written back into `index.md` on OKF `export`.
 
 ### Concept ids
 
@@ -950,6 +976,8 @@ Ops on concepts last written by a human (with `protect: human`) are staged as dr
   applied: number; conflicts: { op_index: number; id: string }[] }
 ```
 
+Commits all non-conflicting staged ops in one transaction as one `sleep` change; any op whose target changed since `sleep_begin` is skipped with per-op `VERSION_CONFLICT`, listed in `conflicts` and recorded in the dream journal, while the remaining ops commit in that same single change.
+
 ---
 
 ## Events
@@ -1015,8 +1043,8 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
     type: string;
     folder: string;               // top-level folder, "" for root concepts
     status: "draft" | "published" | "archived";
-    salience: number;             // 0..1 (default 0.5 in v0.1; updated by sleep in v0.2)
-    reads: number;                // read count (0 in v0.1; tracked in v0.2)
+    salience: number;             // 0..1 from concept_stats (default 0.5; updated by sleep; current value on as_of)
+    reads: number;                // read count from concept_stats (default 0; current value on as_of)
     degree: number;               // incident links in the desk at this point
     orphan: boolean;              // true when degree === 0
   }[];
@@ -1073,8 +1101,9 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `personal`) |
 | `--json` | – | `false` | Machine-readable JSON output |
+| `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | *(planned v0.2)* Allow the sleeper to read agent and task scratchpads as promotion candidates; off by default |
 
-Planned v0.2 sleep flags: `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`.
+Planned v0.2 sleep flags: `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`, `--sleep-reads-scratch`.
 
 ---
 
@@ -1166,9 +1195,9 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
+- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
 - [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
-- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, draft-only mode, GitHub webhook recipe
+- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, GitHub webhook recipe (docs + example receiver in `examples/`)
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)
 - [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)

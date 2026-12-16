@@ -11,7 +11,7 @@ import type {
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
-import { extractLinks } from "../links.js";
+import { type ExtractedLink, extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
@@ -100,6 +100,8 @@ export interface ChangeScope {
   /** Writes a concept state (null = tombstone); the change opens on the first put. */
   put(id: string, next: ConceptState | null, options?: PutOptions): Promise<number>;
   setLease(id: string, lease: Lease | null): Promise<void>;
+  /** Sets or clears (when blank) a folder description in `sections` within this transaction. */
+  setSectionDescription(path: string, description: string): Promise<void>;
   event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
   read(input: ReadInput): Promise<ReadResult>;
   /** The change opened so far, if any. */
@@ -107,6 +109,52 @@ export interface ChangeScope {
 }
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
+const DEFAULT_LINK_WEIGHT = 0.5;
+
+interface ExistingLinkRow {
+  dst: string;
+  label: string | null;
+  weight: number;
+  kind: string | null;
+}
+
+/** Normalises and validates a folder/section path (no leading or trailing slashes). */
+export function normalizeSectionPath(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+  validateConceptId(normalized);
+  return normalized;
+}
+
+/** Loads all stored section descriptions keyed by normalized folder path. */
+export async function loadSectionDescriptions(db: Storage): Promise<Record<string, string>> {
+  const rows = await db.all<{ path: string; description: string }>(
+    "SELECT path, description FROM sections ORDER BY path",
+  );
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    if (row.description.trim() !== "") out[row.path] = row.description;
+  }
+  return out;
+}
+
+async function writeSectionDescription(
+  tx: Storage,
+  path: string,
+  description: string,
+  now: string,
+): Promise<void> {
+  const normalized = normalizeSectionPath(path);
+  const trimmed = description.trim();
+  if (trimmed === "") {
+    await tx.run("DELETE FROM sections WHERE path = ?", [normalized]);
+    return;
+  }
+  await tx.run(
+    `INSERT INTO sections (path, description, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(path) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
+    [normalized, trimmed, now],
+  );
+}
 
 export function stateFromRow(row: ConceptRow): ConceptState {
   const state: ConceptState = {
@@ -307,6 +355,8 @@ export class ChangeService {
           return putConcept(tx, change, id, next, await getRow(tx, id), options, readyQueue);
         },
         setLease: (id, lease) => setLease(tx, id, lease, now),
+        setSectionDescription: (path, description) =>
+          writeSectionDescription(tx, path, description, now),
         event: (eventKind, conceptId, payload) =>
           appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
         read: (input) => readConcepts(tx, input, now),
@@ -688,6 +738,14 @@ export class ChangeService {
     });
   }
 
+  /** Internal helper to set or clear a folder description in `sections` within a transaction. */
+  async setSectionDescription(path: string, description: string): Promise<void> {
+    const normalized = normalizeSectionPath(path);
+    await this.#storage.transaction(async (tx) => {
+      await writeSectionDescription(tx, normalized, description, this.#clock.now());
+    });
+  }
+
   /** Resolves as_of (change id, tag or ISO date) to a change number. */
   resolveAsOf(asOf: string): Promise<number> {
     return resolveAsOf(this.#storage, asOf);
@@ -815,6 +873,7 @@ export async function readConcepts(
   const concepts: Concept[] = [];
   const missing: string[] = [];
   if (input.as_of !== undefined) {
+    // Historical as_of reads do not increment concept_stats read counters.
     const changeId = await resolveAsOf(db, input.as_of);
     let snapshot: HistoricalConcept[] | undefined;
     const allAt = async () => {
@@ -883,7 +942,147 @@ export async function readConcepts(
     }
     concepts.push(concept);
   }
+  if (concepts.length > 0) {
+    // Current-state reads update operational counters via one UPSERT; missing/NOT_FOUND ids
+    // are excluded and reads never create changes, revisions, or events.
+    await recordReads(
+      db,
+      concepts.map((c) => c.id),
+      now,
+    );
+  }
   return { concepts, missing };
+}
+
+async function recordReads(db: Storage, ids: readonly string[], now: string): Promise<void> {
+  const placeholders = ids.map(() => "(?, 1, 1, ?)").join(", ");
+  const params: string[] = [];
+  for (const id of ids) params.push(id, now);
+  await db.run(
+    `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at)
+     VALUES ${placeholders}
+     ON CONFLICT(concept_id) DO UPDATE SET
+       reads = reads + 1,
+       reads_since_sleep = reads_since_sleep + 1,
+       last_read_at = excluded.last_read_at`,
+    params,
+  );
+}
+
+/**
+ * Persists non-default link weight/kind for `src` into `link_meta` before links are removed
+ * or a concept is deleted, and clears stale entries when a live link was reset to defaults.
+ */
+async function snapshotLinkMeta(
+  tx: Storage,
+  src: string,
+  existingRows: readonly ExistingLinkRow[],
+): Promise<void> {
+  if (existingRows.length === 0) return;
+  const byDst = new Map<string, { weight: number; kind: string | null; nonDefault: boolean }>();
+  for (const row of existingRows) {
+    const isNonDefault = row.weight !== DEFAULT_LINK_WEIGHT || row.kind !== null;
+    const prev = byDst.get(row.dst);
+    if (!prev) {
+      byDst.set(row.dst, { weight: row.weight, kind: row.kind, nonDefault: isNonDefault });
+    } else if (isNonDefault) {
+      if (!prev.nonDefault || row.weight > prev.weight) prev.weight = row.weight;
+      if (prev.kind === null && row.kind !== null) prev.kind = row.kind;
+      prev.nonDefault = true;
+    }
+  }
+  for (const [dst, meta] of byDst) {
+    if (meta.nonDefault) {
+      await tx.run(
+        `INSERT INTO link_meta (src, dst, weight, kind) VALUES (?, ?, ?, ?)
+         ON CONFLICT(src, dst) DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
+        [src, dst, meta.weight, meta.kind],
+      );
+    } else {
+      await tx.run("DELETE FROM link_meta WHERE src = ? AND dst = ?", [src, dst]);
+    }
+  }
+}
+
+/**
+ * Diff-updates `links` for `src`: unchanged rows keep their weight/kind untouched,
+ * disappeared links are deleted after snapshotting metadata into `link_meta`, and newly
+ * added/restored links inherit saved metadata from `link_meta` (or defaults).
+ */
+async function syncLinks(
+  tx: Storage,
+  src: string,
+  nextLinks: readonly ExtractedLink[],
+): Promise<void> {
+  const existing = await tx.all<ExistingLinkRow>(
+    "SELECT dst, label, weight, kind FROM links WHERE src = ?",
+    [src],
+  );
+  await snapshotLinkMeta(tx, src, existing);
+
+  const nextKeys = new Set(nextLinks.map((l) => `${l.dst}\0${l.label}`));
+  const existingKeys = new Set<string>();
+  for (const row of existing) {
+    if (row.label === null) {
+      await tx.run("DELETE FROM links WHERE src = ? AND dst = ? AND label IS NULL", [src, row.dst]);
+      continue;
+    }
+    const key = `${row.dst}\0${row.label}`;
+    if (nextKeys.has(key)) {
+      existingKeys.add(key);
+    } else {
+      await tx.run("DELETE FROM links WHERE src = ? AND dst = ? AND label = ?", [
+        src,
+        row.dst,
+        row.label,
+      ]);
+    }
+  }
+
+  const toInsert = nextLinks.filter((l) => !existingKeys.has(`${l.dst}\0${l.label}`));
+  if (toInsert.length === 0) return;
+
+  const savedRows = await tx.all<{ dst: string; weight: number; kind: string | null }>(
+    "SELECT dst, weight, kind FROM link_meta WHERE src = ?",
+    [src],
+  );
+  const metaByDst = new Map(savedRows.map((r) => [r.dst, r]));
+
+  for (const link of toInsert) {
+    const saved = metaByDst.get(link.dst);
+    if (saved) {
+      await tx.run(
+        "INSERT OR IGNORE INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)",
+        [src, link.dst, link.label, saved.weight, saved.kind],
+      );
+    } else {
+      await tx.run("INSERT OR IGNORE INTO links (src, dst, label) VALUES (?, ?, ?)", [
+        src,
+        link.dst,
+        link.label,
+      ]);
+    }
+  }
+}
+
+/** Recomputes `concept_stats.cited_by_tasks` for existing concepts affected by a task write. */
+async function refreshCitedByTasks(tx: Storage, targetIds: Iterable<string>): Promise<void> {
+  for (const targetId of uniqueInOrder(targetIds)) {
+    await tx.run(
+      `INSERT INTO concept_stats (concept_id, cited_by_tasks)
+       SELECT c.id, (
+         SELECT COUNT(DISTINCT l.src)
+         FROM links l
+         JOIN tasks t ON t.concept_id = l.src
+         WHERE l.dst = c.id AND l.src <> c.id
+       )
+       FROM concepts c
+       WHERE c.id = ?
+       ON CONFLICT(concept_id) DO UPDATE SET
+         cited_by_tasks = excluded.cited_by_tasks`,
+      [targetId],
+    );
+  }
 }
 
 export async function openChange(
@@ -970,10 +1169,30 @@ export async function putConcept(
   }
   await appendRevision(tx, id, version, change.id, next, current?.body);
 
+  const wasTask =
+    current !== undefined &&
+    (await tx.get("SELECT 1 AS x FROM tasks WHERE concept_id = ?", [id])) !== undefined;
+  const oldTaskTargets = wasTask
+    ? new Set(
+        (
+          await tx.all<{ dst: string }>(
+            "SELECT DISTINCT dst FROM links WHERE src = ? AND dst <> ?",
+            [id, id],
+          )
+        ).map((r) => r.dst),
+      )
+    : new Set<string>();
+
   if (next === null) {
+    const existingLinks = await tx.all<ExistingLinkRow>(
+      "SELECT dst, label, weight, kind FROM links WHERE src = ?",
+      [id],
+    );
+    await snapshotLinkMeta(tx, id, existingLinks);
     const dependents = await loadDependents(tx, id);
-    await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps cascade
+    await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps, concept_stats cascade
     await indexConcept(tx, id, null);
+    if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);
     const becameReady = await refreshTaskReady(tx, dependents, id);
     // ASSUMPTION: README has no concept.deleted event; a delete is concept.written with deleted: true.
     await appendEvent(tx, change, "concept.written", id, {
@@ -1012,18 +1231,37 @@ export async function putConcept(
       change.at,
     ],
   );
+  await tx.run("INSERT OR IGNORE INTO concept_stats (concept_id) VALUES (?)", [id]);
 
-  await tx.run("DELETE FROM links WHERE src = ?", [id]);
-  for (const link of extractLinks(next.body, id)) {
-    await tx.run("INSERT OR IGNORE INTO links (src, dst, label) VALUES (?, ?, ?)", [
-      id,
-      link.dst,
-      link.label,
-    ]);
-  }
+  const extractedLinks = extractLinks(next.body, id);
+  await syncLinks(tx, id, extractedLinks);
   await indexConcept(tx, id, next);
   await syncProject(tx, id, next.project, change.at);
   const becameReady = await syncTask(tx, id, next.task, options.lease, change.at);
+
+  const isTask = next.task !== undefined;
+  const affectedCited = new Set<string>();
+  if (wasTask || isTask) {
+    const newTaskTargets = isTask
+      ? new Set(extractedLinks.map((l) => l.dst).filter((dst) => dst !== id))
+      : new Set<string>();
+    if (wasTask !== isTask) {
+      for (const dst of oldTaskTargets) affectedCited.add(dst);
+      for (const dst of newTaskTargets) affectedCited.add(dst);
+    } else {
+      for (const dst of oldTaskTargets) {
+        if (!newTaskTargets.has(dst)) affectedCited.add(dst);
+      }
+      for (const dst of newTaskTargets) {
+        if (!oldTaskTargets.has(dst)) affectedCited.add(dst);
+      }
+    }
+  }
+  if (current === undefined) {
+    // A newly created or restored concept may already be linked by existing tasks.
+    affectedCited.add(id);
+  }
+  if (affectedCited.size > 0) await refreshCitedByTasks(tx, affectedCited);
 
   await appendEvent(tx, change, "concept.written", id, {
     change: formatChangeId(change.id),

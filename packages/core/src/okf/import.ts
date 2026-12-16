@@ -1,5 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import type { Nodes } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type { ChangeService } from "../concepts/change-service.js";
 import { sameState } from "../concepts/revisions.js";
 import type { ConceptState } from "../concepts/types.js";
@@ -41,6 +43,95 @@ function isHiddenPath(relPath: string): boolean {
 function isReservedMarkdownPath(relPath: string): boolean {
   const withoutExt = relPath.slice(0, -3);
   return withoutExt.split("/").some((segment) => RESERVED_SEGMENTS.includes(segment));
+}
+
+function mdastText(node: Nodes): string {
+  if ("value" in node && typeof node.value === "string") return node.value;
+  if ("alt" in node && typeof node.alt === "string") return node.alt;
+  if ("children" in node) return node.children.map((child) => mdastText(child as Nodes)).join("");
+  return "";
+}
+
+function sliceNodeSource(body: string, node: Nodes): string {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (typeof start === "number" && typeof end === "number" && end >= start) {
+    return body.slice(start, end);
+  }
+  return mdastText(node);
+}
+
+/**
+ * Extracts folder descriptions from a root OKF `index.md` (`## <folder>/` headings
+ * followed by prose paragraph(s) before the folder's concept list).
+ */
+function extractDescriptionsFromRootIndex(content: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const { body } = parseConceptFile(content).document;
+  const tree = fromMarkdown(body);
+  let currentSection: string | undefined;
+  let collecting = false;
+  let paragraphs: string[] = [];
+
+  const flush = () => {
+    if (currentSection !== undefined && paragraphs.length > 0) {
+      const text = paragraphs.join("\n\n").trim();
+      if (text !== "") out.set(currentSection, text);
+    }
+    paragraphs = [];
+    collecting = false;
+  };
+
+  for (const node of tree.children) {
+    if (node.type === "heading") {
+      flush();
+      if (node.depth === 2) {
+        const text = mdastText(node).trim();
+        if (text.endsWith("/")) {
+          const folder = text.replace(/^\/+/, "").replace(/\/+$/, "");
+          if (isValidConceptId(folder)) {
+            currentSection = folder;
+            collecting = true;
+            continue;
+          }
+        }
+      }
+      currentSection = undefined;
+    } else if (collecting && node.type === "paragraph") {
+      const text = sliceNodeSource(body, node).trim();
+      if (text !== "") paragraphs.push(text);
+    } else if (collecting) {
+      flush();
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Extracts a folder description from a nested `<folder>/index.md` file (frontmatter
+ * `description`, or leading prose paragraph(s) after an optional h1 heading).
+ */
+function extractDescriptionFromFolderIndex(content: string): string | undefined {
+  const { document } = parseConceptFile(content);
+  if (document.description !== undefined && document.description.trim() !== "") {
+    return document.description.trim();
+  }
+  const tree = fromMarkdown(document.body);
+  const paragraphs: string[] = [];
+  for (let i = 0; i < tree.children.length; i++) {
+    const node = tree.children[i];
+    if (!node) continue;
+    if (i === 0 && node.type === "heading" && node.depth === 1) continue;
+    if (node.type === "paragraph") {
+      const text = sliceNodeSource(document.body, node).trim();
+      if (text !== "") paragraphs.push(text);
+      continue;
+    }
+    break;
+  }
+  const joined = paragraphs.join("\n\n").trim();
+  return joined === "" ? undefined : joined;
 }
 
 /**
@@ -261,6 +352,8 @@ export async function importFiles(
   const skipped: string[] = [];
   const parsed: ParsedEntry[] = [];
   const seenIds = new Set<string>();
+  const rootSectionDescriptions = new Map<string, string>();
+  const nestedSectionDescriptions = new Map<string, string>();
 
   const sortedFiles = [...files].sort((a, b) =>
     normalizeRelPath(a.path).localeCompare(normalizeRelPath(b.path)),
@@ -274,6 +367,18 @@ export async function importFiles(
     }
     if (isReservedMarkdownPath(relPath)) {
       skipped.push(relPath);
+      const lower = relPath.toLowerCase();
+      if (lower === "index.md") {
+        for (const [folder, desc] of extractDescriptionsFromRootIndex(file.content)) {
+          rootSectionDescriptions.set(folder, desc);
+        }
+      } else if (lower.endsWith("/index.md")) {
+        const folder = relPath.slice(0, -"/index.md".length);
+        if (isValidConceptId(folder)) {
+          const desc = extractDescriptionFromFolderIndex(file.content);
+          if (desc !== undefined) nestedSectionDescriptions.set(folder, desc);
+        }
+      }
       continue;
     }
     const id = relPath.slice(0, -3);
@@ -421,6 +526,26 @@ export async function importFiles(
       }
       importedIds.push(entry.id);
       pathById.set(entry.id, entry.path);
+    }
+
+    const sectionDescriptions = new Map<string, string>(nestedSectionDescriptions);
+    // Root index.md is the canonical exported form, so its section descriptions take precedence.
+    for (const [folder, desc] of rootSectionDescriptions) {
+      sectionDescriptions.set(folder, desc);
+    }
+    if (sectionDescriptions.size > 0) {
+      const existingSections =
+        onExisting === "skip"
+          ? new Set(
+              (await scope.tx.all<{ path: string }>("SELECT path FROM sections")).map(
+                (r) => r.path,
+              ),
+            )
+          : undefined;
+      for (const [folder, desc] of sectionDescriptions) {
+        if (existingSections?.has(folder)) continue;
+        await scope.setSectionDescription(folder, desc);
+      }
     }
 
     await collectBrokenLinks(scope.tx, importedIds, pathById, warnings);

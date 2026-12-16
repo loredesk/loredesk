@@ -22,6 +22,8 @@ export {
   type ChangeScope,
   ChangeService,
   type CurrentConcept,
+  loadSectionDescriptions,
+  normalizeSectionPath,
   type PutOptions,
   readConcepts,
 } from "./concepts/change-service.js";

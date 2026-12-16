@@ -3,7 +3,12 @@ import { dirname, join } from "node:path";
 import { stringify } from "yaml";
 import { systemClock } from "../clock.js";
 import { conceptsAt, resolveAsOf } from "../concepts/asof.js";
-import { type ConceptRow, conceptFromState, loadState } from "../concepts/change-service.js";
+import {
+  type ConceptRow,
+  conceptFromState,
+  loadSectionDescriptions,
+  loadState,
+} from "../concepts/change-service.js";
 import { currentTaskFields } from "../concepts/structured.js";
 import type { Concept } from "../concepts/types.js";
 import { conceptToDocument, serializeConceptFile } from "../frontmatter.js";
@@ -281,7 +286,9 @@ export async function renderBundle(
   }
 
   const events = await loadEvents(storage, asOfChangeId, hiddenDraftIds);
-  files.set("index.md", renderIndex(concepts, options));
+  const sectionDescriptions =
+    options.sectionDescriptions ?? (await loadSectionDescriptions(storage));
+  files.set("index.md", renderIndex(concepts, { ...options, sectionDescriptions }));
   files.set("log.md", renderLog(events, exportedIds));
 
   const result: RenderedBundle = {

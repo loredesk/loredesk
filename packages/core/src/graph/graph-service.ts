@@ -264,14 +264,21 @@ export class GraphService {
     rawEdges: RawEdge[];
     resolvedAsOf?: string;
   }> {
-    // ASSUMPTION: concept_stats (salience, reads) arrives in v0.2; v0.1 defaults to salience=0.5, reads=0.
-    const where = includeArchived ? "" : "WHERE status <> 'archived'";
+    const where = includeArchived ? "" : "WHERE c.status <> 'archived'";
     const conceptRows = await this.#storage.all<{
       id: string;
       title: string | null;
       type: string;
       status: ConceptStatus;
-    }>(`SELECT id, title, type, status FROM concepts ${where} ORDER BY id`);
+      salience: number | null;
+      reads: number | null;
+    }>(
+      `SELECT c.id, c.title, c.type, c.status, s.salience, s.reads
+       FROM concepts c
+       LEFT JOIN concept_stats s ON s.concept_id = c.id
+       ${where}
+       ORDER BY c.id`,
+    );
 
     const rawNodes: RawNode[] = conceptRows.map((row) => {
       const node: RawNode = {
@@ -279,8 +286,8 @@ export class GraphService {
         type: row.type,
         folder: folderOf(row.id),
         status: row.status,
-        salience: DEFAULT_SALIENCE,
-        reads: 0,
+        salience: row.salience ?? DEFAULT_SALIENCE,
+        reads: row.reads ?? 0,
       };
       if (row.title !== null) node.title = row.title;
       return node;
@@ -323,13 +330,17 @@ export class GraphService {
       return { rawNodes: [], rawEdges: [], resolvedAsOf };
     }
 
+    // concept_stats are current operational counters, not historically versioned;
+    // as_of nodes show current stats when the concept still exists and defaults (0.5 / 0) if deleted.
     const revRows = await this.#storage.all<{
       concept_id: string;
       version: number;
       snapshot: string;
       current_version: number | null;
+      salience: number | null;
+      reads: number | null;
     }>(
-      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version
+      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version, s.salience, s.reads
        FROM concept_revisions r
        INNER JOIN (
          SELECT concept_id, MAX(version) AS max_v
@@ -338,6 +349,7 @@ export class GraphService {
          GROUP BY concept_id
        ) latest ON r.concept_id = latest.concept_id AND r.version = latest.max_v
        LEFT JOIN concepts c ON c.id = r.concept_id
+       LEFT JOIN concept_stats s ON s.concept_id = r.concept_id
        WHERE r.snapshot IS NOT NULL
        ORDER BY r.concept_id`,
       [changeId],
@@ -355,8 +367,8 @@ export class GraphService {
         type: meta.type,
         folder: folderOf(row.concept_id),
         status: meta.status,
-        salience: DEFAULT_SALIENCE,
-        reads: 0,
+        salience: row.salience ?? DEFAULT_SALIENCE,
+        reads: row.reads ?? 0,
       };
       if (meta.title !== undefined) node.title = meta.title;
       rawNodes.push(node);

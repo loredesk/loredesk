@@ -257,4 +257,27 @@ describe("orient", () => {
       normal.id,
     ]);
   });
+
+  it("includes stored section descriptions in orient and omits unset or cleared ones", async () => {
+    await desk.changes.write(HUMAN, { id: "company/pricing", type: "Policy", body: "Rates" });
+    await desk.changes.write(HUMAN, { id: "customers/acme", type: "Customer", body: "ACME" });
+
+    // Leading/trailing slashes are normalized on write.
+    await desk.changes.setSectionDescription("company/", "Core company policies and pricing.");
+    await desk.changes.setSectionDescription("/customers/", "Customer accounts and notes.");
+
+    const withDescs = await inbox.orient(AGENT);
+    expect(withDescs.sections).toEqual([
+      { path: "company", concepts: 1, description: "Core company policies and pricing." },
+      { path: "customers", concepts: 1, description: "Customer accounts and notes." },
+    ]);
+
+    // Clearing a description removes it from orient output.
+    await desk.changes.setSectionDescription("customers", "   ");
+    const afterClear = await inbox.orient(AGENT);
+    expect(afterClear.sections).toEqual([
+      { path: "company", concepts: 1, description: "Core company policies and pricing." },
+      { path: "customers", concepts: 1 },
+    ]);
+  });
 });

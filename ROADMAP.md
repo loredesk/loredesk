@@ -12,6 +12,7 @@ This page summarizes where Loredesk is and what is planned next. It follows the 
 - The agent–human loop: an agent creates a blocking task for a human, and picks up the answer from its `inbox`.
 - 21 MCP tools (stdio and HTTP) and a REST API.
 - Actor tokens and external agent connect: `local` and `token` auth modes, and `loredesk connect`.
+- Draft-only mode for agents (`--agent-writes draft`): agents write drafts and a human publishes them.
 - OKF import and export, and starter templates.
 - Optional web UI with token login in `token` mode, local graph and Explore graph with time travel.
 
@@ -25,8 +26,8 @@ Nothing in this section is shipped yet.
 - **Optional hybrid vector search** and **salience-aware ranking**.
 - **History retention.**
 - **Reminders and recurring tasks.**
-- **Path-prefix ACL** and **draft-only mode**.
-- **Webhooks** and the **GitHub webhook recipe**.
+- **Path-prefix ACL.**
+- **Webhooks** and the **GitHub webhook recipe** (documentation plus an example receiver in `examples/`).
 - **Graph modes:** last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, and usage heat.
 
 ## v0.3 (planned)

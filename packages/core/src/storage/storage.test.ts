@@ -110,6 +110,9 @@ describe("migrations", () => {
       "task_deps",
       "events",
       "scratch",
+      "concept_stats",
+      "sections",
+      "link_meta",
     ]) {
       expect(tables).toContain(t);
     }
@@ -185,5 +188,168 @@ describe("migrations", () => {
        WHERE concepts_fts_tri MATCH 'scount'`,
     );
     expect(hits.map((h) => h.concept_id)).toEqual(["company/pricing"]);
+  });
+
+  it("007_stats backfills concept_stats (including cited_by_tasks) and link_meta on a v0.1 DB", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock("2026-12-16T09:00:00.000Z").now;
+
+    // Apply only v0.1 migrations (001 through 006).
+    const v01 = all.filter((m) => m.id < "007");
+    expect(v01.map((m) => m.id)).toEqual([
+      "001_init",
+      "002_revision_storage",
+      "003_search_trigram",
+      "004_task_deps",
+      "005_scratch",
+      "006_event_lease_owner",
+    ]);
+    await migrate(s, v01, now);
+
+    // Seed v0.1 concepts, tasks, and links (including non-default link metadata).
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "human:patryk",
+      "human",
+      "patryk",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    for (const [id, type] of [
+      ["company/pricing", "Policy"],
+      ["customers/acme", "Customer"],
+      ["notes/lonely", "Note"],
+      ["tasks/t-aaaaaa", "Task"],
+      ["tasks/t-bbbbbb", "Task"],
+    ] as const) {
+      await s.run(
+        `INSERT INTO concepts (id, type, title, tags, extra, body, status, author, version, created_at, updated_at)
+         VALUES (?, ?, ?, '[]', '{}', '', 'published', 'human:patryk', 1, 't', 't')`,
+        [id, type, id],
+      );
+    }
+    for (const taskId of ["tasks/t-aaaaaa", "tasks/t-bbbbbb"]) {
+      await s.run("INSERT INTO tasks (concept_id, created_by) VALUES (?, 'human:patryk')", [
+        taskId,
+      ]);
+    }
+    // Task A links pricing twice (two labels), acme once, itself once, and a broken link.
+    // Task B links pricing once. Non-task pricing links acme with custom weight/kind.
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-aaaaaa",
+      "company/pricing",
+      "Pricing",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-aaaaaa",
+      "company/pricing",
+      "Discount cap",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-aaaaaa",
+      "customers/acme",
+      "ACME",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-aaaaaa",
+      "tasks/t-aaaaaa",
+      "Self",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-aaaaaa",
+      "company/missing",
+      "Broken",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "tasks/t-bbbbbb",
+      "company/pricing",
+      "Policy",
+      0.5,
+      null,
+    ]);
+    await s.run("INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)", [
+      "company/pricing",
+      "customers/acme",
+      "ACME",
+      0.9,
+      "references",
+    ]);
+
+    // Now migrate to 007_stats.
+    expect(
+      await migrate(
+        s,
+        all.filter((m) => m.id < "008"),
+        now,
+      ),
+    ).toEqual(["007_stats"]);
+
+    const stats = await s.all<{
+      concept_id: string;
+      reads: number;
+      reads_since_sleep: number;
+      last_read_at: string | null;
+      cited_by_tasks: number;
+      salience: number;
+    }>("SELECT * FROM concept_stats ORDER BY concept_id");
+    expect(stats).toEqual([
+      {
+        concept_id: "company/pricing",
+        reads: 0,
+        reads_since_sleep: 0,
+        last_read_at: null,
+        cited_by_tasks: 2,
+        salience: 0.5,
+      },
+      {
+        concept_id: "customers/acme",
+        reads: 0,
+        reads_since_sleep: 0,
+        last_read_at: null,
+        cited_by_tasks: 1,
+        salience: 0.5,
+      },
+      {
+        concept_id: "notes/lonely",
+        reads: 0,
+        reads_since_sleep: 0,
+        last_read_at: null,
+        cited_by_tasks: 0,
+        salience: 0.5,
+      },
+      {
+        concept_id: "tasks/t-aaaaaa",
+        reads: 0,
+        reads_since_sleep: 0,
+        last_read_at: null,
+        cited_by_tasks: 0,
+        salience: 0.5,
+      },
+      {
+        concept_id: "tasks/t-bbbbbb",
+        reads: 0,
+        reads_since_sleep: 0,
+        last_read_at: null,
+        cited_by_tasks: 0,
+        salience: 0.5,
+      },
+    ]);
+
+    const linkMeta = await s.all("SELECT * FROM link_meta ORDER BY src, dst");
+    expect(linkMeta).toEqual([
+      { src: "company/pricing", dst: "customers/acme", weight: 0.9, kind: "references" },
+    ]);
+
+    // sections table exists and starts empty.
+    expect(await s.all("SELECT * FROM sections")).toEqual([]);
   });
 });
