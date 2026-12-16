@@ -285,6 +285,7 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/scratch", { op: "list" }],
       ["POST", "/api/v1/changes/c-1/revert", {}],
       ["POST", "/api/v1/tags", { name: "v1" }],
+      ["POST", "/api/v1/sleeps", {}],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],
     ];
@@ -3297,5 +3298,85 @@ describe("public-read auth mode contract tests", () => {
     ).json()) as { body: string; links: string[] };
     expect(authedRest.body).toBe(richBody);
     expect(authedRest.links).toEqual(["hr/review", "hr/notes", "company/pricing"]);
+  });
+
+  it("keeps sleep cycles and actor roles completely hidden from anonymous public-read callers", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await seedPublicDesk(desk);
+    const sleeper = await desk.actors.addActor("agent:night", {
+      name: "Night Sleeper",
+      withToken: true,
+    });
+    await desk.actors.grantRole("agent:night", "sleeper");
+    await desk.sleep.begin("agent:night", { lease_seconds: 1800 });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Anonymous POST /api/v1/sleeps -> 403 PUBLIC_READ_ONLY (even with spoofed sleeper header)
+    const anonPostRes = await fetch(`${server.url}/api/v1/sleeps`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        [ACTOR_HEADER]: "agent:night",
+      },
+      body: JSON.stringify({}),
+    });
+    expect(anonPostRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await anonPostRes.json()).error.code).toBe("PUBLIC_READ_ONLY");
+
+    // 2. Anonymous REST reads do not expose actor roles or sleep state
+    const anonActors = (await (await fetch(`${server.url}/api/v1/actors`)).json()) as {
+      actors: Record<string, unknown>[];
+    };
+    const nightActor = anonActors.actors.find((a) => a.id === "agent:night");
+    expect(nightActor).toEqual({ id: "agent:night", name: "Night Sleeper" });
+    expect("roles" in (nightActor ?? {})).toBe(false);
+
+    // 3. Anonymous MCP does not list sleep_begin and rejects calling it with PUBLIC_READ_ONLY
+    const anonClient = new Client({ name: "anon-sleep-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const anonListed = await anonClient.listTools();
+    expect(anonListed.tools.map((t) => t.name)).toEqual([...TOOL_NAMES]);
+    expect(anonListed.tools.map((t) => t.name)).not.toContain("sleep_begin");
+
+    const anonCall = (await anonClient.callTool({
+      name: "sleep_begin",
+      arguments: {},
+    })) as ToolCallResult;
+    expect(anonCall.isError).toBe(true);
+    expect(ErrorEnvelopeSchema.parse(parseToolJson(anonCall)).error.code).toBe("PUBLIC_READ_ONLY");
+
+    // 4. Authenticated sleeper Bearer token DOES see sleep_begin in public-read mode
+    const sleeperClient = new Client({ name: "authed-sleeper", version: "0.1.0" });
+    await sleeperClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${sleeper.token ?? ""}` } },
+      }),
+    );
+    cleanups.push(() => sleeperClient.close());
+
+    const sleeperListed = await sleeperClient.listTools();
+    expect(sleeperListed.tools.map((t) => t.name)).toContain("sleep_begin");
+    const runningCall = (await sleeperClient.callTool({
+      name: "sleep_begin",
+      arguments: {},
+    })) as ToolCallResult;
+    expect(runningCall.isError).toBe(true);
+    expect(ErrorEnvelopeSchema.parse(parseToolJson(runningCall)).error.code).toBe("SLEEP_RUNNING");
   });
 });

@@ -1,7 +1,29 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Clock } from "./clock.js";
+import { LoredeskError } from "./errors.js";
 import { type ActorKind, parseActorId } from "./ids.js";
 import type { Storage } from "./storage/types.js";
+
+/** Host-granted roles assignable to an actor. */
+export const ACTOR_ROLES = ["sleeper"] as const;
+export type ActorRole = (typeof ACTOR_ROLES)[number];
+
+export interface ActorRoleRecord {
+  actor: string;
+  role: ActorRole;
+  granted_at: string;
+}
+
+export function isActorRole(value: string): value is ActorRole {
+  return (ACTOR_ROLES as readonly string[]).includes(value);
+}
+
+function assertActorRole(role: string): ActorRole {
+  if (!isActorRole(role)) {
+    throw new LoredeskError("INVALID_ARGUMENT", `Unknown actor role: '${role}'`, { role });
+  }
+  return role;
+}
 
 export interface ActorRecord {
   id: string;
@@ -261,5 +283,65 @@ export class ActorService {
       has_token: row.token_hash !== null,
       created_at: row.created_at,
     }));
+  }
+
+  /**
+   * Grants a host-level role (e.g. `'sleeper'`) to an actor.
+   * Ensures the actor row exists without modifying any existing name or token.
+   * Idempotent: granting an already-held role preserves its original `granted_at`.
+   */
+  async grantRole(id: string, role: ActorRole): Promise<ActorRoleRecord> {
+    const ref = parseActorId(id);
+    const validRole = assertActorRole(role);
+    const now = this.#clock.now();
+
+    return this.#storage.transaction(async (tx) => {
+      await tx.run(
+        "INSERT OR IGNORE INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?)",
+        [ref.id, ref.kind, ref.slug, now],
+      );
+      await tx.run("INSERT OR IGNORE INTO actor_roles (actor, role, granted_at) VALUES (?, ?, ?)", [
+        ref.id,
+        validRole,
+        now,
+      ]);
+      const row = await tx.get<ActorRoleRecord>(
+        "SELECT actor, role, granted_at FROM actor_roles WHERE actor = ? AND role = ?",
+        [ref.id, validRole],
+      );
+      return row ?? { actor: ref.id, role: validRole, granted_at: now };
+    });
+  }
+
+  /** Revokes a role from an actor. Returns true when a role row was removed. */
+  async revokeRole(id: string, role: ActorRole): Promise<boolean> {
+    const ref = parseActorId(id);
+    const validRole = assertActorRole(role);
+    const result = await this.#storage.run("DELETE FROM actor_roles WHERE actor = ? AND role = ?", [
+      ref.id,
+      validRole,
+    ]);
+    return result.changes > 0;
+  }
+
+  /** Returns true when the actor currently holds the given role (read-only). */
+  async hasRole(id: string, role: ActorRole): Promise<boolean> {
+    const ref = parseActorId(id);
+    const validRole = assertActorRole(role);
+    const row = await this.#storage.get<{ role: ActorRole }>(
+      "SELECT role FROM actor_roles WHERE actor = ? AND role = ?",
+      [ref.id, validRole],
+    );
+    return row !== undefined;
+  }
+
+  /** Lists all roles currently granted to an actor, ordered alphabetically (read-only). */
+  async listRoles(id: string): Promise<ActorRole[]> {
+    const ref = parseActorId(id);
+    const rows = await this.#storage.all<{ role: ActorRole }>(
+      "SELECT role FROM actor_roles WHERE actor = ? ORDER BY role",
+      [ref.id],
+    );
+    return rows.map((row) => row.role);
   }
 }

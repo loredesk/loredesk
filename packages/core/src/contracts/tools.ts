@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
+import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
 import {
@@ -561,6 +563,67 @@ export const ExportOutputSchema = z.object({
   data: z.string(),
 });
 
+// --- Sleeper tools (exposed only to actors with the 'sleeper' role) ---
+
+export const CandidateRefSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  title: z.string().optional(),
+  salience: z.number().min(0).max(1),
+  reads_since_sleep: z.number().int().nonnegative(),
+  updated_at: z.string(),
+});
+
+export const NearDuplicateCandidateSchema = z.object({
+  a: z.string(),
+  b: z.string(),
+  similarity: z.number().min(0).max(1),
+});
+
+export const BrokenLinkCandidateSchema = z.object({
+  src: z.string(),
+  dst: z.string(),
+});
+
+export const DreamPacketSchema = z.object({
+  changed: z.array(CandidateRefSchema),
+  near_duplicates: z.array(NearDuplicateCandidateSchema),
+  orphans: z.array(CandidateRefSchema),
+  broken_links: z.array(BrokenLinkCandidateSchema),
+  hot: z.array(CandidateRefSchema),
+  stale: z.array(CandidateRefSchema),
+  cold: z.array(CandidateRefSchema),
+});
+
+export const SleepLimitsSchema = z.object({
+  max_ops: z.number().int().positive(),
+  protect: z.enum(["human", "none"]),
+});
+
+export const SleepBeginInputSchema = z.object({
+  lease_seconds: z
+    .number()
+    .int()
+    .min(MIN_SLEEP_LEASE_SECONDS)
+    .max(MAX_SLEEP_LEASE_SECONDS)
+    .optional()
+    .describe("Sleep lease duration in seconds (default 1800, range 60..86400)"),
+  max_candidates: z
+    .number()
+    .int()
+    .min(MIN_MAX_CANDIDATES)
+    .max(MAX_MAX_CANDIDATES)
+    .optional()
+    .describe("Maximum candidates per dream packet section (default 25, range 1..200)"),
+});
+
+export const SleepBeginOutputSchema = z.object({
+  sleep_id: z.number().int().positive(),
+  since_change: z.string(),
+  packet: DreamPacketSchema,
+  limits: SleepLimitsSchema,
+});
+
 // --- Tool registry & MCP JSON Schema generation ---
 
 export const TOOL_NAMES = [
@@ -804,6 +867,57 @@ export function toMcpJsonSchema(schema: z.ZodType): McpJsonSchema {
 export function generateMcpTools(): McpToolDefinition[] {
   return TOOL_NAMES.map((name) => {
     const contract = TOOL_CONTRACTS[name];
+    return {
+      name: contract.name,
+      description: contract.description,
+      inputSchema: toMcpJsonSchema(contract.input),
+    };
+  });
+}
+
+// --- Sleeper tool registry (separate from the 21 standard tools) ---
+
+export const SLEEPER_TOOL_NAMES = ["sleep_begin"] as const;
+
+export type SleeperToolName = (typeof SLEEPER_TOOL_NAMES)[number];
+
+export interface SleeperToolContract<
+  TInput extends z.ZodType = z.ZodType,
+  TOutput extends z.ZodType = z.ZodType,
+> {
+  readonly name: SleeperToolName;
+  readonly description: string;
+  readonly input: TInput;
+  readonly output: TOutput;
+}
+
+export const SLEEPER_TOOL_CONTRACTS = {
+  sleep_begin: {
+    name: "sleep_begin",
+    description:
+      "Start a sleep cycle and compute the deterministic dream packet of consolidation candidates since the last committed sleep. Requires the sleeper role.",
+    input: SleepBeginInputSchema,
+    output: SleepBeginOutputSchema,
+  },
+} as const satisfies Record<SleeperToolName, SleeperToolContract>;
+
+export type SleeperToolInput<T extends SleeperToolName> = z.infer<
+  (typeof SLEEPER_TOOL_CONTRACTS)[T]["input"]
+>;
+export type SleeperToolOutput<T extends SleeperToolName> = z.infer<
+  (typeof SLEEPER_TOOL_CONTRACTS)[T]["output"]
+>;
+
+export interface McpSleeperToolDefinition {
+  name: SleeperToolName;
+  description: string;
+  inputSchema: McpJsonSchema;
+}
+
+/** Generates the ordered list of sleeper-only MCP tool definitions and their JSON Schemas. */
+export function generateSleeperMcpTools(): McpSleeperToolDefinition[] {
+  return SLEEPER_TOOL_NAMES.map((name) => {
+    const contract = SLEEPER_TOOL_CONTRACTS[name];
     return {
       name: contract.name,
       description: contract.description,

@@ -7,8 +7,10 @@ import {
   createFakeClock,
   ErrorEnvelopeSchema,
   generateMcpTools,
+  generateSleeperMcpTools,
   openDatabase,
   openDesk,
+  SleepBeginOutputSchema,
   TOOL_CONTRACTS,
   type ToolName,
   type ToolOutput,
@@ -1415,5 +1417,85 @@ describe("MCP contract tests", () => {
     expect(restRes.status).toBe(200);
     const restBytes = Buffer.from(await restRes.arrayBuffer());
     expect(Buffer.from(mcpExport.data, "base64").equals(restBytes)).toBe(true);
+  });
+
+  it("gates sleep_begin behind the sleeper role in MCP tools/list and tools/call (in-memory, HTTP, and stdio proxy)", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const running = await startNodeServer({
+      dbPath: ":memory:",
+      host: "127.0.0.1",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => running.close());
+
+    await running.desk.changes.write("agent:writer", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard 10% cap.",
+    });
+    await running.desk.actors.grantRole("agent:night", "sleeper");
+
+    const standardTools = generateMcpTools();
+    const sleeperTools = generateSleeperMcpTools();
+
+    // 1. In-memory: non-sleeper sees 21 tools and gets NOT_SLEEPER when calling sleep_begin
+    const regular = await connectInMemory(running.desk, "agent:regular");
+    cleanups.push(() => regular.close());
+    expect((await regular.client.listTools()).tools).toEqual(standardTools);
+    const notSleeperErr = await callErr(regular.client, "sleep_begin", {});
+    expect(notSleeperErr.error.code).toBe("NOT_SLEEPER");
+
+    // 2. In-memory: sleeper sees 21 + sleeper tools and can call sleep_begin
+    const night = await connectInMemory(running.desk, "agent:night");
+    cleanups.push(() => night.close());
+    expect((await night.client.listTools()).tools).toEqual([...standardTools, ...sleeperTools]);
+
+    const rawBegin = (await night.client.callTool({
+      name: "sleep_begin",
+      arguments: { lease_seconds: 600, max_candidates: 10 },
+    })) as ToolCallResult;
+    expect(rawBegin.isError).not.toBe(true);
+    const begun = SleepBeginOutputSchema.parse(parseToolJson(rawBegin));
+    expect(begun.sleep_id).toBe(1);
+    expect(begun.since_change).toBe("c-0");
+    expect(begun.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
+
+    // Second call while running -> SLEEP_RUNNING
+    const runningErr = await callErr(night.client, "sleep_begin", {});
+    expect(runningErr.error.code).toBe("SLEEP_RUNNING");
+
+    // 3. Streamable HTTP /mcp & stdio proxy forward sleeper tool visibility accurately
+    const [proxySleeperClientTx, proxySleeperServerTx] = InMemoryTransport.createLinkedPair();
+    const proxySleeperHandle = await startStdioMcp({
+      url: running.url,
+      actor: "agent:night",
+      transport: proxySleeperServerTx,
+    });
+    cleanups.push(() => proxySleeperHandle.close());
+    const proxySleeperClient = new Client({ name: "proxy-sleeper", version: "0.1.0" });
+    await proxySleeperClient.connect(proxySleeperClientTx);
+    cleanups.push(() => proxySleeperClient.close());
+    expect((await proxySleeperClient.listTools()).tools.map((t) => t.name)).toContain(
+      "sleep_begin",
+    );
+
+    const [proxyRegularClientTx, proxyRegularServerTx] = InMemoryTransport.createLinkedPair();
+    const proxyRegularHandle = await startStdioMcp({
+      url: running.url,
+      actor: "agent:regular",
+      transport: proxyRegularServerTx,
+    });
+    cleanups.push(() => proxyRegularHandle.close());
+    const proxyRegularClient = new Client({ name: "proxy-regular", version: "0.1.0" });
+    await proxyRegularClient.connect(proxyRegularClientTx);
+    cleanups.push(() => proxyRegularClient.close());
+    expect((await proxyRegularClient.listTools()).tools.map((t) => t.name)).not.toContain(
+      "sleep_begin",
+    );
+    const proxyDenied = await callErr(proxyRegularClient, "sleep_begin", {});
+    expect(proxyDenied.error.code).toBe("NOT_SLEEPER");
   });
 });

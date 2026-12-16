@@ -1,4 +1,10 @@
-import { type Desk, formatErrorEnvelope, generateMcpTools, parseActorId } from "@loredesk/core";
+import {
+  type Desk,
+  formatErrorEnvelope,
+  generateMcpTools,
+  generateSleeperMcpTools,
+  parseActorId,
+} from "@loredesk/core";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { callPublicReadTool, callTool } from "./dispatch.js";
@@ -31,11 +37,15 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
     { capabilities: { tools: {} } },
   );
 
-  const tools = generateMcpTools();
+  const standardTools = generateMcpTools();
+  const sleeperTools = generateSleeperMcpTools();
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools,
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    if (actor !== null && (await options.desk.actors.hasRole(actor, "sleeper"))) {
+      return { tools: [...standardTools, ...sleeperTools] };
+    }
+    return { tools: standardTools };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     try {

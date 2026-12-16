@@ -166,7 +166,8 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
     - scratchpad content (`scratch` table);
     - inbox items and private task chatter (`GET /api/v1/inbox`, MCP `inbox`, `task.commented`, `lease.expired`, `task.due`, `task.remind`, `task.recurred`, `scratch.*`, `inbox.*`, `sleep.*`, and any non-allow-listed event kinds are excluded);
     - tokens (`ld_*`) or token hashes (always redacted everywhere);
-    - actor fields beyond `{ id, name }` (`actors` is redacted to `{ id, name }`);
+    - actor fields beyond `{ id, name }` (`actors` is redacted to `{ id, name }`, never exposing `actor_roles` or token status);
+    - sleep cycles and roles (`sleeps` and `actor_roles` are never exposed on any anonymous read endpoint; anonymous `POST /api/v1/sleeps` fails with `403 PUBLIC_READ_ONLY`, and anonymous MCP `tools/list` never lists sleeper tools while calls to `sleep_*` fail with `PUBLIC_READ_ONLY`);
     - drafts: `include_drafts` is always forced to `false`; draft-only concepts are excluded from `search`, `concept_list`, `orient`, `graph`, `projects`, and `tasks`, and return `NOT_FOUND` on `read`, `history`, and `diff`; changes and events referencing only draft concepts (including draft-publish `concept.status_changed` transitions and tombstones of drafts) are excluded. Mixed changes touching both published and draft concepts remain visible with only published parts summarized (never exposing raw mixed batch messages). If a published concept (including a task or project) has a pending draft revision, anonymous visitors see only the latest published (non-draft) revision across `read`, `concept_list`, `orient`, `graph`, `projects` (including task counts), and `tasks` (including `depends_on` and child roll-ups). Outgoing `links` on `read` (current and `as_of`), `backlinks`, and `graph` edges use the same shared anonymous draft target resolver as content redaction so they never diverge. Inside published content (bodies, titles, descriptions, tags, `extra`, task results, change messages, history, event payloads, graph labels, search docs, and diffs), only **real references** to draft-only concepts are redacted — ordinary prose, bare slugs, draft titles, bare draft folder names, and external URLs are never redacted (including inside code):
       - **Shared anonymous draft target resolution:** one shared resolver first normalizes a raw link target to a bundle path (stripping query/fragment, decoding percent-encoding, resolving `./` and `../` with leading `/` as bundle root) under both standard relative Markdown resolution and a bundle-root fallback for folder-relative targets that do not start with `/` or `.`, and then checks each normalized candidate — both directly and after stripping a leading `api/v1/concepts/` or `concepts/` UI/API route prefix (including `/history` or `/diff` sub-routes) — against hidden drafts. Any target matching a hidden draft under this resolver is dropped from anonymous `links`, `backlinks`, and `graph` edges and redacted in content. Non-draft targets are **not** rewritten: current and historical (`as_of`) relative targets continue to resolve with standard Markdown semantics (and UI/API route targets are treated as concept references only in anonymous `public-read` output; token and `local` link extraction is unchanged, with cross-mode UI-route handling noted as a candidate for a later change).
       - **Link syntax redaction:** Markdown inline, titled, and reference-style links (full, collapsed, and shortcut) resolving to a draft keep only their label as plain text (`[label](drafts/x)` → `label`, `[titled](../hr/review.md "title")` → `titled`, `[ref2][]` → `ref2`); Markdown images (`![alt](draft)` / `![alt][ref]`) keep only their alt text (`alt`); angle-bracket autolinks to drafts (`<../hr/notes.md>`, `</concepts/secret/plan>`) are removed; wiki-links keep only their label (`[[drafts/x|label]]` → `label`, `[[/concepts/drafts/x|label]]` → `label`) while label-less wiki-links to drafts (`[[drafts/x]]`) are removed so the id is never revealed; and Markdown link definition lines pointing to drafts are dropped.
@@ -298,7 +299,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations`: v0.1 ships `001_init` through `006_event_lease_owner`, and v0.2 migrations start at `007_` (`007_stats` adds `concept_stats`, `sections`, and `link_meta`, backfilling `concept_stats` for existing concepts). Tables for sleep (`sleeps`), access control (`acl`), and webhooks (`webhooks`) arrive in subsequent `008_+` migrations.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations`: v0.1 ships `001_init` through `006_event_lease_owner`, and v0.2 migrations start at `007_` (`007_stats` adds `concept_stats`, `sections`, and `link_meta`, backfilling `concept_stats` for existing concepts; `008_sleep` adds `sleeps` and `actor_roles`). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `009_+` migrations.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -314,6 +315,14 @@ CREATE TABLE actors (
   name        TEXT NOT NULL,
   token_hash  TEXT,                             -- null in local single-user mode
   created_at  TEXT NOT NULL
+);
+
+-- Host-granted per-actor roles (e.g. 'sleeper'); not exposed over REST/MCP write APIs
+CREATE TABLE actor_roles (
+  actor       TEXT NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  role        TEXT NOT NULL CHECK (role IN ('sleeper')),
+  granted_at  TEXT NOT NULL,
+  PRIMARY KEY (actor, role)
 );
 
 -- Every OKF concept: knowledge, projects and tasks alike
@@ -412,18 +421,20 @@ CREATE TABLE sections (
 
 -- Sleep cycles
 CREATE TABLE sleeps (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  actor       TEXT NOT NULL REFERENCES actors(id),
-  state       TEXT NOT NULL CHECK (state IN ('running','committed','aborted')),
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor        TEXT NOT NULL REFERENCES actors(id),
+  state        TEXT NOT NULL CHECK (state IN ('running','committed','aborted')),
   since_change INTEGER NOT NULL,                -- packet covers changes after this one
-  lease_until TEXT NOT NULL,
-  packet      TEXT NOT NULL,                    -- JSON dream packet
-  ops         TEXT NOT NULL DEFAULT '[]',       -- staged ops, applied on sleep_end
-  change_id   INTEGER REFERENCES changes(id),   -- set on commit
-  report_id   TEXT REFERENCES concepts(id),     -- sleep/<date> dream journal
-  started_at  TEXT NOT NULL,
-  ended_at    TEXT
+  head_change  INTEGER NOT NULL,                -- head change id when packet was computed
+  lease_until  TEXT NOT NULL,
+  packet       TEXT NOT NULL,                   -- JSON dream packet
+  ops          TEXT NOT NULL DEFAULT '[]',      -- staged ops, applied on sleep_end
+  change_id    INTEGER REFERENCES changes(id),  -- set on commit
+  report_id    TEXT REFERENCES concepts(id),    -- sleep/<date> dream journal
+  started_at   TEXT NOT NULL,
+  ended_at     TEXT
 );
+CREATE INDEX sleeps_state_id ON sleeps(state, id);
 
 -- Full-text search (BM25). Self-managed: ChangeService indexes text folded to ASCII
 -- ('ł' → 'l'), so both indexes are contentless and keyed by a stable search rowid
@@ -941,16 +952,19 @@ Export the desk as an OKF bundle (`.tar.gz` archive, base64-encoded) without wri
 
 ### Sleeper tools
 
-Exposed only to actors with the `sleeper` role (`loredesk mcp --as agent:night --role sleeper`).
+Exposed only to actors with the `sleeper` role persisted in `actor_roles` on the desk host (via the core host-level `ActorService` role API; a desk-host CLI role-grant command and `--role sleeper` flag, e.g. `loredesk mcp --as agent:night --role sleeper`, are **planned** for a later v0.2 PR). Role management is never exposed over REST or MCP.
+
+In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio proxy mode), sleeper tools appear only when the calling actor holds the `sleeper` role. Non-sleeper actors see only the 21 standard tools and receive `NOT_SLEEPER` (`403`) if they invoke a sleeper tool directly; anonymous `public-read` callers never see sleeper tools and receive `PUBLIC_READ_ONLY` (`403`).
 
 #### `sleep_begin`
 
 ```ts
 // input
-{ lease_seconds?: number /* default 1800 */; max_candidates?: number /* per kind, default 25 */ }
+{ lease_seconds?: number /* default 1800, range 60..86400 */;
+  max_candidates?: number /* per kind, default 25, range 1..200 */ }
 // output
 { sleep_id: number;
-  since_change: string;                   // 'c-180'
+  since_change: string;                   // 'c-0' or last committed sleep's head_change, e.g. 'c-180'
   packet: {
     changed: CandidateRef[]; near_duplicates: { a: string; b: string; similarity: number }[];
     orphans: CandidateRef[]; broken_links: { src: string; dst: string }[];
@@ -962,9 +976,24 @@ type CandidateRef = { id: string; type: string; title?: string; salience: number
                       reads_since_sleep: number; updated_at: string }
 ```
 
-Errors: `SLEEP_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO` (no changes since last sleep).
+Semantics:
 
-#### `sleep_apply`
+- Runs in one storage transaction (after flushing any buffered read counters). Does not open a `changes` row, does not emit events, and does not reset `concept_stats.reads_since_sleep` (resets happen on commit).
+- **Lease expiry & concurrency:** lazily marks any `running` sleep whose `lease_until <= now` as `aborted` (`ended_at = now`). If any `running` sleep remains (by any actor), fails with `SLEEP_RUNNING` (`409`).
+- **Change window:** `since_change` is the `head_change` of the last `committed` sleep, or `0` (`c-0`) if none; `head_change` is the current `MAX(changes.id)`. Fails with `NOTHING_TO_DO` (`409`) if there is no change with `id` in `(since_change, head_change]` whose `kind <> 'sleep'`.
+- **Limits:** currently fixed constants `{ max_ops: 200, protect: "human" }` (`--sleep-max-ops` and `--sleep-protect` CLI flags are planned).
+- **Deterministic dream packet** (no LLM calls; identical DB state and `now` produce a byte-identical packet; archived concepts are excluded everywhere; missing `concept_stats` rows default to `salience = 0.5`, `reads = 0`, `reads_since_sleep = 0`, `cited_by_tasks = 0`; every list is truncated to `max_candidates`):
+  - `changed`: non-archived existing concepts and tasks with `concept_revisions` in `(since_change, head_change]` excluding changes of `kind = 'sleep'`, ordered by latest `change_id` desc then `id` asc.
+  - `near_duplicates`: bounded to pairs of non-archived, non-task concepts where at least one side is in `changed` (up to `200` changed seeds, top `20` candidate partners per FTS index via `concepts_fts_tri` and `concepts_fts`). Similarity combines title character-trigram Jaccard (`0.5`) and `title + description + body` (first `2000` chars) word-set Jaccard (`0.5`), rounded to 3 decimals, threshold `>= 0.5`, canonical `a < b`, deduplicated, ordered by `similarity` desc then `a, b` asc.
+  - `orphans`: non-archived, non-task, non-project concepts with no outbound and no inbound `links` rows, ordered by `id` asc.
+  - `broken_links`: deduplicated `(src, dst)` links from non-archived `src` concepts whose `dst` does not exist in `concepts`, ordered by `src, dst` asc.
+  - `hot`: non-archived concepts with `reads_since_sleep + cited_by_tasks > 0`, ordered by `(reads_since_sleep + cited_by_tasks)` desc then `id` asc.
+  - `stale`: non-archived concepts with `reads >= 3` and `updated_at` older than `30` days before `now`, ordered by `reads` desc, `updated_at` asc, `id` asc.
+  - `cold`: non-archived concepts with `salience < 0.3`, `(last_read_at IS NULL OR older than 30 days)`, and `updated_at` older than `30` days before `now`, ordered by `salience` asc then `id` asc.
+
+Errors: `SLEEP_RUNNING` (`409`), `NOT_SLEEPER` (`403`), `NOTHING_TO_DO` (`409`), `INVALID_ARGUMENT` / `INVALID_INPUT` (`400`).
+
+#### `sleep_apply` *(planned)*
 
 Stages operations. Nothing is visible to other agents until `sleep_end`.
 
@@ -988,7 +1017,7 @@ Stages operations. Nothing is visible to other agents until `sleep_end`.
 
 Ops on concepts last written by a human (with `protect: human`) are staged as drafts for human approval and reported as such.
 
-#### `sleep_end`
+#### `sleep_end` *(planned)*
 
 ```ts
 // input
@@ -1041,7 +1070,8 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/events?concept_id=&kind=&limit=` | `events` (recorded events such as task comments and activity) |
 | `GET` | `/api/v1/actors` | `actors` (list registered actors; never exposes tokens or hashes) |
 | `POST` | `/api/v1/tags` | `tag` (tag the current state) |
-| `POST` | `/api/v1/sleeps` · `PATCH` `/api/v1/sleeps/{id}` | sleep begin / apply / end |
+| `POST` | `/api/v1/sleeps` | `sleep_begin` (returns HTTP `201`; sleeper role required) |
+| `PATCH` | `/api/v1/sleeps/{id}` | *(planned)* `sleep_apply` / `sleep_end` |
 | `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook |

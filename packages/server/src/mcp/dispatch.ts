@@ -4,6 +4,8 @@ import {
   LoredeskError,
   PUBLIC_READ_ONLY_MESSAGE,
   renderBundle,
+  SLEEPER_TOOL_CONTRACTS,
+  type SleeperToolName,
   stripUndefined,
   TOOL_CONTRACTS,
   type ToolName,
@@ -12,6 +14,10 @@ import { createTarGz } from "../rest/tar.js";
 
 function isToolName(name: string): name is ToolName {
   return Object.hasOwn(TOOL_CONTRACTS, name);
+}
+
+function isSleeperToolName(name: string): name is SleeperToolName {
+  return Object.hasOwn(SLEEPER_TOOL_CONTRACTS, name);
 }
 
 /**
@@ -93,10 +99,20 @@ export async function callTool(
   name: string,
   rawArgs: unknown,
 ): Promise<unknown> {
+  const args = rawArgs ?? {};
+
+  if (isSleeperToolName(name)) {
+    switch (name) {
+      case "sleep_begin": {
+        const input = SLEEPER_TOOL_CONTRACTS.sleep_begin.input.parse(args);
+        return desk.sleep.begin(actor, stripUndefined(input));
+      }
+    }
+  }
+
   if (!isToolName(name)) {
     throw new LoredeskError("NOT_FOUND", `Unknown tool: ${name}`, { tool: name });
   }
-  const args = rawArgs ?? {};
 
   switch (name) {
     case "orient": {

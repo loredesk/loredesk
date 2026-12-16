@@ -13,6 +13,7 @@ import {
   ExportInputSchema,
   formatErrorEnvelope,
   generateMcpTools,
+  generateSleeperMcpTools,
   HistoryInputSchema,
   InboxInputSchema,
   mapError,
@@ -26,6 +27,10 @@ import {
   RevertToolInputSchema,
   ScratchInputSchema,
   SearchInputSchema,
+  SLEEPER_TOOL_CONTRACTS,
+  SLEEPER_TOOL_NAMES,
+  SleepBeginInputSchema,
+  SleepBeginOutputSchema,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
@@ -71,6 +76,45 @@ describe("MCP tool contracts", () => {
       readFileSync(new URL("./mcp-tools.snapshot.json", import.meta.url), "utf8"),
     ) as unknown;
     expect(generated).toEqual(snapshot);
+  });
+
+  it("defines sleeper tools separately and matches the sleeper MCP snapshot", () => {
+    expect(SLEEPER_TOOL_NAMES).toEqual(["sleep_begin"]);
+    expect(Object.keys(SLEEPER_TOOL_CONTRACTS)).toEqual([...SLEEPER_TOOL_NAMES]);
+    expect(TOOL_NAMES).not.toContain("sleep_begin");
+
+    const generated = generateSleeperMcpTools();
+    const snapshot = JSON.parse(
+      readFileSync(new URL("./mcp-sleeper-tools.snapshot.json", import.meta.url), "utf8"),
+    ) as unknown;
+    expect(generated).toEqual(snapshot);
+
+    expect(SleepBeginInputSchema.parse({})).toEqual({});
+    expect(SleepBeginInputSchema.parse({ lease_seconds: 1800, max_candidates: 25 })).toEqual({
+      lease_seconds: 1800,
+      max_candidates: 25,
+    });
+    expect(() => SleepBeginInputSchema.parse({ lease_seconds: 59 })).toThrow(z.ZodError);
+    expect(() => SleepBeginInputSchema.parse({ lease_seconds: 86401 })).toThrow(z.ZodError);
+    expect(() => SleepBeginInputSchema.parse({ max_candidates: 0 })).toThrow(z.ZodError);
+    expect(() => SleepBeginInputSchema.parse({ max_candidates: 201 })).toThrow(z.ZodError);
+
+    expect(
+      SleepBeginOutputSchema.parse({
+        sleep_id: 1,
+        since_change: "c-0",
+        packet: {
+          changed: [],
+          near_duplicates: [],
+          orphans: [],
+          broken_links: [],
+          hot: [],
+          stale: [],
+          cold: [],
+        },
+        limits: { max_ops: 200, protect: "human" },
+      }),
+    ).toMatchObject({ sleep_id: 1, since_change: "c-0" });
   });
 
   it("validates valid inputs and rejects out-of-range inputs", () => {

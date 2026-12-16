@@ -1,5 +1,8 @@
 export {
+  ACTOR_ROLES,
   type ActorRecord,
+  type ActorRole,
+  type ActorRoleRecord,
   ActorService,
   type AddActorOptions,
   type AddActorResult,
@@ -7,6 +10,7 @@ export {
   hashActorToken,
   type IssueTokenOptions,
   type IssueTokenResult,
+  isActorRole,
 } from "./actors.js";
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {
@@ -159,6 +163,43 @@ export {
   type SearchResult,
   SearchService,
 } from "./search/search-service.js";
+export {
+  type BrokenLinkCandidate,
+  type CandidateRef,
+  COLD_AGE_DAYS,
+  COLD_MAX_SALIENCE,
+  type ComputeDreamPacketInput,
+  computeDreamPacket,
+  computeNearDuplicateSimilarity,
+  DEFAULT_MAX_CANDIDATES,
+  type DreamPacket,
+  MAX_MAX_CANDIDATES,
+  MIN_MAX_CANDIDATES,
+  NEAR_DUPLICATE_MAX_BODY_CHARS,
+  NEAR_DUPLICATE_PARTNER_LIMIT,
+  NEAR_DUPLICATE_SEED_LIMIT,
+  NEAR_DUPLICATE_TEXT_WEIGHT,
+  NEAR_DUPLICATE_THRESHOLD,
+  NEAR_DUPLICATE_TITLE_WEIGHT,
+  type NearDuplicateCandidate,
+  type NearDuplicateDoc,
+  STALE_AGE_DAYS,
+  STALE_MIN_READS,
+} from "./sleep/packet.js";
+export {
+  DEFAULT_SLEEP_LEASE_SECONDS,
+  DEFAULT_SLEEP_MAX_OPS,
+  DEFAULT_SLEEP_PROTECT,
+  MAX_SLEEP_LEASE_SECONDS,
+  MIN_SLEEP_LEASE_SECONDS,
+  type SleepBeginInput,
+  type SleepBeginResult,
+  type SleepLimits,
+  type SleepProtectMode,
+  SleepService,
+  type SleepServiceOptions,
+  type SleepState,
+} from "./sleep/sleep-service.js";
 export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";

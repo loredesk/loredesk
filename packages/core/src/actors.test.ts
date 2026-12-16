@@ -201,4 +201,67 @@ describe("ActorService and ChangeService draft-only mode", () => {
       await desk.close();
     }
   });
+
+  it("grants, checks, lists, and revokes host-level actor roles without touching tokens", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    try {
+      // Read-only checks on unknown actors return false / [] and do not auto-create actors
+      expect(await desk.actors.hasRole("agent:night", "sleeper")).toBe(false);
+      expect(await desk.actors.listRoles("agent:night")).toEqual([]);
+      expect(await desk.actors.getActor("agent:night")).toBeUndefined();
+
+      // Granting auto-ensures the actor row
+      const granted = await desk.actors.grantRole("agent:night", "sleeper");
+      expect(granted).toEqual({
+        actor: "agent:night",
+        role: "sleeper",
+        granted_at: "2026-12-16T10:00:00.000Z",
+      });
+      expect(await desk.actors.hasRole("agent:night", "sleeper")).toBe(true);
+      expect(await desk.actors.listRoles("agent:night")).toEqual(["sleeper"]);
+      expect(await desk.actors.getActor("agent:night")).toMatchObject({
+        id: "agent:night",
+        kind: "agent",
+        has_token: false,
+      });
+
+      // Re-granting is idempotent and preserves granted_at
+      clock.advance(60_000);
+      const regranted = await desk.actors.grantRole("agent:night", "sleeper");
+      expect(regranted.granted_at).toBe("2026-12-16T10:00:00.000Z");
+
+      // Granting on an existing actor with custom name + token preserves both
+      const withToken = await desk.actors.addActor("human:patryk", {
+        name: "Patryk",
+        withToken: true,
+      });
+      await desk.actors.grantRole("human:patryk", "sleeper");
+      expect(await desk.actors.getActor("human:patryk")).toMatchObject({
+        name: "Patryk",
+        has_token: true,
+      });
+      expect(await desk.actors.resolveToken(withToken.token ?? "")).toBe("human:patryk");
+      expect(await desk.actors.hasRole("human:patryk", "sleeper")).toBe(true);
+
+      // Revoking removes the role and returns true once, false thereafter
+      expect(await desk.actors.revokeRole("agent:night", "sleeper")).toBe(true);
+      expect(await desk.actors.revokeRole("agent:night", "sleeper")).toBe(false);
+      expect(await desk.actors.hasRole("agent:night", "sleeper")).toBe(false);
+      expect(await desk.actors.listRoles("agent:night")).toEqual([]);
+
+      // Invalid actor id or unknown role rejected
+      await expect(desk.actors.grantRole("bad-actor", "sleeper")).rejects.toMatchObject({
+        code: "INVALID_ID",
+      } satisfies Partial<LoredeskError>);
+      await expect(
+        desk.actors.grantRole("agent:night", "admin" as "sleeper"),
+      ).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+      } satisfies Partial<LoredeskError>);
+    } finally {
+      await desk.close();
+    }
+  });
 });

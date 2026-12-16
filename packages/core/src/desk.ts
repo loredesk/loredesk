@@ -6,6 +6,7 @@ import type { RandomBytes } from "./ids.js";
 import { PublicReadService } from "./public-read.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
+import { SleepService } from "./sleep/sleep-service.js";
 import { openDatabase } from "./storage/open.js";
 import type { Storage } from "./storage/types.js";
 import { InboxService } from "./tasks/inbox-service.js";
@@ -36,6 +37,7 @@ export interface Desk {
   readonly tasks: TaskService;
   readonly inbox: InboxService;
   readonly scratch: ScratchService;
+  readonly sleep: SleepService;
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
   flushReadStats(): Promise<void>;
@@ -59,6 +61,11 @@ export function createDesk(options: DeskOptions): Desk {
     clock,
     ...options.scratch,
   });
+  const sleep = new SleepService({
+    storage: options.storage,
+    clock,
+    flushReadStats: () => changes.flushReadStats(),
+  });
   const graph = new GraphService({ storage: options.storage });
   const publicRead = new PublicReadService({
     storage: options.storage,
@@ -79,6 +86,7 @@ export function createDesk(options: DeskOptions): Desk {
     tasks,
     inbox,
     scratch,
+    sleep,
     graph,
     publicRead,
     flushReadStats: () => changes.flushReadStats(),

@@ -1,0 +1,24 @@
+[
+  {
+    "name": "sleep_begin",
+    "description": "Start a sleep cycle and compute the deterministic dream packet of consolidation candidates since the last committed sleep. Requires the sleeper role.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lease_seconds": {
+          "description": "Sleep lease duration in seconds (default 1800, range 60..86400)",
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "max_candidates": {
+          "description": "Maximum candidates per dream packet section (default 25, range 1..200)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+]

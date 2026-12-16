@@ -17,6 +17,7 @@ import {
   renderBundle,
   ScratchInputSchema,
   SearchInputSchema,
+  SleepBeginInputSchema,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
@@ -142,8 +143,8 @@ function assertPublicReadAllowed(tool: ToolName): void {
 }
 
 /**
- * Registers the v0.1 REST API routes from docs/spec.md under `/api/v1`.
- * Webhooks and sleeps arrive in v0.2.
+ * Registers the Loredesk REST API routes from docs/spec.md under `/api/v1`.
+ * Sleep staging/commit (`PATCH /api/v1/sleeps/{id}`) and webhooks arrive in later v0.2 PRs.
  */
 export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
   const { desk } = options;
@@ -634,6 +635,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const actor = await actorOf(c);
       const body = TagInputSchema.parse(await parseJsonBody(c.req.raw));
       const result = await desk.changes.tag(actor, body.name);
+      return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/sleeps
+  app.post("/api/v1/sleeps", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const input = SleepBeginInputSchema.parse(await parseJsonBody(c.req.raw, true));
+      const result = await desk.sleep.begin(actor, stripUndefined(input));
       return c.json(result, 201);
     } catch (error) {
       return errorResponse(c, error);

@@ -1,0 +1,448 @@
+import { LoredeskError } from "../errors.js";
+import { DEFAULT_SALIENCE } from "../graph/graph-service.js";
+import { normalizeText, parseQuery, trigramsOf, wordMatchExpression } from "../search/query.js";
+import type { Storage } from "../storage/types.js";
+
+/** Default maximum candidates returned per dream packet section. */
+export const DEFAULT_MAX_CANDIDATES = 25;
+export const MIN_MAX_CANDIDATES = 1;
+export const MAX_MAX_CANDIDATES = 200;
+
+/** Minimum rounded similarity (0..1) required to report a near-duplicate pair. */
+export const NEAR_DUPLICATE_THRESHOLD = 0.5;
+/** Maximum candidate partners fetched per changed concept from each FTS index. */
+export const NEAR_DUPLICATE_PARTNER_LIMIT = 20;
+/** Maximum changed non-task concepts scanned as near-duplicate seeds (bounds worst-case cost). */
+export const NEAR_DUPLICATE_SEED_LIMIT = MAX_MAX_CANDIDATES;
+/** Maximum characters of concept body used for full-text term overlap scoring. */
+export const NEAR_DUPLICATE_MAX_BODY_CHARS = 2000;
+/** Maximum unique title trigrams included in a single FTS5 trigram MATCH query. */
+const NEAR_DUPLICATE_MAX_FTS_TRIGRAMS = 24;
+/** Weight given to title character-trigram Jaccard when combining with full-text Jaccard. */
+export const NEAR_DUPLICATE_TITLE_WEIGHT = 0.5;
+/** Weight given to title+description+body word-set Jaccard when combining with title Jaccard. */
+export const NEAR_DUPLICATE_TEXT_WEIGHT = 0.5;
+
+/** Minimum cumulative reads for a concept to be considered stale. */
+export const STALE_MIN_READS = 3;
+/** Age in days without updates before a frequently-read concept is considered stale. */
+export const STALE_AGE_DAYS = 30;
+
+/** Strict upper bound on salience for a concept to be considered cold. */
+export const COLD_MAX_SALIENCE = 0.3;
+/** Age in days without reads and without updates before a low-salience concept is cold. */
+export const COLD_AGE_DAYS = 30;
+
+const MS_PER_DAY = 86_400_000;
+
+export interface CandidateRef {
+  id: string;
+  type: string;
+  title?: string;
+  salience: number;
+  reads_since_sleep: number;
+  updated_at: string;
+}
+
+export interface NearDuplicateCandidate {
+  a: string;
+  b: string;
+  similarity: number;
+}
+
+export interface BrokenLinkCandidate {
+  src: string;
+  dst: string;
+}
+
+export interface DreamPacket {
+  changed: CandidateRef[];
+  near_duplicates: NearDuplicateCandidate[];
+  orphans: CandidateRef[];
+  broken_links: BrokenLinkCandidate[];
+  hot: CandidateRef[];
+  stale: CandidateRef[];
+  cold: CandidateRef[];
+}
+
+export interface ComputeDreamPacketInput {
+  storage: Storage;
+  since_change: number;
+  head_change: number;
+  /** Current ISO 8601 UTC timestamp from Clock. */
+  now: string;
+  /** Per-section candidate limit (default 25, range 1..200). */
+  max_candidates?: number;
+}
+
+interface CandidateRow {
+  id: string;
+  type: string;
+  title: string | null;
+  salience: number;
+  reads_since_sleep: number;
+  updated_at: string;
+}
+
+export interface NearDuplicateDoc {
+  id: string;
+  title: string | null;
+  description: string | null;
+  body: string;
+}
+
+/** Binary lexicographical comparison matching SQLite's default ORDER BY id ASC. */
+function compareId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function toCandidateRef(row: CandidateRow): CandidateRef {
+  const ref: CandidateRef = {
+    id: row.id,
+    type: row.type,
+    salience: row.salience,
+    reads_since_sleep: row.reads_since_sleep,
+    updated_at: row.updated_at,
+  };
+  if (row.title !== null) ref.title = row.title;
+  return ref;
+}
+
+function charTrigrams(normalizedText: string): Set<string> {
+  const chars = [...normalizedText];
+  const grams = new Set<string>();
+  for (let i = 0; i + 3 <= chars.length; i++) {
+    grams.add(chars.slice(i, i + 3).join(""));
+  }
+  return grams;
+}
+
+function docWordSet(doc: NearDuplicateDoc): Set<string> {
+  const combined = [
+    doc.title ?? "",
+    doc.description ?? "",
+    doc.body.slice(0, NEAR_DUPLICATE_MAX_BODY_CHARS),
+  ].join(" ");
+  const words = normalizeText(combined)
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((w) => w.length > 0);
+  return new Set(words);
+}
+
+function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 && b.size === 0) return 0;
+  let intersection = 0;
+  const [smaller, larger] = a.size <= b.size ? [a, b] : [b, a];
+  for (const item of smaller) {
+    if (larger.has(item)) intersection++;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+/**
+ * Computes deterministic near-duplicate similarity (0..1, rounded to 3 decimals)
+ * by combining title character-trigram Jaccard with title+description+body word-set Jaccard.
+ */
+export function computeNearDuplicateSimilarity(a: NearDuplicateDoc, b: NearDuplicateDoc): number {
+  const normTitleA = a.title ? normalizeText(a.title).replace(/\s+/g, " ").trim() : "";
+  const normTitleB = b.title ? normalizeText(b.title).replace(/\s+/g, " ").trim() : "";
+  const textSim = jaccard(docWordSet(a), docWordSet(b));
+
+  let raw: number;
+  if (normTitleA.length === 0 && normTitleB.length === 0) {
+    raw = textSim;
+  } else {
+    let titleSim: number;
+    if (normTitleA.length === 0 || normTitleB.length === 0) {
+      titleSim = 0;
+    } else {
+      const gramsA = charTrigrams(normTitleA);
+      const gramsB = charTrigrams(normTitleB);
+      if (gramsA.size === 0 && gramsB.size === 0) {
+        titleSim = normTitleA === normTitleB ? 1 : 0;
+      } else {
+        titleSim = jaccard(gramsA, gramsB);
+      }
+    }
+    raw = NEAR_DUPLICATE_TITLE_WEIGHT * titleSim + NEAR_DUPLICATE_TEXT_WEIGHT * textSim;
+  }
+
+  return Math.round(raw * 1000) / 1000;
+}
+
+function boundedTrigramMatchExpression(terms: readonly string[]): string | undefined {
+  const grams = [...new Set(terms.flatMap(trigramsOf))].slice(0, NEAR_DUPLICATE_MAX_FTS_TRIGRAMS);
+  return grams.length > 0
+    ? grams.map((g) => `"${g.replaceAll('"', '""')}"`).join(" OR ")
+    : undefined;
+}
+
+async function findNearDuplicatePartners(
+  storage: Storage,
+  seed: NearDuplicateDoc,
+): Promise<NearDuplicateDoc[]> {
+  const partners = new Map<string, NearDuplicateDoc>();
+
+  // 1. Trigram FTS on title terms catches similar titles, inflections and typos.
+  if (seed.title) {
+    const titleTerms = parseQuery(seed.title).filter((t) => [...t].length >= 3);
+    const triMatch = boundedTrigramMatchExpression(titleTerms);
+    if (triMatch !== undefined) {
+      const triRows = await storage.all<NearDuplicateDoc>(
+        `SELECT c.id, c.title, c.description, c.body
+         FROM concepts_fts_tri f
+         JOIN concept_search cs ON cs.rid = f.rowid
+         JOIN concepts c ON c.id = cs.concept_id
+         WHERE concepts_fts_tri MATCH ?
+           AND c.id <> ?
+           AND c.status <> 'archived'
+           AND c.type <> 'Task'
+           AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+         ORDER BY bm25(concepts_fts_tri), c.id ASC
+         LIMIT ?`,
+        [triMatch, seed.id, NEAR_DUPLICATE_PARTNER_LIMIT],
+      );
+      for (const row of triRows) {
+        partners.set(row.id, row);
+      }
+    }
+  }
+
+  // 2. Word FTS on title + description + capped body catches overlapping full-text terms.
+  const wordTerms = parseQuery(
+    [
+      seed.title ?? "",
+      seed.description ?? "",
+      seed.body.slice(0, NEAR_DUPLICATE_MAX_BODY_CHARS),
+    ].join(" "),
+  );
+  const wordMatch = wordMatchExpression(wordTerms);
+  if (wordMatch !== undefined) {
+    const wordRows = await storage.all<NearDuplicateDoc>(
+      `SELECT c.id, c.title, c.description, c.body
+       FROM concepts_fts f
+       JOIN concept_search cs ON cs.rid = f.rowid
+       JOIN concepts c ON c.id = cs.concept_id
+       WHERE concepts_fts MATCH ?
+         AND c.id <> ?
+         AND c.status <> 'archived'
+         AND c.type <> 'Task'
+         AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+       ORDER BY bm25(concepts_fts), c.id ASC
+       LIMIT ?`,
+      [wordMatch, seed.id, NEAR_DUPLICATE_PARTNER_LIMIT],
+    );
+    for (const row of wordRows) {
+      if (!partners.has(row.id)) partners.set(row.id, row);
+    }
+  }
+
+  return [...partners.values()].sort((a, b) => compareId(a.id, b.id));
+}
+
+function validateMaxCandidates(value: number | undefined): number {
+  if (value === undefined) return DEFAULT_MAX_CANDIDATES;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < MIN_MAX_CANDIDATES ||
+    value > MAX_MAX_CANDIDATES
+  ) {
+    throw new LoredeskError(
+      "INVALID_ARGUMENT",
+      `max_candidates must be an integer between ${MIN_MAX_CANDIDATES} and ${MAX_MAX_CANDIDATES}`,
+      { max_candidates: value },
+    );
+  }
+  return value;
+}
+
+/**
+ * Computes the deterministic dream packet for changes in `(since_change, head_change]`.
+ * Purely SQL + TypeScript (no LLM calls). Identical DB state and `now` always produce
+ * a byte-identical packet.
+ */
+export async function computeDreamPacket(input: ComputeDreamPacketInput): Promise<DreamPacket> {
+  const { storage, since_change: sinceChange, head_change: headChange, now } = input;
+  const maxCandidates = validateMaxCandidates(input.max_candidates);
+  const nowMs = Date.parse(now);
+  if (Number.isNaN(nowMs)) {
+    throw new LoredeskError("INVALID_ARGUMENT", `Invalid ISO timestamp: '${now}'`, { now });
+  }
+  const staleCutoff = new Date(nowMs - STALE_AGE_DAYS * MS_PER_DAY).toISOString();
+  const coldCutoff = new Date(nowMs - COLD_AGE_DAYS * MS_PER_DAY).toISOString();
+
+  // 1. changed: non-archived existing concepts & tasks with revisions in (since_change, head_change]
+  //    excluding changes of kind 'sleep'.
+  const changedRows = await storage.all<CandidateRow>(
+    `SELECT
+       c.id,
+       c.type,
+       c.title,
+       COALESCE(cs.salience, ?) AS salience,
+       COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
+       c.updated_at
+     FROM concepts c
+     JOIN concept_revisions r ON r.concept_id = c.id
+     JOIN changes ch ON ch.id = r.change_id
+     LEFT JOIN concept_stats cs ON cs.concept_id = c.id
+     WHERE c.status <> 'archived'
+       AND r.change_id > ?
+       AND r.change_id <= ?
+       AND ch.kind <> 'sleep'
+     GROUP BY c.id
+     ORDER BY MAX(r.change_id) DESC, c.id ASC
+     LIMIT ?`,
+    [DEFAULT_SALIENCE, sinceChange, headChange, maxCandidates],
+  );
+
+  // 2. near_duplicates: bounded to pairs where at least one side is a changed non-task concept.
+  //    Seed count is capped independently of maxCandidates so small limits still find top pairs.
+  const seedRows = await storage.all<NearDuplicateDoc>(
+    `SELECT c.id, c.title, c.description, c.body
+     FROM concepts c
+     JOIN concept_revisions r ON r.concept_id = c.id
+     JOIN changes ch ON ch.id = r.change_id
+     WHERE c.status <> 'archived'
+       AND c.type <> 'Task'
+       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+       AND r.change_id > ?
+       AND r.change_id <= ?
+       AND ch.kind <> 'sleep'
+     GROUP BY c.id
+     ORDER BY MAX(r.change_id) DESC, c.id ASC
+     LIMIT ?`,
+    [sinceChange, headChange, NEAR_DUPLICATE_SEED_LIMIT],
+  );
+
+  const pairMap = new Map<string, NearDuplicateCandidate>();
+  for (const seed of seedRows) {
+    const partners = await findNearDuplicatePartners(storage, seed);
+    for (const partner of partners) {
+      const [a, b] =
+        compareId(seed.id, partner.id) < 0 ? [seed.id, partner.id] : [partner.id, seed.id];
+      const key = `${a}\0${b}`;
+      if (pairMap.has(key)) continue;
+      const similarity = computeNearDuplicateSimilarity(seed, partner);
+      if (similarity >= NEAR_DUPLICATE_THRESHOLD) {
+        pairMap.set(key, { a, b, similarity });
+      }
+    }
+  }
+  const nearDuplicates = [...pairMap.values()]
+    .sort((x, y) => y.similarity - x.similarity || compareId(x.a, y.a) || compareId(x.b, y.b))
+    .slice(0, maxCandidates);
+
+  // 3. orphans: non-archived, non-task, non-project concepts with no outbound or inbound links.
+  const orphanRows = await storage.all<CandidateRow>(
+    `SELECT
+       c.id,
+       c.type,
+       c.title,
+       COALESCE(cs.salience, ?) AS salience,
+       COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
+       c.updated_at
+     FROM concepts c
+     LEFT JOIN concept_stats cs ON cs.concept_id = c.id
+     WHERE c.status <> 'archived'
+       AND c.type <> 'Task'
+       AND c.type <> 'Project'
+       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.concept_id = c.id)
+       AND NOT EXISTS (SELECT 1 FROM links l WHERE l.src = c.id)
+       AND NOT EXISTS (SELECT 1 FROM links l WHERE l.dst = c.id)
+     ORDER BY c.id ASC
+     LIMIT ?`,
+    [DEFAULT_SALIENCE, maxCandidates],
+  );
+
+  // 4. broken_links: links from non-archived concepts whose dst is not an existing concept.
+  const brokenLinkRows = await storage.all<BrokenLinkCandidate>(
+    `SELECT DISTINCT l.src, l.dst
+     FROM links l
+     JOIN concepts src_c ON src_c.id = l.src
+     LEFT JOIN concepts dst_c ON dst_c.id = l.dst
+     WHERE src_c.status <> 'archived'
+       AND dst_c.id IS NULL
+     ORDER BY l.src ASC, l.dst ASC
+     LIMIT ?`,
+    [maxCandidates],
+  );
+
+  // 5. hot: non-archived concepts with reads_since_sleep + cited_by_tasks > 0.
+  const hotRows = await storage.all<CandidateRow>(
+    `SELECT
+       c.id,
+       c.type,
+       c.title,
+       COALESCE(cs.salience, ?) AS salience,
+       COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
+       c.updated_at
+     FROM concepts c
+     JOIN concept_stats cs ON cs.concept_id = c.id
+     WHERE c.status <> 'archived'
+       AND (cs.reads_since_sleep + cs.cited_by_tasks) > 0
+     ORDER BY (cs.reads_since_sleep + cs.cited_by_tasks) DESC, c.id ASC
+     LIMIT ?`,
+    [DEFAULT_SALIENCE, maxCandidates],
+  );
+
+  // 6. stale: non-archived concepts with reads >= STALE_MIN_READS and updated_at older than STALE_AGE_DAYS.
+  const staleRows = await storage.all<CandidateRow>(
+    `SELECT
+       c.id,
+       c.type,
+       c.title,
+       COALESCE(cs.salience, ?) AS salience,
+       COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
+       c.updated_at
+     FROM concepts c
+     JOIN concept_stats cs ON cs.concept_id = c.id
+     WHERE c.status <> 'archived'
+       AND cs.reads >= ?
+       AND c.updated_at < ?
+     ORDER BY cs.reads DESC, c.updated_at ASC, c.id ASC
+     LIMIT ?`,
+    [DEFAULT_SALIENCE, STALE_MIN_READS, staleCutoff, maxCandidates],
+  );
+
+  // 7. cold: non-archived concepts with salience < COLD_MAX_SALIENCE, unread (or last_read_at older
+  //    than COLD_AGE_DAYS), and updated_at older than COLD_AGE_DAYS.
+  const coldRows = await storage.all<CandidateRow>(
+    `SELECT
+       c.id,
+       c.type,
+       c.title,
+       COALESCE(cs.salience, ?) AS salience,
+       COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
+       c.updated_at
+     FROM concepts c
+     LEFT JOIN concept_stats cs ON cs.concept_id = c.id
+     WHERE c.status <> 'archived'
+       AND COALESCE(cs.salience, ?) < ?
+       AND (cs.last_read_at IS NULL OR cs.last_read_at < ?)
+       AND c.updated_at < ?
+     ORDER BY COALESCE(cs.salience, ?) ASC, c.id ASC
+     LIMIT ?`,
+    [
+      DEFAULT_SALIENCE,
+      DEFAULT_SALIENCE,
+      COLD_MAX_SALIENCE,
+      coldCutoff,
+      coldCutoff,
+      DEFAULT_SALIENCE,
+      maxCandidates,
+    ],
+  );
+
+  return {
+    changed: changedRows.map(toCandidateRef),
+    near_duplicates: nearDuplicates,
+    orphans: orphanRows.map(toCandidateRef),
+    broken_links: brokenLinkRows,
+    hot: hotRows.map(toCandidateRef),
+    stale: staleRows.map(toCandidateRef),
+    cold: coldRows.map(toCandidateRef),
+  };
+}

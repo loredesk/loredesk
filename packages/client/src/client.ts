@@ -33,6 +33,9 @@ import {
   RevertOutputSchema,
   ScratchOutputSchema,
   SearchOutputSchema,
+  SleepBeginOutputSchema,
+  type SleeperToolInput,
+  type SleeperToolOutput,
   type TagOutput,
   TagOutputSchema,
   TaskClaimOutputSchema,
@@ -224,6 +227,12 @@ export class LoredeskClient {
 
   tag(name: string): Promise<TagOutput> {
     return this.#json("POST", "/api/v1/tags", TagOutputSchema, { body: { name } });
+  }
+
+  sleepBegin(
+    input: SleeperToolInput<"sleep_begin"> = {},
+  ): Promise<SleeperToolOutput<"sleep_begin">> {
+    return this.#json("POST", "/api/v1/sleeps", SleepBeginOutputSchema, { body: input });
   }
 
   async exportTarGz(

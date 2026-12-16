@@ -25,6 +25,7 @@ import {
   RevertOutputSchema,
   ScratchOutputSchema,
   SearchOutputSchema,
+  SleepBeginOutputSchema,
   TagOutputSchema,
   TaskClaimOutputSchema,
   TaskCreateOutputSchema,
@@ -531,14 +532,18 @@ describe("REST API contract tests", () => {
     expect(tokenOrient.status).toBe(200);
     expect(OrientOutputSchema.parse(await tokenOrient.json()).actor).toBe("agent:rest-token");
 
-    // v0.1 excludes webhooks and sleeps
+    // Webhooks and PATCH /api/v1/sleeps/{id} arrive in later v0.2 PRs; POST /api/v1/sleeps requires sleeper role
     await assertErr(
       await req(app, "POST", "/api/v1/webhooks", { actor: "human:patryk", body: {} }),
       "NOT_FOUND",
     );
     await assertErr(
-      await req(app, "POST", "/api/v1/sleeps", { actor: "human:patryk", body: {} }),
+      await req(app, "PATCH", "/api/v1/sleeps/1", { actor: "human:patryk", body: {} }),
       "NOT_FOUND",
+    );
+    await assertErr(
+      await req(app, "POST", "/api/v1/sleeps", { actor: "human:patryk", body: {} }),
+      "NOT_SLEEPER",
     );
   });
 
@@ -1471,5 +1476,89 @@ describe("REST API contract tests", () => {
       }),
     });
     expect(mcpRes.status).toBe(200);
+  });
+
+  it("handles POST /api/v1/sleeps with role enforcement, validation, and concurrency errors", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    // 1. Non-sleeper gets 403 NOT_SLEEPER
+    const nonSleeperRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:regular",
+      body: {},
+    });
+    expect(nonSleeperRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await nonSleeperRes.json()).error.code).toBe("NOT_SLEEPER");
+
+    // 2. Grant sleeper role; empty desk returns 409 NOTHING_TO_DO
+    await desk.actors.grantRole("agent:night", "sleeper");
+    const emptyRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+    });
+    expect(emptyRes.status).toBe(409);
+    expect(ErrorEnvelopeSchema.parse(await emptyRes.json()).error.code).toBe("NOTHING_TO_DO");
+
+    // 3. Invalid input returns 400 INVALID_INPUT
+    const badLeaseRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: { lease_seconds: 10 },
+    });
+    expect(badLeaseRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badLeaseRes.json()).error.code).toBe("INVALID_INPUT");
+
+    const badMaxRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: { max_candidates: 0 },
+    });
+    expect(badMaxRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badMaxRes.json()).error.code).toBe("INVALID_INPUT");
+
+    // 4. Write a concept -> POST /api/v1/sleeps returns 201 with valid dream packet
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing",
+      body: "10% discount cap.",
+    });
+
+    const okRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: { lease_seconds: 900, max_candidates: 15 },
+    });
+    expect(okRes.status).toBe(201);
+    const parsed = SleepBeginOutputSchema.parse(await okRes.json());
+    expect(parsed.sleep_id).toBe(1);
+    expect(parsed.since_change).toBe("c-0");
+    expect(parsed.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
+    expect(parsed.limits).toEqual({ max_ops: 200, protect: "human" });
+
+    // 5. Concurrent call returns 409 SLEEP_RUNNING
+    const conflictRes = await req(app, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: {},
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(ErrorEnvelopeSchema.parse(await conflictRes.json()).error.code).toBe("SLEEP_RUNNING");
+
+    // 6. Token mode: requires valid Bearer token for sleeper
+    clock.advance(900_000); // expire lease so next begin can succeed
+    const tokenApp = createApp({ desk, authMode: "token" });
+    const unauthRes = await req(tokenApp, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: {},
+    });
+    expect(unauthRes.status).toBe(401);
+
+    const nightToken = (await desk.actors.issueToken("agent:night")).token ?? "";
+    const tokenOkRes = await req(tokenApp, "POST", "/api/v1/sleeps", {
+      token: nightToken,
+      body: {},
+    });
+    expect(tokenOkRes.status).toBe(201);
+    expect(SleepBeginOutputSchema.parse(await tokenOkRes.json()).sleep_id).toBe(2);
   });
 });

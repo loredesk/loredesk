@@ -113,6 +113,8 @@ describe("migrations", () => {
       "concept_stats",
       "sections",
       "link_meta",
+      "sleeps",
+      "actor_roles",
     ]) {
       expect(tables).toContain(t);
     }
@@ -351,5 +353,77 @@ describe("migrations", () => {
 
     // sections table exists and starts empty.
     expect(await s.all("SELECT * FROM sections")).toEqual([]);
+  });
+
+  it("008_sleep migrates cleanly on a DB already at 007 with existing data", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock("2026-12-16T09:00:00.000Z").now;
+
+    // Apply 001 through 007 and seed data
+    await migrate(
+      s,
+      all.filter((m) => m.id < "008"),
+      now,
+    );
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:night",
+      "agent",
+      "night",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    await s.run(
+      `INSERT INTO concepts (id, type, title, tags, extra, body, status, author, version, created_at, updated_at)
+       VALUES ('company/pricing', 'Policy', 'Pricing', '[]', '{}', '10%', 'published', 'agent:night', 1, 't', 't')`,
+    );
+    await s.run("INSERT INTO concept_stats (concept_id, reads) VALUES ('company/pricing', 5)");
+
+    // Apply 008_sleep
+    expect(
+      await migrate(
+        s,
+        all.filter((m) => m.id < "009"),
+        now,
+      ),
+    ).toEqual(["008_sleep"]);
+
+    // Existing data preserved
+    expect(
+      await s.get("SELECT reads FROM concept_stats WHERE concept_id = 'company/pricing'"),
+    ).toEqual({ reads: 5 });
+
+    // actor_roles enforces CHECK and FK cascade
+    await s.run(
+      "INSERT INTO actor_roles (actor, role, granted_at) VALUES ('agent:night', 'sleeper', ?)",
+      [now()],
+    );
+    await expect(
+      s.run(
+        "INSERT INTO actor_roles (actor, role, granted_at) VALUES ('agent:night', 'admin', ?)",
+        [now()],
+      ),
+    ).rejects.toThrow();
+
+    // sleeps enforces state CHECK and stores head_change + default ops '[]'
+    await s.run(
+      `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, started_at)
+       VALUES ('agent:night', 'running', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
+    );
+    const sleepRow = await s.get<{ head_change: number; ops: string }>(
+      "SELECT head_change, ops FROM sleeps WHERE id = 1",
+    );
+    expect(sleepRow).toEqual({ head_change: 1, ops: "[]" });
+    await expect(
+      s.run(
+        `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, started_at)
+         VALUES ('agent:night', 'bogus', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
+      ),
+    ).rejects.toThrow();
+
+    // Index exists
+    const indexes = (
+      await s.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")
+    ).map((r) => r.name);
+    expect(indexes).toContain("sleeps_state_id");
   });
 });

@@ -170,6 +170,20 @@ describe("@loredesk/client", () => {
     const client = createClient({ baseUrl: server.url, token: actor.token ?? "" });
     const orient = await client.orient();
     expect(orient.actor).toBe("agent:sleeper");
+
+    // sleepBegin enforces sleeper role and returns typed SleepBeginOutput once granted
+    await expect(client.sleepBegin()).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 403,
+      code: "NOT_SLEEPER",
+    } satisfies Partial<LoredeskClientError>);
+
+    await server.desk.actors.grantRole("agent:sleeper", "sleeper");
+    await client.write({ id: "company/pricing", type: "Policy", title: "Pricing", body: "10%." });
+    const begun = await client.sleepBegin({ lease_seconds: 900, max_candidates: 10 });
+    expect(begun.sleep_id).toBe(1);
+    expect(begun.since_change).toBe("c-0");
+    expect(begun.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
   });
 
   it("reaches history and diff of a concept even when child concepts named /history or /diff exist", async () => {
