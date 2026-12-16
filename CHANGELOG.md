@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Public read-only desk: `--public-read` (`LOREDESK_PUBLIC_READ=1`). Anonymous visitors can read published knowledge over the web UI, REST `GET` and the read-only MCP tools; anonymous writes, `inbox` and `export` return `403 PUBLIC_READ_ONLY`. Actors with a Bearer token read and write as before. Health reports `auth: "public-read"`. (#16)
-- Anonymous reads are rate limited per client IP: `--public-rate-limit <rpm>` (default 120, `0` disables); over the limit returns `429 RATE_LIMITED` with `Retry-After`. Token requests are not limited.
+- Anonymous reads are rate limited per client IP: `--public-rate-limit <rpm>` (default 600, `0` disables); over the limit returns `429 RATE_LIMITED` with `Retry-After`. Token requests, `GET /api/v1/health`, and static UI assets are exempt.
 - `--trust-proxy` (`LOREDESK_TRUST_PROXY=1`), off by default: key the anonymous rate limit by `CF-Connecting-IP`, then the left-most valid `X-Forwarded-For` entry. Enable it only behind a trusted proxy.
 - The web UI in public-read mode shows a "Read-only public desk" banner without a token and hides write controls.
 - Usage stats and sections: migration `007_stats.sql` adds `concept_stats` (reads, last read, cited-by-tasks, plus counters and columns reserved for a future release), `sections` (folder descriptions) and `link_meta` (preserved link weight and kind). The migration only adds tables and backfills; it is safe on a 0.1.0 database. (#15)
@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Public-read hardening from review: drafts, scratchpads, inbox items, tokens and actor fields beyond id and name are hidden from anonymous callers; published tasks with a pending draft stay visible with their published content; anonymous reads do not write to the database; published prose is not altered by redaction, and only real references to drafts (link targets and full draft ids) are redacted.
+- Web UI shows `Too many requests, retry in Ns` (from `Retry-After`) instead of `Connection error` on HTTP `429 RATE_LIMITED` responses, and hides the placeholder salience bar on the concept page.
 
 ### Documentation
 

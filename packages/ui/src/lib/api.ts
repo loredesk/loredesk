@@ -24,18 +24,73 @@ import type {
   WriteConceptOutput,
 } from "./types.js";
 
+export const DEFAULT_RATE_LIMIT_RETRY_AFTER = 60;
+
+export function parseRetryAfterSeconds(headerValue: string | null): number | undefined {
+  if (headerValue === null) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (Number.isSafeInteger(seconds) && seconds > 0) {
+      return seconds;
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const diff = Math.ceil((dateMs - Date.now()) / 1000);
+    if (diff > 0) return diff;
+  }
+  return undefined;
+}
+
+export function formatRateLimitMessage(retryAfter?: number): string {
+  const seconds =
+    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+      ? Math.ceil(retryAfter)
+      : DEFAULT_RATE_LIMIT_RETRY_AFTER;
+  return `Too many requests, retry in ${seconds}s`;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly details: Record<string, unknown> | undefined;
+  readonly retryAfter: number | undefined;
 
-  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>,
+    retryAfter?: number,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfter = retryAfter;
   }
+}
+
+export function isRateLimitError(error: unknown): error is ApiError {
+  return error instanceof ApiError && (error.status === 429 || error.code === "RATE_LIMITED");
+}
+
+export function formatApiError(
+  error: unknown,
+  options: { includeCode?: boolean; fallback?: string } = {},
+): string {
+  if (isRateLimitError(error)) {
+    return formatRateLimitMessage(error.retryAfter);
+  }
+  if (error instanceof ApiError) {
+    return options.includeCode ? `[${error.code}] ${error.message}` : error.message;
+  }
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return options.fallback ?? String(error);
 }
 
 function encodeConceptPath(id: string): string {
@@ -165,7 +220,16 @@ export function createApiClient(
       } catch {
         // Non-JSON response
       }
-      const err = new ApiError(res.status, code, message, details);
+      const isRateLimited = res.status === 429 || code === "RATE_LIMITED";
+      const parsedRetryAfter = parseRetryAfterSeconds(res.headers.get("retry-after"));
+      const retryAfter = isRateLimited
+        ? (parsedRetryAfter ?? DEFAULT_RATE_LIMIT_RETRY_AFTER)
+        : parsedRetryAfter;
+      if (isRateLimited) {
+        if (code === "HTTP_ERROR") code = "RATE_LIMITED";
+        message = formatRateLimitMessage(retryAfter);
+      }
+      const err = new ApiError(res.status, code, message, details, retryAfter);
       if (res.status === 401 || code === "UNAUTHORIZED") {
         onUnauthorized?.(err);
       } else if (res.status === 403 && code === "PUBLIC_READ_ONLY") {

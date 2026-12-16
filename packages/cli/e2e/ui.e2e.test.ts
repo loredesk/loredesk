@@ -240,6 +240,8 @@ describeUi("loredesk Web UI browser e2e", () => {
       .waitFor({ state: "visible" });
     await page.getByText(/Up to 10% off list price/).waitFor({ state: "visible" });
     await page.getByText(/Net-14 from invoice date/).waitFor({ state: "visible" });
+    await page.locator(".prop-key", { hasText: "Reads" }).waitFor({ state: "visible" });
+    expect(await page.locator(".prop-key", { hasText: "Salience" }).count()).toBe(0);
 
     await page
       .getByRole("navigation", { name: "Primary navigation" })

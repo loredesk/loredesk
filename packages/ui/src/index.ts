@@ -4,6 +4,11 @@ export {
   ApiError,
   type CreateApiClientOptions,
   createApiClient,
+  DEFAULT_RATE_LIMIT_RETRY_AFTER,
+  formatApiError,
+  formatRateLimitMessage,
+  isRateLimitError,
+  parseRetryAfterSeconds,
 } from "./lib/api.js";
 export {
   type BuildExploreOptions,

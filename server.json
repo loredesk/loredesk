@@ -21,6 +21,22 @@
         {
           "type": "positional",
           "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--as",
+          "default": "agent:assistant",
+          "description": "Actor id the MCP session acts as, e.g. agent:assistant or human:patryk.",
+          "isRequired": false
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "LOREDESK_DB",
+          "format": "filepath",
+          "default": "./lore.db",
+          "description": "Path to the SQLite desk database. Defaults to ./lore.db in the working directory.",
+          "isRequired": false
         }
       ]
     }

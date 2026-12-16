@@ -2499,28 +2499,6 @@ form .btn:not(.btn-sm) {
   word-break: break-word;
 }
 
-.salience-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.salience-track {
-  display: block;
-  flex: 1;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
-}
-
-.salience-fill {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  border-radius: 999px;
-}
-
 .backlink-row {
   display: flex;
   align-items: center;

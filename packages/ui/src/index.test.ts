@@ -8,7 +8,13 @@ import {
   resolveMarkdownConceptLink,
   tasksHref,
 } from "./index.js";
-import { ApiError, createApiClient } from "./lib/api.js";
+import {
+  ApiError,
+  createApiClient,
+  DEFAULT_RATE_LIMIT_RETRY_AFTER,
+  formatApiError,
+  isRateLimitError,
+} from "./lib/api.js";
 import {
   buildTimelineTicks,
   isValidActorId,
@@ -391,6 +397,97 @@ describe("@loredesk/ui", () => {
       expect(readOnlyErrors).toHaveLength(1);
       expect(readOnlyErrors[0]?.status).toBe(403);
       expect(readOnlyErrors[0]?.code).toBe("PUBLIC_READ_ONLY");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("maps HTTP 429 RATE_LIMITED with Retry-After header and sensible fallback", async () => {
+    const originalFetch = globalThis.fetch;
+    let mode: "with-header" | "missing-header" | "plain-text" = "with-header";
+    globalThis.fetch = (async () => {
+      if (mode === "with-header") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "RATE_LIMITED",
+              message: "Rate limit exceeded for anonymous public reads.",
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "42",
+            },
+          },
+        );
+      }
+      if (mode === "missing-header") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "RATE_LIMITED",
+              message: "Rate limit exceeded.",
+            },
+          }),
+          { status: 429, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Too Many Requests", {
+        status: 429,
+        headers: { "content-type": "text/plain", "retry-after": "15" },
+      });
+    }) as typeof globalThis.fetch;
+
+    try {
+      const api = createApiClient({ baseUrl: "http://127.0.0.1:4747" });
+
+      mode = "with-header";
+      let err: unknown;
+      try {
+        await api.orient();
+      } catch (caught) {
+        err = caught;
+      }
+      expect(err).toBeInstanceOf(ApiError);
+      expect(isRateLimitError(err)).toBe(true);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(429);
+      expect(apiErr.code).toBe("RATE_LIMITED");
+      expect(apiErr.retryAfter).toBe(42);
+      expect(apiErr.message).toBe("Too many requests, retry in 42s");
+      expect(formatApiError(apiErr, { includeCode: true })).toBe("Too many requests, retry in 42s");
+
+      mode = "missing-header";
+      try {
+        await api.orient();
+      } catch (caught) {
+        err = caught;
+      }
+      const fallbackErr = err as ApiError;
+      expect(fallbackErr.status).toBe(429);
+      expect(fallbackErr.code).toBe("RATE_LIMITED");
+      expect(fallbackErr.retryAfter).toBe(DEFAULT_RATE_LIMIT_RETRY_AFTER);
+      expect(fallbackErr.message).toBe(
+        `Too many requests, retry in ${DEFAULT_RATE_LIMIT_RETRY_AFTER}s`,
+      );
+
+      mode = "plain-text";
+      try {
+        await api.orient();
+      } catch (caught) {
+        err = caught;
+      }
+      const plainErr = err as ApiError;
+      expect(plainErr.status).toBe(429);
+      expect(plainErr.code).toBe("RATE_LIMITED");
+      expect(plainErr.retryAfter).toBe(15);
+      expect(plainErr.message).toBe("Too many requests, retry in 15s");
+
+      const otherErr = new ApiError(500, "INTERNAL", "Boom");
+      expect(isRateLimitError(otherErr)).toBe(false);
+      expect(formatApiError(otherErr, { includeCode: true })).toBe("[INTERNAL] Boom");
     } finally {
       globalThis.fetch = originalFetch;
     }

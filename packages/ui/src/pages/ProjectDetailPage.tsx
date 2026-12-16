@@ -13,8 +13,7 @@ import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatLeaseRemaining,
   isValidActorId,
@@ -208,7 +207,7 @@ export function ProjectDetailPage({
       await load();
       onTasksChanged?.();
     } catch (err: unknown) {
-      setCreateError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setCreateError(formatApiError(err, { includeCode: true }));
     } finally {
       setCreating(false);
     }

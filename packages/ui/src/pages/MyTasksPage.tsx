@@ -5,8 +5,7 @@ import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatClockTime,
   formatDueDate,
@@ -328,8 +327,7 @@ export function MyTasksPage({
     navigateTo(tasksHref(id), true);
   };
 
-  const formatErr = (err: unknown): string =>
-    err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err);
+  const formatErr = (err: unknown): string => formatApiError(err, { includeCode: true });
 
   const isAssignedToOther =
     selectedTask !== undefined &&

@@ -4,8 +4,7 @@ import { IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError, isRateLimitError } from "../lib/api.js";
 import {
   formatRelativeTimeLong,
   shortPriorityLabel,
@@ -104,8 +103,11 @@ export function HomePage({
         .then((res) => {
           if (active) setHits(res.hits);
         })
-        .catch(() => {
-          if (active) setHits([]);
+        .catch((err: unknown) => {
+          if (active) {
+            setHits([]);
+            if (isRateLimitError(err)) setError(formatApiError(err));
+          }
         })
         .finally(() => {
           if (active) setSearching(false);
@@ -129,8 +131,11 @@ export function HomePage({
       .then((res) => {
         if (active) setFolderConcepts(res.concepts);
       })
-      .catch(() => {
-        if (active) setFolderConcepts([]);
+      .catch((err: unknown) => {
+        if (active) {
+          setFolderConcepts([]);
+          if (isRateLimitError(err)) setError(formatApiError(err));
+        }
       })
       .finally(() => {
         if (active) setLoadingFolder(false);
@@ -160,7 +165,7 @@ export function HomePage({
       });
       navigateTo(conceptHref(id));
     } catch (err: unknown) {
-      setCreateError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setCreateError(formatApiError(err, { includeCode: true }));
     } finally {
       setCreating(false);
     }

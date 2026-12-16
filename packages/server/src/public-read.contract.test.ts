@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,7 +19,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_HEADER, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { startNodeServer } from "./node-server.js";
-import { createRateLimiter, normalizeIpCandidate } from "./rate-limit.js";
+import {
+  createRateLimiter,
+  DEFAULT_PUBLIC_RATE_LIMIT,
+  normalizeIpCandidate,
+} from "./rate-limit.js";
 
 interface ToolCallResult {
   isError?: boolean;
@@ -656,7 +660,7 @@ describe("public-read auth mode contract tests", () => {
     expect(JSON.stringify(parseToolJson(scratchRes))).toContain("scratch-secret-value-4242");
   });
 
-  it("rate-limits anonymous API/MCP requests with 429 RATE_LIMITED and Retry-After without limiting tokens or static UI", async () => {
+  it("rate-limits anonymous API/MCP requests with 429 RATE_LIMITED and Retry-After without limiting tokens, health, or static UI", async () => {
     const clock = createFakeClock("2026-12-16T10:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });
     const desk = createDesk({ storage, clock });
@@ -668,6 +672,8 @@ describe("public-read auth mode contract tests", () => {
     const uiDir = await mkdtemp(join(tmpdir(), "loredesk-rl-ui-"));
     cleanups.push(() => rm(uiDir, { recursive: true, force: true }));
     await writeFile(join(uiDir, "index.html"), "<html><body>OK</body></html>", "utf8");
+    await mkdir(join(uiDir, "assets"), { recursive: true });
+    await writeFile(join(uiDir, "assets", "app.js"), "console.log('ok');", "utf8");
 
     const app = createApp({
       desk,
@@ -676,11 +682,19 @@ describe("public-read auth mode contract tests", () => {
       uiDir,
     });
 
-    // Static UI requests do not consume the anonymous API rate limit
+    // Static UI requests (HTML and /assets/*) do not consume the anonymous API rate limit
     for (let i = 0; i < 5; i++) {
-      const uiRes = await app.request("/");
-      expect(uiRes.status).toBe(200);
+      expect((await app.request("/")).status).toBe(200);
+      expect((await app.request("/assets/app.js")).status).toBe(200);
     }
+
+    // Many anonymous /api/v1/health requests never 429 and do not consume the API bucket
+    for (let i = 0; i < 10; i++) {
+      const healthRes = await app.request("/api/v1/health");
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({ ok: true, auth: "public-read" });
+    }
+    expect((await app.request("/api/v1/health", { method: "HEAD" })).status).toBe(200);
 
     // 3 anonymous API requests succeed (even with varying X-Forwarded-For, which is ignored)
     for (let i = 0; i < 3; i++) {
@@ -701,8 +715,14 @@ describe("public-read auth mode contract tests", () => {
     const limitedBody = ErrorEnvelopeSchema.parse(await limitedRes.json());
     expect(limitedBody.error.code).toBe("RATE_LIMITED");
 
-    // Static UI is STILL unaffected while anonymous API bucket is exhausted
+    // /api/v1/health and static UI assets are STILL unaffected while anonymous API bucket is exhausted
+    for (let i = 0; i < 5; i++) {
+      const healthRes = await app.request("/api/v1/health");
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toEqual({ ok: true, auth: "public-read" });
+    }
     expect((await app.request("/")).status).toBe(200);
+    expect((await app.request("/assets/app.js")).status).toBe(200);
 
     // Valid Bearer token requests are NEVER rate-limited
     for (let i = 0; i < 5; i++) {
@@ -726,6 +746,36 @@ describe("public-read auth mode contract tests", () => {
     for (let i = 0; i < 10; i++) {
       expect((await unlimitedApp.request("/api/v1/concepts")).status).toBe(200);
     }
+  });
+
+  it("defaults anonymous public rate limit to 600 requests/min on the server", async () => {
+    expect(DEFAULT_PUBLIC_RATE_LIMIT).toBe(600);
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await seedPublicDesk(desk);
+
+    const defaultApp = createApp({
+      desk,
+      authMode: "public-read",
+      uiDir: false,
+    });
+
+    for (let i = 0; i < 600; i++) {
+      const res = await defaultApp.request("/api/v1/actors");
+      expect(res.status).toBe(200);
+    }
+
+    const overLimit = await defaultApp.request("/api/v1/actors");
+    expect(overLimit.status).toBe(429);
+    const body = ErrorEnvelopeSchema.parse(await overLimit.json());
+    expect(body.error.code).toBe("RATE_LIMITED");
+
+    // Health stays 200 even after hitting the default 600 rpm limit
+    expect((await defaultApp.request("/api/v1/health")).status).toBe(200);
   });
 
   it("prunes expired buckets in createRateLimiter to keep memory bounded", () => {
