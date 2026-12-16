@@ -2,11 +2,14 @@ export {
   ACTOR_HEADER,
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
+  type HttpPrincipal,
   isLoopbackHost,
   isUnspecifiedHost,
   type ResolveHttpActorOptions,
   resolveAuthMode,
   resolveHttpActor,
+  resolveHttpPrincipal,
+  tryResolveBearerActor,
 } from "./actor.js";
 export { type CreateAppOptions, createApp } from "./app.js";
 export {
@@ -22,7 +25,7 @@ export {
   type ServerHealthInfo,
   writeServerDiscovery,
 } from "./discovery.js";
-export { callTool } from "./mcp/dispatch.js";
+export { callPublicReadTool, callTool } from "./mcp/dispatch.js";
 export { handleMcpHttpRequest, type McpHttpOptions } from "./mcp/http.js";
 export {
   type CreateMcpServerOptions,
@@ -43,6 +46,16 @@ export {
   type StartNodeServerOptions,
   startNodeServer,
 } from "./node-server.js";
+export {
+  createRateLimiter,
+  DEFAULT_PUBLIC_RATE_LIMIT,
+  type GetClientIpOptions,
+  getClientIp,
+  normalizeIpCandidate,
+  type RateLimiter,
+  type RateLimiterOptions,
+  type RateLimitResult,
+} from "./rate-limit.js";
 export { type RegisterRestOptions, registerRestRoutes } from "./rest/routes.js";
 export { createTarGz } from "./rest/tar.js";
 export {

@@ -70,8 +70,8 @@ export class LoredeskClientError extends Error {
 
 export interface HealthResult {
   ok: boolean;
-  db: string;
-  auth?: "local" | "token";
+  db?: string;
+  auth?: "local" | "token" | "public-read";
 }
 
 function encodeConceptPath(id: string): string {

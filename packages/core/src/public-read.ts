@@ -1,0 +1,2056 @@
+import { createTwoFilesPatch } from "diff";
+import type { Definition, Nodes } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import type { Clock } from "./clock.js";
+import {
+  fallbackPublicConcepts,
+  type HistoricalConcept,
+  publicConceptAt,
+  publicConceptsAt,
+  resolveAsOf,
+} from "./concepts/asof.js";
+import type { ChangeKind, ChangeService, ConceptRow } from "./concepts/change-service.js";
+import { conceptFromState, frontmatterChanges, loadState } from "./concepts/change-service.js";
+import { decodeMeta, loadRevisionState } from "./concepts/revisions.js";
+import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "./concepts/structured.js";
+import type {
+  Concept,
+  ConceptState,
+  DiffResult,
+  HistoryEntry,
+  ReadInput,
+  ReadResult,
+} from "./concepts/types.js";
+import type {
+  ChangeSummary,
+  ConceptListItem,
+  EventItem,
+  ListChangesQuery,
+  ListConceptsQuery,
+  ListEventsQuery,
+  ListTasksQuery,
+  ProjectSummary,
+  ProjectTaskCounts,
+  TaskListItem,
+} from "./contracts/rest.js";
+import { LoredeskError } from "./errors.js";
+import type { ConceptStatus } from "./frontmatter.js";
+import {
+  folderOf,
+  type GraphQuery,
+  type GraphResult,
+  type GraphService,
+} from "./graph/graph-service.js";
+import { formatChangeId, parseChangeId } from "./ids.js";
+import {
+  type DraftResolutionContext,
+  extractLinksWithUrls,
+  extractPublicLinks,
+  resolveDraftLinkTarget,
+  textOf,
+} from "./links.js";
+import type {
+  SearchDocSnapshot,
+  SearchInput,
+  SearchResult,
+  SearchService,
+} from "./search/search-service.js";
+import type { Storage } from "./storage/types.js";
+import { type OrientResult, RECENT_CHANGES } from "./tasks/inbox-service.js";
+import { isFinished } from "./tasks/state.js";
+import type {
+  ProjectStateName,
+  TaskFields,
+  TaskRef,
+  TaskState,
+  TaskStateName,
+} from "./tasks/types.js";
+
+/** Redacted actor shape returned to anonymous callers in `public-read` mode. */
+export interface PublicActorSummary {
+  id: string;
+  name: string;
+}
+
+const REDACTED = "[redacted]";
+const TOKEN_LITERAL_RE = /\bld_[A-Za-z0-9_-]{20,}\b/g;
+const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
+const AUTOLINK_RE = /<([^<>\s\r\n]+)>/g;
+const CODE_DEF_LINE_RE =
+  /^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^<>\r\n]+)>|([^\s\r\n]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/gm;
+const CODE_INLINE_LINK_RE =
+  /!?\[([^[\]\r\n]*)\]\([ \t]*(?:<([^<>\r\n]+)>|([^)\s\r\n]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*\)/g;
+const CODE_REF_LINK_RE = /!?\[([^[\]\r\n]+)\]\[([^[\]\r\n]*)\]/g;
+const CODE_SHORTCUT_LINK_RE = /!?\[([^[\]\r\n]+)\]/g;
+
+/**
+ * Explicit allow-list of event kinds visible to anonymous callers in `public-read` mode.
+ * Deny-by-default: `task.commented` (inbox chatter), `lease.expired`, `task.due`,
+ * `task.remind`, `task.recurred`, `scratch.*`, `inbox.*`, `sleep.*`, and any unknown
+ * future event kinds are excluded.
+ */
+const PUBLIC_EVENT_KINDS = [
+  "concept.written",
+  "concept.status_changed",
+  "change.reverted",
+  "project.created",
+  "task.created",
+  "task.assigned",
+  "task.claimed",
+  "task.released",
+  "task.blocked",
+  "task.unblocked",
+  "task.ready",
+  "task.done",
+  "task.cancelled",
+] as const;
+
+const PUBLIC_EVENT_KIND_SET: ReadonlySet<string> = new Set(PUBLIC_EVENT_KINDS);
+const PUBLIC_EVENT_KINDS_SQL = PUBLIC_EVENT_KINDS.map((k) => `'${k}'`).join(", ");
+
+/**
+ * SQL predicate matching a `concept_revisions` row (with table alias `alias`) that is
+ * publicly visible: either a non-draft snapshot, or a tombstone whose immediately
+ * preceding non-draft/tombstone revision was a non-draft snapshot (never a draft delete).
+ */
+function publicRevisionSql(alias: string): string {
+  return `(
+    (${alias}.snapshot IS NOT NULL AND COALESCE(json_extract(${alias}.snapshot, '$.status'), 'published') <> 'draft')
+    OR (
+      ${alias}.snapshot IS NULL
+      AND EXISTS (
+        SELECT 1 FROM concept_revisions prev
+        WHERE prev.concept_id = ${alias}.concept_id
+          AND prev.version = (
+            SELECT MAX(p2.version) FROM concept_revisions p2
+            WHERE p2.concept_id = ${alias}.concept_id
+              AND p2.version < ${alias}.version
+              AND (p2.snapshot IS NULL OR COALESCE(json_extract(p2.snapshot, '$.status'), 'published') <> 'draft')
+          )
+          AND prev.snapshot IS NOT NULL
+      )
+    )
+  )`;
+}
+
+/**
+ * SQL predicate matching a `changes` row (with alias `changeAlias`) that touched at least
+ * one publicly visible revision.
+ */
+function publicChangeExistsSql(changeAlias: string): string {
+  return `EXISTS (
+    SELECT 1 FROM concept_revisions r
+    WHERE r.change_id = ${changeAlias}.id
+      AND ${publicRevisionSql("r")}
+  )`;
+}
+
+/**
+ * SQL predicate matching a `changes` row (with alias `changeAlias`) that ALSO touched at
+ * least one hidden (draft or draft-tombstone) revision. Mixed changes must never expose
+ * their combined raw `changes.message`.
+ */
+function hasHiddenRevisionSql(changeAlias: string): string {
+  return `EXISTS (
+    SELECT 1 FROM concept_revisions hr
+    WHERE hr.change_id = ${changeAlias}.id
+      AND NOT ${publicRevisionSql("hr")}
+  )`;
+}
+
+const PUBLIC_CHANGE_EXISTS_SQL = publicChangeExistsSql("ch");
+const HAS_HIDDEN_REVISION_SQL = hasHiddenRevisionSql("ch");
+
+/** SQL predicate matching concept ids that have at least one non-draft non-deleted revision. */
+const CONCEPT_HAS_PUBLIC_REVISION_SQL = `EXISTS (
+  SELECT 1 FROM concept_revisions r
+  WHERE r.concept_id = e.concept_id
+    AND r.snapshot IS NOT NULL
+    AND COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft'
+)`;
+
+function uniqueInOrder(values: Iterable<string>): string[] {
+  return [...new Set(values)];
+}
+
+function escapeRegex(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+interface RedactionContext {
+  readonly publicConceptIds: ReadonlySet<string>;
+  readonly draftOnlyIds: ReadonlySet<string>;
+  readonly draftCtx: DraftResolutionContext;
+  redactText(text: string): string;
+  redactMarkdown(body: string, fromId: string): string;
+  sanitizeTaskRefs(refs: readonly TaskRef[], fromId: string): TaskRef[];
+  sanitizeState(id: string, state: ConceptState): ConceptState;
+}
+
+interface TextRedactor {
+  redact(text: string): string;
+  hasSecret(text: string): boolean;
+}
+
+function buildTextRedactor(options: {
+  draftOnlyIds: ReadonlySet<string>;
+  tokenHashes: readonly string[];
+}): TextRedactor {
+  const hashPatterns = options.tokenHashes
+    .filter((h) => h.length > 0)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegex);
+  const hashRe = hashPatterns.length > 0 ? new RegExp(hashPatterns.join("|"), "gi") : undefined;
+
+  // Redact only exact full `folder/slug` draft-only ids as whole tokens (including optional
+  // relative prefixes and/or `concepts/` / `api/v1/concepts/` route prefixes, percent-encoded
+  // slashes, or `.md`); ordinary prose, draft titles, bare folder names, and external URLs
+  // are never redacted.
+  const idPatterns = [...options.draftOnlyIds]
+    .filter((id) => id.includes("/"))
+    .sort((a, b) => b.length - a.length)
+    .map((id) => {
+      const escapedId = id.split("/").map(escapeRegex).join("(?:\\/|%2f)");
+      return `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/)?(?:(?:api\\/v1\\/)?concepts\\/)?${escapedId}(?:\\.md)?(?![a-zA-Z0-9_/-])`;
+    });
+  const idRe = idPatterns.length > 0 ? new RegExp(idPatterns.join("|"), "gi") : undefined;
+
+  const testRe = (re: RegExp, text: string): boolean => {
+    re.lastIndex = 0;
+    const hit = re.test(text);
+    re.lastIndex = 0;
+    return hit;
+  };
+
+  return {
+    redact(text: string): string {
+      if (text === "") return text;
+      let out = text.replace(TOKEN_LITERAL_RE, REDACTED);
+      if (hashRe) out = out.replace(hashRe, REDACTED);
+      if (idRe) out = out.replace(idRe, REDACTED);
+      return out;
+    },
+    hasSecret(text: string): boolean {
+      if (text === "") return false;
+      if (testRe(TOKEN_LITERAL_RE, text)) return true;
+      if (hashRe && testRe(hashRe, text)) return true;
+      if (idRe && testRe(idRe, text)) return true;
+      return false;
+    },
+  };
+}
+
+function resolvesToDraft(url: string, fromId: string, draftCtx: DraftResolutionContext): boolean {
+  return resolveDraftLinkTarget(url, fromId, draftCtx) !== undefined;
+}
+
+interface Span {
+  start: number;
+  end: number;
+}
+
+interface CodeRegion extends Span {
+  isBlock: boolean;
+}
+
+interface TextReplacement extends Span {
+  replacement: string;
+}
+
+function overlaps(spans: readonly Span[], start: number, end: number): boolean {
+  return spans.some((s) => start < s.end && end > s.start);
+}
+
+function looksLikeAutolinkPath(target: string): boolean {
+  const pathOnly = target.trim().replace(/[?#].*$/, "");
+  if (pathOnly === "") return false;
+  return /[^/]\/[^/]/.test(pathOnly) || /\.md$/i.test(pathOnly);
+}
+
+function expandDefinitionLineSpan(body: string, start: number, end: number): Span {
+  let s = start;
+  let e = end;
+  while (s > 0 && (body[s - 1] === " " || body[s - 1] === "\t")) s--;
+  while (e < body.length && (body[e] === " " || body[e] === "\t")) e++;
+  if (body[e] === "\r" && body[e + 1] === "\n") {
+    e += 2;
+  } else if (body[e] === "\n") {
+    e += 1;
+  } else if (s > 0 && body[s - 1] === "\n") {
+    s -= 1;
+    if (s > 0 && body[s - 1] === "\r") s -= 1;
+  }
+  return { start: s, end: e };
+}
+
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function normalizeRefId(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Text-scans a fenced, indented, or inline code region for link syntaxes pointing to drafts:
+ * definition lines (block code only), inline links/images (including titled and `<url>`),
+ * wiki-links, reference links/images, and angle-bracket autolinks. External URLs stay untouched.
+ */
+function scanCodeRegionDraftLinks(
+  text: string,
+  baseOffset: number,
+  isBlock: boolean,
+  docDefs: ReadonlyMap<string, string>,
+  fromId: string,
+  draftCtx: DraftResolutionContext,
+): TextReplacement[] {
+  const defs = new Map<string, string>(docDefs);
+  const local: TextReplacement[] = [];
+
+  if (isBlock) {
+    CODE_DEF_LINE_RE.lastIndex = 0;
+    for (let m = CODE_DEF_LINE_RE.exec(text); m !== null; m = CODE_DEF_LINE_RE.exec(text)) {
+      const refId = normalizeRefId(m[1] ?? "");
+      const url = (m[2] ?? m[3] ?? "").trim();
+      if (refId === "" || url === "") continue;
+      defs.set(refId, url);
+      if (resolvesToDraft(url, fromId, draftCtx)) {
+        const lineSpan = expandDefinitionLineSpan(text, m.index, m.index + m[0].length);
+        local.push({
+          start: baseOffset + lineSpan.start,
+          end: baseOffset + lineSpan.end,
+          replacement: "",
+        });
+      }
+    }
+    CODE_DEF_LINE_RE.lastIndex = 0;
+  }
+
+  CODE_INLINE_LINK_RE.lastIndex = 0;
+  for (let m = CODE_INLINE_LINK_RE.exec(text); m !== null; m = CODE_INLINE_LINK_RE.exec(text)) {
+    const start = baseOffset + m.index;
+    const end = start + m[0].length;
+    if (overlaps(local, start, end)) continue;
+    const label = m[1] ?? "";
+    const url = (m[2] ?? m[3] ?? "").trim();
+    if (resolvesToDraft(url, fromId, draftCtx)) {
+      local.push({ start, end, replacement: label });
+    }
+  }
+  CODE_INLINE_LINK_RE.lastIndex = 0;
+
+  WIKI_LINK_RE.lastIndex = 0;
+  for (let m = WIKI_LINK_RE.exec(text); m !== null; m = WIKI_LINK_RE.exec(text)) {
+    const start = baseOffset + m.index;
+    const end = start + m[0].length;
+    if (overlaps(local, start, end)) continue;
+    const inner = m[1] ?? "";
+    const pipe = inner.indexOf("|");
+    const target = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
+    const label = pipe === -1 ? "" : inner.slice(pipe + 1).trim();
+    if (resolvesToDraft(target, fromId, draftCtx)) {
+      local.push({ start, end, replacement: label });
+    }
+  }
+  WIKI_LINK_RE.lastIndex = 0;
+
+  if (defs.size > 0) {
+    CODE_REF_LINK_RE.lastIndex = 0;
+    for (let m = CODE_REF_LINK_RE.exec(text); m !== null; m = CODE_REF_LINK_RE.exec(text)) {
+      const start = baseOffset + m.index;
+      const end = start + m[0].length;
+      if (overlaps(local, start, end)) continue;
+      const label = m[1] ?? "";
+      const rawRef = m[2] ?? "";
+      const refId = normalizeRefId(rawRef === "" ? label : rawRef);
+      const url = defs.get(refId);
+      if (url !== undefined && resolvesToDraft(url, fromId, draftCtx)) {
+        local.push({ start, end, replacement: label });
+      }
+    }
+    CODE_REF_LINK_RE.lastIndex = 0;
+
+    CODE_SHORTCUT_LINK_RE.lastIndex = 0;
+    for (
+      let m = CODE_SHORTCUT_LINK_RE.exec(text);
+      m !== null;
+      m = CODE_SHORTCUT_LINK_RE.exec(text)
+    ) {
+      const localStart = m.index;
+      const localEnd = localStart + m[0].length;
+      const start = baseOffset + localStart;
+      const end = baseOffset + localEnd;
+      if (overlaps(local, start, end)) continue;
+      if (!m[0].startsWith("!") && localStart > 0 && text[localStart - 1] === "[") continue;
+      const nextCh = text[localEnd];
+      if (nextCh === "]" || nextCh === "(" || nextCh === "[" || nextCh === ":") continue;
+      const label = m[1] ?? "";
+      const url = defs.get(normalizeRefId(label));
+      if (url !== undefined && resolvesToDraft(url, fromId, draftCtx)) {
+        local.push({ start, end, replacement: label });
+      }
+    }
+    CODE_SHORTCUT_LINK_RE.lastIndex = 0;
+  }
+
+  AUTOLINK_RE.lastIndex = 0;
+  for (let m = AUTOLINK_RE.exec(text); m !== null; m = AUTOLINK_RE.exec(text)) {
+    const start = baseOffset + m.index;
+    const end = start + m[0].length;
+    if (overlaps(local, start, end)) continue;
+    const target = (m[1] ?? "").trim();
+    if (looksLikeAutolinkPath(target) && resolvesToDraft(target, fromId, draftCtx)) {
+      local.push({ start, end, replacement: "" });
+    }
+  }
+  AUTOLINK_RE.lastIndex = 0;
+
+  return local;
+}
+
+/**
+ * Strips link targets that resolve to draft-only concepts while preserving link labels:
+ * - Markdown inline/reference/titled links `[label](draft)` -> `label`
+ * - Markdown images `![alt](draft)` / `![alt][ref]` -> `alt`
+ * - Markdown definitions pointing to drafts -> line dropped
+ * - Angle-bracket autolinks `<draft>` -> `""`
+ * - Wiki-links `[[draft|label]]` -> `label`; label-less `[[draft]]` -> `""`
+ * - Code regions (fenced, indented, inline) are text-scanned with the same link rules.
+ */
+function redactDraftLinks(
+  body: string,
+  fromId: string,
+  draftOnlyIds: ReadonlySet<string>,
+  draftCtx: DraftResolutionContext,
+): string {
+  if (body === "" || draftOnlyIds.size === 0) return body;
+  const tree = fromMarkdown(body);
+  const definitions = new Map<string, Definition>();
+  const docDefUrls = new Map<string, string>();
+  const codeRegions: CodeRegion[] = [];
+  const visit = (node: Nodes, fn: (n: Nodes) => void): void => {
+    fn(node);
+    if ("children" in node) {
+      for (const child of node.children) visit(child as Nodes, fn);
+    }
+  };
+  visit(tree, (node) => {
+    if (node.type === "definition") {
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) {
+        definitions.set(key, node);
+        docDefUrls.set(key, node.url);
+      }
+    } else if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start !== undefined && end !== undefined && end > start) {
+        codeRegions.push({ start, end, isBlock: node.type === "code" });
+      }
+    }
+  });
+
+  const replacements: TextReplacement[] = [];
+  visit(tree, (node) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined || end <= start) return;
+    if (node.type === "definition") {
+      if (resolvesToDraft(node.url, fromId, draftCtx)) {
+        replacements.push({ ...expandDefinitionLineSpan(body, start, end), replacement: "" });
+      }
+      return;
+    }
+    const url =
+      node.type === "link" || node.type === "image"
+        ? node.url
+        : node.type === "linkReference" || node.type === "imageReference"
+          ? definitions.get(node.identifier.toLowerCase())?.url
+          : undefined;
+    if (url !== undefined && resolvesToDraft(url, fromId, draftCtx)) {
+      replacements.push({ start, end, replacement: textOf(node) });
+    }
+  });
+
+  const excluded: Span[] = [...codeRegions, ...replacements];
+  WIKI_LINK_RE.lastIndex = 0;
+  for (let match = WIKI_LINK_RE.exec(body); match !== null; match = WIKI_LINK_RE.exec(body)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isEscaped(body, start) || overlaps(excluded, start, end)) continue;
+    const inner = match[1] ?? "";
+    const pipe = inner.indexOf("|");
+    const target = (pipe === -1 ? inner : inner.slice(0, pipe)).trim();
+    const label = pipe === -1 ? "" : inner.slice(pipe + 1).trim();
+    if (resolvesToDraft(target, fromId, draftCtx)) {
+      const rep: TextReplacement = { start, end, replacement: label };
+      replacements.push(rep);
+      excluded.push(rep);
+    }
+  }
+  WIKI_LINK_RE.lastIndex = 0;
+
+  AUTOLINK_RE.lastIndex = 0;
+  for (let match = AUTOLINK_RE.exec(body); match !== null; match = AUTOLINK_RE.exec(body)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isEscaped(body, start) || overlaps(excluded, start, end)) continue;
+    const target = (match[1] ?? "").trim();
+    if (looksLikeAutolinkPath(target) && resolvesToDraft(target, fromId, draftCtx)) {
+      const rep: TextReplacement = { start, end, replacement: "" };
+      replacements.push(rep);
+      excluded.push(rep);
+    }
+  }
+  AUTOLINK_RE.lastIndex = 0;
+
+  for (const region of codeRegions) {
+    if (overlaps(replacements, region.start, region.end)) continue;
+    const codeReps = scanCodeRegionDraftLinks(
+      body.slice(region.start, region.end),
+      region.start,
+      region.isBlock,
+      docDefUrls,
+      fromId,
+      draftCtx,
+    );
+    for (const rep of codeReps) replacements.push(rep);
+  }
+
+  if (replacements.length === 0) return body;
+  replacements.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: TextReplacement[] = [];
+  for (const rep of replacements) {
+    const prev = merged.at(-1);
+    if (prev && rep.start < prev.end) {
+      if (rep.end > prev.end) prev.end = rep.end;
+    } else {
+      merged.push({ ...rep });
+    }
+  }
+
+  let out = body;
+  for (let i = merged.length - 1; i >= 0; i--) {
+    const rep = merged[i];
+    if (!rep) continue;
+    out = `${out.slice(0, rep.start)}${rep.replacement}${out.slice(rep.end)}`;
+  }
+  return out;
+}
+
+function refMentionsSecret(
+  ref: TaskRef,
+  fromId: string,
+  draftCtx: DraftResolutionContext,
+  textRedactor: TextRedactor,
+): boolean {
+  if (ref.url !== undefined && resolvesToDraft(ref.url, fromId, draftCtx)) {
+    return true;
+  }
+  return (
+    textRedactor.hasSecret(ref.type) ||
+    (ref.url !== undefined && textRedactor.hasSecret(ref.url)) ||
+    (ref.name !== undefined && textRedactor.hasSecret(ref.name))
+  );
+}
+
+async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
+  const [publicIdRows, draftIdRows, tokenHashRows] = await Promise.all([
+    db.all<{ concept_id: string }>(
+      `SELECT DISTINCT concept_id FROM concept_revisions
+       WHERE snapshot IS NOT NULL
+         AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
+    ),
+    db.all<{ concept_id: string }>(
+      `SELECT DISTINCT concept_id FROM concept_revisions
+       WHERE snapshot IS NOT NULL
+         AND json_extract(snapshot, '$.status') = 'draft'`,
+    ),
+    db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
+  ]);
+
+  const publicConceptIds = new Set(publicIdRows.map((r) => r.concept_id));
+  const draftOnlyIds = new Set<string>();
+  for (const row of draftIdRows) {
+    if (!publicConceptIds.has(row.concept_id)) draftOnlyIds.add(row.concept_id);
+  }
+  const tokenHashes = tokenHashRows
+    .map((r) => r.token_hash)
+    .filter((h) => typeof h === "string" && h.length > 0);
+
+  const draftCtx: DraftResolutionContext = {
+    isDraft: (id) => draftOnlyIds.has(id),
+    isPublic: (id) => publicConceptIds.has(id),
+  };
+  const textRedactor = buildTextRedactor({ draftOnlyIds, tokenHashes });
+  const redactText = textRedactor.redact;
+  const redactMarkdown = (body: string, fromId: string): string =>
+    redactText(redactDraftLinks(body, fromId, draftOnlyIds, draftCtx));
+
+  const redactUnknown = (value: unknown): unknown => {
+    if (typeof value === "string") return redactText(value);
+    if (Array.isArray(value)) return value.map((item) => redactUnknown(item));
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+        out[redactText(key)] = redactUnknown(val);
+      }
+      return out;
+    }
+    return value;
+  };
+
+  const sanitizeTaskRefs = (refs: readonly TaskRef[], fromId: string): TaskRef[] =>
+    refs
+      .filter((ref) => !refMentionsSecret(ref, fromId, draftCtx, textRedactor))
+      .map((ref) => ({ ...ref }));
+
+  const sanitizeState = (id: string, state: ConceptState): ConceptState => {
+    const clean: ConceptState = {
+      type: state.type,
+      tags: state.tags.map(redactText),
+      extra: redactUnknown(state.extra) as Record<string, unknown>,
+      status: state.status,
+      body: redactMarkdown(state.body, id),
+    };
+    if (state.title !== undefined) clean.title = redactText(state.title);
+    if (state.description !== undefined) clean.description = redactText(state.description);
+    if (state.resource !== undefined) clean.resource = redactText(state.resource);
+    if (state.timestamp !== undefined) clean.timestamp = state.timestamp;
+    if (state.project !== undefined) clean.project = state.project;
+    if (state.task !== undefined) clean.task = state.task;
+    return clean;
+  };
+
+  return {
+    publicConceptIds,
+    draftOnlyIds,
+    draftCtx,
+    redactText,
+    redactMarkdown,
+    sanitizeTaskRefs,
+    sanitizeState,
+  };
+}
+
+function collectBacklinks(
+  concepts: readonly HistoricalConcept[],
+  draftCtx: DraftResolutionContext,
+): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  for (const c of concepts) {
+    for (const link of extractPublicLinks(c.state.body, c.id, draftCtx)) {
+      let set = map.get(link.dst);
+      if (!set) {
+        set = new Set();
+        map.set(link.dst, set);
+      }
+      set.add(c.id);
+    }
+  }
+  return map;
+}
+
+async function summarizePublicChange(
+  db: Storage,
+  changeId: number,
+  ctx: RedactionContext,
+): Promise<string> {
+  const touched = await db.all<{
+    concept_id: string;
+    snapshot: string | null;
+    current_title: string | null;
+    current_status: ConceptStatus | null;
+  }>(
+    `SELECT r.concept_id, r.snapshot, c.title AS current_title, c.status AS current_status
+     FROM concept_revisions r
+     LEFT JOIN concepts c ON c.id = r.concept_id
+     WHERE r.change_id = ?
+       AND ${publicRevisionSql("r")}
+     ORDER BY r.concept_id LIMIT 4`,
+    [changeId],
+  );
+  const names = touched.slice(0, 3).map((t) => {
+    if (t.current_status !== null && t.current_status !== "draft" && t.current_title !== null) {
+      return ctx.redactText(t.current_title);
+    }
+    if (t.snapshot !== null) {
+      return ctx.redactText(decodeMeta(t.snapshot).title ?? t.concept_id);
+    }
+    return t.concept_id;
+  });
+  return names.join(", ") + (touched.length > 3 ? ", …" : "");
+}
+
+interface PublicTaskRecord {
+  id: string;
+  title?: string;
+  body: string;
+  updated_at: string;
+  kind: string;
+  created_by: string;
+  assignee?: string;
+  project?: string;
+  parent?: string;
+  blocks?: string;
+  priority: number;
+  due?: string;
+  result?: string;
+  effectiveState: TaskStateName;
+  leaseOwner?: string;
+  leaseUntil?: string;
+  depends_on: string[];
+  ready: boolean;
+}
+
+interface PublicTaskIndex {
+  tasks: PublicTaskRecord[];
+  stateById: Map<string, TaskStateName>;
+  childStatesByParent: Map<string, TaskStateName[]>;
+  isHiddenDraft: (id: string) => boolean;
+}
+
+const PROJECT_STATE_ORDER: Record<ProjectStateName, number> = {
+  active: 0,
+  done: 1,
+  archived: 2,
+};
+
+async function loadHiddenCurrentDraftIds(
+  db: Storage,
+  fallbacks: readonly HistoricalConcept[],
+): Promise<Set<string>> {
+  const fallbackIds = new Set(fallbacks.map((fb) => fb.id));
+  const currentDraftRows = await db.all<{ id: string }>(
+    "SELECT id FROM concepts WHERE status = 'draft'",
+  );
+  const hidden = new Set<string>();
+  for (const row of currentDraftRows) {
+    if (!fallbackIds.has(row.id)) {
+      hidden.add(row.id);
+    }
+  }
+  return hidden;
+}
+
+/**
+ * Builds the read-only public task projection combining non-draft tasks and the last
+ * published revision of tasks with pending drafts. Expired leases are evaluated as
+ * `open` in memory without persisting any changes.
+ */
+async function loadPublicTaskIndex(
+  db: Storage,
+  now: string,
+  ctx: RedactionContext,
+  fallbacks?: readonly HistoricalConcept[],
+  hiddenCurrentDraftIds?: ReadonlySet<string>,
+): Promise<PublicTaskIndex> {
+  const fbList = fallbacks ?? (await fallbackPublicConcepts(db));
+  const hiddenCurrent = hiddenCurrentDraftIds ?? (await loadHiddenCurrentDraftIds(db, fbList));
+  const isHiddenDraft = (id: string): boolean => ctx.draftOnlyIds.has(id) || hiddenCurrent.has(id);
+
+  const [nonDraftRows, nonDraftDepRows] = await Promise.all([
+    db.all<TaskRow & { title: string | null; body: string; updated_at: string }>(
+      `SELECT t.*, c.title, c.body, c.updated_at
+       FROM tasks t
+       JOIN concepts c ON c.id = t.concept_id
+       WHERE c.status <> 'draft'`,
+    ),
+    db.all<{ task_id: string; depends_on: string }>(
+      `SELECT td.task_id, td.depends_on
+       FROM task_deps td
+       JOIN concepts c ON c.id = td.task_id
+       WHERE c.status <> 'draft'
+       ORDER BY td.depends_on`,
+    ),
+  ]);
+
+  const rawDepsByTask = new Map<string, string[]>();
+  for (const dep of nonDraftDepRows) {
+    let list = rawDepsByTask.get(dep.task_id);
+    if (!list) {
+      list = [];
+      rawDepsByTask.set(dep.task_id, list);
+    }
+    list.push(dep.depends_on);
+  }
+
+  const fallbackTasks = fbList.filter(
+    (fb): fb is HistoricalConcept & { state: ConceptState & { task: TaskState } } =>
+      fb.state.task !== undefined,
+  );
+
+  // Leases are operational (not stored in revisions); check live lease only when the
+  // last published revision itself was claimed.
+  const claimedFallbackIds = fallbackTasks
+    .filter((fb) => fb.state.task.state === "claimed")
+    .map((fb) => fb.id);
+  const fallbackLeaseById = new Map<
+    string,
+    Pick<TaskRow, "concept_id" | "state" | "lease_owner" | "lease_until">
+  >();
+  if (claimedFallbackIds.length > 0) {
+    const placeholders = claimedFallbackIds.map(() => "?").join(", ");
+    const leaseRows = await db.all<
+      Pick<TaskRow, "concept_id" | "state" | "lease_owner" | "lease_until">
+    >(
+      `SELECT concept_id, state, lease_owner, lease_until
+       FROM tasks
+       WHERE concept_id IN (${placeholders})`,
+      claimedFallbackIds,
+    );
+    for (const row of leaseRows) {
+      fallbackLeaseById.set(row.concept_id, row);
+    }
+  }
+
+  const tasks: PublicTaskRecord[] = [];
+
+  for (const row of nonDraftRows) {
+    const live = leaseLive(row, now);
+    const effectiveState: TaskStateName = row.state === "claimed" && !live ? "open" : row.state;
+    const record: PublicTaskRecord = {
+      id: row.concept_id,
+      body: ctx.redactMarkdown(row.body, row.concept_id),
+      updated_at: row.updated_at,
+      kind: row.kind,
+      created_by: row.created_by,
+      priority: row.priority,
+      effectiveState,
+      depends_on: rawDepsByTask.get(row.concept_id) ?? [],
+      ready: true,
+    };
+    if (row.title !== null) record.title = ctx.redactText(row.title);
+    if (row.assignee !== null) record.assignee = row.assignee;
+    if (row.project_id !== null && !isHiddenDraft(row.project_id)) record.project = row.project_id;
+    if (row.parent_id !== null && !isHiddenDraft(row.parent_id)) record.parent = row.parent_id;
+    if (row.blocks !== null && !isHiddenDraft(row.blocks)) record.blocks = row.blocks;
+    if (row.due_at !== null) record.due = row.due_at;
+    if (live && row.lease_owner !== null) record.leaseOwner = row.lease_owner;
+    if (live && row.lease_until !== null) record.leaseUntil = row.lease_until;
+    if (row.result !== null) record.result = ctx.redactText(row.result);
+    tasks.push(record);
+  }
+
+  for (const fb of fallbackTasks) {
+    const task = fb.state.task;
+    let effectiveState: TaskStateName = task.state;
+    let leaseOwner: string | undefined;
+    let leaseUntil: string | undefined;
+    if (task.state === "claimed") {
+      const leaseRow = fallbackLeaseById.get(fb.id);
+      if (
+        leaseRow &&
+        leaseLive(leaseRow, now) &&
+        leaseRow.lease_owner !== null &&
+        leaseRow.lease_until !== null
+      ) {
+        leaseOwner = leaseRow.lease_owner;
+        leaseUntil = leaseRow.lease_until;
+      } else {
+        effectiveState = "open";
+      }
+    }
+    const record: PublicTaskRecord = {
+      id: fb.id,
+      body: ctx.redactMarkdown(fb.state.body, fb.id),
+      updated_at: fb.at,
+      kind: task.kind,
+      created_by: task.created_by,
+      priority: task.priority,
+      effectiveState,
+      depends_on: uniqueInOrder(task.depends_on).sort(),
+      ready: true,
+    };
+    if (fb.state.title !== undefined) record.title = ctx.redactText(fb.state.title);
+    if (task.assignee !== undefined) record.assignee = task.assignee;
+    if (task.project !== undefined && !isHiddenDraft(task.project)) record.project = task.project;
+    if (task.parent !== undefined && !isHiddenDraft(task.parent)) record.parent = task.parent;
+    if (task.blocks !== undefined && !isHiddenDraft(task.blocks)) record.blocks = task.blocks;
+    if (task.due !== undefined) record.due = task.due;
+    if (leaseOwner !== undefined) record.leaseOwner = leaseOwner;
+    if (leaseUntil !== undefined) record.leaseUntil = leaseUntil;
+    if (task.result !== undefined) record.result = ctx.redactText(task.result);
+    tasks.push(record);
+  }
+
+  const stateById = new Map<string, TaskStateName>();
+  const childStatesByParent = new Map<string, TaskStateName[]>();
+  for (const t of tasks) {
+    stateById.set(t.id, t.effectiveState);
+    if (t.parent !== undefined) {
+      let children = childStatesByParent.get(t.parent);
+      if (!children) {
+        children = [];
+        childStatesByParent.set(t.parent, children);
+      }
+      children.push(t.effectiveState);
+    }
+  }
+
+  for (const t of tasks) {
+    t.depends_on = t.depends_on.filter((dep) => stateById.has(dep));
+    t.ready = t.depends_on.every((dep) => {
+      const state = stateById.get(dep);
+      return state === undefined || isFinished(state);
+    });
+  }
+
+  return { tasks, stateById, childStatesByParent, isHiddenDraft };
+}
+
+async function currentPublicTaskFields(
+  db: Storage,
+  id: string,
+  task: TaskState,
+  now: string,
+  ctx: RedactionContext,
+  taskIndex: PublicTaskIndex,
+): Promise<TaskFields> {
+  const dependsOn = uniqueInOrder(task.depends_on)
+    .filter((dep) => taskIndex.stateById.has(dep))
+    .sort();
+  const ready = dependsOn.every((dep) => {
+    const state = taskIndex.stateById.get(dep);
+    return state === undefined || isFinished(state);
+  });
+  const fields: TaskFields = {
+    kind: task.kind,
+    state: task.state,
+    created_by: task.created_by,
+    depends_on: dependsOn,
+    priority: task.priority,
+    refs: ctx.sanitizeTaskRefs(task.refs, id),
+    ready,
+  };
+  if (task.assignee !== undefined) fields.assignee = task.assignee;
+  if (task.project !== undefined && !taskIndex.isHiddenDraft(task.project)) {
+    fields.project = task.project;
+  }
+  if (task.parent !== undefined && !taskIndex.isHiddenDraft(task.parent)) {
+    fields.parent = task.parent;
+  }
+  if (task.blocks !== undefined && !taskIndex.isHiddenDraft(task.blocks)) {
+    fields.blocks = task.blocks;
+  }
+  if (task.due !== undefined) fields.due = task.due;
+  if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
+  if (task.recur !== undefined) fields.recur = task.recur;
+  if (task.result !== undefined) fields.result = ctx.redactText(task.result);
+
+  if (task.state === "claimed") {
+    const row = await loadTaskRow(db, id);
+    if (row && leaseLive(row, now) && row.lease_owner !== null && row.lease_until !== null) {
+      fields.lease_owner = row.lease_owner;
+      fields.lease_until = row.lease_until;
+    } else {
+      fields.state = "open";
+    }
+  }
+
+  const childStates = taskIndex.childStatesByParent.get(id);
+  if (childStates) {
+    const rollup = computeTaskRollup(childStates);
+    if (rollup) fields.children = rollup;
+  }
+  return fields;
+}
+
+function historicalPublicTaskFields(
+  id: string,
+  task: TaskState,
+  allConcepts: readonly HistoricalConcept[],
+  ctx: RedactionContext,
+): TaskFields {
+  const byId = new Map(allConcepts.map((c) => [c.id, c]));
+  const publicDeps: string[] = [];
+  let ready = true;
+  for (const dep of uniqueInOrder(task.depends_on).sort()) {
+    if (ctx.draftOnlyIds.has(dep)) continue;
+    const past = byId.get(dep);
+    if (!past) continue;
+    publicDeps.push(dep);
+    const state = past.state.task?.state;
+    if (state !== undefined && !isFinished(state)) ready = false;
+  }
+  const fields: TaskFields = {
+    kind: task.kind,
+    state: task.state,
+    created_by: task.created_by,
+    depends_on: publicDeps,
+    priority: task.priority,
+    refs: ctx.sanitizeTaskRefs(task.refs, id),
+    ready,
+  };
+  if (task.assignee !== undefined) fields.assignee = task.assignee;
+  if (task.project !== undefined && byId.has(task.project)) {
+    fields.project = task.project;
+  }
+  if (task.parent !== undefined && byId.has(task.parent)) {
+    fields.parent = task.parent;
+  }
+  if (task.blocks !== undefined && byId.has(task.blocks)) {
+    fields.blocks = task.blocks;
+  }
+  if (task.due !== undefined) fields.due = task.due;
+  if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
+  if (task.recur !== undefined) fields.recur = task.recur;
+  if (task.result !== undefined) fields.result = ctx.redactText(task.result);
+
+  const childStates: TaskStateName[] = [];
+  for (const c of allConcepts) {
+    if (c.state.task?.parent === id) childStates.push(c.state.task.state);
+  }
+  const rollup = computeTaskRollup(childStates);
+  if (rollup) fields.children = rollup;
+  return fields;
+}
+
+/**
+ * Redacted read-only views for anonymous callers in `public-read` mode.
+ *
+ * Enforces:
+ * - Zero draft exposure (draft-only concepts behave as missing/NOT_FOUND; concepts
+ *   with a pending draft revision fall back to their latest non-draft revision;
+ *   draft links/references/refs in published concepts and tasks are redacted).
+ * - Zero scratchpad exposure.
+ * - Zero inbox/comment chatter exposure (`task.commented` and private events dropped).
+ * - Zero token / token-hash exposure; actors redacted to `{ id, name }`.
+ * - Draft-only changes and events dropped; mixed changes never expose raw batch messages.
+ */
+export class PublicReadService {
+  readonly #storage: Storage;
+  readonly #clock: Clock;
+  readonly #changes: ChangeService;
+  readonly #search: SearchService;
+  readonly #graph: GraphService;
+
+  constructor(options: {
+    storage: Storage;
+    clock: Clock;
+    changes: ChangeService;
+    search: SearchService;
+    graph: GraphService;
+  }) {
+    this.#storage = options.storage;
+    this.#clock = options.clock;
+    this.#changes = options.changes;
+    this.#search = options.search;
+    this.#graph = options.graph;
+  }
+
+  async orient(): Promise<OrientResult> {
+    const db = this.#storage;
+    const ctx = await loadRedactionContext(db);
+    const counts = new Map<string, number>();
+    const sectionRows = await db.all<{ path: string; concepts: number }>(
+      `SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
+       FROM concepts
+       WHERE instr(id, '/') > 0 AND status = 'published'
+       GROUP BY path ORDER BY path`,
+    );
+    for (const row of sectionRows) {
+      counts.set(row.path, row.concepts);
+    }
+    const fallbacks = await fallbackPublicConcepts(db);
+    for (const fb of fallbacks) {
+      if (fb.state.status !== "published") continue;
+      const folder = folderOf(fb.id);
+      if (folder !== "") {
+        counts.set(folder, (counts.get(folder) ?? 0) + 1);
+      }
+    }
+    const sections = [...counts.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([path, concepts]) => ({ path, concepts }));
+
+    const changes = await db.all<{
+      id: number;
+      at: string;
+      actor: string | null;
+      message: string | null;
+      has_hidden: number;
+    }>(
+      `SELECT ch.id, ch.at, ch.actor, ch.message,
+              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
+       FROM changes ch
+       WHERE ${PUBLIC_CHANGE_EXISTS_SQL}
+       ORDER BY ch.id DESC LIMIT ?`,
+      [RECENT_CHANGES],
+    );
+    const recent_changes: OrientResult["recent_changes"] = [];
+    for (const change of changes) {
+      let title: string;
+      if (change.has_hidden === 1 || change.message === null || change.message === "") {
+        title = await summarizePublicChange(db, change.id, ctx);
+      } else {
+        title = ctx.redactText(change.message);
+      }
+      recent_changes.push({
+        id: formatChangeId(change.id),
+        title,
+        at: change.at,
+        author: change.actor ?? "system",
+      });
+    }
+
+    return {
+      actor: "anonymous",
+      sections,
+      my_open_tasks: [],
+      inbox_cursor: 0,
+      recent_changes,
+    };
+  }
+
+  async search(input: SearchInput): Promise<SearchResult> {
+    const ctx = await loadRedactionContext(this.#storage);
+    return this.#search.search(
+      { ...input, include_drafts: false },
+      {
+        excludeDrafts: true,
+        sanitizeDoc: (id: string, doc: SearchDocSnapshot): SearchDocSnapshot => {
+          const clean: SearchDocSnapshot = {
+            type: doc.type,
+            tags: doc.tags.map((t) => ctx.redactText(t)),
+            body: ctx.redactMarkdown(doc.body, id),
+          };
+          if (doc.title !== undefined) clean.title = ctx.redactText(doc.title);
+          if (doc.description !== undefined) clean.description = ctx.redactText(doc.description);
+          return clean;
+        },
+      },
+    );
+  }
+
+  async read(input: ReadInput): Promise<ReadResult> {
+    const db = this.#storage;
+    const now = this.#clock.now();
+    const ctx = await loadRedactionContext(db);
+    const ids = uniqueInOrder(input.ids);
+    const concepts: Concept[] = [];
+    const missing: string[] = [];
+
+    if (input.as_of !== undefined) {
+      const changeId = await resolveAsOf(db, input.as_of);
+      let snapshot: HistoricalConcept[] | undefined;
+      let asOfDraftCtx: DraftResolutionContext | undefined;
+      const allAt = async () => {
+        snapshot ??= await publicConceptsAt(db, changeId);
+        return snapshot;
+      };
+      const getAsOfDraftCtx = async (): Promise<DraftResolutionContext> => {
+        if (asOfDraftCtx !== undefined) return asOfDraftCtx;
+        const [all, draftRows] = await Promise.all([
+          allAt(),
+          db.all<{ concept_id: string }>(
+            `SELECT DISTINCT concept_id FROM concept_revisions
+             WHERE change_id <= ?
+               AND snapshot IS NOT NULL
+               AND json_extract(snapshot, '$.status') = 'draft'`,
+            [changeId],
+          ),
+        ]);
+        const visibleAtChange = new Set(all.map((c) => c.id));
+        const draftAtChangeIds = new Set(draftRows.map((r) => r.concept_id));
+        asOfDraftCtx = {
+          isDraft: (targetId) =>
+            ctx.draftOnlyIds.has(targetId) ||
+            (draftAtChangeIds.has(targetId) && !visibleAtChange.has(targetId)),
+          isPublic: (targetId) => visibleAtChange.has(targetId),
+        };
+        return asOfDraftCtx;
+      };
+      const backlinks = input.with_backlinks
+        ? collectBacklinks(await allAt(), await getAsOfDraftCtx())
+        : undefined;
+      for (const id of ids) {
+        const found = await publicConceptAt(db, id, changeId);
+        if (!found) {
+          missing.push(id);
+          continue;
+        }
+        const rawBodyLinks = extractLinksWithUrls(found.state.body, id);
+        let publicLinks: string[];
+        if (rawBodyLinks.length === 0) {
+          publicLinks = [];
+        } else {
+          const draftCtxAtChange = await getAsOfDraftCtx();
+          publicLinks = uniqueInOrder(
+            rawBodyLinks
+              .filter((l) => !resolvesToDraft(l.url, id, draftCtxAtChange))
+              .map((l) => l.dst),
+          );
+        }
+        const concept = conceptFromState(
+          id,
+          ctx.sanitizeState(id, found.state),
+          { author: found.author, version: found.version, updated_at: found.at },
+          publicLinks,
+        );
+        if (found.state.task) {
+          concept.task = historicalPublicTaskFields(id, found.state.task, await allAt(), ctx);
+        }
+        if (backlinks) {
+          concept.backlinks = [...(backlinks.get(id) ?? [])]
+            .filter((src) => !ctx.draftOnlyIds.has(src))
+            .sort();
+        }
+        concepts.push(concept);
+      }
+      return { concepts, missing };
+    }
+
+    let fallbacksCache: HistoricalConcept[] | undefined;
+    let hiddenCurrentDraftIdsCache: Set<string> | undefined;
+    let currentDraftCtxCache: DraftResolutionContext | undefined;
+    let taskIndexCache: PublicTaskIndex | undefined;
+    let fallbackBacklinks: Map<string, Set<string>> | undefined;
+    const getFallbacks = async () => {
+      fallbacksCache ??= await fallbackPublicConcepts(db);
+      return fallbacksCache;
+    };
+    const getHiddenCurrentDraftIds = async () => {
+      hiddenCurrentDraftIdsCache ??= await loadHiddenCurrentDraftIds(db, await getFallbacks());
+      return hiddenCurrentDraftIdsCache;
+    };
+    const getCurrentDraftCtx = async (): Promise<DraftResolutionContext> => {
+      if (currentDraftCtxCache !== undefined) return currentDraftCtxCache;
+      const hiddenCurrent = await getHiddenCurrentDraftIds();
+      currentDraftCtxCache = {
+        isDraft: (targetId) => ctx.draftOnlyIds.has(targetId) || hiddenCurrent.has(targetId),
+        isPublic: (targetId) => ctx.publicConceptIds.has(targetId) && !hiddenCurrent.has(targetId),
+      };
+      return currentDraftCtxCache;
+    };
+    const getTaskIndex = async () => {
+      taskIndexCache ??= await loadPublicTaskIndex(
+        db,
+        now,
+        ctx,
+        await getFallbacks(),
+        await getHiddenCurrentDraftIds(),
+      );
+      return taskIndexCache;
+    };
+    const getFallbackBacklinks = async () => {
+      fallbackBacklinks ??= collectBacklinks(await getFallbacks(), await getCurrentDraftCtx());
+      return fallbackBacklinks;
+    };
+
+    const computeBacklinks = async (targetId: string): Promise<string[]> => {
+      const currentDraftCtx = await getCurrentDraftCtx();
+      const rows = await db.all<{ src: string; body: string }>(
+        `SELECT DISTINCT l.src, c.body
+         FROM links l
+         JOIN concepts c ON c.id = l.src
+         WHERE l.dst = ? AND c.status <> 'draft'
+         ORDER BY l.src`,
+        [targetId],
+      );
+      const targetLooksLikeDraftRoute = resolvesToDraft(`/${targetId}`, targetId, currentDraftCtx);
+      const set = new Set<string>();
+      for (const r of rows) {
+        if (targetLooksLikeDraftRoute) {
+          const publicDsts = extractPublicLinks(r.body, r.src, currentDraftCtx).map((l) => l.dst);
+          if (!publicDsts.includes(targetId)) continue;
+        }
+        set.add(r.src);
+      }
+      for (const src of (await getFallbackBacklinks()).get(targetId) ?? []) {
+        set.add(src);
+      }
+      const hiddenCurrent = await getHiddenCurrentDraftIds();
+      return [...set].filter((src) => !ctx.draftOnlyIds.has(src) && !hiddenCurrent.has(src)).sort();
+    };
+
+    for (const id of ids) {
+      const row = await db.get<ConceptRow>("SELECT * FROM concepts WHERE id = ?", [id]);
+      if (!row) {
+        missing.push(id);
+        continue;
+      }
+      let state: ConceptState;
+      let meta: { author: string | null; version: number; updated_at: string };
+      let publicLinks: string[];
+      if (row.status === "draft") {
+        const fb = await publicConceptAt(db, id);
+        if (!fb) {
+          missing.push(id);
+          continue;
+        }
+        state = fb.state;
+        meta = { author: fb.author, version: fb.version, updated_at: fb.at };
+        const currentDraftCtx = await getCurrentDraftCtx();
+        publicLinks = uniqueInOrder(
+          extractPublicLinks(fb.state.body, id, currentDraftCtx).map((l) => l.dst),
+        );
+      } else {
+        state = await loadState(db, row);
+        meta = row;
+        const currentDraftCtx = await getCurrentDraftCtx();
+        const bodyLinks = extractLinksWithUrls(state.body, id);
+        const bodyAllDsts = new Set(bodyLinks.map((l) => l.dst));
+        const bodyPublicDsts = new Set(
+          bodyLinks.filter((l) => !resolvesToDraft(l.url, id, currentDraftCtx)).map((l) => l.dst),
+        );
+        const links = await db.all<{ dst: string }>(
+          "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
+          [id],
+        );
+        publicLinks = uniqueInOrder(
+          links
+            .map((l) => l.dst)
+            .filter((dst) =>
+              bodyAllDsts.has(dst)
+                ? bodyPublicDsts.has(dst)
+                : !currentDraftCtx.isDraft(dst) && !resolvesToDraft(`/${dst}`, id, currentDraftCtx),
+            ),
+        );
+      }
+      const concept = conceptFromState(id, ctx.sanitizeState(id, state), meta, publicLinks);
+      if (state.task) {
+        concept.task = await currentPublicTaskFields(
+          db,
+          id,
+          state.task,
+          now,
+          ctx,
+          await getTaskIndex(),
+        );
+      }
+      if (input.with_backlinks) {
+        concept.backlinks = await computeBacklinks(id);
+      }
+      concepts.push(concept);
+    }
+    return { concepts, missing };
+  }
+
+  async listConcepts(query: ListConceptsQuery = {}): Promise<ConceptListItem[]> {
+    if (query.status === "draft") return [];
+
+    const ctx = await loadRedactionContext(this.#storage);
+    const clauses: string[] = ["status <> 'draft'"];
+    const params: (string | number)[] = [];
+    if (query.status !== undefined) {
+      clauses.push("status = ?");
+      params.push(query.status);
+    } else if (!query.include_archived) {
+      clauses.push("status <> 'archived'");
+    }
+    if (query.type !== undefined) {
+      clauses.push("type = ?");
+      params.push(query.type);
+    }
+    const normalizedUnder = query.under?.replace(/\/+$/, "");
+    if (normalizedUnder !== undefined && normalizedUnder !== "") {
+      clauses.push("(id = ? OR substr(id, 1, ?) = ?)");
+      params.push(normalizedUnder, normalizedUnder.length + 1, `${normalizedUnder}/`);
+    }
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+    params.push(limit);
+
+    const rows = await this.#storage.all<{
+      id: string;
+      type: string;
+      title: string | null;
+      description: string | null;
+      tags: string;
+      status: ConceptStatus;
+      author: string | null;
+      version: number;
+      updated_at: string;
+    }>(
+      `SELECT id, type, title, description, tags, status, author, version, updated_at
+       FROM concepts ${where} ORDER BY updated_at DESC, id ASC LIMIT ?`,
+      params,
+    );
+
+    const items: ConceptListItem[] = rows.map((row) => {
+      const item: ConceptListItem = {
+        id: row.id,
+        type: row.type,
+        tags: (JSON.parse(row.tags) as string[]).map((t) => ctx.redactText(t)),
+        status: row.status,
+        version: row.version,
+        updated_at: row.updated_at,
+      };
+      if (row.title !== null) item.title = ctx.redactText(row.title);
+      if (row.description !== null) item.description = ctx.redactText(row.description);
+      if (row.author !== null) item.author = row.author;
+      return item;
+    });
+
+    const fallbacks = await fallbackPublicConcepts(this.#storage);
+    let addedFallback = false;
+    for (const fb of fallbacks) {
+      if (query.status !== undefined && fb.state.status !== query.status) continue;
+      if (query.status === undefined && !query.include_archived && fb.state.status === "archived") {
+        continue;
+      }
+      if (query.type !== undefined && fb.state.type !== query.type) continue;
+      if (
+        normalizedUnder !== undefined &&
+        normalizedUnder !== "" &&
+        fb.id !== normalizedUnder &&
+        !fb.id.startsWith(`${normalizedUnder}/`)
+      ) {
+        continue;
+      }
+      const item: ConceptListItem = {
+        id: fb.id,
+        type: fb.state.type,
+        tags: fb.state.tags.map((t) => ctx.redactText(t)),
+        status: fb.state.status,
+        version: fb.version,
+        updated_at: fb.at,
+      };
+      if (fb.state.title !== undefined) item.title = ctx.redactText(fb.state.title);
+      if (fb.state.description !== undefined) {
+        item.description = ctx.redactText(fb.state.description);
+      }
+      if (fb.author !== null) item.author = fb.author;
+      items.push(item);
+      addedFallback = true;
+    }
+
+    if (addedFallback) {
+      items.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id));
+    }
+    return items.slice(0, limit);
+  }
+
+  async history(id: string): Promise<HistoryEntry[]> {
+    const ctx = await loadRedactionContext(this.#storage);
+    // Walk ascending so tombstones of drafts (before any publish, or after a prior
+    // delete) are never exposed.
+    const rows = await this.#storage.all<{
+      version: number;
+      change_id: number;
+      snapshot: string | null;
+      at: string;
+      actor: string | null;
+      kind: string;
+      message: string | null;
+      has_hidden: number;
+    }>(
+      `SELECT r.version, r.change_id, r.snapshot, ch.at, ch.actor, ch.kind, ch.message,
+              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
+       FROM concept_revisions r
+       JOIN changes ch ON ch.id = r.change_id
+       WHERE r.concept_id = ?
+       ORDER BY r.version ASC`,
+      [id],
+    );
+
+    const visible: HistoryEntry[] = [];
+    let hasPublishedOrArchived = false;
+    let currentlyPublic = false;
+    for (const row of rows) {
+      if (row.snapshot !== null) {
+        const meta = decodeMeta(row.snapshot);
+        if (meta.status === "draft") continue;
+        hasPublishedOrArchived = true;
+        currentlyPublic = true;
+        const entry: HistoryEntry = {
+          version: row.version,
+          change: formatChangeId(row.change_id),
+          at: row.at,
+          kind: row.kind,
+          deleted: false,
+          status: meta.status,
+        };
+        if (row.actor !== null) entry.actor = row.actor;
+        if (row.has_hidden === 0 && row.message !== null) {
+          entry.message = ctx.redactText(row.message);
+        }
+        if (meta.title !== undefined) entry.title = ctx.redactText(meta.title);
+        visible.push(entry);
+      } else if (currentlyPublic) {
+        currentlyPublic = false;
+        const entry: HistoryEntry = {
+          version: row.version,
+          change: formatChangeId(row.change_id),
+          at: row.at,
+          kind: row.kind,
+          deleted: true,
+        };
+        if (row.actor !== null) entry.actor = row.actor;
+        if (row.has_hidden === 0 && row.message !== null) {
+          entry.message = ctx.redactText(row.message);
+        }
+        visible.push(entry);
+      }
+    }
+
+    if (!hasPublishedOrArchived || visible.length === 0) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    }
+    return visible.reverse();
+  }
+
+  async diff(id: string, from: number, to: number): Promise<DiffResult> {
+    // Verify the concept has at least one non-draft revision and neither target version is a draft.
+    const visibleHistory = await this.history(id);
+    const visibleVersions = new Set(visibleHistory.map((h) => h.version));
+    if (!visibleVersions.has(from) || !visibleVersions.has(to)) {
+      const missingVersion = !visibleVersions.has(from) ? from : to;
+      throw new LoredeskError("NOT_FOUND", `${id} has no version ${missingVersion}`, {
+        id,
+        from,
+        to,
+      });
+    }
+    const ctx = await loadRedactionContext(this.#storage);
+    const [rawA, rawB] = await Promise.all([
+      loadRevisionState(this.#storage, id, from),
+      loadRevisionState(this.#storage, id, to),
+    ]);
+    if (rawA === undefined || rawB === undefined) {
+      throw new LoredeskError(
+        "NOT_FOUND",
+        `${id} has no version ${rawA === undefined ? from : to}`,
+        {
+          id,
+          from,
+          to,
+        },
+      );
+    }
+    const a = rawA === null ? null : ctx.sanitizeState(id, rawA);
+    const b = rawB === null ? null : ctx.sanitizeState(id, rawB);
+    const bodyA = a?.body ?? "";
+    const bodyB = b?.body ?? "";
+    return {
+      id,
+      from,
+      to,
+      frontmatter: frontmatterChanges(a, b),
+      patch:
+        bodyA === bodyB ? "" : createTwoFilesPatch(`${id}@${from}`, `${id}@${to}`, bodyA, bodyB),
+    };
+  }
+
+  async listProjects(): Promise<ProjectSummary[]> {
+    return this.#changes.readOnly(async (db, now) => {
+      const [ctx, fallbacks, rows] = await Promise.all([
+        loadRedactionContext(db),
+        fallbackPublicConcepts(db),
+        db.all<{
+          concept_id: string;
+          title: string | null;
+          description: string | null;
+          state: ProjectStateName;
+          owner: string | null;
+          kinds: string;
+          updated_at: string;
+        }>(
+          `SELECT p.concept_id, c.title, c.description, p.state, p.owner, p.kinds, c.updated_at
+           FROM projects p
+           JOIN concepts c ON c.id = p.concept_id
+           WHERE c.status <> 'draft'`,
+        ),
+      ]);
+
+      const taskIndex = await loadPublicTaskIndex(db, now, ctx, fallbacks);
+      const countsByProject = new Map<string, ProjectTaskCounts>();
+      for (const task of taskIndex.tasks) {
+        if (task.project === undefined) continue;
+        let counts = countsByProject.get(task.project);
+        if (!counts) {
+          counts = { open: 0, claimed: 0, blocked: 0, done: 0, cancelled: 0, total: 0 };
+          countsByProject.set(task.project, counts);
+        }
+        counts[task.effectiveState]++;
+        counts.total++;
+      }
+
+      interface PublicProjectRecord {
+        id: string;
+        title?: string;
+        description?: string;
+        state: ProjectStateName;
+        owner?: string;
+        kinds: string[];
+        updated_at: string;
+      }
+
+      const projects: PublicProjectRecord[] = rows.map((row) => {
+        const entry: PublicProjectRecord = {
+          id: row.concept_id,
+          state: row.state,
+          kinds: JSON.parse(row.kinds) as string[],
+          updated_at: row.updated_at,
+        };
+        if (row.title !== null) entry.title = ctx.redactText(row.title);
+        if (row.description !== null) entry.description = ctx.redactText(row.description);
+        if (row.owner !== null) entry.owner = row.owner;
+        return entry;
+      });
+
+      for (const fb of fallbacks) {
+        if (!fb.state.project) continue;
+        const entry: PublicProjectRecord = {
+          id: fb.id,
+          state: fb.state.project.state,
+          kinds: [...fb.state.project.kinds],
+          updated_at: fb.at,
+        };
+        if (fb.state.title !== undefined) entry.title = ctx.redactText(fb.state.title);
+        if (fb.state.description !== undefined) {
+          entry.description = ctx.redactText(fb.state.description);
+        }
+        if (fb.state.project.owner !== undefined) entry.owner = fb.state.project.owner;
+        projects.push(entry);
+      }
+
+      projects.sort((a, b) => {
+        const rankDiff = PROJECT_STATE_ORDER[a.state] - PROJECT_STATE_ORDER[b.state];
+        if (rankDiff !== 0) return rankDiff;
+        if (a.updated_at !== b.updated_at) return b.updated_at.localeCompare(a.updated_at);
+        return a.id.localeCompare(b.id);
+      });
+
+      return projects.map((project) => {
+        const summary: ProjectSummary = {
+          id: project.id,
+          state: project.state,
+          kinds: project.kinds,
+          updated_at: project.updated_at,
+          task_counts: countsByProject.get(project.id) ?? {
+            open: 0,
+            claimed: 0,
+            blocked: 0,
+            done: 0,
+            cancelled: 0,
+            total: 0,
+          },
+        };
+        if (project.title !== undefined) summary.title = project.title;
+        if (project.description !== undefined) summary.description = project.description;
+        if (project.owner !== undefined) summary.owner = project.owner;
+        return summary;
+      });
+    });
+  }
+
+  async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+    return this.#changes.readOnly(async (db, now) => {
+      const ctx = await loadRedactionContext(db);
+      const taskIndex = await loadPublicTaskIndex(db, now, ctx);
+      if (
+        (query.project !== undefined && taskIndex.isHiddenDraft(query.project)) ||
+        (query.parent !== undefined && taskIndex.isHiddenDraft(query.parent)) ||
+        (query.blocks !== undefined && taskIndex.isHiddenDraft(query.blocks))
+      ) {
+        return [];
+      }
+
+      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+      const filtered = taskIndex.tasks.filter((task) => {
+        if (query.project !== undefined && task.project !== query.project) return false;
+        if (query.assignee !== undefined && task.assignee !== query.assignee) return false;
+        if (query.kind !== undefined && task.kind !== query.kind) return false;
+        if (query.parent !== undefined && task.parent !== query.parent) return false;
+        if (query.blocks !== undefined && task.blocks !== query.blocks) return false;
+        if (query.state !== undefined && task.effectiveState !== query.state) return false;
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (a.priority !== b.priority) return a.priority - b.priority;
+        const aNoDue = a.due === undefined ? 1 : 0;
+        const bNoDue = b.due === undefined ? 1 : 0;
+        if (aNoDue !== bNoDue) return aNoDue - bNoDue;
+        if (a.due !== undefined && b.due !== undefined && a.due !== b.due) {
+          return a.due.localeCompare(b.due);
+        }
+        if (a.updated_at !== b.updated_at) return b.updated_at.localeCompare(a.updated_at);
+        return a.id.localeCompare(b.id);
+      });
+
+      return filtered.slice(0, limit).map((task) => {
+        const item: TaskListItem = {
+          id: task.id,
+          body: task.body,
+          state: task.effectiveState,
+          kind: task.kind,
+          created_by: task.created_by,
+          depends_on: task.depends_on,
+          priority: task.priority,
+          ready: task.ready,
+          updated_at: task.updated_at,
+        };
+        if (task.title !== undefined) item.title = task.title;
+        if (task.assignee !== undefined) item.assignee = task.assignee;
+        if (task.project !== undefined) item.project = task.project;
+        if (task.parent !== undefined) item.parent = task.parent;
+        if (task.blocks !== undefined) item.blocks = task.blocks;
+        if (task.due !== undefined) item.due = task.due;
+        if (task.leaseOwner !== undefined) item.lease_owner = task.leaseOwner;
+        if (task.leaseUntil !== undefined) item.lease_until = task.leaseUntil;
+        if (task.result !== undefined) item.result = task.result;
+        const childStates = taskIndex.childStatesByParent.get(task.id);
+        if (childStates) {
+          const rollup = computeTaskRollup(childStates);
+          if (rollup) item.children = rollup;
+        }
+        return item;
+      });
+    });
+  }
+
+  async listChangesPage(
+    query: ListChangesQuery = {},
+  ): Promise<{ changes: ChangeSummary[]; next_cursor?: string }> {
+    const ctx = await loadRedactionContext(this.#storage);
+    const clauses: string[] = [PUBLIC_CHANGE_EXISTS_SQL];
+    const params: (string | number)[] = [];
+    if (query.actor !== undefined) {
+      clauses.push("ch.actor = ?");
+      params.push(query.actor);
+    }
+    if (query.kind !== undefined) {
+      clauses.push("ch.kind = ?");
+      params.push(query.kind);
+    }
+    if (query.before !== undefined) {
+      const trimmed = query.before.trim();
+      const parsed =
+        parseChangeId(trimmed) ??
+        (/^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined);
+      if (parsed === undefined || !Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new LoredeskError(
+          "INVALID_ID",
+          `Invalid 'before' cursor '${query.before}'; expected c-<n> or positive integer`,
+          { before: query.before },
+        );
+      }
+      clauses.push("ch.id < ?");
+      params.push(parsed);
+    }
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
+    params.push(limit + 1);
+    const rows = await this.#storage.all<{
+      id: number;
+      at: string;
+      actor: string | null;
+      kind: ChangeKind;
+      message: string | null;
+      reverts: number | null;
+      has_hidden: number;
+      reverts_public: number;
+    }>(
+      `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
+              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden,
+              CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
+                SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
+              ) THEN 1 ELSE 0 END AS reverts_public
+       FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
+      params,
+    );
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const changes: ChangeSummary[] = [];
+    for (const row of pageRows) {
+      const summary: ChangeSummary = {
+        id: formatChangeId(row.id),
+        at: row.at,
+        kind: row.kind,
+      };
+      if (row.actor !== null) summary.actor = row.actor;
+      if (row.has_hidden === 1) {
+        const publicSummary = await summarizePublicChange(this.#storage, row.id, ctx);
+        if (publicSummary !== "") summary.message = publicSummary;
+      } else if (row.message !== null) {
+        summary.message = ctx.redactText(row.message);
+      }
+      if (row.reverts !== null && row.reverts_public === 1) {
+        summary.reverts = formatChangeId(row.reverts);
+      }
+      changes.push(summary);
+    }
+    const last = changes[changes.length - 1];
+    if (hasMore && last !== undefined) {
+      return { changes, next_cursor: last.id };
+    }
+    return { changes };
+  }
+
+  async listEvents(query: ListEventsQuery = {}): Promise<EventItem[]> {
+    if (query.kind !== undefined && !PUBLIC_EVENT_KIND_SET.has(query.kind)) {
+      return [];
+    }
+    const ctx = await loadRedactionContext(this.#storage);
+    if (query.concept_id !== undefined && ctx.draftOnlyIds.has(query.concept_id)) {
+      return [];
+    }
+
+    const clauses: string[] = [
+      `e.kind IN (${PUBLIC_EVENT_KINDS_SQL})`,
+      "NOT (e.kind = 'concept.written' AND json_extract(e.payload, '$.status') = 'draft')",
+      "NOT (e.kind = 'concept.status_changed' AND (json_extract(e.payload, '$.from') = 'draft' OR json_extract(e.payload, '$.to') = 'draft'))",
+      `(e.concept_id IS NULL OR ${CONCEPT_HAS_PUBLIC_REVISION_SQL})`,
+    ];
+    const params: (string | number)[] = [];
+    if (query.concept_id !== undefined) {
+      clauses.push("e.concept_id = ?");
+      params.push(query.concept_id);
+    }
+    if (query.kind !== undefined) {
+      clauses.push("e.kind = ?");
+      params.push(query.kind);
+    }
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
+    // Over-fetch so per-event checks (draft tombstones, draft-only reverts/blockers) still fill `limit`.
+    params.push(Math.min(limit * 3, 600));
+    const rows = await this.#storage.all<{
+      seq: number;
+      at: string;
+      actor: string | null;
+      kind: string;
+      concept_id: string | null;
+      payload: string;
+    }>(
+      `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload
+       FROM events e ${where} ORDER BY e.seq DESC LIMIT ?`,
+      params,
+    );
+
+    const publicVersionCache = new Map<string, boolean>();
+    const isPublicRevision = async (conceptId: string, version: number): Promise<boolean> => {
+      const key = `${conceptId}@${version}`;
+      const cached = publicVersionCache.get(key);
+      if (cached !== undefined) return cached;
+      const hit = await this.#storage.get<{ x: number }>(
+        `SELECT 1 AS x FROM concept_revisions r
+         WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql("r")}
+         LIMIT 1`,
+        [conceptId, version],
+      );
+      const ok = hit !== undefined;
+      publicVersionCache.set(key, ok);
+      return ok;
+    };
+
+    const publicChangeCache = new Map<number, boolean>();
+    const isPublicChangeId = async (changeId: number): Promise<boolean> => {
+      const cached = publicChangeCache.get(changeId);
+      if (cached !== undefined) return cached;
+      const hit = await this.#storage.get<{ x: number }>(
+        `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${PUBLIC_CHANGE_EXISTS_SQL} LIMIT 1`,
+        [changeId],
+      );
+      const ok = hit !== undefined;
+      publicChangeCache.set(changeId, ok);
+      return ok;
+    };
+
+    const out: EventItem[] = [];
+    for (const row of rows) {
+      if (out.length >= limit) break;
+      if (!PUBLIC_EVENT_KIND_SET.has(row.kind)) continue;
+      if (row.concept_id !== null && ctx.draftOnlyIds.has(row.concept_id)) continue;
+
+      const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+      const cleanPayload = await sanitizePublicEventPayload({
+        kind: row.kind,
+        conceptId: row.concept_id,
+        payload: rawPayload,
+        ctx,
+        isPublicRevision,
+        isPublicChangeId,
+      });
+      if (cleanPayload === undefined) continue;
+
+      const item: EventItem = {
+        seq: row.seq,
+        at: row.at,
+        kind: row.kind,
+        payload: cleanPayload,
+      };
+      if (row.actor !== null) item.actor = row.actor;
+      if (row.concept_id !== null) item.concept_id = row.concept_id;
+      out.push(item);
+    }
+    return out;
+  }
+
+  async listActors(): Promise<PublicActorSummary[]> {
+    const ctx = await loadRedactionContext(this.#storage);
+    const rows = await this.#storage.all<PublicActorSummary>(
+      "SELECT id, name FROM actors ORDER BY id",
+    );
+    return rows.map((row) => ({
+      id: row.id,
+      name: ctx.redactText(row.name),
+    }));
+  }
+
+  async getGraph(query: GraphQuery = {}): Promise<GraphResult> {
+    const ctx = await loadRedactionContext(this.#storage);
+    const result = await this.#graph.getGraph(query, {
+      excludeDrafts: true,
+      isHiddenLink: (url, fromId) => resolvesToDraft(url, fromId, ctx.draftCtx),
+    });
+    return {
+      ...result,
+      nodes: result.nodes.map((node) => {
+        if (node.title === undefined) return node;
+        return { ...node, title: ctx.redactText(node.title) };
+      }),
+      edges: result.edges.map((edge) => {
+        if (edge.label === undefined) return edge;
+        return { ...edge, label: ctx.redactText(edge.label) };
+      }),
+    };
+  }
+}
+
+async function sanitizePublicEventPayload(options: {
+  kind: string;
+  conceptId: string | null;
+  payload: Record<string, unknown>;
+  ctx: RedactionContext;
+  isPublicRevision: (conceptId: string, version: number) => Promise<boolean>;
+  isPublicChangeId: (changeId: number) => Promise<boolean>;
+}): Promise<Record<string, unknown> | undefined> {
+  const { kind, conceptId, payload, ctx, isPublicRevision, isPublicChangeId } = options;
+
+  switch (kind) {
+    case "concept.written": {
+      if (payload.status === "draft") return undefined;
+      if (
+        conceptId !== null &&
+        typeof payload.version === "number" &&
+        !(await isPublicRevision(conceptId, payload.version))
+      ) {
+        return undefined;
+      }
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.change === "string") clean.change = payload.change;
+      if (typeof payload.version === "number") clean.version = payload.version;
+      if (typeof payload.status === "string") clean.status = payload.status;
+      if (typeof payload.deleted === "boolean") clean.deleted = payload.deleted;
+      return clean;
+    }
+
+    case "concept.status_changed": {
+      if (payload.from === "draft" || payload.to === "draft") return undefined;
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.change === "string") clean.change = payload.change;
+      if (typeof payload.from === "string") clean.from = payload.from;
+      if (typeof payload.to === "string") clean.to = payload.to;
+      return clean;
+    }
+
+    case "change.reverted": {
+      if (!Array.isArray(payload.concepts)) return undefined;
+      const publicIds = payload.concepts.filter(
+        (cid): cid is string => typeof cid === "string" && ctx.publicConceptIds.has(cid),
+      );
+      if (publicIds.length === 0) return undefined;
+
+      const clean: Record<string, unknown> = { concepts: publicIds };
+      if (typeof payload.change === "string") clean.change = payload.change;
+      if (typeof payload.target === "string") {
+        const target = payload.target;
+        const parsedChange = parseChangeId(target);
+        const atMatch = /^(.+)@(\d+)$/.exec(target);
+        if (parsedChange !== undefined) {
+          clean.target = (await isPublicChangeId(parsedChange)) ? target : REDACTED;
+        } else if (atMatch?.[1] && atMatch[2]) {
+          const targetId = atMatch[1];
+          const targetVer = Number.parseInt(atMatch[2], 10);
+          clean.target =
+            ctx.publicConceptIds.has(targetId) && (await isPublicRevision(targetId, targetVer))
+              ? target
+              : REDACTED;
+        } else {
+          clean.target = ctx.redactText(target);
+        }
+      }
+      return clean;
+    }
+
+    case "project.created": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (Array.isArray(payload.kinds)) {
+        clean.kinds = payload.kinds.filter((k): k is string => typeof k === "string");
+      }
+      if (payload.owner === null || typeof payload.owner === "string") clean.owner = payload.owner;
+      return clean;
+    }
+
+    case "task.created": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (payload.assignee === null || typeof payload.assignee === "string") {
+        clean.assignee = payload.assignee;
+      }
+      return clean;
+    }
+
+    case "task.assigned": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.assignee === "string") clean.assignee = payload.assignee;
+      if (payload.previous === null || typeof payload.previous === "string") {
+        clean.previous = payload.previous;
+      }
+      return clean;
+    }
+
+    case "task.claimed": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.lease_until === "string") clean.lease_until = payload.lease_until;
+      return clean;
+    }
+
+    case "task.released":
+    case "task.cancelled": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      return clean;
+    }
+
+    case "task.blocked":
+    case "task.unblocked": {
+      if (typeof payload.by === "string" && ctx.draftOnlyIds.has(payload.by)) {
+        return undefined;
+      }
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.by === "string") clean.by = payload.by;
+      return clean;
+    }
+
+    case "task.ready": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.by === "string" && !ctx.draftOnlyIds.has(payload.by)) {
+        clean.by = payload.by;
+      }
+      return clean;
+    }
+
+    case "task.done": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.auto === "boolean") clean.auto = payload.auto;
+      if (typeof payload.result === "string") clean.result = ctx.redactText(payload.result);
+      return clean;
+    }
+
+    default:
+      return undefined;
+  }
+}

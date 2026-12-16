@@ -12,12 +12,18 @@ import type { ChangeSummary } from "../lib/types.js";
 export interface HistoryPageProps {
   api: ApiClient;
   deskName?: string;
+  readOnly?: boolean;
   onDeskChanged?: () => void;
 }
 
 const CHANGE_KINDS = ["", "write", "task", "import", "revert"] as const;
 
-export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: HistoryPageProps) {
+export function HistoryPage({
+  api,
+  deskName = "Loredesk",
+  readOnly = false,
+  onDeskChanged,
+}: HistoryPageProps) {
   const [changes, setChanges] = useState<ChangeSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
   const [kindFilter, setKindFilter] = useState<string>("");
@@ -115,9 +121,11 @@ export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: Histo
       <TopBar
         breadcrumbs={[{ label: deskName, href: "/" }, { label: "History" }]}
         actions={
-          <button type="button" class="btn" onClick={() => setShowTagForm((v) => !v)}>
-            {showTagForm ? "Cancel" : "Tag current state"}
-          </button>
+          !readOnly ? (
+            <button type="button" class="btn" onClick={() => setShowTagForm((v) => !v)}>
+              {showTagForm ? "Cancel" : "Tag current state"}
+            </button>
+          ) : undefined
         }
       />
 
@@ -156,7 +164,7 @@ export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: Histo
             </div>
           )}
 
-          {showTagForm && (
+          {!readOnly && showTagForm && (
             <form class="card stack" onSubmit={handleCreateTag}>
               <strong>Tag current desk state</strong>
               <div class="row" style={{ flexWrap: "nowrap" }}>
@@ -213,14 +221,16 @@ export function HistoryPage({ api, deskName = "Loredesk", onDeskChanged }: Histo
                     <Link href={graphHref({ asOf: ch.id })} class="btn btn-sm">
                       Graph as of
                     </Link>
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={revertingId !== null}
-                      onClick={() => void handleRevert(ch.id)}
-                    >
-                      {revertingId === ch.id ? "Reverting..." : "Revert"}
-                    </button>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={revertingId !== null}
+                        onClick={() => void handleRevert(ch.id)}
+                      >
+                        {revertingId === ch.id ? "Reverting..." : "Revert"}
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

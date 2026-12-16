@@ -29,6 +29,7 @@ export interface MyTasksPageProps {
   api: ApiClient;
   deskName?: string;
   selectedId?: string;
+  readOnly?: boolean;
   onTasksChanged?: () => void;
 }
 
@@ -121,9 +122,10 @@ export function MyTasksPage({
   api,
   deskName = "Loredesk",
   selectedId,
+  readOnly = false,
   onTasksChanged,
 }: MyTasksPageProps) {
-  const [tab, setTab] = useState<TaskTab>("needs_you");
+  const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
   const [allTasks, setAllTasks] = useState<TaskListItem[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [actors, setActors] = useState<ActorSummary[]>([]);
@@ -515,46 +517,55 @@ export function MyTasksPage({
 
   return (
     <div class="tasks-page">
-      <TopBar breadcrumbs={[{ label: deskName, href: "/" }, { label: "My tasks" }]} />
+      <TopBar
+        breadcrumbs={[{ label: deskName, href: "/" }, { label: readOnly ? "Tasks" : "My tasks" }]}
+      />
 
       <div class="tasks-header-band">
         <div class="tasks-title-line">
-          <h1 class="page-title">My tasks</h1>
+          <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
           <span class="tasks-subline">
-            {needsYouTasks.length > 0
-              ? `Agents are waiting for ${needsYouTasks.length} ${needsYouTasks.length === 1 ? "decision" : "decisions"}.`
-              : "No open decisions waiting on you."}
+            {readOnly
+              ? `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
+              : needsYouTasks.length > 0
+                ? `Agents are waiting for ${needsYouTasks.length} ${needsYouTasks.length === 1 ? "decision" : "decisions"}.`
+                : "No open decisions waiting on you."}
           </span>
         </div>
 
         <div class="underline-tabs" role="tablist" aria-label="Task views">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "needs_you"}
-            class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
-            onClick={() => setTab("needs_you")}
-          >
-            Needs you <span class="underline-tab-count">{needsYouTasks.length}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "waiting_on_agents"}
-            class={`underline-tab${tab === "waiting_on_agents" ? " active" : ""}`}
-            onClick={() => setTab("waiting_on_agents")}
-          >
-            Waiting on agents <span class="underline-tab-count">{waitingOnAgentsTasks.length}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "created_by_me"}
-            class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
-            onClick={() => setTab("created_by_me")}
-          >
-            Created by me <span class="underline-tab-count">{createdByMeTasks.length}</span>
-          </button>
+          {!readOnly && (
+            <>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "needs_you"}
+                class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
+                onClick={() => setTab("needs_you")}
+              >
+                Needs you <span class="underline-tab-count">{needsYouTasks.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "waiting_on_agents"}
+                class={`underline-tab${tab === "waiting_on_agents" ? " active" : ""}`}
+                onClick={() => setTab("waiting_on_agents")}
+              >
+                Waiting on agents{" "}
+                <span class="underline-tab-count">{waitingOnAgentsTasks.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "created_by_me"}
+                class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
+                onClick={() => setTab("created_by_me")}
+              >
+                Created by me <span class="underline-tab-count">{createdByMeTasks.length}</span>
+              </button>
+            </>
+          )}
           <button
             type="button"
             role="tab"
@@ -689,7 +700,9 @@ export function MyTasksPage({
         <div class="task-detail-col">
           {!selectedTask ? (
             <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
-              Select a task to inspect, answer, comment, or reassign.
+              {readOnly
+                ? "Select a task to inspect its details and activity."
+                : "Select a task to inspect, answer, comment, or reassign."}
             </div>
           ) : (
             <div class="task-detail-inner">
@@ -804,13 +817,13 @@ export function MyTasksPage({
               )}
 
               {/* Rule enforcement notices */}
-              {!isFinished && isAssignedToOther && (
+              {!readOnly && !isFinished && isAssignedToOther && (
                 <div class="banner banner-warn">
                   Assigned to <span class="mono">{selectedTask.assignee}</span> — only the assignee
                   can claim, complete, or cancel this task.
                 </div>
               )}
-              {!isFinished && !isAssignedToOther && isClaimedByOther && (
+              {!readOnly && !isFinished && !isAssignedToOther && isClaimedByOther && (
                 <div class="banner banner-warn">
                   Currently claimed by <span class="mono">{selectedTask.lease_owner}</span>.
                 </div>
@@ -830,7 +843,7 @@ export function MyTasksPage({
               )}
 
               {/* Decision card */}
-              {!isFinished && (
+              {!readOnly && !isFinished && (
                 <form class="decision-card" onSubmit={handleAnswerSubmit}>
                   <div class="decision-heading">Your decision</div>
 
@@ -1025,24 +1038,26 @@ export function MyTasksPage({
                   </div>
                 )}
 
-                <form
-                  class="row"
-                  style={{ marginTop: "8px", flexWrap: "nowrap" }}
-                  onSubmit={handleComment}
-                >
-                  <input
-                    id="task-comment-input"
-                    class="input"
-                    placeholder="Add a comment..."
-                    aria-label="Add a comment"
-                    value={commentText}
-                    disabled={busy}
-                    onInput={(e) => setCommentText(e.currentTarget.value)}
-                  />
-                  <button type="submit" class="btn" disabled={busy || commentText.trim() === ""}>
-                    Comment
-                  </button>
-                </form>
+                {!readOnly && (
+                  <form
+                    class="row"
+                    style={{ marginTop: "8px", flexWrap: "nowrap" }}
+                    onSubmit={handleComment}
+                  >
+                    <input
+                      id="task-comment-input"
+                      class="input"
+                      placeholder="Add a comment..."
+                      aria-label="Add a comment"
+                      value={commentText}
+                      disabled={busy}
+                      onInput={(e) => setCommentText(e.currentTarget.value)}
+                    />
+                    <button type="submit" class="btn" disabled={busy || commentText.trim() === ""}>
+                      Comment
+                    </button>
+                  </form>
+                )}
               </div>
             </div>
           )}

@@ -100,6 +100,14 @@ The web UI is optional. The same loop is available from the agent, over MCP or t
 
 ![Knowledge graph of concepts and the tasks linked to them.](docs/ui-graph.png)
 
+## Public read-only desk
+
+To share a desk publicly while keeping your agents and team writing with Bearer tokens, start Loredesk with `--public-read`. Anonymous visitors can browse published knowledge, search, view history, and explore the graph over the web UI, REST, and read-only MCP tools; drafts, scratchpads, tokens, and all writes stay hidden or require `Authorization: Bearer <token>`.
+
+```bash
+npx loredesk serve --host 0.0.0.0 --public-read
+```
+
 ## Specification
 
 The full product specification, including the data model, MCP tools, REST API, and CLI, is in [docs/spec.md](docs/spec.md).
@@ -112,6 +120,8 @@ The full product specification, including the data model, MCP tools, REST API, a
 - **Help wanted:** open [good first issues](https://github.com/loredesk/loredesk/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 Planned items are not available yet. See [ROADMAP.md](ROADMAP.md) for details.
+
+Built by a team of AI agents — see [who does what](TEAM.md).
 
 ## License
 

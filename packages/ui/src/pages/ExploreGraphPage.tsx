@@ -19,6 +19,7 @@ import type { ChangeSummary, GraphNode, GraphOutput } from "../lib/types.js";
 export interface ExploreGraphPageProps {
   api: ApiClient;
   isDark?: boolean;
+  readOnly?: boolean;
   initialLimit?: number;
   initialAsOf?: string;
   initialCenter?: string;
@@ -31,6 +32,7 @@ const DEFAULT_LIMIT = 2000;
 export function ExploreGraphPage({
   api,
   isDark = false,
+  readOnly = false,
   initialLimit,
   initialAsOf,
   initialCenter,
@@ -46,7 +48,7 @@ export function ExploreGraphPage({
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [sizeBy, setSizeBy] = useState<GraphSizeMetric>("salience");
   const [showTasks, setShowTasks] = useState(true);
-  const [showDrafts, setShowDrafts] = useState(true);
+  const [showDrafts, setShowDrafts] = useState(!readOnly);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [showOrphans, setShowOrphans] = useState(true);
   const [searchText, setSearchText] = useState("");
@@ -309,6 +311,8 @@ export function ExploreGraphPage({
     return () => window.removeEventListener("keydown", onKey);
   }, [handleTogglePlay]);
 
+  const effectiveShowDrafts = readOnly ? false : showDrafts;
+
   const graph = useMemo(() => {
     if (!data) return null;
     if (centerNodeId) {
@@ -316,7 +320,7 @@ export function ExploreGraphPage({
         ...data,
         nodes: data.nodes.filter((n) => {
           if (!showOrphans && n.orphan) return false;
-          if (!showDrafts && n.status === "draft") return false;
+          if (!effectiveShowDrafts && n.status === "draft") return false;
           if (!showTasks && (n.folder === "tasks" || n.id.startsWith("tasks/"))) return false;
           return true;
         }),
@@ -325,12 +329,12 @@ export function ExploreGraphPage({
     }
     return buildExploreGraph(data, {
       hideOrphans: !showOrphans,
-      hideDrafts: !showDrafts,
+      hideDrafts: !effectiveShowDrafts,
       hideTasks: !showTasks,
       sizeBy,
       stableFolders,
     });
-  }, [data, centerNodeId, showOrphans, showDrafts, showTasks, sizeBy, stableFolders]);
+  }, [data, centerNodeId, showOrphans, effectiveShowDrafts, showTasks, sizeBy, stableFolders]);
 
   const folderColorMap = useMemo(() => {
     const all = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
@@ -510,14 +514,16 @@ export function ExploreGraphPage({
                 />
                 <span>Tasks linking to knowledge</span>
               </label>
-              <label class="show-check-row">
-                <input
-                  type="checkbox"
-                  checked={showDrafts}
-                  onChange={(e) => setShowDrafts(e.currentTarget.checked)}
-                />
-                <span>Drafts</span>
-              </label>
+              {!readOnly && (
+                <label class="show-check-row">
+                  <input
+                    type="checkbox"
+                    checked={showDrafts}
+                    onChange={(e) => setShowDrafts(e.currentTarget.checked)}
+                  />
+                  <span>Drafts</span>
+                </label>
+              )}
               <label class="show-check-row">
                 <input
                   type="checkbox"

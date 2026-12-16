@@ -12,9 +12,10 @@ import type { ProjectSummary } from "../lib/types.js";
 export interface ProjectsPageProps {
   api: ApiClient;
   deskName?: string;
+  readOnly?: boolean;
 }
 
-export function ProjectsPage({ api, deskName = "Loredesk" }: ProjectsPageProps) {
+export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: ProjectsPageProps) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -73,9 +74,11 @@ export function ProjectsPage({ api, deskName = "Loredesk" }: ProjectsPageProps) 
       <TopBar
         breadcrumbs={[{ label: deskName, href: "/" }, { label: "Projects" }]}
         actions={
-          <button type="button" class="btn btn-primary" onClick={() => setShowCreate((v) => !v)}>
-            {showCreate ? "Cancel" : "New project"}
-          </button>
+          !readOnly ? (
+            <button type="button" class="btn btn-primary" onClick={() => setShowCreate((v) => !v)}>
+              {showCreate ? "Cancel" : "New project"}
+            </button>
+          ) : undefined
         }
       />
 
@@ -90,7 +93,7 @@ export function ProjectsPage({ api, deskName = "Loredesk" }: ProjectsPageProps) 
 
           {error && <div class="banner banner-error">{error}</div>}
 
-          {showCreate && (
+          {!readOnly && showCreate && (
             <form class="card stack" onSubmit={handleCreate}>
               <strong>Create project</strong>
               {createError && <div class="banner banner-error">{createError}</div>}
@@ -151,7 +154,9 @@ export function ProjectsPage({ api, deskName = "Loredesk" }: ProjectsPageProps) 
               <span>Loading projects...</span>
             </div>
           ) : projects.length === 0 ? (
-            <div class="card muted">No projects yet. Create one above or via an agent.</div>
+            <div class="card muted">
+              {readOnly ? "No projects yet." : "No projects yet. Create one above or via an agent."}
+            </div>
           ) : (
             <div class="grid-2">
               {projects.map((p) => {

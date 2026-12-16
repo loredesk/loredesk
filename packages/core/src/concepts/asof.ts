@@ -95,3 +95,97 @@ export async function conceptsAt(db: Storage, changeId: number): Promise<Histori
   }
   return out;
 }
+
+/**
+ * Latest non-draft revision of one concept (now, or as of `changeId`).
+ * Returns undefined if the concept has no non-draft revision or if its latest
+ * non-draft revision is a tombstone (deleted).
+ */
+export async function publicConceptAt(
+  db: Storage,
+  id: string,
+  changeId?: number,
+): Promise<HistoricalConcept | undefined> {
+  const row =
+    changeId !== undefined
+      ? await db.get<{
+          version: number;
+          change_id: number;
+          snapshot: string | null;
+          at: string;
+          actor: string | null;
+        }>(
+          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor
+           FROM concept_revisions r
+           JOIN changes c ON c.id = r.change_id
+           WHERE r.concept_id = ?
+             AND r.change_id <= ?
+             AND (r.snapshot IS NULL OR COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft')
+           ORDER BY r.version DESC LIMIT 1`,
+          [id, changeId],
+        )
+      : await db.get<{
+          version: number;
+          change_id: number;
+          snapshot: string | null;
+          at: string;
+          actor: string | null;
+        }>(
+          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor
+           FROM concept_revisions r
+           JOIN changes c ON c.id = r.change_id
+           WHERE r.concept_id = ?
+             AND (r.snapshot IS NULL OR COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft')
+           ORDER BY r.version DESC LIMIT 1`,
+          [id],
+        );
+  if (!row || row.snapshot === null) return undefined;
+  const state = await loadRevisionState(db, id, row.version);
+  if (!state || state.status === "draft") return undefined;
+  return {
+    id,
+    state,
+    version: row.version,
+    change_id: row.change_id,
+    at: row.at,
+    author: row.actor,
+  };
+}
+
+/** Every publicly visible (non-draft) concept as of a change, ordered by id. */
+export async function publicConceptsAt(
+  db: Storage,
+  changeId: number,
+): Promise<HistoricalConcept[]> {
+  const rows = await db.all<{ concept_id: string }>(
+    `SELECT DISTINCT concept_id
+     FROM concept_revisions
+     WHERE change_id <= ?
+       AND snapshot IS NOT NULL
+       AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+     ORDER BY concept_id`,
+    [changeId],
+  );
+  const out: HistoricalConcept[] = [];
+  for (const row of rows) {
+    const concept = await publicConceptAt(db, row.concept_id, changeId);
+    if (concept) out.push(concept);
+  }
+  return out;
+}
+
+/**
+ * Finds concepts whose latest row in `concepts` is a draft, but which have an earlier
+ * non-draft (published or archived) revision that should still be visible publicly.
+ */
+export async function fallbackPublicConcepts(db: Storage): Promise<HistoricalConcept[]> {
+  const draftRows = await db.all<{ id: string }>(
+    "SELECT id FROM concepts WHERE status = 'draft' ORDER BY id",
+  );
+  const out: HistoricalConcept[] = [];
+  for (const row of draftRows) {
+    const fallback = await publicConceptAt(db, row.id);
+    if (fallback) out.push(fallback);
+  }
+  return out;
+}

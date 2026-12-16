@@ -30,7 +30,7 @@ export interface FindRunningServerOptions {
 const DEFAULT_PROBE_TIMEOUT_MS = 500;
 
 function parseAuthMode(value: unknown): AuthMode | undefined {
-  return value === "local" || value === "token" ? value : undefined;
+  return value === "local" || value === "token" || value === "public-read" ? value : undefined;
 }
 
 /** Sidecar discovery file written next to a file-backed SQLite database while a server runs. */
@@ -138,7 +138,15 @@ export async function findRunningServerInfo(
         const parsed = JSON.parse(await readFile(sidecar, "utf8")) as Partial<ServerDiscoveryInfo>;
         if (typeof parsed.url === "string") {
           const normalized = parsed.url.replace(/\/+$/, "");
-          const info = await probeServerInfo(normalized, dbPath, timeoutMs);
+          // In public-read mode `/api/v1/health` omits `db` for anonymous probes; if the sidecar
+          // already matches `dbPath`, probe without requiring `data.db` on the public health response.
+          const sidecarMatchesDb =
+            typeof parsed.db === "string" && resolve(parsed.db) === resolve(dbPath);
+          const info = await probeServerInfo(
+            normalized,
+            parsed.auth === "public-read" && sidecarMatchesDb ? undefined : dbPath,
+            timeoutMs,
+          );
           if (info) {
             const auth = info.auth ?? parseAuthMode(parsed.auth);
             return {

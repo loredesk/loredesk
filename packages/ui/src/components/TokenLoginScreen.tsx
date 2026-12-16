@@ -4,20 +4,24 @@ import { IconLock, IconMoon, IconSun, LoredeskLogo } from "./Icons.js";
 
 export interface TokenLoginScreenProps {
   deskName: string;
+  modeLabel?: string;
   error?: string | null;
   submitting: boolean;
   isDark: boolean;
   onToggleTheme: () => void;
   onSubmit: (token: string) => void;
+  onCancel?: () => void;
 }
 
 export function TokenLoginScreen({
   deskName,
+  modeLabel = "token mode",
   error,
   submitting,
   isDark,
   onToggleTheme,
   onSubmit,
+  onCancel,
 }: TokenLoginScreenProps) {
   const [tokenInput, setTokenInput] = useState("");
   const [showToken, setShowToken] = useState(false);
@@ -46,7 +50,7 @@ export function TokenLoginScreen({
               <span class="auth-desk-name">{deskName}</span>
               <span class="auth-desk-sub">
                 <IconLock size={11} />
-                <span>Loredesk · token mode</span>
+                <span>Loredesk · {modeLabel}</span>
               </span>
             </div>
           </div>
@@ -130,6 +134,16 @@ export function TokenLoginScreen({
           <button type="submit" class="btn btn-primary btn-block" disabled={submitting}>
             {submitting ? "Verifying token…" : "Continue"}
           </button>
+          {onCancel && (
+            <button
+              type="button"
+              class="btn btn-ghost btn-block"
+              disabled={submitting}
+              onClick={onCancel}
+            >
+              Back to read-only desk
+            </button>
+          )}
         </form>
 
         <p class="auth-footnote">

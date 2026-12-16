@@ -1,9 +1,13 @@
-import { type Desk, LoredeskError, parseActorId } from "@loredesk/core";
+import { type Desk, LoredeskError, PUBLIC_READ_ONLY_MESSAGE, parseActorId } from "@loredesk/core";
 
 export const ACTOR_HEADER = "x-loredesk-actor";
 export const DEFAULT_LOCAL_ACTOR = "human:local";
 
-export type AuthMode = "local" | "token";
+export type AuthMode = "local" | "token" | "public-read";
+
+export type HttpPrincipal =
+  | { readonly kind: "actor"; readonly actor: string; readonly authenticated: boolean }
+  | { readonly kind: "anonymous" };
 
 export interface ResolveHttpActorOptions {
   authMode?: AuthMode;
@@ -53,31 +57,52 @@ export function isUnspecifiedHost(host: string): boolean {
 
 /**
  * Resolves the effective HTTP auth mode for a server.
- * Local mode is permitted ONLY on loopback hosts when token mode is not explicitly required.
+ * - `publicRead` (or `authMode: "public-read"`) always wins (superset of token mode:
+ *   token auth for writers plus anonymous reads on loopback or non-loopback hosts).
+ * - Local mode is permitted ONLY on loopback hosts when token mode is not explicitly required.
  */
 export function resolveAuthMode(options: {
   host?: string;
   requireToken?: boolean;
+  publicRead?: boolean;
   authMode?: AuthMode;
 }): AuthMode {
+  if (options.publicRead || options.authMode === "public-read") return "public-read";
   if (options.requireToken) return "token";
   if (options.host !== undefined && !isLoopbackHost(options.host)) return "token";
   return options.authMode ?? "local";
 }
 
 /**
- * Resolves the calling actor from HTTP headers (shared by REST and `/mcp`):
- * 1. `Authorization: Bearer <token>` always wins in both modes (ignoring `X-Loredesk-Actor`).
- *    Malformed or unknown tokens fail with `UNAUTHORIZED` (HTTP 401).
- * 2. In `"token"` mode: missing `Authorization` fails with `UNAUTHORIZED` (HTTP 401);
- *    `X-Loredesk-Actor` is ignored and there is no fallback to `human:local`.
- * 3. In `"local"` mode: `X-Loredesk-Actor` sets the actor; otherwise falls back to `defaultActor` (`human:local`).
+ * Resolves a valid Bearer token from the `Authorization` header without throwing.
+ * Returns the actor id if a valid Bearer token is present, or `undefined` otherwise.
  */
-export async function resolveHttpActor(
+export async function tryResolveBearerActor(
+  request: Request,
+  desk: Desk,
+): Promise<string | undefined> {
+  const auth = request.headers.get("authorization");
+  if (auth === null || auth.trim() === "") return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  if (!match?.[1]) return undefined;
+  return desk.actors.resolveToken(match[1].trim());
+}
+
+/**
+ * Resolves the calling HTTP principal (actor or anonymous visitor), shared by REST and `/mcp`:
+ * 1. `Authorization: Bearer <token>` always wins in all modes (ignoring `X-Loredesk-Actor`).
+ *    Malformed or unknown tokens fail with `UNAUTHORIZED` (HTTP 401) — never silently downgraded.
+ * 2. In `"public-read"` mode: missing `Authorization` resolves to `{ kind: "anonymous" }`;
+ *    `X-Loredesk-Actor` is ignored and there is no fallback to `human:local`.
+ * 3. In `"token"` mode: missing `Authorization` fails with `UNAUTHORIZED` (HTTP 401);
+ *    `X-Loredesk-Actor` is ignored and there is no fallback to `human:local`.
+ * 4. In `"local"` mode: `X-Loredesk-Actor` sets the actor; otherwise falls back to `defaultActor` (`human:local`).
+ */
+export async function resolveHttpPrincipal(
   request: Request,
   desk: Desk,
   options: string | ResolveHttpActorOptions = {},
-): Promise<string> {
+): Promise<HttpPrincipal> {
   const authMode: AuthMode = typeof options === "string" ? "local" : (options.authMode ?? "local");
   const defaultActor =
     typeof options === "string" ? options : (options.defaultActor ?? DEFAULT_LOCAL_ACTOR);
@@ -92,7 +117,11 @@ export async function resolveHttpActor(
     if (!actor) {
       throw new LoredeskError("UNAUTHORIZED", "Invalid bearer token");
     }
-    return actor;
+    return { kind: "actor", actor, authenticated: true };
+  }
+
+  if (authMode === "public-read") {
+    return { kind: "anonymous" };
   }
 
   if (authMode === "token") {
@@ -104,10 +133,26 @@ export async function resolveHttpActor(
 
   const headerActor = request.headers.get(ACTOR_HEADER);
   if (headerActor !== null && headerActor.trim() !== "") {
-    return parseActorId(headerActor.trim()).id;
+    return { kind: "actor", actor: parseActorId(headerActor.trim()).id, authenticated: false };
   }
 
   // ASSUMPTION: in local loopback mode, requests without Authorization or X-Loredesk-Actor
   // act as defaultActor ('human:local') so curl and the local web UI work without headers.
-  return parseActorId(defaultActor).id;
+  return { kind: "actor", actor: parseActorId(defaultActor).id, authenticated: false };
+}
+
+/**
+ * Resolves the calling actor id from HTTP headers.
+ * In `"public-read"` mode without a Bearer token, throws `PUBLIC_READ_ONLY` (HTTP 403).
+ */
+export async function resolveHttpActor(
+  request: Request,
+  desk: Desk,
+  options: string | ResolveHttpActorOptions = {},
+): Promise<string> {
+  const principal = await resolveHttpPrincipal(request, desk, options);
+  if (principal.kind === "anonymous") {
+    throw new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE);
+  }
+  return principal.actor;
 }

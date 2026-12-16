@@ -27,6 +27,7 @@ import type { Concept, TaskListItem } from "../lib/types.js";
 export interface ProjectDetailPageProps {
   api: ApiClient;
   projectId: string;
+  readOnly?: boolean;
   onTasksChanged?: () => void;
 }
 
@@ -109,7 +110,12 @@ function kindBadgeClass(kind: string): string {
   return "badge badge-neutral";
 }
 
-export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDetailPageProps) {
+export function ProjectDetailPage({
+  api,
+  projectId,
+  readOnly = false,
+  onTasksChanged,
+}: ProjectDetailPageProps) {
   const [project, setProject] = useState<Concept | null>(null);
   const [tasks, setTasks] = useState<TaskListItem[]>([]);
   const [allDeskTasks, setAllDeskTasks] = useState<TaskListItem[]>([]);
@@ -403,9 +409,15 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
             <Link href={conceptHref(project.id)} class="btn">
               Concept
             </Link>
-            <button type="button" class="btn btn-primary" onClick={() => setShowNewTask((v) => !v)}>
-              {showNewTask ? "Cancel" : "Add task"}
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={() => setShowNewTask((v) => !v)}
+              >
+                {showNewTask ? "Cancel" : "Add task"}
+              </button>
+            )}
           </>
         }
       />
@@ -440,7 +452,7 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
             )}
 
             {/* Existing Add task form */}
-            {showNewTask && (
+            {!readOnly && showNewTask && (
               <form class="card stack" onSubmit={handleCreateTask}>
                 <strong>New task in {project.title ?? project.id}</strong>
                 {createError && <div class="banner banner-error">{createError}</div>}
@@ -535,7 +547,14 @@ export function ProjectDetailPage({ api, projectId, onTasksChanged }: ProjectDet
             {/* Collapsible tree cards */}
             {tasks.length === 0 ? (
               <div class="card muted">
-                No tasks in this project yet. Click <strong>Add task</strong> above to create one.
+                {readOnly ? (
+                  "No tasks in this project yet."
+                ) : (
+                  <>
+                    No tasks in this project yet. Click <strong>Add task</strong> above to create
+                    one.
+                  </>
+                )}
               </div>
             ) : !hasHierarchy ? (
               <div class="project-tree-card">

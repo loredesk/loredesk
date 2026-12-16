@@ -1,9 +1,9 @@
-import { resolveAsOf } from "../concepts/asof.js";
+import { fallbackPublicConcepts, resolveAsOf } from "../concepts/asof.js";
 import { decodeMeta, loadRevisionState } from "../concepts/revisions.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId } from "../ids.js";
-import { extractLinks } from "../links.js";
+import { extractLinks, extractLinksWithUrls } from "../links.js";
 import type { Storage } from "../storage/types.js";
 
 export const DEFAULT_GRAPH_LIMIT = 2000;
@@ -102,7 +102,15 @@ export class GraphService {
     this.#storage = options.storage;
   }
 
-  async getGraph(query: GraphQuery = {}): Promise<GraphResult> {
+  async getGraph(
+    query: GraphQuery = {},
+    options: {
+      excludeDrafts?: boolean;
+      isHiddenLink?: (url: string, fromId: string) => boolean;
+    } = {},
+  ): Promise<GraphResult> {
+    const excludeDrafts = options.excludeDrafts ?? false;
+    const isHiddenLink = options.isHiddenLink;
     const includeArchived = query.include_archived ?? false;
     const limit = Math.min(
       Math.max(Math.trunc(query.limit ?? DEFAULT_GRAPH_LIMIT), 1),
@@ -115,8 +123,8 @@ export class GraphService {
 
     const { rawNodes, rawEdges, resolvedAsOf } =
       query.as_of !== undefined
-        ? await this.#loadAsOf(query.as_of, includeArchived)
-        : await this.#loadCurrent(includeArchived);
+        ? await this.#loadAsOf(query.as_of, includeArchived, excludeDrafts, isHiddenLink)
+        : await this.#loadCurrent(includeArchived, excludeDrafts, isHiddenLink);
 
     const nodeById = new Map<string, RawNode>();
     const folderSet = new Set<string>();
@@ -259,12 +267,19 @@ export class GraphService {
     return result;
   }
 
-  async #loadCurrent(includeArchived: boolean): Promise<{
+  async #loadCurrent(
+    includeArchived: boolean,
+    excludeDrafts: boolean,
+    isHiddenLink?: (url: string, fromId: string) => boolean,
+  ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
     resolvedAsOf?: string;
   }> {
-    const where = includeArchived ? "" : "WHERE c.status <> 'archived'";
+    const clauses: string[] = [];
+    if (!includeArchived) clauses.push("c.status <> 'archived'");
+    if (excludeDrafts) clauses.push("c.status <> 'draft'");
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const conceptRows = await this.#storage.all<{
       id: string;
       title: string | null;
@@ -293,6 +308,59 @@ export class GraphService {
       return node;
     });
 
+    const fallbackIds = new Set<string>();
+    const edgeMap = new Map<string, RawEdge>();
+
+    if (excludeDrafts) {
+      const fallbacks = await fallbackPublicConcepts(this.#storage);
+      const statsRows =
+        fallbacks.length > 0
+          ? await this.#storage.all<{ concept_id: string; salience: number; reads: number }>(
+              "SELECT concept_id, salience, reads FROM concept_stats",
+            )
+          : [];
+      const statsById = new Map(statsRows.map((r) => [r.concept_id, r]));
+      for (const fb of fallbacks) {
+        if (!includeArchived && fb.state.status === "archived") continue;
+        fallbackIds.add(fb.id);
+        const node: RawNode = {
+          id: fb.id,
+          type: fb.state.type,
+          folder: folderOf(fb.id),
+          status: fb.state.status,
+          salience: statsById.get(fb.id)?.salience ?? DEFAULT_SALIENCE,
+          reads: statsById.get(fb.id)?.reads ?? 0,
+        };
+        if (fb.state.title !== undefined) node.title = fb.state.title;
+        rawNodes.push(node);
+        if (isHiddenLink) {
+          for (const link of extractLinksWithUrls(fb.state.body, fb.id)) {
+            if (isHiddenLink(link.url, fb.id)) continue;
+            const edge: RawEdge = {
+              source: fb.id,
+              target: link.dst,
+              weight: DEFAULT_EDGE_WEIGHT,
+            };
+            if (link.label !== "") edge.label = link.label;
+            addDedupedEdge(edgeMap, edge);
+          }
+        } else {
+          for (const link of extractLinks(fb.state.body, fb.id)) {
+            const edge: RawEdge = {
+              source: fb.id,
+              target: link.dst,
+              weight: DEFAULT_EDGE_WEIGHT,
+            };
+            if (link.label !== "") edge.label = link.label;
+            addDedupedEdge(edgeMap, edge);
+          }
+        }
+      }
+      if (fallbackIds.size > 0) {
+        rawNodes.sort((a, b) => a.id.localeCompare(b.id));
+      }
+    }
+
     const linkRows = await this.#storage.all<{
       src: string;
       dst: string;
@@ -301,8 +369,9 @@ export class GraphService {
       kind: string | null;
     }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
 
-    const edgeMap = new Map<string, RawEdge>();
     for (const row of linkRows) {
+      if (fallbackIds.has(row.src)) continue;
+      if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
       const edge: RawEdge = {
         source: row.src,
         target: row.dst,
@@ -319,6 +388,8 @@ export class GraphService {
   async #loadAsOf(
     asOf: string,
     includeArchived: boolean,
+    excludeDrafts: boolean,
+    isHiddenLink?: (url: string, fromId: string) => boolean,
   ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
@@ -332,6 +403,9 @@ export class GraphService {
 
     // concept_stats are current operational counters, not historically versioned;
     // as_of nodes show current stats when the concept still exists and defaults (0.5 / 0) if deleted.
+    const draftFilter = excludeDrafts
+      ? "AND (snapshot IS NULL OR COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft')"
+      : "";
     const revRows = await this.#storage.all<{
       concept_id: string;
       version: number;
@@ -339,13 +413,14 @@ export class GraphService {
       current_version: number | null;
       salience: number | null;
       reads: number | null;
+      current_status: ConceptStatus | null;
     }>(
-      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version, s.salience, s.reads
+      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version, c.status AS current_status, s.salience, s.reads
        FROM concept_revisions r
        INNER JOIN (
          SELECT concept_id, MAX(version) AS max_v
          FROM concept_revisions
-         WHERE change_id <= ?
+         WHERE change_id <= ? ${draftFilter}
          GROUP BY concept_id
        ) latest ON r.concept_id = latest.concept_id AND r.version = latest.max_v
        LEFT JOIN concepts c ON c.id = r.concept_id
@@ -361,6 +436,7 @@ export class GraphService {
 
     for (const row of revRows) {
       const meta = decodeMeta(row.snapshot);
+      if (excludeDrafts && meta.status === "draft") continue;
       if (!includeArchived && meta.status === "archived") continue;
       const node: RawNode = {
         id: row.concept_id,
@@ -373,7 +449,11 @@ export class GraphService {
       if (meta.title !== undefined) node.title = meta.title;
       rawNodes.push(node);
 
-      if (row.current_version !== null && row.current_version === row.version) {
+      if (
+        row.current_version !== null &&
+        row.current_version === row.version &&
+        (!excludeDrafts || row.current_status !== "draft")
+      ) {
         unchangedIds.add(row.concept_id);
       } else {
         changedRevisions.push({ id: row.concept_id, version: row.version });
@@ -393,6 +473,7 @@ export class GraphService {
       }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
       for (const row of linkRows) {
         if (!unchangedIds.has(row.src)) continue;
+        if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
         const edge: RawEdge = {
           source: row.src,
           target: row.dst,
@@ -408,14 +489,27 @@ export class GraphService {
     for (const rev of changedRevisions) {
       const state = await loadRevisionState(this.#storage, rev.id, rev.version);
       if (!state) continue;
-      for (const link of extractLinks(state.body, rev.id)) {
-        const edge: RawEdge = {
-          source: rev.id,
-          target: link.dst,
-          weight: DEFAULT_EDGE_WEIGHT,
-        };
-        if (link.label !== "") edge.label = link.label;
-        addDedupedEdge(edgeMap, edge);
+      if (isHiddenLink) {
+        for (const link of extractLinksWithUrls(state.body, rev.id)) {
+          if (isHiddenLink(link.url, rev.id)) continue;
+          const edge: RawEdge = {
+            source: rev.id,
+            target: link.dst,
+            weight: DEFAULT_EDGE_WEIGHT,
+          };
+          if (link.label !== "") edge.label = link.label;
+          addDedupedEdge(edgeMap, edge);
+        }
+      } else {
+        for (const link of extractLinks(state.body, rev.id)) {
+          const edge: RawEdge = {
+            source: rev.id,
+            target: link.dst,
+            weight: DEFAULT_EDGE_WEIGHT,
+          };
+          if (link.label !== "") edge.label = link.label;
+          addDedupedEdge(edgeMap, edge);
+        }
       }
     }
 

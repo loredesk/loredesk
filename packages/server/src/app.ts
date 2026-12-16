@@ -1,7 +1,14 @@
-import type { Desk } from "@loredesk/core";
-import { Hono } from "hono";
-import { type AuthMode, DEFAULT_LOCAL_ACTOR } from "./actor.js";
+import { type Desk, LoredeskError, mapError } from "@loredesk/core";
+import { type Context, Hono, type Next } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import {
+  type AuthMode,
+  DEFAULT_LOCAL_ACTOR,
+  resolveHttpPrincipal,
+  tryResolveBearerActor,
+} from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
+import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
 import { registerRestRoutes } from "./rest/routes.js";
 import { registerSecurityMiddleware } from "./security.js";
 import { registerStaticUi } from "./static-ui.js";
@@ -13,6 +20,15 @@ export interface CreateAppOptions {
   defaultActor?: string;
   /** Authentication mode for REST and `/mcp` (defaults to `"local"`). */
   authMode?: AuthMode;
+  /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
+  publicRateLimit?: number;
+  /**
+   * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
+   * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
+   */
+  trustProxy?: boolean;
+  /** Injectable epoch-ms clock for rate limiting (defaults to `desk.clock`). */
+  rateLimitNow?: () => number;
   version?: string;
   /** Directory containing the built static web UI (`index.html`). Omit to auto-detect; `false` disables UI serving. */
   uiDir?: string | false;
@@ -26,16 +42,75 @@ export function createApp(options: CreateAppOptions): Hono {
   const dbLabel = options.dbPath ?? ":memory:";
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
+  const publicRateLimit = options.publicRateLimit ?? DEFAULT_PUBLIC_RATE_LIMIT;
+  const trustProxy = options.trustProxy ?? false;
 
   registerSecurityMiddleware(app, authMode);
 
-  app.get("/api/v1/health", (c) =>
-    c.json({
+  if (authMode === "public-read" && publicRateLimit > 0) {
+    const limiter = createRateLimiter({
+      limit: publicRateLimit,
+      now: options.rateLimitNow ?? (() => Date.parse(options.desk.clock.now())),
+    });
+
+    const rateLimitMiddleware = async (c: Context, next: Next) => {
+      const authHeader = c.req.raw.headers.get("authorization");
+      if (authHeader !== null && authHeader.trim() !== "") {
+        try {
+          const principal = await resolveHttpPrincipal(c.req.raw, options.desk, {
+            authMode,
+            defaultActor,
+          });
+          if (principal.kind === "actor") {
+            // Requests with a valid Bearer token are never rate-limited.
+            await next();
+            return;
+          }
+        } catch (error) {
+          if (c.req.path !== "/api/v1/health") {
+            const mapped = mapError(error);
+            return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+          }
+          // /api/v1/health stays reachable without valid auth, counted as anonymous.
+        }
+      }
+
+      const decision = limiter.consume(getClientIp(c, { trustProxy }));
+      if (!decision.allowed) {
+        const retryAfter = decision.retryAfterSeconds ?? 1;
+        c.header("Retry-After", String(retryAfter));
+        const mapped = mapError(
+          new LoredeskError(
+            "RATE_LIMITED",
+            `Rate limit exceeded for anonymous public reads. Retry after ${retryAfter}s or authenticate with 'Authorization: Bearer <token>'.`,
+          ),
+        );
+        return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+      }
+      await next();
+    };
+
+    // Only API and MCP endpoints count toward the anonymous rate limit; static UI assets do not.
+    app.use("/api/v1/*", rateLimitMiddleware);
+    app.use("/mcp", rateLimitMiddleware);
+  }
+
+  app.get("/api/v1/health", async (c) => {
+    if (authMode === "public-read") {
+      const actor = await tryResolveBearerActor(c.req.raw, options.desk);
+      if (actor === undefined) {
+        return c.json({
+          ok: true,
+          auth: authMode,
+        });
+      }
+    }
+    return c.json({
       ok: true,
       db: dbLabel,
       auth: authMode,
-    }),
-  );
+    });
+  });
 
   registerRestRoutes(app, { desk: options.desk, defaultActor, authMode });
 

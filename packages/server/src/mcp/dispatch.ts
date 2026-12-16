@@ -1,6 +1,8 @@
 import {
   type Desk,
+  isPublicReadTool,
   LoredeskError,
+  PUBLIC_READ_ONLY_MESSAGE,
   renderBundle,
   stripUndefined,
   TOOL_CONTRACTS,
@@ -10,6 +12,75 @@ import { createTarGz } from "../rest/tar.js";
 
 function isToolName(name: string): name is ToolName {
   return Object.hasOwn(TOOL_CONTRACTS, name);
+}
+
+/**
+ * Validates arguments against the shared zod contract and dispatches an anonymous
+ * `public-read` tool call to `desk.publicRead`. Any tool outside `PUBLIC_READ_TOOLS`
+ * (including unknown/future tools) is rejected with `PUBLIC_READ_ONLY`.
+ */
+export async function callPublicReadTool(
+  desk: Desk,
+  name: string,
+  rawArgs: unknown,
+): Promise<unknown> {
+  if (!isPublicReadTool(name)) {
+    throw new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE);
+  }
+  const args = rawArgs ?? {};
+
+  switch (name) {
+    case "orient": {
+      TOOL_CONTRACTS.orient.input.parse(args);
+      return desk.publicRead.orient();
+    }
+    case "search": {
+      const input = TOOL_CONTRACTS.search.input.parse(args);
+      return desk.publicRead.search(stripUndefined(input));
+    }
+    case "read": {
+      const input = TOOL_CONTRACTS.read.input.parse(args);
+      return desk.publicRead.read(stripUndefined(input));
+    }
+    case "concept_list": {
+      const input = TOOL_CONTRACTS.concept_list.input.parse(args);
+      const concepts = await desk.publicRead.listConcepts(stripUndefined(input));
+      return { concepts };
+    }
+    case "project_list": {
+      TOOL_CONTRACTS.project_list.input.parse(args);
+      const projects = await desk.publicRead.listProjects();
+      return { projects };
+    }
+    case "task_list": {
+      const input = TOOL_CONTRACTS.task_list.input.parse(args);
+      const tasks = await desk.publicRead.listTasks(stripUndefined(input));
+      return { tasks };
+    }
+    case "history": {
+      const input = TOOL_CONTRACTS.history.input.parse(args);
+      const revisions = await desk.publicRead.history(input.id);
+      return { id: input.id, revisions };
+    }
+    case "diff": {
+      const input = TOOL_CONTRACTS.diff.input.parse(args);
+      return desk.publicRead.diff(input.id, input.from, input.to);
+    }
+    case "changes": {
+      const input = TOOL_CONTRACTS.changes.input.parse(args);
+      return desk.publicRead.listChangesPage(stripUndefined(input));
+    }
+    case "events": {
+      const input = TOOL_CONTRACTS.events.input.parse(args);
+      const events = await desk.publicRead.listEvents(stripUndefined(input));
+      return { events };
+    }
+    case "actors": {
+      TOOL_CONTRACTS.actors.input.parse(args);
+      const actors = await desk.publicRead.listActors();
+      return { actors };
+    }
+  }
 }
 
 /**

@@ -353,4 +353,46 @@ describe("@loredesk/ui", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("handles public-read health without db and invokes onPublicReadOnly on 403 PUBLIC_READ_ONLY", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/v1/health")) {
+        return new Response(JSON.stringify({ ok: true, auth: "public-read" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "PUBLIC_READ_ONLY",
+              message:
+                "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'.",
+            },
+          }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    try {
+      const readOnlyErrors: ApiError[] = [];
+      const anonApi = createApiClient({
+        baseUrl: "http://127.0.0.1:4747",
+        onPublicReadOnly: (err) => readOnlyErrors.push(err),
+      });
+      const health = await anonApi.health();
+      expect(health).toEqual({ ok: true, auth: "public-read" });
+      await expect(anonApi.createTag("v1")).rejects.toThrow(ApiError);
+      expect(readOnlyErrors).toHaveLength(1);
+      expect(readOnlyErrors[0]?.status).toBe(403);
+      expect(readOnlyErrors[0]?.code).toBe("PUBLIC_READ_ONLY");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

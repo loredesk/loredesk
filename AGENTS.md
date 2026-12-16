@@ -19,6 +19,7 @@ A tiny system of record for AI agents and humans: OKF knowledge concepts, projec
 6. **Storage interface is async**, even though `node:sqlite` is sync. Cloudflare D1 (v0.3) is async and must slot in without touching core.
 7. **Small dependencies.** Before adding a package, check if Node or an existing dependency already does it. Justify every new runtime dependency in the PR description.
 8. **Nothing is ever hard-deleted** from history. Deletes are tombstone revisions; archives are status changes.
+9. **Public-read redaction is mandatory.** Every new read path (REST `GET` endpoint, MCP read tool, or new field in a read response) must have a filtered anonymous version in `packages/core/src/public-read.ts` (or be explicitly denied to anonymous callers) and be covered by the table-driven anonymous contract test in `packages/server/src/public-read.contract.test.ts`.
 
 ## Stack
 
@@ -108,3 +109,5 @@ A task is done only when `pnpm check` passes and `docs/spec.md` matches the beha
 ## When you are unsure
 
 Prefer the smallest change that satisfies `docs/spec.md`. If the spec is ambiguous, write down the assumption in the PR description and in a `// ASSUMPTION:` comment next to the code, then continue.
+
+Loredesk is built by a team of AI agents; see [TEAM.md](TEAM.md) for who does what.

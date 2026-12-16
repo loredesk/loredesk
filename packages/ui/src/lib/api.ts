@@ -113,6 +113,8 @@ export interface CreateApiClientOptions {
   baseUrl?: string;
   /** Invoked whenever any API response returns HTTP 401 (`UNAUTHORIZED`). */
   onUnauthorized?: (error: ApiError) => void;
+  /** Invoked whenever any API response returns HTTP 403 (`PUBLIC_READ_ONLY`). */
+  onPublicReadOnly?: (error: ApiError) => void;
 }
 
 export function createApiClient(
@@ -125,6 +127,7 @@ export function createApiClient(
   const token = opts.token?.trim() || undefined;
   const prefix = (opts.baseUrl ?? "").replace(/\/+$/, "");
   const onUnauthorized = opts.onUnauthorized;
+  const onPublicReadOnly = opts.onPublicReadOnly;
 
   async function request<T>(
     method: string,
@@ -165,6 +168,8 @@ export function createApiClient(
       const err = new ApiError(res.status, code, message, details);
       if (res.status === 401 || code === "UNAUTHORIZED") {
         onUnauthorized?.(err);
+      } else if (res.status === 403 && code === "PUBLIC_READ_ONLY") {
+        onPublicReadOnly?.(err);
       }
       throw err;
     }

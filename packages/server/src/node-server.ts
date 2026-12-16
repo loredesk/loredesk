@@ -19,7 +19,16 @@ export interface StartNodeServerOptions {
   defaultActor?: string;
   /** Require Bearer token auth even on loopback hosts (e.g. behind a reverse proxy or tunnel). */
   requireToken?: boolean;
-  /** Explicit auth mode (non-loopback hosts and `requireToken: true` still force `"token"`). */
+  /** Enable public read-only mode (token auth for writers plus anonymous reads). */
+  publicRead?: boolean;
+  /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
+  publicRateLimit?: number;
+  /**
+   * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
+   * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
+   */
+  trustProxy?: boolean;
+  /** Explicit auth mode (`publicRead: true` wins; non-loopback hosts and `requireToken: true` force `"token"`). */
   authMode?: AuthMode;
   /** Directory containing built static web UI (`index.html`), or `false` to disable. */
   uiDir?: string | false;
@@ -70,6 +79,7 @@ export async function startNodeServer(
   const authMode = resolveAuthMode({
     host,
     ...(options.requireToken !== undefined ? { requireToken: options.requireToken } : {}),
+    ...(options.publicRead !== undefined ? { publicRead: options.publicRead } : {}),
     ...(options.authMode !== undefined ? { authMode: options.authMode } : {}),
   });
 
@@ -87,6 +97,8 @@ export async function startNodeServer(
     dbPath,
     authMode,
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
+    ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
+    ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
     ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
   });
 

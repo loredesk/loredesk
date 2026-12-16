@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import type { AgentWriteMode } from "@loredesk/core";
+import { DEFAULT_PUBLIC_RATE_LIMIT } from "@loredesk/server";
 
 export interface CliConfig {
   dbPath: string;
@@ -10,6 +11,9 @@ export interface CliConfig {
   url: string | undefined;
   token: string | undefined;
   requireToken: boolean;
+  publicRead: boolean;
+  publicRateLimit: number;
+  trustProxy: boolean;
 }
 
 export interface ParsedCli {
@@ -61,6 +65,23 @@ function parseBooleanEnv(name: string, raw: string | undefined): boolean {
   throw new Error(`Invalid ${name} value: '${raw}' (expected 1/true or 0/false)`);
 }
 
+function parsePublicRateLimit(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid --public-rate-limit value: '${raw}' (expected non-negative integer; 0 disables)`,
+    );
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(
+      `Invalid --public-rate-limit value: '${raw}' (expected non-negative integer; 0 disables)`,
+    );
+  }
+  return value;
+}
+
 /**
  * Parses CLI argv with `LOREDESK_*` environment variable fallbacks.
  * Flags always override environment variables.
@@ -84,6 +105,9 @@ export function parseCliArgs(
       url: { type: "string" },
       token: { type: "string" },
       "require-token": { type: "boolean", default: false },
+      "public-read": { type: "boolean", default: false },
+      "public-rate-limit": { type: "string" },
+      "trust-proxy": { type: "boolean", default: false },
       rotate: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "print-token": { type: "boolean", default: false },
@@ -113,6 +137,14 @@ export function parseCliArgs(
     requireToken:
       values["require-token"] ||
       parseBooleanEnv("LOREDESK_REQUIRE_TOKEN", env.LOREDESK_REQUIRE_TOKEN),
+    publicRead:
+      values["public-read"] || parseBooleanEnv("LOREDESK_PUBLIC_READ", env.LOREDESK_PUBLIC_READ),
+    publicRateLimit: parsePublicRateLimit(
+      values["public-rate-limit"] ?? env.LOREDESK_PUBLIC_RATE_LIMIT,
+      DEFAULT_PUBLIC_RATE_LIMIT,
+    ),
+    trustProxy:
+      values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
   };
 
   return {

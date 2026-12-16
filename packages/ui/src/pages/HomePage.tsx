@@ -20,6 +20,7 @@ export interface HomePageProps {
   deskName?: string;
   initialQuery: string;
   initialFolder: string;
+  readOnly?: boolean;
   onOrientLoaded?: (orient: OrientOutput) => void;
 }
 
@@ -28,6 +29,7 @@ export function HomePage({
   deskName = "Loredesk",
   initialQuery,
   initialFolder,
+  readOnly = false,
   onOrientLoaded,
 }: HomePageProps) {
   const [orient, setOrient] = useState<OrientOutput | null>(null);
@@ -95,7 +97,7 @@ export function HomePage({
       api
         .search({
           query: trimmed,
-          include_drafts: includeDrafts,
+          include_drafts: readOnly ? false : includeDrafts,
           ...(selectedFolder ? { under: selectedFolder } : {}),
           limit: 25,
         })
@@ -113,7 +115,7 @@ export function HomePage({
       active = false;
       clearTimeout(timer);
     };
-  }, [api, query, includeDrafts, selectedFolder]);
+  }, [api, query, includeDrafts, readOnly, selectedFolder]);
 
   useEffect(() => {
     if (!selectedFolder) {
@@ -181,13 +183,15 @@ export function HomePage({
             <Link href="/graph" class="btn">
               Explore graph
             </Link>
-            <button
-              type="button"
-              class="btn btn-primary"
-              onClick={() => setShowNewConcept((v) => !v)}
-            >
-              {showNewConcept ? "Cancel" : "New concept"}
-            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={() => setShowNewConcept((v) => !v)}
+              >
+                {showNewConcept ? "Cancel" : "New concept"}
+              </button>
+            )}
           </>
         }
       />
@@ -196,14 +200,16 @@ export function HomePage({
         <div class="stack" style={{ gap: "18px", maxWidth: "1140px" }}>
           <div class="project-header-line" style={{ marginBottom: 0 }}>
             <h1 class="page-title">Knowledge</h1>
-            <span class="muted" style={{ fontSize: "13px" }}>
-              Acting as <span class="mono">{orient?.actor ?? api.actor}</span>
-            </span>
+            {!readOnly && (
+              <span class="muted" style={{ fontSize: "13px" }}>
+                Acting as <span class="mono">{orient?.actor ?? api.actor}</span>
+              </span>
+            )}
           </div>
 
           {error && <div class="banner banner-error">{error}</div>}
 
-          {showNewConcept && (
+          {!readOnly && showNewConcept && (
             <form class="card stack" onSubmit={handleCreateConcept}>
               <strong>New concept</strong>
               {createError && <div class="banner banner-error">{createError}</div>}
@@ -290,14 +296,16 @@ export function HomePage({
                   onInput={(e) => setQuery(e.currentTarget.value)}
                 />
               </div>
-              <label class="row" style={{ fontSize: "12.5px", cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={includeDrafts}
-                  onChange={(e) => setIncludeDrafts(e.currentTarget.checked)}
-                />
-                Include drafts
-              </label>
+              {!readOnly && (
+                <label class="row" style={{ fontSize: "12.5px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={includeDrafts}
+                    onChange={(e) => setIncludeDrafts(e.currentTarget.checked)}
+                  />
+                  Include drafts
+                </label>
+              )}
               {selectedFolder && (
                 <button type="button" class="btn btn-sm" onClick={() => setSelectedFolder("")}>
                   Folder: {selectedFolder}/ ×
@@ -357,7 +365,9 @@ export function HomePage({
                   </div>
                 ) : orient && orient.sections.length === 0 ? (
                   <div class="muted">
-                    No sections yet. Import an OKF bundle or create your first concept.
+                    {readOnly
+                      ? "No published sections yet."
+                      : "No sections yet. Import an OKF bundle or create your first concept."}
                   </div>
                 ) : (
                   <div class="grid-3">
@@ -429,43 +439,45 @@ export function HomePage({
               )}
             </div>
 
-            {/* Right: My open tasks + Recent changes */}
+            {/* Right: My open tasks (when signed in) + Recent changes */}
             <div class="stack" style={{ gap: "16px" }}>
-              <div class="card stack">
-                <div class="space-between">
-                  <strong>My open tasks</strong>
-                  <Link href="/tasks" style={{ fontSize: "12px" }}>
-                    Open queue →
-                  </Link>
-                </div>
-                {orient && orient.my_open_tasks.length > 0 ? (
-                  <div>
-                    {orient.my_open_tasks.slice(0, 6).map((t) => (
-                      <div key={t.id} class="list-item">
-                        <div class="space-between">
-                          <Link href={tasksHref(t.id)} style={{ fontWeight: 600 }}>
-                            {t.title ?? t.id}
-                          </Link>
-                          <div class="row" style={{ gap: "5px" }}>
-                            <span class={`badge badge-p${t.priority}`}>
-                              {shortPriorityLabel(t.priority)}
-                            </span>
-                            <span class={`badge badge-${t.state}`}>{t.state}</span>
+              {!readOnly && (
+                <div class="card stack">
+                  <div class="space-between">
+                    <strong>My open tasks</strong>
+                    <Link href="/tasks" style={{ fontSize: "12px" }}>
+                      Open queue →
+                    </Link>
+                  </div>
+                  {orient && orient.my_open_tasks.length > 0 ? (
+                    <div>
+                      {orient.my_open_tasks.slice(0, 6).map((t) => (
+                        <div key={t.id} class="list-item">
+                          <div class="space-between">
+                            <Link href={tasksHref(t.id)} style={{ fontWeight: 600 }}>
+                              {t.title ?? t.id}
+                            </Link>
+                            <div class="row" style={{ gap: "5px" }}>
+                              <span class={`badge badge-p${t.priority}`}>
+                                {shortPriorityLabel(t.priority)}
+                              </span>
+                              <span class={`badge badge-${t.state}`}>{t.state}</span>
+                            </div>
+                          </div>
+                          <div class="mono muted" style={{ fontSize: "11.5px" }}>
+                            {shortTaskId(t.id)}
+                            {t.project ? ` · ${t.project}` : ""}
                           </div>
                         </div>
-                        <div class="mono muted" style={{ fontSize: "11.5px" }}>
-                          {shortTaskId(t.id)}
-                          {t.project ? ` · ${t.project}` : ""}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div class="muted" style={{ fontSize: "13px" }}>
-                    No open tasks assigned to {orient?.actor ?? api.actor}.
-                  </div>
-                )}
-              </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div class="muted" style={{ fontSize: "13px" }}>
+                      No open tasks assigned to {orient?.actor ?? api.actor}.
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div class="card stack">
                 <div class="space-between">

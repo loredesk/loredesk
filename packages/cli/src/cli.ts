@@ -71,6 +71,9 @@ export function formatHelp(): string {
     "  --port <port>                 HTTP port (LOREDESK_PORT, default 4747)",
     "  --host <host>                 HTTP host (LOREDESK_HOST, default 127.0.0.1)",
     "  --require-token               Require Bearer token auth even on loopback (LOREDESK_REQUIRE_TOKEN=1)",
+    "  --public-read                 Allow anonymous read-only access; writes need Bearer token (LOREDESK_PUBLIC_READ=1)",
+    "  --public-rate-limit <rpm>     Anonymous requests/min in public-read mode (LOREDESK_PUBLIC_RATE_LIMIT, default 120; 0 disables)",
+    "  --trust-proxy                 Trust CF-Connecting-IP / X-Forwarded-For for public-read rate limiting (LOREDESK_TRUST_PROXY=1; only behind a trusted proxy)",
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
@@ -125,9 +128,11 @@ export function formatStartupBanner(options: {
     ? `${parsedUrl?.protocol ?? "http:"}//<desk-host>${parsedUrl?.port ? `:${parsedUrl.port}` : ""}`
     : options.url;
   const authLine =
-    authMode === "token"
-      ? "  Auth:     token (Bearer token required)"
-      : "  Auth:     local (loopback; X-Loredesk-Actor or default human:local)";
+    authMode === "public-read"
+      ? "  Auth:     public-read (anonymous read-only; writes require Bearer token)"
+      : authMode === "token"
+        ? "  Auth:     token (Bearer token required)"
+        : "  Auth:     local (loopback; X-Loredesk-Actor or default human:local)";
   const lines = [
     `Loredesk v${CLI_VERSION} listening on ${displayUrl}`,
     `  Web UI:   ${displayUrl}`,
@@ -144,11 +149,15 @@ export function formatStartupBanner(options: {
       "  Warning:  local mode trusts every process on this machine; if you expose this port through a reverse proxy or tunnel, restart with --require-token.",
     );
   } else if (options.host !== undefined && !isLoopbackHost(options.host)) {
+    const modeNote =
+      authMode === "public-read"
+        ? "public-read mode allows anonymous reads and requires Bearer tokens for writes."
+        : "token auth is enforced.";
     lines.push(
-      `  Warning:  binding to non-loopback host (${options.host}); token auth is enforced. Put TLS in front before exposing to untrusted networks.`,
+      `  Warning:  binding to non-loopback host (${options.host}); ${modeNote} Put TLS in front before exposing to untrusted networks.`,
     );
   }
-  if (authMode === "token") {
+  if (authMode === "token" || authMode === "public-read") {
     if (unspecifiedBind) {
       const examples = (options.lanAddresses ?? listNonInternalIpv4Addresses()).slice(0, 3);
       const exampleSuffix = examples.length > 0 ? ` (e.g. ${examples.join(", ")})` : "";
@@ -239,6 +248,9 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     port: config.port,
     agentWrites: config.agentWrites,
     requireToken: config.requireToken,
+    publicRead: config.publicRead,
+    publicRateLimit: config.publicRateLimit,
+    trustProxy: config.trustProxy,
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
@@ -262,7 +274,13 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
 }
 
 async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
-  if (!config.actor && !config.token && !config.requireToken && config.url === undefined) {
+  if (
+    !config.actor &&
+    !config.token &&
+    !config.requireToken &&
+    !config.publicRead &&
+    config.url === undefined
+  ) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
   const handle = await startStdioMcp({
@@ -273,6 +291,7 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.token !== undefined ? { token: config.token } : {}),
     ...(config.requireToken ? { requireToken: true } : {}),
+    ...(config.publicRead ? { publicRead: true, publicRateLimit: config.publicRateLimit } : {}),
   });
 
   try {

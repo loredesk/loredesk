@@ -43,10 +43,17 @@ type AuthState =
   | { status: "checking" }
   | { status: "error"; message: string }
   | { status: "local"; deskName: string }
-  | { status: "token_prompt"; deskName: string; error?: string }
+  | { status: "public_readonly"; deskName: string }
+  | {
+      status: "token_prompt";
+      deskName: string;
+      serverAuth: "token" | "public-read";
+      error?: string;
+    }
   | {
       status: "token_ready";
       deskName: string;
+      serverAuth: "token" | "public-read";
       token: string;
       actor: string;
       openTaskCount: number;
@@ -119,14 +126,16 @@ function deriveAgentStatuses(
   tasks: TaskListItem[],
   currentActor: string,
 ): AgentStatusInfo[] {
-  const agents = actors.filter((a) => a.kind === "agent");
+  const agents = actors.filter((a) => a.kind === "agent" || a.id.startsWith("agent:"));
   return agents.map((agent) => {
-    const blockedOnYou = tasks.some(
-      (t) =>
-        t.created_by === agent.id &&
-        t.assignee === currentActor &&
-        (t.state === "open" || t.state === "claimed" || t.state === "blocked"),
-    );
+    const blockedOnYou =
+      currentActor !== "" &&
+      tasks.some(
+        (t) =>
+          t.created_by === agent.id &&
+          t.assignee === currentActor &&
+          (t.state === "open" || t.state === "claimed" || t.state === "blocked"),
+      );
     if (blockedOnYou) {
       return { actor: agent, status: "blocked", label: "blocked on you" };
     }
@@ -141,7 +150,8 @@ function deriveAgentStatuses(
 }
 
 interface DeskShellProps {
-  authMode: "local" | "token";
+  authMode: "local" | "token" | "public-read";
+  readOnly?: boolean;
   deskName: string;
   token?: string;
   tokenActor?: string;
@@ -149,11 +159,13 @@ interface DeskShellProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onUnauthorized?: (err: ApiError) => void;
+  onSignIn?: () => void;
   onSignOut?: () => void;
 }
 
 function DeskShell({
   authMode,
+  readOnly = false,
   deskName,
   token,
   tokenActor,
@@ -161,6 +173,7 @@ function DeskShell({
   theme,
   onToggleTheme,
   onUnauthorized,
+  onSignIn,
   onSignOut,
 }: DeskShellProps) {
   const [route, setRoute] = useState<Route>(() =>
@@ -173,6 +186,7 @@ function DeskShell({
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
   const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
+  const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
 
   const [globalSearch, setGlobalSearch] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -181,18 +195,35 @@ function DeskShell({
   const actorFooterRef = useRef<HTMLDivElement>(null);
   const gPrefixRef = useRef<number>(0);
 
-  const actor = authMode === "token" ? (tokenActor ?? "") : localActor;
+  const isAuthenticatedToken = token !== undefined && token !== "";
+  const actor = readOnly ? "" : isAuthenticatedToken ? (tokenActor ?? "") : localActor;
+
+  const handlePublicReadOnly = useCallback((err: ApiError) => {
+    setReadOnlyNotice(err.message);
+  }, []);
 
   const api = useMemo(() => {
-    if (authMode === "token") {
+    if (readOnly) {
+      return createApiClient({ onPublicReadOnly: handlePublicReadOnly });
+    }
+    if (isAuthenticatedToken) {
       return createApiClient({
         actor,
-        ...(token !== undefined ? { token } : {}),
+        token,
         ...(onUnauthorized !== undefined ? { onUnauthorized } : {}),
+        onPublicReadOnly: handlePublicReadOnly,
       });
     }
-    return createApiClient({ actor: localActor });
-  }, [authMode, actor, localActor, token, onUnauthorized]);
+    return createApiClient({ actor: localActor, onPublicReadOnly: handlePublicReadOnly });
+  }, [
+    readOnly,
+    isAuthenticatedToken,
+    actor,
+    localActor,
+    token,
+    onUnauthorized,
+    handlePublicReadOnly,
+  ]);
 
   useEffect(() => {
     const sync = () => setRoute(parseRoute(window.location.pathname, window.location.search));
@@ -357,8 +388,8 @@ function DeskShell({
             <span class="sidebar-nav-icon">
               <IconInbox />
             </span>
-            <span class="sidebar-nav-label">My tasks</span>
-            {openTaskCount > 0 && <span class="nav-badge">{openTaskCount}</span>}
+            <span class="sidebar-nav-label">{readOnly ? "Tasks" : "My tasks"}</span>
+            {!readOnly && openTaskCount > 0 && <span class="nav-badge">{openTaskCount}</span>}
           </Link>
 
           <Link
@@ -489,6 +520,14 @@ function DeskShell({
                   <span class="actor-id-sub">{actor}</span>
                 </span>
               </button>
+            ) : readOnly ? (
+              <div class="sidebar-actor-static" title="Browsing publicly (read-only)">
+                <span class="actor-avatar">RO</span>
+                <span class="actor-meta">
+                  <span class="actor-name">Visitor</span>
+                  <span class="actor-id-sub">read-only</span>
+                </span>
+              </div>
             ) : (
               <div
                 class="sidebar-actor-static"
@@ -523,7 +562,7 @@ function DeskShell({
             </button>
           </div>
 
-          {authMode === "token" && onSignOut && (
+          {!readOnly && isAuthenticatedToken && onSignOut && (
             <button
               type="button"
               class="sidebar-signout-btn"
@@ -538,12 +577,35 @@ function DeskShell({
       </aside>
 
       <main class="shell-main">
+        {readOnly && (
+          <div class="public-read-banner" data-testid="public-read-banner" role="status">
+            <span>Read-only public desk</span>
+            {onSignIn && (
+              <button type="button" class="public-read-signin-btn" onClick={onSignIn}>
+                Sign in
+              </button>
+            )}
+          </div>
+        )}
+        {readOnlyNotice && (
+          <div
+            class="banner banner-warn space-between"
+            role="alert"
+            style={{ margin: "12px 24px 0" }}
+          >
+            <span>{readOnlyNotice}</span>
+            <button type="button" class="btn btn-sm" onClick={() => setReadOnlyNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
         {route.page === "home" && (
           <HomePage
             api={api}
             deskName={deskName}
             initialQuery={route.query}
             initialFolder={route.folder}
+            readOnly={readOnly}
             onOrientLoaded={handleOrientLoaded}
           />
         )}
@@ -551,9 +613,10 @@ function DeskShell({
           <ConceptPage
             api={api}
             conceptId={route.id}
-            initialEdit={route.edit}
+            initialEdit={readOnly ? false : route.edit}
             {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
             isDark={isDark}
+            readOnly={readOnly}
           />
         )}
         {route.page === "tasks" && (
@@ -561,17 +624,26 @@ function DeskShell({
             api={api}
             deskName={deskName}
             {...(route.selected !== undefined ? { selectedId: route.selected } : {})}
+            readOnly={readOnly}
             onTasksChanged={refreshShell}
           />
         )}
-        {route.page === "projects" && <ProjectsPage api={api} deskName={deskName} />}
+        {route.page === "projects" && (
+          <ProjectsPage api={api} deskName={deskName} readOnly={readOnly} />
+        )}
         {route.page === "project" && (
-          <ProjectDetailPage api={api} projectId={route.id} onTasksChanged={refreshShell} />
+          <ProjectDetailPage
+            api={api}
+            projectId={route.id}
+            readOnly={readOnly}
+            onTasksChanged={refreshShell}
+          />
         )}
         {route.page === "graph" && (
           <ExploreGraphPage
             api={api}
             isDark={isDark}
+            readOnly={readOnly}
             {...(route.limit !== undefined ? { initialLimit: route.limit } : {})}
             {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
             {...(route.center !== undefined ? { initialCenter: route.center } : {})}
@@ -580,7 +652,12 @@ function DeskShell({
           />
         )}
         {route.page === "history" && (
-          <HistoryPage api={api} deskName={deskName} onDeskChanged={refreshShell} />
+          <HistoryPage
+            api={api}
+            deskName={deskName}
+            readOnly={readOnly}
+            onDeskChanged={refreshShell}
+          />
         )}
       </main>
 
@@ -599,15 +676,19 @@ function DeskShell({
               <dt class="mono">g h</dt>
               <dd>Go to Knowledge</dd>
               <dt class="mono">g t</dt>
-              <dd>Go to My tasks</dd>
+              <dd>{readOnly ? "Go to Tasks" : "Go to My tasks"}</dd>
               <dt class="mono">g p</dt>
               <dd>Go to Projects</dd>
               <dt class="mono">g e</dt>
               <dd>Go to Graph</dd>
-              <dt class="mono">e</dt>
-              <dd>Toggle Edit mode on Concept page</dd>
-              <dt class="mono">⌘↵</dt>
-              <dd>Submit answer on My tasks</dd>
+              {!readOnly && (
+                <>
+                  <dt class="mono">e</dt>
+                  <dd>Toggle Edit mode on Concept page</dd>
+                  <dt class="mono">⌘↵</dt>
+                  <dd>Submit answer on My tasks</dd>
+                </>
+              )}
               <dt class="mono">?</dt>
               <dd>Show / hide this help</dd>
               <dt class="mono">Esc</dt>
@@ -650,23 +731,33 @@ export function App() {
       const health = await createApiClient({}).health();
       if (initSeqRef.current !== seq) return;
       const deskName = deriveDeskName(health.db);
-      if (health.auth !== "token") {
+      if (health.auth !== "token" && health.auth !== "public-read") {
         setAuthState({ status: "local", deskName });
         return;
       }
 
+      const serverAuth = health.auth;
       const savedToken = readSessionToken();
       if (!savedToken) {
-        setAuthState({ status: "token_prompt", deskName });
+        if (serverAuth === "public-read") {
+          setAuthState({ status: "public_readonly", deskName });
+        } else {
+          setAuthState({ status: "token_prompt", deskName, serverAuth });
+        }
         return;
       }
 
       try {
-        const orient = await createApiClient({ token: savedToken }).orient();
+        const authedApi = createApiClient({ token: savedToken });
+        const [orient, authedHealth] = await Promise.all([
+          authedApi.orient(),
+          authedApi.health().catch(() => health),
+        ]);
         if (initSeqRef.current !== seq) return;
         setAuthState({
           status: "token_ready",
-          deskName,
+          deskName: deriveDeskName(authedHealth.db ?? health.db),
+          serverAuth,
           token: savedToken,
           actor: orient.actor,
           openTaskCount: orient.my_open_tasks.length,
@@ -680,7 +771,7 @@ export function App() {
             : err instanceof Error
               ? err.message
               : "Could not verify saved token.";
-        setAuthState({ status: "token_prompt", deskName, error: message });
+        setAuthState({ status: "token_prompt", deskName, serverAuth, error: message });
       }
     } catch (err: unknown) {
       if (initSeqRef.current !== seq) return;
@@ -703,16 +794,29 @@ export function App() {
       const token = rawToken.trim();
       if (!token) return;
       const deskName =
-        authState.status === "token_prompt" || authState.status === "token_ready"
+        authState.status === "token_prompt" ||
+        authState.status === "token_ready" ||
+        authState.status === "public_readonly"
           ? authState.deskName
           : "Loredesk";
+      const serverAuth: "token" | "public-read" =
+        authState.status === "token_prompt" || authState.status === "token_ready"
+          ? authState.serverAuth
+          : authState.status === "public_readonly"
+            ? "public-read"
+            : "token";
       setVerifyingToken(true);
       try {
-        const orient = await createApiClient({ token }).orient();
+        const authedApi = createApiClient({ token });
+        const [orient, authedHealth] = await Promise.all([
+          authedApi.orient(),
+          authedApi.health().catch(() => undefined),
+        ]);
         writeSessionToken(token);
         setAuthState({
           status: "token_ready",
-          deskName,
+          deskName: authedHealth?.db ? deriveDeskName(authedHealth.db) : deskName,
+          serverAuth,
           token,
           actor: orient.actor,
           openTaskCount: orient.my_open_tasks.length,
@@ -725,7 +829,7 @@ export function App() {
             : err instanceof Error
               ? err.message
               : "Could not verify token.";
-        setAuthState({ status: "token_prompt", deskName, error: message });
+        setAuthState({ status: "token_prompt", deskName, serverAuth, error: message });
       } finally {
         setVerifyingToken(false);
       }
@@ -742,6 +846,7 @@ export function App() {
       return {
         status: "token_prompt",
         deskName: prev.deskName,
+        serverAuth: prev.serverAuth,
         error: `Unauthorized: ${err.message}. Enter a valid actor token.`,
       };
     });
@@ -749,13 +854,22 @@ export function App() {
 
   const handleSignOut = useCallback(() => {
     clearSessionToken();
-    setAuthState((prev) => ({
-      status: "token_prompt",
-      deskName:
-        prev.status === "token_ready" || prev.status === "token_prompt"
-          ? prev.deskName
-          : "Loredesk",
-    }));
+    setAuthState((prev) => {
+      if (prev.status === "token_ready" && prev.serverAuth === "public-read") {
+        return { status: "public_readonly", deskName: "Loredesk" };
+      }
+      return {
+        status: "token_prompt",
+        deskName:
+          prev.status === "token_ready" || prev.status === "token_prompt"
+            ? prev.deskName
+            : "Loredesk",
+        serverAuth:
+          prev.status === "token_ready" || prev.status === "token_prompt"
+            ? prev.serverAuth
+            : "token",
+      };
+    });
   }, []);
 
   const isDark = theme === "dark";
@@ -801,11 +915,37 @@ export function App() {
     return (
       <TokenLoginScreen
         deskName={authState.deskName}
+        modeLabel={authState.serverAuth === "public-read" ? "public-read mode" : "token mode"}
         error={authState.error ?? null}
         submitting={verifyingToken}
         isDark={isDark}
         onToggleTheme={toggleTheme}
         onSubmit={(token) => void handleTokenSubmit(token)}
+        {...(authState.serverAuth === "public-read"
+          ? {
+              onCancel: () =>
+                setAuthState({ status: "public_readonly", deskName: authState.deskName }),
+            }
+          : {})}
+      />
+    );
+  }
+
+  if (authState.status === "public_readonly") {
+    return (
+      <DeskShell
+        authMode="public-read"
+        readOnly
+        deskName={authState.deskName}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onSignIn={() =>
+          setAuthState({
+            status: "token_prompt",
+            deskName: authState.deskName,
+            serverAuth: "public-read",
+          })
+        }
       />
     );
   }
@@ -814,7 +954,7 @@ export function App() {
     const activeToken = authState.token;
     return (
       <DeskShell
-        authMode="token"
+        authMode={authState.serverAuth}
         deskName={authState.deskName}
         token={activeToken}
         tokenActor={authState.actor}

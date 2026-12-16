@@ -60,7 +60,46 @@ describe("loredesk CLI", () => {
       url: "http://127.0.0.1:5555",
       token: "ld_abc",
       requireToken: true,
+      publicRead: false,
+      publicRateLimit: 120,
+      trustProxy: false,
     });
+
+    const publicFromEnv = parseCliArgs(["serve"], {
+      LOREDESK_PUBLIC_READ: "1",
+      LOREDESK_PUBLIC_RATE_LIMIT: "60",
+      LOREDESK_TRUST_PROXY: "1",
+    });
+    expect(publicFromEnv.config.publicRead).toBe(true);
+    expect(publicFromEnv.config.publicRateLimit).toBe(60);
+    expect(publicFromEnv.config.trustProxy).toBe(true);
+
+    const publicFromFlags = parseCliArgs(
+      ["serve", "--public-read", "--public-rate-limit", "0", "--trust-proxy"],
+      {
+        LOREDESK_PUBLIC_RATE_LIMIT: "60",
+        LOREDESK_TRUST_PROXY: "0",
+      },
+    );
+    expect(publicFromFlags.config.publicRead).toBe(true);
+    expect(publicFromFlags.config.publicRateLimit).toBe(0);
+    expect(publicFromFlags.config.trustProxy).toBe(true);
+
+    expect(() => parseCliArgs(["serve"], { LOREDESK_TRUST_PROXY: "maybe" })).toThrow(
+      /Invalid LOREDESK_TRUST_PROXY/,
+    );
+    expect(() => parseCliArgs(["serve", "--public-rate-limit=-5"])).toThrow(
+      /Invalid --public-rate-limit/,
+    );
+    expect(() => parseCliArgs(["serve"], { LOREDESK_PUBLIC_RATE_LIMIT: "-5" })).toThrow(
+      /Invalid --public-rate-limit/,
+    );
+    expect(() => parseCliArgs(["serve", "--public-rate-limit", "fast"])).toThrow(
+      /Invalid --public-rate-limit/,
+    );
+    expect(formatHelp()).toContain("--public-read");
+    expect(formatHelp()).toContain("--public-rate-limit");
+    expect(formatHelp()).toContain("--trust-proxy");
 
     const overridden = parseCliArgs(
       [
@@ -166,6 +205,23 @@ describe("loredesk CLI", () => {
     expect(concreteRemoteBanner).toContain("MCP HTTP: http://192.168.1.50:4747/mcp");
     expect(concreteRemoteBanner).toContain(
       "loredesk connect agent:assistant --url http://192.168.1.50:4747",
+    );
+
+    const publicReadBanner = formatStartupBanner({
+      url: "http://0.0.0.0:4747",
+      host: "0.0.0.0",
+      dbPath: "/tmp/lore.db",
+      firstRun: false,
+      agentWrites: "published",
+      authMode: "public-read",
+      lanAddresses: ["192.168.1.50"],
+    });
+    expect(publicReadBanner).toContain(
+      "Auth:     public-read (anonymous read-only; writes require Bearer token)",
+    );
+    expect(publicReadBanner).toContain("public-read mode allows anonymous reads");
+    expect(publicReadBanner).toContain(
+      "loredesk connect agent:assistant --url http://<desk-host>:4747",
     );
   });
 
