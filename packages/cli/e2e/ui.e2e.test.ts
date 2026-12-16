@@ -517,4 +517,46 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 60_000);
+  it("hides salience in the Explore graph view (inspector tile, node-size option and help text)", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-graph-salience-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "business-graph.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    // Help text (no node selected)
+    await page.goto(`${server.url}/graph`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("explore-node-count").waitFor({ state: "visible" });
+    await page.getByText("Concept inspector").waitFor({ state: "visible" });
+    expect((await page.locator("body").innerText()).toLowerCase()).not.toContain("salience");
+
+    // Node-size options
+    const sizeOptions = await page.locator("#explore-size-by option").allTextContents();
+    expect(sizeOptions.map((t) => t.trim())).toEqual(["Reads", "Degree (links)"]);
+    expect(await page.locator("#explore-size-by").inputValue()).toBe("reads");
+
+    // Inspector tiles of a selected node
+    await page.goto(`${server.url}/graph?select=` + encodeURIComponent("company/pricing-policy"), {
+      waitUntil: "domcontentloaded",
+    });
+    await page.locator(".inspector-tile-label", { hasText: "Reads" }).waitFor({ state: "visible" });
+    expect(await page.locator(".inspector-tile-label", { hasText: /salience/i }).count()).toBe(0);
+    expect((await page.locator("body").innerText()).toLowerCase()).not.toContain("salience");
+  }, 60_000);
 });

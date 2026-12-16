@@ -13,7 +13,9 @@ import {
   createApiClient,
   DEFAULT_RATE_LIMIT_RETRY_AFTER,
   formatApiError,
+  formatRateLimitMessage,
   isRateLimitError,
+  parseRetryAfterSeconds,
 } from "./lib/api.js";
 import {
   buildTimelineTicks,
@@ -484,6 +486,11 @@ describe("@loredesk/ui", () => {
       expect(plainErr.code).toBe("RATE_LIMITED");
       expect(plainErr.retryAfter).toBe(15);
       expect(plainErr.message).toBe("Too many requests, retry in 15s");
+
+      expect(parseRetryAfterSeconds("0")).toBe(0);
+      expect(formatRateLimitMessage(0)).toBe("Too many requests, retry in 0s");
+      expect(parseRetryAfterSeconds(null)).toBeUndefined();
+      expect(parseRetryAfterSeconds("soon")).toBeUndefined();
 
       const otherErr = new ApiError(500, "INTERNAL", "Boom");
       expect(isRateLimitError(otherErr)).toBe(false);

@@ -31,7 +31,7 @@ export function parseRetryAfterSeconds(headerValue: string | null): number | und
   const trimmed = headerValue.trim();
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number.parseInt(trimmed, 10);
-    if (Number.isSafeInteger(seconds) && seconds > 0) {
+    if (Number.isSafeInteger(seconds) && seconds >= 0) {
       return seconds;
     }
   }
@@ -45,7 +45,7 @@ export function parseRetryAfterSeconds(headerValue: string | null): number | und
 
 export function formatRateLimitMessage(retryAfter?: number): string {
   const seconds =
-    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0
       ? Math.ceil(retryAfter)
       : DEFAULT_RATE_LIMIT_RETRY_AFTER;
   return `Too many requests, retry in ${seconds}s`;
