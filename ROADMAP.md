@@ -88,4 +88,4 @@ Ideas we are exploring, not commitments. Nothing here is scheduled or assigned t
 - Should there be bulk import, for example from CSV?
 - How do time-series revisions fit OKF export and git sync?
 
-Have another idea? Anyone can propose ideas and upvote them, for now through [GitHub issues](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml) and a 👍 reaction; a voting page may come later.
+Have another idea? Anyone can propose ideas and upvote them in [GitHub Discussions → Ideas](https://github.com/loredesk/loredesk/discussions/categories/ideas); [GitHub issues](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml) stay for concrete feature requests.

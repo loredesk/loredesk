@@ -1,1 +1,5 @@
 blank_issues_enabled: true
+contact_links:
+  - name: Propose or vote on ideas
+    url: https://github.com/loredesk/loredesk/discussions/categories/ideas
+    about: Share a feature idea and upvote ideas from the community in GitHub Discussions.
