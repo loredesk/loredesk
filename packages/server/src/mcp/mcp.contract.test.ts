@@ -20,7 +20,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
 import { discoveryFilePath } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
-import { createMcpServer } from "./server.js";
+import { createMcpServer, MCP_SERVER_INSTRUCTIONS } from "./server.js";
 import { startStdioMcp } from "./stdio.js";
 
 interface ToolCallResult {
@@ -1415,5 +1415,36 @@ describe("MCP contract tests", () => {
     expect(restRes.status).toBe(200);
     const restBytes = Buffer.from(await restRes.arrayBuffer());
     expect(Buffer.from(mcpExport.data, "base64").equals(restBytes)).toBe(true);
+  });
+
+  it("returns initialize instructions over HTTP and stdio proxy", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-mcp-instr-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "desk.sqlite");
+
+    const running = await startNodeServer({ dbPath, port: 0, host: "127.0.0.1" });
+    cleanups.push(() => running.close());
+
+    const httpClient = new Client({ name: "instr-http-client", version: "0.1.0" });
+    await httpClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:tester" } },
+      }),
+    );
+    cleanups.push(() => httpClient.close());
+    expect(httpClient.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const stdioHandle = await startStdioMcp({
+      url: running.url,
+      actor: "agent:tester",
+      transport: serverTransport,
+    });
+    cleanups.push(() => stdioHandle.close());
+
+    const stdioClient = new Client({ name: "instr-stdio-client", version: "0.1.0" });
+    await stdioClient.connect(clientTransport);
+    cleanups.push(() => stdioClient.close());
+    expect(stdioClient.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
   });
 });

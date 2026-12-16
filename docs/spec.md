@@ -536,7 +536,7 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional. During `initialize`, both the HTTP server and stdio proxy return `instructions` guiding agents to start with `orient`, claim work with `task_claim`, and ask humans via blocking tasks and `inbox`.
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 

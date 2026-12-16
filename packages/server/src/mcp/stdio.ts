@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { ACTOR_HEADER } from "../actor.js";
 import { findRunningServerInfo } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
-import { createMcpServer, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./server.js";
+import { createMcpServer, MCP_SERVER_INSTRUCTIONS, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./server.js";
 
 export interface McpProxyOptions {
   serverUrl: string;
@@ -92,7 +92,7 @@ export async function createMcpProxyServer(options: McpProxyOptions): Promise<Mc
 
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
