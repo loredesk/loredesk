@@ -4,7 +4,7 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1] - 2026-12-16
+## [0.1.1] - Unreleased
 
 ### Added
 
@@ -12,8 +12,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Anonymous reads are rate limited per client IP: `--public-rate-limit <rpm>` (default 120, `0` disables); over the limit returns `429 RATE_LIMITED` with `Retry-After`. Token requests are not limited.
 - `--trust-proxy` (`LOREDESK_TRUST_PROXY=1`), off by default: key the anonymous rate limit by `CF-Connecting-IP`, then the left-most valid `X-Forwarded-For` entry. Enable it only behind a trusted proxy.
 - The web UI in public-read mode shows a "Read-only public desk" banner without a token and hides write controls.
-- Usage stats and sections: migration `007_stats.sql` adds `concept_stats` (reads, reads since sleep, last read, cited-by-tasks, salience), `sections` (folder descriptions) and `link_meta` (preserved link weight and kind). The migration only adds tables and backfills; it is safe on a 0.1.0 database. (#15)
-- Current-state reads are counted in `concept_stats` (batched, best-effort; `as_of` reads and missing ids are not counted). The graph reports real `salience` and `reads`. `orient` returns section descriptions, including nested folders.
+- Usage stats and sections: migration `007_stats.sql` adds `concept_stats` (reads, last read, cited-by-tasks, plus counters and columns reserved for a future release), `sections` (folder descriptions) and `link_meta` (preserved link weight and kind). The migration only adds tables and backfills; it is safe on a 0.1.0 database. (#15)
+- Current-state reads are counted in `concept_stats` (batched, best-effort; `as_of` reads and missing ids are not counted). The graph reports real `reads`; `salience` is a column reserved for a future release and currently stays at its default value. `orient` returns section descriptions, including nested folders.
 - Link weight and kind are preserved across rewrites and restored on re-add or revert.
 - `mcpName` (`io.github.loredesk/loredesk`) in the `loredesk` package for the official MCP Registry, and `server.json`.
 
