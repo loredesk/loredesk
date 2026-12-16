@@ -22,6 +22,7 @@ export {
   type ChangeScope,
   ChangeService,
   type CurrentConcept,
+  DEFAULT_READ_STATS_FLUSH_MS,
   loadSectionDescriptions,
   normalizeSectionPath,
   type PutOptions,

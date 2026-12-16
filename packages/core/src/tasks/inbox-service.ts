@@ -181,28 +181,35 @@ export class InboxService {
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
     return this.#storage.transaction(async (tx) => {
-      // Top-level folders counted without archived concepts, enriched with stored section descriptions.
-      const sectionRows = await tx.all<{
-        path: string;
-        concepts: number;
-        description: string | null;
-      }>(
-        `SELECT sec.path, sec.concepts, s.description
-         FROM (
-           SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
-           FROM concepts WHERE instr(id, '/') > 0 AND status <> 'archived'
-           GROUP BY path
-         ) sec
-         LEFT JOIN sections s ON s.path = sec.path
-         ORDER BY sec.path`,
+      // Every folder prefix (top-level and nested) containing non-archived concepts,
+      // with subtree concept counts (excluding archived) and stored section descriptions.
+      const conceptRows = await tx.all<{ id: string }>(
+        "SELECT id FROM concepts WHERE instr(id, '/') > 0 AND status <> 'archived'",
       );
-      const sections: OrientSection[] = sectionRows.map((row) => {
-        const section: OrientSection = { path: row.path, concepts: row.concepts };
-        if (row.description !== null && row.description.trim() !== "") {
-          section.description = row.description;
+      const sectionCounts = new Map<string, number>();
+      for (const { id } of conceptRows) {
+        let idx = id.indexOf("/");
+        while (idx !== -1) {
+          const prefix = id.slice(0, idx);
+          sectionCounts.set(prefix, (sectionCounts.get(prefix) ?? 0) + 1);
+          idx = id.indexOf("/", idx + 1);
         }
-        return section;
-      });
+      }
+      const descRows = await tx.all<{ path: string; description: string }>(
+        "SELECT path, description FROM sections",
+      );
+      const descByPath = new Map<string, string>();
+      for (const row of descRows) {
+        if (row.description.trim() !== "") descByPath.set(row.path, row.description);
+      }
+      const sections: OrientSection[] = [...sectionCounts.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([path, concepts]) => {
+          const section: OrientSection = { path, concepts };
+          const description = descByPath.get(path);
+          if (description !== undefined) section.description = description;
+          return section;
+        });
       const tasks = await tx.all<{
         concept_id: string;
         title: string | null;

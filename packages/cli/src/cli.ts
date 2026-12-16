@@ -482,8 +482,11 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             return;
           }
           const changeText = result.change ? ` (${result.change})` : "";
+          const sectionText = result.sections_updated
+            ? `, ${result.sections_updated} section(s) updated`
+            : "";
           io.stdout(
-            `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped)${changeText}.\n`,
+            `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
           );
           for (const w of result.warnings) {
             io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);

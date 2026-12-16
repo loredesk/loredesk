@@ -57,7 +57,8 @@ describe("importBundle (fixtures)", () => {
 
     expect(res.change).toBe("c-1");
     expect(res.created).toBe(4);
-    expect(res.skipped).toEqual(["index.md", "log.md"]);
+    expect(res.sections_updated).toBe(3);
+    expect(res.skipped).toEqual(["log.md"]);
     expect(res.warnings).toEqual([]);
     expect(res.concepts).toEqual([
       "concepts/knowledge-graph",
@@ -380,5 +381,84 @@ Cycle B.
     expect(
       res.warnings.filter((w) => w.code === "INVALID_NAMESPACE").length,
     ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("opens an import change when only section descriptions change and excludes consumed index.md from skipped", async () => {
+    const desk = await createTestDesk();
+
+    // 1. Import only section descriptions (root index.md + nested folder/index.md).
+    const first = await importFiles(desk.changes, ACTOR, [
+      {
+        path: "index.md",
+        content: "# Knowledge Index\n\n## company/\n\nPolicies and strategy.\n",
+      },
+      {
+        path: "ops/index.md",
+        content: "---\ndescription: Runbooks and procedures.\n---\n",
+      },
+      {
+        path: "empty/index.md",
+        content: "# Empty folder index without description\n",
+      },
+    ]);
+    expect(first.change).toBe("c-1");
+    expect(first.concepts).toEqual([]);
+    expect(first.sections_updated).toBe(2);
+    // Consumed index.md files are not skipped; unconsumed index.md stays skipped.
+    expect(first.skipped).toEqual(["empty/index.md"]);
+
+    const changes1 = await desk.storage.all<{ id: number; kind: string; actor: string }>(
+      "SELECT id, kind, actor FROM changes ORDER BY id",
+    );
+    expect(changes1).toEqual([{ id: 1, kind: "import", actor: ACTOR }]);
+
+    // 2. Re-importing identical descriptions creates no new change.
+    const second = await importFiles(desk.changes, ACTOR, [
+      {
+        path: "index.md",
+        content: "# Knowledge Index\n\n## company/\n\nPolicies and strategy.\n",
+      },
+      {
+        path: "ops/index.md",
+        content: "---\ndescription: Runbooks and procedures.\n---\n",
+      },
+    ]);
+    expect(second.change).toBeUndefined();
+    expect(second.sections_updated).toBeUndefined();
+    expect(second.skipped).toEqual([]);
+
+    // 3. onExisting: "skip" keeps existing descriptions untouched and creates no change.
+    const skippedRes = await importFiles(
+      desk.changes,
+      ACTOR,
+      [
+        {
+          path: "ops/index.md",
+          content: "---\ndescription: Different description.\n---\n",
+        },
+      ],
+      { onExisting: "skip" },
+    );
+    expect(skippedRes.change).toBeUndefined();
+    expect(skippedRes.sections_updated).toBeUndefined();
+
+    // 4. Updating a section description opens a new import change and returns its id.
+    const third = await importFiles(desk.changes, ACTOR, [
+      {
+        path: "ops/index.md",
+        content: "---\ndescription: Updated runbooks and on-call procedures.\n---\n",
+      },
+    ]);
+    expect(third.change).toBe("c-2");
+    expect(third.sections_updated).toBe(1);
+    expect(third.skipped).toEqual([]);
+
+    const stored = await desk.storage.get<{ description: string }>(
+      "SELECT description FROM sections WHERE path = 'ops'",
+    );
+    expect(stored?.description).toBe("Updated runbooks and on-call procedures.");
+
+    await desk.changes.close();
+    await desk.storage.close();
   });
 });

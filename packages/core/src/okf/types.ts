@@ -55,7 +55,9 @@ export interface ImportResult {
   updated: number;
   /** Number of existing concepts whose content was already identical. */
   unchanged: number;
-  /** Bundle-relative paths skipped (index.md, log.md, non-concept or existing-skipped files). */
+  /** Number of folder section descriptions added or updated from index.md files (omitted when 0). */
+  sections_updated?: number;
+  /** Bundle-relative paths skipped (unconsumed index.md, log.md, non-concept or existing-skipped files). */
   skipped: string[];
   /** Non-fatal issues collected during import, including broken links. */
   warnings: ImportWarning[];

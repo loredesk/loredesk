@@ -366,19 +366,27 @@ export async function importFiles(
       continue;
     }
     if (isReservedMarkdownPath(relPath)) {
-      skipped.push(relPath);
       const lower = relPath.toLowerCase();
+      let consumed = false;
       if (lower === "index.md") {
-        for (const [folder, desc] of extractDescriptionsFromRootIndex(file.content)) {
-          rootSectionDescriptions.set(folder, desc);
+        const extracted = extractDescriptionsFromRootIndex(file.content);
+        if (extracted.size > 0) {
+          consumed = true;
+          for (const [folder, desc] of extracted) {
+            rootSectionDescriptions.set(folder, desc);
+          }
         }
       } else if (lower.endsWith("/index.md")) {
         const folder = relPath.slice(0, -"/index.md".length);
         if (isValidConceptId(folder)) {
           const desc = extractDescriptionFromFolderIndex(file.content);
-          if (desc !== undefined) nestedSectionDescriptions.set(folder, desc);
+          if (desc !== undefined) {
+            consumed = true;
+            nestedSectionDescriptions.set(folder, desc);
+          }
         }
       }
+      if (!consumed) skipped.push(relPath);
       continue;
     }
     const id = relPath.slice(0, -3);
@@ -442,7 +450,16 @@ export async function importFiles(
     parsed.push({ id, path: relPath, state });
   }
 
-  const logMessage = options.log ?? `import ${parsed.length} concept(s)`;
+  const sectionDescriptions = new Map<string, string>(nestedSectionDescriptions);
+  // Root index.md is the canonical exported form, so its section descriptions take precedence.
+  for (const [folder, desc] of rootSectionDescriptions) {
+    sectionDescriptions.set(folder, desc);
+  }
+  const logMessage =
+    options.log ??
+    (parsed.length === 0 && sectionDescriptions.size > 0
+      ? `import ${sectionDescriptions.size} section description(s)`
+      : `import ${parsed.length} concept(s)`);
 
   return changes.transact(actor, "import", logMessage, async (scope) => {
     const existingConcepts = new Set(
@@ -528,11 +545,7 @@ export async function importFiles(
       pathById.set(entry.id, entry.path);
     }
 
-    const sectionDescriptions = new Map<string, string>(nestedSectionDescriptions);
-    // Root index.md is the canonical exported form, so its section descriptions take precedence.
-    for (const [folder, desc] of rootSectionDescriptions) {
-      sectionDescriptions.set(folder, desc);
-    }
+    let sectionsUpdated = 0;
     if (sectionDescriptions.size > 0) {
       const existingSections =
         onExisting === "skip"
@@ -544,7 +557,9 @@ export async function importFiles(
           : undefined;
       for (const [folder, desc] of sectionDescriptions) {
         if (existingSections?.has(folder)) continue;
-        await scope.setSectionDescription(folder, desc);
+        if (await scope.setSectionDescription(folder, desc)) {
+          sectionsUpdated++;
+        }
       }
     }
 
@@ -558,6 +573,7 @@ export async function importFiles(
       skipped: skipped.sort(),
       warnings,
     };
+    if (sectionsUpdated > 0) out.sections_updated = sectionsUpdated;
     const changeId = scope.change();
     if (changeId !== undefined) out.change = changeId;
     return out;

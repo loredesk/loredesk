@@ -280,4 +280,49 @@ describe("orient", () => {
       { path: "customers", concepts: 1 },
     ]);
   });
+
+  it("returns nested section prefixes with subtree counts (excluding archived) and stored descriptions", async () => {
+    for (const id of [
+      "company/pricing",
+      "projects/acme",
+      "projects/acme/overview",
+      "projects/acme/decisions/adr-1",
+      "projects/acme/decisions/adr-2",
+    ]) {
+      await desk.changes.write(HUMAN, { id, type: "Note", body: id });
+    }
+    // Archived concepts do not count toward any prefix; archived-only folders are omitted.
+    await desk.changes.write(HUMAN, {
+      id: "projects/acme/decisions/old-adr",
+      type: "Note",
+      body: "old",
+      status: "archived",
+    });
+    await desk.changes.write(HUMAN, {
+      id: "projects/legacy/notes",
+      type: "Note",
+      body: "legacy",
+      status: "archived",
+    });
+
+    await desk.changes.setSectionDescription("projects", "All active projects.");
+    await desk.changes.setSectionDescription("projects/acme", "ACME workspace.");
+    await desk.changes.setSectionDescription(
+      "projects/acme/decisions",
+      "Architecture decision records for ACME.",
+    );
+    await desk.changes.setSectionDescription("projects/legacy", "Archived project.");
+
+    const view = await inbox.orient(AGENT);
+    expect(view.sections).toEqual([
+      { path: "company", concepts: 1 },
+      { path: "projects", concepts: 4, description: "All active projects." },
+      { path: "projects/acme", concepts: 3, description: "ACME workspace." },
+      {
+        path: "projects/acme/decisions",
+        concepts: 2,
+        description: "Architecture decision records for ACME.",
+      },
+    ]);
+  });
 });

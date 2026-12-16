@@ -100,8 +100,12 @@ export interface ChangeScope {
   /** Writes a concept state (null = tombstone); the change opens on the first put. */
   put(id: string, next: ConceptState | null, options?: PutOptions): Promise<number>;
   setLease(id: string, lease: Lease | null): Promise<void>;
-  /** Sets or clears (when blank) a folder description in `sections` within this transaction. */
-  setSectionDescription(path: string, description: string): Promise<void>;
+  /**
+   * Sets or clears (when blank) a folder description in `sections` within this transaction.
+   * Opens the change if none is open yet and the stored value actually changed.
+   * Returns true when the stored description changed.
+   */
+  setSectionDescription(path: string, description: string): Promise<boolean>;
   event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
   read(input: ReadInput): Promise<ReadResult>;
   /** The change opened so far, if any. */
@@ -110,8 +114,43 @@ export interface ChangeScope {
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 const DEFAULT_LINK_WEIGHT = 0.5;
+export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
+const READ_STATS_BATCH_SIZE = 200;
+
+interface PendingReadStat {
+  count: number;
+  lastReadAt: string;
+}
+
+const servicesWithPendingReads = new Set<ChangeService>();
+let beforeExitRegistered = false;
+let readStatsWarned = false;
+
+function warnReadStatsFailureOnce(error: unknown): void {
+  // Expected when storage is closed before a deferred timer/exit flush fires.
+  if (error instanceof Error && error.message === "Storage is closed") return;
+  if (readStatsWarned) return;
+  readStatsWarned = true;
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn(
+    `loredesk: failed to update concept_stats read counters (further errors suppressed): ${message}`,
+  );
+}
+
+function registerPendingService(service: ChangeService): void {
+  servicesWithPendingReads.add(service);
+  if (!beforeExitRegistered && typeof process !== "undefined" && typeof process.on === "function") {
+    beforeExitRegistered = true;
+    process.on("beforeExit", () => {
+      for (const svc of [...servicesWithPendingReads]) {
+        void svc.flushReadStats();
+      }
+    });
+  }
+}
 
 interface ExistingLinkRow {
+  rowid: number;
   dst: string;
   label: string | null;
   weight: number;
@@ -142,18 +181,25 @@ async function writeSectionDescription(
   path: string,
   description: string,
   now: string,
-): Promise<void> {
+): Promise<boolean> {
   const normalized = normalizeSectionPath(path);
   const trimmed = description.trim();
+  const existing = await tx.get<{ description: string }>(
+    "SELECT description FROM sections WHERE path = ?",
+    [normalized],
+  );
   if (trimmed === "") {
+    if (!existing) return false;
     await tx.run("DELETE FROM sections WHERE path = ?", [normalized]);
-    return;
+    return true;
   }
+  if (existing && existing.description === trimmed) return false;
   await tx.run(
     `INSERT INTO sections (path, description, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(path) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
     [normalized, trimmed, now],
   );
+  return true;
 }
 
 export function stateFromRow(row: ConceptRow): ConceptState {
@@ -216,11 +262,94 @@ export class ChangeService {
   readonly #storage: Storage;
   readonly #clock: Clock;
   readonly #agentWrites: AgentWriteMode;
+  readonly #readStatsFlushMs: number;
+  #pendingReads = new Map<string, PendingReadStat>();
+  #flushTimer: ReturnType<typeof setTimeout> | undefined;
+  #flushInFlight: Promise<void> | undefined;
+  #closed = false;
 
-  constructor(options: { storage: Storage; clock: Clock; agentWrites?: AgentWriteMode }) {
+  constructor(options: {
+    storage: Storage;
+    clock: Clock;
+    agentWrites?: AgentWriteMode;
+    readStatsFlushMs?: number;
+  }) {
     this.#storage = options.storage;
     this.#clock = options.clock;
     this.#agentWrites = options.agentWrites ?? "published";
+    this.#readStatsFlushMs = options.readStatsFlushMs ?? DEFAULT_READ_STATS_FLUSH_MS;
+  }
+
+  #clearFlushTimer(): void {
+    if (this.#flushTimer !== undefined) {
+      clearTimeout(this.#flushTimer);
+      this.#flushTimer = undefined;
+    }
+  }
+
+  #enqueueReadStats(ids: readonly string[], now: string): void {
+    if (this.#closed || ids.length === 0) return;
+    for (const id of ids) {
+      const existing = this.#pendingReads.get(id);
+      if (existing) {
+        existing.count += 1;
+        if (now > existing.lastReadAt) existing.lastReadAt = now;
+      } else {
+        this.#pendingReads.set(id, { count: 1, lastReadAt: now });
+      }
+    }
+    registerPendingService(this);
+    if (this.#flushTimer === undefined && this.#readStatsFlushMs > 0) {
+      this.#flushTimer = setTimeout(() => {
+        this.#flushTimer = undefined;
+        void this.flushReadStats();
+      }, this.#readStatsFlushMs);
+      this.#flushTimer.unref?.();
+    }
+  }
+
+  async #writeReadStatsBatch(batch: Map<string, PendingReadStat>): Promise<void> {
+    try {
+      await recordReadStatsBatch(this.#storage, [...batch.entries()]);
+    } catch (error) {
+      warnReadStatsFailureOnce(error);
+    }
+  }
+
+  /**
+   * Flushes any buffered concept_stats read increments to storage in one transaction.
+   * Best-effort: storage failures (readonly DB, SQLITE_BUSY, closed) are swallowed.
+   */
+  async flushReadStats(): Promise<void> {
+    this.#clearFlushTimer();
+    if (this.#flushInFlight) {
+      await this.#flushInFlight;
+    }
+    if (this.#pendingReads.size === 0) {
+      servicesWithPendingReads.delete(this);
+      return;
+    }
+    const batch = this.#pendingReads;
+    this.#pendingReads = new Map();
+    const run = this.#writeReadStatsBatch(batch);
+    this.#flushInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.#flushInFlight === run) this.#flushInFlight = undefined;
+      if (this.#pendingReads.size === 0) servicesWithPendingReads.delete(this);
+    }
+    if (this.#pendingReads.size > 0) {
+      await this.flushReadStats();
+    }
+  }
+
+  /** Flushes buffered read counters and stops any pending flush timer before shutdown. */
+  async close(): Promise<void> {
+    this.#closed = true;
+    await this.flushReadStats();
+    this.#clearFlushTimer();
+    servicesWithPendingReads.delete(this);
   }
 
   /** Create (no expected_version) or update (expected_version = current) a concept. */
@@ -322,7 +451,9 @@ export class ChangeService {
     if (input.as_of === undefined) {
       await expireExpiredLeases(this);
     }
-    return readConcepts(this.#storage, input, this.#clock.now());
+    return readConcepts(this.#storage, input, this.#clock.now(), (ids, at) => {
+      this.#enqueueReadStats(ids, at);
+    });
   }
 
   /**
@@ -355,11 +486,19 @@ export class ChangeService {
           return putConcept(tx, change, id, next, await getRow(tx, id), options, readyQueue);
         },
         setLease: (id, lease) => setLease(tx, id, lease, now),
-        setSectionDescription: (path, description) =>
-          writeSectionDescription(tx, path, description, now),
+        setSectionDescription: async (path, description) => {
+          const changed = await writeSectionDescription(tx, path, description, now);
+          if (changed) {
+            change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+          }
+          return changed;
+        },
         event: (eventKind, conceptId, payload) =>
           appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
-        read: (input) => readConcepts(tx, input, now),
+        read: (input) =>
+          readConcepts(tx, input, now, (ids, at) => {
+            this.#enqueueReadStats(ids, at);
+          }),
         change: () => (change ? formatChangeId(change.id) : undefined),
       };
       const result = await fn(scope);
@@ -739,11 +878,18 @@ export class ChangeService {
   }
 
   /** Internal helper to set or clear a folder description in `sections` within a transaction. */
-  async setSectionDescription(path: string, description: string): Promise<void> {
+  async setSectionDescription(
+    path: string,
+    description: string,
+    actor: string | null = null,
+  ): Promise<boolean> {
     const normalized = normalizeSectionPath(path);
-    await this.#storage.transaction(async (tx) => {
-      await writeSectionDescription(tx, normalized, description, this.#clock.now());
+    let changed = false;
+    // Goes through transact so a real change opens the change row, like any other mutation.
+    await this.transact(actor, "write", "describe section " + normalized, async (scope) => {
+      changed = await scope.setSectionDescription(normalized, description);
     });
+    return changed;
   }
 
   /** Resolves as_of (change id, tag or ISO date) to a change number. */
@@ -868,6 +1014,7 @@ export async function readConcepts(
   db: Storage,
   input: ReadInput,
   now: string,
+  onRead?: (ids: readonly string[], now: string) => void | Promise<void>,
 ): Promise<ReadResult> {
   const ids = uniqueInOrder(input.ids);
   const concepts: Concept[] = [];
@@ -943,30 +1090,67 @@ export async function readConcepts(
     concepts.push(concept);
   }
   if (concepts.length > 0) {
-    // Current-state reads update operational counters via one UPSERT; missing/NOT_FOUND ids
-    // are excluded and reads never create changes, revisions, or events.
-    await recordReads(
-      db,
-      concepts.map((c) => c.id),
-      now,
-    );
+    // Current-state reads update operational counters (missing/NOT_FOUND ids excluded);
+    // reads never create changes, revisions, or events, and never fail due to counter writes.
+    const readIds = concepts.map((c) => c.id);
+    if (onRead) {
+      await onRead(readIds, now);
+    } else {
+      await recordReadsBestEffort(db, readIds, now);
+    }
   }
   return { concepts, missing };
 }
 
-async function recordReads(db: Storage, ids: readonly string[], now: string): Promise<void> {
-  const placeholders = ids.map(() => "(?, 1, 1, ?)").join(", ");
-  const params: string[] = [];
-  for (const id of ids) params.push(id, now);
-  await db.run(
-    `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at)
-     VALUES ${placeholders}
-     ON CONFLICT(concept_id) DO UPDATE SET
-       reads = reads + 1,
-       reads_since_sleep = reads_since_sleep + 1,
-       last_read_at = excluded.last_read_at`,
-    params,
-  );
+async function recordReadStatsBatch(
+  db: Storage,
+  entries: readonly (readonly [string, PendingReadStat])[],
+): Promise<void> {
+  if (entries.length === 0) return;
+  await db.transaction(async (tx) => {
+    for (let i = 0; i < entries.length; i += READ_STATS_BATCH_SIZE) {
+      const chunk = entries.slice(i, i + READ_STATS_BATCH_SIZE);
+      const values = chunk.map(() => "(?, ?, ?)").join(", ");
+      const params: (string | number)[] = [];
+      for (const [id, stat] of chunk) {
+        params.push(id, stat.count, stat.lastReadAt);
+      }
+      // Join against live concepts so a concept deleted before flush does not fail FK checks.
+      await tx.run(
+        `WITH batch(concept_id, delta, last_read_at) AS (VALUES ${values})
+         INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at)
+         SELECT b.concept_id, b.delta, b.delta, b.last_read_at
+         FROM batch b
+         JOIN concepts c ON c.id = b.concept_id
+         WHERE true
+         ON CONFLICT(concept_id) DO UPDATE SET
+           reads = reads + excluded.reads,
+           reads_since_sleep = reads_since_sleep + excluded.reads_since_sleep,
+           last_read_at = CASE
+             WHEN concept_stats.last_read_at IS NULL OR excluded.last_read_at > concept_stats.last_read_at
+             THEN excluded.last_read_at
+             ELSE concept_stats.last_read_at
+           END`,
+        params,
+      );
+    }
+  });
+}
+
+async function recordReadsBestEffort(
+  db: Storage,
+  ids: readonly string[],
+  now: string,
+): Promise<void> {
+  try {
+    const entries: [string, PendingReadStat][] = ids.map((id) => [
+      id,
+      { count: 1, lastReadAt: now },
+    ]);
+    await recordReadStatsBatch(db, entries);
+  } catch (error) {
+    warnReadStatsFailureOnce(error);
+  }
 }
 
 /**
@@ -1015,7 +1199,7 @@ async function syncLinks(
   nextLinks: readonly ExtractedLink[],
 ): Promise<void> {
   const existing = await tx.all<ExistingLinkRow>(
-    "SELECT dst, label, weight, kind FROM links WHERE src = ?",
+    "SELECT rowid, dst, label, weight, kind FROM links WHERE src = ? ORDER BY rowid",
     [src],
   );
   await snapshotLinkMeta(tx, src, existing);
@@ -1023,19 +1207,12 @@ async function syncLinks(
   const nextKeys = new Set(nextLinks.map((l) => `${l.dst}\0${l.label}`));
   const existingKeys = new Set<string>();
   for (const row of existing) {
-    if (row.label === null) {
-      await tx.run("DELETE FROM links WHERE src = ? AND dst = ? AND label IS NULL", [src, row.dst]);
-      continue;
-    }
-    const key = `${row.dst}\0${row.label}`;
-    if (nextKeys.has(key)) {
+    // Treat NULL and "" as the same label so existing NULL-label rows stay untouched.
+    const key = `${row.dst}\0${row.label ?? ""}`;
+    if (nextKeys.has(key) && !existingKeys.has(key)) {
       existingKeys.add(key);
     } else {
-      await tx.run("DELETE FROM links WHERE src = ? AND dst = ? AND label = ?", [
-        src,
-        row.dst,
-        row.label,
-      ]);
+      await tx.run("DELETE FROM links WHERE rowid = ?", [row.rowid]);
     }
   }
 

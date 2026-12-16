@@ -509,11 +509,11 @@ CREATE TABLE webhooks (
 ### Usage stats, link metadata & section descriptions
 
 - **`concept_stats`:** operational usage and importance signals, not historically versioned.
-  - **Reads:** every current-state `read` increments `reads` and `reads_since_sleep` and sets `last_read_at` via a single upsert for each concept returned (this includes the task and context concepts returned by `task_claim`). Historical `as_of` reads and missing (`NOT_FOUND`) ids are **not** counted. Counting reads never creates a `changes` row, revision, or event, and never bumps a concept's `version` or `updated_at`.
+  - **Reads:** every current-state `read` increments `reads` and `reads_since_sleep` and updates `last_read_at` for each concept returned (this includes the task and context concepts returned by `task_claim`). Counts are batched in memory per process and flushed in one transaction within about a second and on shutdown (`Desk.close()` / process `beforeExit`); counter writes are best-effort so a `read` never fails because of counters (for example on a read-only database or under lock contention). Historical `as_of` reads and missing (`NOT_FOUND`) ids are **not** counted. Counting reads never creates a `changes` row, revision, or event, and never bumps a concept's `version` or `updated_at`.
   - **`cited_by_tasks`:** the number of distinct tasks (`tasks.concept_id`) whose Markdown body links to the concept (excluding self-links). Recomputed within the same transaction whenever a task is created, updated, deleted, or reverted, and when a concept is created that existing tasks already link to.
   - **`salience`:** defaults to `0.5` and is updated during sleep. Missing `concept_stats` rows are treated as defaults (`salience = 0.5`, `reads = 0`).
-- **Link metadata preservation:** rewriting a concept body diffs `links` rather than wiping them. Links that remain keep their existing `weight` and `kind` untouched; links that disappear (or belong to a deleted concept) have any non-default `(weight, kind)` snapshotted into `link_meta(src, dst, weight, kind)` first. When a link is added back — including by `revert` after link removal or tombstone deletion — it restores its saved `(weight, kind)` from `link_meta` (or defaults to `0.5` / `NULL`).
-- **`sections`:** stores optional folder descriptions keyed by normalised folder path (no leading or trailing slashes). Returned in `orient` (`sections[].description`), populated from `index.md` on OKF `import` (and by sleep `describe_section`), and written back into `index.md` on OKF `export`.
+- **Link metadata preservation:** rewriting a concept body diffs `links` rather than wiping them. Links that remain (treating `NULL` and `""` labels as equivalent when matching) keep their existing row (`label`, `weight`, and `kind`) untouched; links that disappear (or belong to a deleted concept) have any non-default `(weight, kind)` snapshotted into `link_meta(src, dst, weight, kind)` first. When a link is added back — including by `revert` after link removal or tombstone deletion — it restores its saved `(weight, kind)` from `link_meta` (or defaults to `0.5` / `NULL`).
+- **`sections`:** stores optional folder descriptions keyed by normalised folder path (no leading or trailing slashes). Returned in `orient` (`sections[].description`) for both top-level and nested folder prefixes, populated from `index.md` on OKF `import` (and by sleep `describe_section`), and written back into `index.md` on OKF `export`. Section descriptions are not versioned concepts, but section description updates made by OKF `import` are recorded as part of the import `changes` row (opening one even when only section descriptions changed, and creating none when descriptions are unchanged).
 
 ### Concept ids
 
@@ -584,6 +584,8 @@ Start here. Progressive disclosure, like OKF `index.md`.
   recent_changes: { id: string; title: string; at: string; author: string }[]
 }
 ```
+
+`sections` lists every folder prefix (both top-level such as `projects` and nested such as `projects/acme`) that contains at least one non-archived concept, sorted by `path`, with `concepts` reporting the subtree count of non-archived concepts under that prefix and optional `description` from `sections`.
 
 ### `search`
 

@@ -380,6 +380,7 @@ describe("GraphService and read-only list queries", () => {
     await desk.changes.read({ ids: ["company/hot"] });
     await desk.changes.read({ ids: ["company/hot"] });
     await desk.changes.read({ ids: ["company/hot"] });
+    await desk.flushReadStats();
 
     const graph = await desk.graph.getGraph();
     const byId = new Map(graph.nodes.map((n) => [n.id, n]));

@@ -1,12 +1,18 @@
+import { chmod, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { openDesk } from "../desk.js";
 import { TaskService } from "../tasks/task-service.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
+import { ChangeService, readConcepts } from "./change-service.js";
 
 let desk: TestDesk;
 beforeEach(async () => {
   desk = await createTestDesk();
 });
 afterEach(async () => {
+  await desk.changes.close();
   await desk.storage.close();
 });
 
@@ -299,6 +305,14 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
     expect(first.concepts[0]?.version).toBe(1);
     expect(first.concepts[0]?.updated_at).toBe("2026-12-01T09:00:00.000Z");
 
+    // Counts are buffered in memory until flushed.
+    expect(await statsFor("company/pricing")).toMatchObject({
+      reads: 0,
+      reads_since_sleep: 0,
+      last_read_at: null,
+    });
+    await desk.changes.flushReadStats();
+
     expect(await statsFor("company/pricing")).toEqual({
       concept_id: "company/pricing",
       reads: 1,
@@ -309,12 +323,15 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
     });
     expect(await statsFor("company/missing")).toBeUndefined();
 
-    // Second read advances counters and last_read_at.
+    // Multiple reads before flush batch together and keep the latest last_read_at.
+    desk.clock.set("2026-12-01T11:00:00.000Z");
+    await desk.changes.read({ ids: ["company/pricing"] });
     desk.clock.set("2026-12-01T11:30:00.000Z");
     await desk.changes.read({ ids: ["company/pricing"] });
+    await desk.changes.flushReadStats();
     expect(await statsFor("company/pricing")).toMatchObject({
-      reads: 2,
-      reads_since_sleep: 2,
+      reads: 3,
+      reads_since_sleep: 3,
       last_read_at: "2026-12-01T11:30:00.000Z",
     });
 
@@ -322,15 +339,17 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
     desk.clock.set("2026-12-01T12:00:00.000Z");
     const past = await desk.changes.read({ ids: ["company/pricing"], as_of: "c-1" });
     expect(past.concepts).toHaveLength(1);
+    await desk.changes.flushReadStats();
     expect(await statsFor("company/pricing")).toMatchObject({
-      reads: 2,
-      reads_since_sleep: 2,
+      reads: 3,
+      reads_since_sleep: 3,
       last_read_at: "2026-12-01T11:30:00.000Z",
     });
 
     // Reading only missing ids does not create stats rows or fail.
     const missOnly = await desk.changes.read({ ids: ["does/not-exist"] });
     expect(missOnly.missing).toEqual(["does/not-exist"]);
+    await desk.changes.flushReadStats();
     expect(await statsFor("does/not-exist")).toBeUndefined();
 
     // Operational counters never create changes, revisions, or events, or bump version/updated_at.
@@ -353,6 +372,7 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
 
     desk.clock.set("2026-12-02T08:00:00.000Z");
     await desk.changes.read({ ids: ["notes/lazy"] });
+    await desk.changes.flushReadStats();
     expect(await statsFor("notes/lazy")).toEqual({
       concept_id: "notes/lazy",
       reads: 1,
@@ -361,6 +381,121 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
       cited_by_tasks: 0,
       salience: 0.5,
     });
+  });
+
+  it("batches scope.read inside task_claim, skips concepts deleted before flush, and flushes via timer and Desk.close", async () => {
+    const tasks = new TaskService({ changes: desk.changes });
+    await desk.changes.write(AGENT, { id: "company/ctx", type: "Policy", body: "Context." });
+    await desk.changes.write(AGENT, { id: "company/temp", type: "Note", body: "Temporary." });
+    const created = await tasks.taskCreate(AGENT, {
+      title: "Claim me",
+      body: "See [ctx](../company/ctx.md).",
+    });
+
+    // scope.read inside taskClaim feeds the same ChangeService buffer.
+    desk.clock.set("2026-12-02T09:00:00.000Z");
+    await tasks.taskClaim(AGENT, { id: created.id });
+    await desk.changes.read({ ids: ["company/ctx", "company/temp"] });
+    // Deleting company/temp before flush must not break flushing the remaining concepts.
+    await desk.changes.delete("human:patryk", { id: "company/temp" });
+
+    expect((await statsFor("company/ctx"))?.reads).toBe(0);
+    await desk.changes.flushReadStats();
+    expect(await statsFor("company/ctx")).toMatchObject({
+      reads: 2,
+      reads_since_sleep: 2,
+      last_read_at: "2026-12-02T09:00:00.000Z",
+    });
+    expect(await statsFor(created.id)).toMatchObject({
+      reads: 1,
+      reads_since_sleep: 1,
+      last_read_at: "2026-12-02T09:00:00.000Z",
+    });
+    expect(await statsFor("company/temp")).toBeUndefined();
+
+    // Timer automatically flushes pending counts on a short interval.
+    const fastChanges = new ChangeService({
+      storage: desk.storage,
+      clock: desk.clock,
+      readStatsFlushMs: 25,
+    });
+    try {
+      desk.clock.set("2026-12-02T09:05:00.000Z");
+      await fastChanges.read({ ids: ["company/ctx"] });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(await statsFor("company/ctx")).toMatchObject({
+        reads: 3,
+        reads_since_sleep: 3,
+        last_read_at: "2026-12-02T09:05:00.000Z",
+      });
+    } finally {
+      await fastChanges.close();
+    }
+
+    // Desk.close() flushes pending counters before closing storage.
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-close-flush-"));
+    const dbPath = join(dir, "desk.db");
+    try {
+      const fileDesk = await openDesk({ path: dbPath, clock: desk.clock });
+      await fileDesk.changes.write(AGENT, { id: "company/persisted", type: "Note", body: "Hi" });
+      await fileDesk.changes.read({ ids: ["company/persisted"] });
+      await fileDesk.changes.read({ ids: ["company/persisted"] });
+      await fileDesk.close();
+
+      const reopened = await openDesk({ path: dbPath, clock: desk.clock });
+      try {
+        const row = await reopened.storage.get<StatsRow>(
+          "SELECT * FROM concept_stats WHERE concept_id = ?",
+          ["company/persisted"],
+        );
+        expect(row).toMatchObject({ reads: 2, reads_since_sleep: 2 });
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("never fails read on a read-only database file (chmod 0o444)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-readonly-"));
+    const dbPath = join(dir, "readonly.db");
+    try {
+      const setupDesk = await openDesk({ path: dbPath });
+      await setupDesk.changes.write(AGENT, {
+        id: "company/handbook",
+        type: "Policy",
+        title: "Handbook",
+        body: "Read-only test.",
+      });
+      await setupDesk.close();
+
+      await chmod(dbPath, 0o444);
+
+      const roDesk = await openDesk({ path: dbPath });
+      try {
+        const res = await roDesk.changes.read({ ids: ["company/handbook"] });
+        expect(res.missing).toEqual([]);
+        expect(res.concepts).toHaveLength(1);
+        expect(res.concepts[0]?.id).toBe("company/handbook");
+        expect(res.concepts[0]?.body).toBe("Read-only test.");
+
+        // Flushing counters and standalone readConcepts must swallow readonly write failures.
+        await expect(roDesk.flushReadStats()).resolves.toBeUndefined();
+        const direct = await readConcepts(
+          roDesk.storage,
+          { ids: ["company/handbook"] },
+          "2026-12-03T10:00:00.000Z",
+        );
+        expect(direct.concepts).toHaveLength(1);
+        expect(direct.concepts[0]?.id).toBe("company/handbook");
+      } finally {
+        await roDesk.close();
+      }
+    } finally {
+      await chmod(dbPath, 0o644).catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("maintains cited_by_tasks across task create, body update, concept create, delete and revert", async () => {
@@ -503,6 +638,48 @@ describe("link weight and kind preservation", () => {
     await desk.changes.revert("human:patryk", removeAgain.change);
     expect(await linksFrom("notes/a")).toEqual([
       { dst: "notes/b", label: "B", weight: 0.5, kind: null },
+    ]);
+  });
+
+  it("preserves NULL link labels and their weight/kind when rewriting a concept keeping that link", async () => {
+    await desk.changes.write(AGENT, {
+      id: "notes/a",
+      type: "Note",
+      body: "Initial body without links.",
+    });
+    // Insert a link row with label NULL directly (e.g. from legacy or external SQL writes).
+    await desk.storage.run(
+      "INSERT INTO links (src, dst, label, weight, kind) VALUES ('notes/a', 'notes/b', NULL, 0.88, 'supports')",
+    );
+
+    // Rewrite keeping the unlabelled link ([](./b.md) extracts label ""); NULL row stays untouched.
+    await desk.changes.write(AGENT, {
+      id: "notes/a",
+      type: "Note",
+      body: "Updated body keeping [](./b.md) and adding [C](./c.md).",
+      expected_version: 1,
+    });
+    expect(await linksFrom("notes/a")).toEqual([
+      { dst: "notes/b", label: null, weight: 0.88, kind: "supports" },
+      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
+    ]);
+
+    // Removing the link deletes the NULL-label row cleanly and snapshots its metadata.
+    const removed = await desk.changes.write(AGENT, {
+      id: "notes/a",
+      type: "Note",
+      body: "Only [C](./c.md) remains.",
+      expected_version: 2,
+    });
+    expect(await linksFrom("notes/a")).toEqual([
+      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
+    ]);
+
+    // Reverting restores the link with its saved weight and kind.
+    await desk.changes.revert("human:patryk", removed.change);
+    expect(await linksFrom("notes/a")).toEqual([
+      { dst: "notes/b", label: "", weight: 0.88, kind: "supports" },
+      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
     ]);
   });
 });
