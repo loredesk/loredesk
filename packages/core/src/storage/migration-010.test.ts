@@ -578,6 +578,367 @@ describe("migration 010_content_author revert chain backfill", () => {
     expect(snapshotAfterSecondMigrate).toEqual(snapshotBefore);
   });
 
+  it("resolves ambiguous pre-upgrade id@version reverts (amb1, amb2) and unmatched fallbacks conservatively toward human protection", async () => {
+    const s = memory();
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const all = await loadBundledMigrations();
+
+    // Build a genuine pre-010 desk (migrations 001..009 only).
+    await migrate(
+      s,
+      all.filter((m) => m.id < "010"),
+      () => {
+        clock.advance(1000);
+        return clock.now();
+      },
+    );
+
+    const w = new Pre010Writer(s, () => {
+      clock.advance(1000);
+      return clock.now();
+    });
+    await w.addActor("human:patryk", "human", "patryk");
+    await w.addActor("human:alice", "human", "alice");
+    await w.addActor("agent:ops", "agent", "ops");
+    await w.addActor("agent:helper", "agent", "helper");
+    await w.addActor("agent:sleeper", "agent", "sleeper");
+    await w.grantSleeper("agent:sleeper");
+
+    const stateX = makeState("Shared body X", "Shared");
+    const stateY = makeState("Intermediate body Y", "Shared");
+    const stateZ = makeState("Later body Z", "Shared");
+
+    // amb1 (default message): human writes X (v1), agent writes Y (v2), agent writes X again (v3),
+    // human writes Z (v4), agent reverts to @1 with default "revert <id>@1".
+    // Rule 1 parses @1, verifies state matches v1, and resolves to human:patryk.
+    await w.write("human:patryk", "notes/amb1-default", stateX);
+    await w.write("agent:ops", "notes/amb1-default", stateY);
+    await w.write("agent:ops", "notes/amb1-default", stateX);
+    await w.write("human:patryk", "notes/amb1-default", stateZ);
+    await w.revertVersion("agent:helper", "notes/amb1-default", 1);
+
+    // amb1 (custom --log "cleanup"): same history, target unknown.
+    // Rule 2 sees candidate set {v1: human:patryk, v3: agent:ops} and picks human:patryk.
+    await w.write("human:patryk", "notes/amb1-custom", stateX);
+    await w.write("agent:ops", "notes/amb1-custom", stateY);
+    await w.write("agent:ops", "notes/amb1-custom", stateX);
+    await w.write("human:patryk", "notes/amb1-custom", stateZ);
+    await w.revertVersion("agent:helper", "notes/amb1-custom", 1, { message: "cleanup" });
+
+    // Rule 1 exact target vs state mismatch:
+    // (a) Default message explicitly naming @3 (agent) whose state matches -> agent:ops.
+    await w.write("human:patryk", "notes/amb1-default-v3", stateX);
+    await w.write("agent:ops", "notes/amb1-default-v3", stateY);
+    await w.write("agent:ops", "notes/amb1-default-v3", stateX);
+    await w.write("human:patryk", "notes/amb1-default-v3", stateZ);
+    await w.revertVersion("agent:helper", "notes/amb1-default-v3", 3);
+
+    // (b) Message looks like default "revert <id>@2" but v2 has state Y != X -> Rule 1 rejects,
+    // falls through to Rule 2, and picks human:patryk from {v1: human, v3: agent}.
+    await w.write("human:patryk", "notes/amb1-badmsg", stateX);
+    await w.write("agent:ops", "notes/amb1-badmsg", stateY);
+    await w.write("agent:ops", "notes/amb1-badmsg", stateX);
+    await w.write("human:patryk", "notes/amb1-badmsg", stateZ);
+    await w.revertVersion("agent:helper", "notes/amb1-badmsg", 1, {
+      message: "revert notes/amb1-badmsg@2",
+    });
+
+    // amb2a (agent-early then human-late identical states, unknown target, agent reverter):
+    // v1 agent writes X -> v2 agent writes Y -> v3 human writes X -> v4 agent writes Z ->
+    // v5 agent reverts to @1 with custom --log "restore".
+    // Candidate set {v1: agent:ops, v3: human:patryk} includes a human -> must choose human:patryk.
+    await w.write("agent:ops", "notes/amb2-agent-then-human", stateX);
+    await w.write("agent:ops", "notes/amb2-agent-then-human", stateY);
+    await w.write("human:patryk", "notes/amb2-agent-then-human", stateX);
+    await w.write("agent:ops", "notes/amb2-agent-then-human", stateZ);
+    await w.revertVersion("agent:helper", "notes/amb2-agent-then-human", 1, {
+      message: "restore",
+    });
+
+    // amb2b (agent-early then human-late identical states, unknown target, human reverter):
+    // Same ambiguous candidate set {v1: agent:ops, v3: human:patryk}, reverted by human ->
+    // must still choose human:patryk.
+    await w.write("agent:ops", "notes/amb2-human-reverter", stateX);
+    await w.write("agent:ops", "notes/amb2-human-reverter", stateY);
+    await w.write("human:patryk", "notes/amb2-human-reverter", stateX);
+    await w.write("agent:ops", "notes/amb2-human-reverter", stateZ);
+    await w.revertVersion("human:patryk", "notes/amb2-human-reverter", 1, {
+      message: "restore",
+    });
+
+    // amb2c (multiple agent-only identical candidates, unknown target, human reverter):
+    // v1 agent:ops writes X -> v2 agent:helper writes Y -> v3 agent:helper writes X ->
+    // v4 human writes Z -> v5 human reverts to @3 with custom --log "restore".
+    // No human candidate in {v1: agent:ops, v3: agent:helper} -> must pick EARLIEST (v1: agent:ops).
+    await w.write("agent:ops", "notes/amb2-agent-only", stateX);
+    await w.write("agent:helper", "notes/amb2-agent-only", stateY);
+    await w.write("agent:helper", "notes/amb2-agent-only", stateX);
+    await w.write("human:patryk", "notes/amb2-agent-only", stateZ);
+    await w.revertVersion("human:patryk", "notes/amb2-agent-only", 3, {
+      message: "restore",
+    });
+
+    // Rule 3 fallback (no matching target):
+    // (a) Agent id@v revert with unseen state and earlier human revisions -> picks earliest human.
+    await w.write("agent:ops", "notes/fallback-agent-human-ver", makeState("Agent v1"));
+    await w.write("human:patryk", "notes/fallback-agent-human-ver", makeState("Human v2"));
+    await w.write("human:alice", "notes/fallback-agent-human-ver", makeState("Human v3"));
+    await w.rawRevert(
+      "agent:helper",
+      "notes/fallback-agent-human-ver",
+      makeState("Unseen state"),
+      null,
+      "unmatched id@v by agent",
+    );
+
+    // (b) Agent c-<n> revert whose reverted change touched a different concept, with earlier human.
+    const unrelatedChange = await w.write(
+      "agent:ops",
+      "notes/unrelated-other",
+      makeState("Other concept"),
+    );
+    await w.write("human:patryk", "notes/fallback-agent-human-change", makeState("Human v1"));
+    await w.write("agent:ops", "notes/fallback-agent-human-change", makeState("Agent v2"));
+    await w.rawRevert(
+      "agent:helper",
+      "notes/fallback-agent-human-change",
+      makeState("Unseen change state"),
+      unrelatedChange.changeId,
+      "unmatched c-<n> by agent",
+    );
+
+    // (c) Agent id@v revert with unseen state and NO earlier human revision -> stays agent:helper.
+    await w.write("agent:ops", "notes/fallback-agent-only-ver", makeState("Agent only v1"));
+    await w.rawRevert(
+      "agent:helper",
+      "notes/fallback-agent-only-ver",
+      makeState("Unseen agent-only state"),
+      null,
+      "unmatched id@v agent-only",
+    );
+
+    // (d) Agent c-<n> revert touching another concept, NO earlier human revision -> stays agent:helper.
+    await w.write("agent:ops", "notes/fallback-agent-only-change", makeState("Agent only c1"));
+    await w.rawRevert(
+      "agent:helper",
+      "notes/fallback-agent-only-change",
+      makeState("Unseen agent-only c state"),
+      unrelatedChange.changeId,
+      "unmatched c-<n> agent-only",
+    );
+
+    // (e) Exception: c-<n> revert deleting a human-created concept (min_v - 1 == 0) produces a
+    // tombstone and keeps the revert actor (agent:helper), matching post-010 ChangeService.revert().
+    const humanCreated = await w.write(
+      "human:patryk",
+      "notes/revert-human-create-by-agent",
+      makeState("Created by human"),
+    );
+    await w.revertChange(
+      "agent:helper",
+      "notes/revert-human-create-by-agent",
+      humanCreated.changeId,
+    );
+
+    // Upgrade the desk from 009 to latest (runs 010_content_author + 011_scheduler).
+    const applied = await migrate(s, all, () => {
+      clock.advance(1000);
+      return clock.now();
+    });
+    expect(applied).toEqual(["010_content_author", "011_scheduler"]);
+
+    // Assert resolved content_author and unchanged audit actor.
+    expect(await getRevisionAuthor(s, "notes/amb1-default", 5)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/amb1-default")).toBe("human:patryk");
+    const amb1DefaultAudit = await s.get<{ actor: string | null }>(
+      `SELECT c.actor FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = 'notes/amb1-default' AND r.version = 5`,
+    );
+    expect(amb1DefaultAudit?.actor).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/amb1-custom", 5)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/amb1-custom")).toBe("human:patryk");
+    const amb1CustomAudit = await s.get<{ actor: string | null }>(
+      `SELECT c.actor FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = 'notes/amb1-custom' AND r.version = 5`,
+    );
+    expect(amb1CustomAudit?.actor).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/amb1-default-v3", 5)).toBe("agent:ops");
+    expect(await contentAuthorOf(s, "notes/amb1-default-v3")).toBe("agent:ops");
+
+    expect(await getRevisionAuthor(s, "notes/amb1-badmsg", 5)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/amb1-badmsg")).toBe("human:patryk");
+
+    expect(await getRevisionAuthor(s, "notes/amb2-agent-then-human", 5)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/amb2-agent-then-human")).toBe("human:patryk");
+    const amb2Audit = await s.get<{ actor: string | null }>(
+      `SELECT c.actor FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = 'notes/amb2-agent-then-human' AND r.version = 5`,
+    );
+    expect(amb2Audit?.actor).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/amb2-human-reverter", 5)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/amb2-human-reverter")).toBe("human:patryk");
+
+    expect(await getRevisionAuthor(s, "notes/amb2-agent-only", 5)).toBe("agent:ops");
+    expect(await contentAuthorOf(s, "notes/amb2-agent-only")).toBe("agent:ops");
+    const amb2AgentOnlyAudit = await s.get<{ actor: string | null }>(
+      `SELECT c.actor FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = 'notes/amb2-agent-only' AND r.version = 5`,
+    );
+    expect(amb2AgentOnlyAudit?.actor).toBe("human:patryk");
+
+    expect(await getRevisionAuthor(s, "notes/fallback-agent-human-ver", 4)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/fallback-agent-human-ver")).toBe("human:patryk");
+    const fallbackVerAudit = await s.get<{ actor: string | null }>(
+      `SELECT c.actor FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+       WHERE r.concept_id = 'notes/fallback-agent-human-ver' AND r.version = 4`,
+    );
+    expect(fallbackVerAudit?.actor).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/fallback-agent-human-change", 3)).toBe("human:patryk");
+    expect(await contentAuthorOf(s, "notes/fallback-agent-human-change")).toBe("human:patryk");
+
+    expect(await getRevisionAuthor(s, "notes/fallback-agent-only-ver", 2)).toBe("agent:helper");
+    expect(await contentAuthorOf(s, "notes/fallback-agent-only-ver")).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/fallback-agent-only-change", 2)).toBe("agent:helper");
+    expect(await contentAuthorOf(s, "notes/fallback-agent-only-change")).toBe("agent:helper");
+
+    expect(await getRevisionAuthor(s, "notes/revert-human-create-by-agent", 2)).toBe(
+      "agent:helper",
+    );
+
+    // Verify real SleepService protection on the upgraded desk.
+    const desk = createDesk({ storage: s, clock });
+
+    // Protected concepts: archive rejected with HUMAN_PROTECTED, rewrite staged as draft.
+    const sleepProtected = await desk.sleep.begin("agent:sleeper");
+    const applyProtected = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: sleepProtected.sleep_id,
+      ops: [
+        { op: "archive", id: "notes/amb1-default", why: "amb1 default must be protected" },
+        { op: "archive", id: "notes/amb1-custom", why: "amb1 custom must be protected" },
+        { op: "archive", id: "notes/amb1-badmsg", why: "mismatched msg must be protected" },
+        { op: "archive", id: "notes/amb2-agent-then-human", why: "amb2 agent->human protected" },
+        { op: "archive", id: "notes/amb2-human-reverter", why: "amb2 human reverter protected" },
+        { op: "archive", id: "notes/fallback-agent-human-ver", why: "rule 3 id@v protected" },
+        { op: "archive", id: "notes/fallback-agent-human-change", why: "rule 3 c-n protected" },
+        {
+          op: "rewrite",
+          id: "notes/amb1-default",
+          expected_version: 5,
+          body: "Sleeper rewrite amb1 default",
+          why: "must draft",
+        },
+        {
+          op: "rewrite",
+          id: "notes/amb1-custom",
+          expected_version: 5,
+          body: "Sleeper rewrite amb1 custom",
+          why: "must draft",
+        },
+        {
+          op: "rewrite",
+          id: "notes/amb2-agent-then-human",
+          expected_version: 5,
+          body: "Sleeper rewrite amb2",
+          why: "must draft",
+        },
+        {
+          op: "rewrite",
+          id: "notes/fallback-agent-human-ver",
+          expected_version: 4,
+          body: "Sleeper rewrite fallback ver",
+          why: "must draft",
+        },
+        {
+          op: "rewrite",
+          id: "notes/fallback-agent-human-change",
+          expected_version: 3,
+          body: "Sleeper rewrite fallback change",
+          why: "must draft",
+        },
+      ],
+    });
+    expect(applyProtected.rejected.map((r) => ({ index: r.index, code: r.code }))).toEqual([
+      { index: 0, code: "HUMAN_PROTECTED" },
+      { index: 1, code: "HUMAN_PROTECTED" },
+      { index: 2, code: "HUMAN_PROTECTED" },
+      { index: 3, code: "HUMAN_PROTECTED" },
+      { index: 4, code: "HUMAN_PROTECTED" },
+      { index: 5, code: "HUMAN_PROTECTED" },
+      { index: 6, code: "HUMAN_PROTECTED" },
+    ]);
+    expect(applyProtected.staged).toBe(5);
+    expect(applyProtected.drafted).toEqual([7, 8, 9, 10, 11]);
+    await desk.sleep.end("agent:sleeper", {
+      sleep_id: sleepProtected.sleep_id,
+      commit: false,
+      summary: "abort protected check",
+    });
+
+    // Unprotected agent-authored concepts: archive allowed and rewrite NOT drafted.
+    const sleepAllowed = await desk.sleep.begin("agent:sleeper");
+    const applyAllowed = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: sleepAllowed.sleep_id,
+      ops: [
+        { op: "archive", id: "notes/amb1-default-v3", why: "explicit agent v3 target" },
+        { op: "archive", id: "notes/amb2-agent-only", why: "agent-only candidates" },
+        { op: "archive", id: "notes/fallback-agent-only-ver", why: "no earlier human (id@v)" },
+        { op: "archive", id: "notes/fallback-agent-only-change", why: "no earlier human (c-n)" },
+        {
+          op: "rewrite",
+          id: "notes/amb1-default-v3",
+          expected_version: 5,
+          body: "Consolidated v3",
+          why: "allowed",
+        },
+        {
+          op: "rewrite",
+          id: "notes/amb2-agent-only",
+          expected_version: 5,
+          body: "Consolidated agent-only",
+          why: "allowed",
+        },
+        {
+          op: "rewrite",
+          id: "notes/fallback-agent-only-ver",
+          expected_version: 2,
+          body: "Consolidated fallback ver",
+          why: "allowed",
+        },
+      ],
+    });
+    expect(applyAllowed.rejected).toEqual([]);
+    expect(applyAllowed.staged).toBe(7);
+    expect(applyAllowed.drafted).toBeUndefined();
+    await desk.sleep.end("agent:sleeper", {
+      sleep_id: sleepAllowed.sleep_id,
+      commit: false,
+      summary: "abort allowed check",
+    });
+
+    // Idempotence: re-running backfill step after Rule 1/2/3 mutations produces identical rows.
+    const snapshotBefore = await s.all<{
+      concept_id: string;
+      version: number;
+      content_author: string | null;
+    }>(
+      "SELECT concept_id, version, content_author FROM concept_revisions ORDER BY concept_id, version",
+    );
+    await backfillContentAuthorReverts(s);
+    const snapshotAfter = await s.all<{
+      concept_id: string;
+      version: number;
+      content_author: string | null;
+    }>(
+      "SELECT concept_id, version, content_author FROM concept_revisions ORDER BY concept_id, version",
+    );
+    expect(snapshotAfter).toEqual(snapshotBefore);
+  });
+
   it("rolls back SQL and schema_migrations atomically when a migration afterSql step throws", async () => {
     const s = memory();
     const clock = createFakeClock("2026-12-16T09:00:00.000Z");

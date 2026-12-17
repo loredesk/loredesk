@@ -2,7 +2,8 @@
 -- Never edit a migration after release; add a new numbered file instead.
 -- A programmatic post-SQL step (packages/core/src/storage/migration-steps.ts) runs inside the
 -- same transaction after this SQL to resolve pre-upgrade revert chains (c-<n> and id@<version>,
--- including reverts of reverts), falling back to the revert actor when no restored revision exists.
+-- including reverts of reverts), erring conservatively toward human protection when an id@<version>
+-- target is ambiguous or no restored revision can be matched.
 
 ALTER TABLE concept_revisions ADD COLUMN content_author TEXT REFERENCES actors(id);
 
