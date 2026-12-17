@@ -58,6 +58,10 @@ export interface IssueTokenResult extends ActorRecord {
   tokenIssued: boolean;
   /** True when an existing token was replaced (implies tokenIssued is true). */
   rotated: boolean;
+  /** True when the actor row already existed inside the issuing transaction before this call. */
+  existedBefore: boolean;
+  /** Stored token hash before this call, or null if the actor did not exist or had no token. */
+  previousTokenHash: string | null;
 }
 
 /** Hashes a bearer token using SHA-256 hex (never store plaintext tokens). */
@@ -215,6 +219,8 @@ export class ActorService {
           token,
           tokenIssued: true,
           rotated: false,
+          existedBefore: false,
+          previousTokenHash: null,
         };
       }
 
@@ -227,6 +233,8 @@ export class ActorService {
           created_at: existing.created_at,
           tokenIssued: false,
           rotated: false,
+          existedBefore: true,
+          previousTokenHash: existing.token_hash,
         };
       }
 
@@ -247,6 +255,8 @@ export class ActorService {
         token,
         tokenIssued: true,
         rotated: existing.token_hash !== null,
+        existedBefore: true,
+        previousTokenHash: existing.token_hash,
       };
     });
   }
