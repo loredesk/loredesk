@@ -282,21 +282,17 @@ describe("PublicReadService anonymous ACL", () => {
     expect(guide?.body).toContain("Wiki Label");
     expect(guide?.body).toContain("Code Link");
     expect(guide?.body).toContain("https://example.com/keep");
-    // Outgoing links follow F2 (prefix-only): drop private/*, keep tasks/* (both D3-hidden and ghost)
-    expect(guide?.links).toEqual([visibleTask.id, hiddenTask.id, "tasks/t-aaaaaa"]);
+    // Outgoing links drop prefix-hidden ids and D3-hidden task ids; a dangling tasks/* id stays
+    expect(guide?.links).toEqual([visibleTask.id, "tasks/t-aaaaaa"]);
     // Backlinks drop hidden sources (private/secrets, hiddenTask) and keep visible ones (docs/other, fbStayVisible)
     expect(guide?.backlinks).toEqual(["docs/other", fbStayVisible.id].sort());
 
-    // Visible task: hidden depends_on and hidden parent stripped; ready computed from visible deps; refs follow F2
+    // Visible task: hidden depends_on and hidden parent stripped; ready computed from visible deps; refs drop D3-hidden task ids
     const visTaskRead = readRes.concepts[1];
     expect(visTaskRead?.task?.depends_on).toEqual([]);
     expect(visTaskRead?.task?.ready).toBe(true);
     expect(visTaskRead?.task?.parent).toBeUndefined();
-    expect(visTaskRead?.task?.refs.map((r) => r.name)).toEqual([
-      "D3 Task Ref",
-      "Ghost Task Ref",
-      "External",
-    ]);
+    expect(visTaskRead?.task?.refs.map((r) => r.name)).toEqual(["Ghost Task Ref", "External"]);
 
     // Fallback visible task shows v1 published state (public project)
     const fbVisRead = readRes.concepts[2];

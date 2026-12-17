@@ -41,6 +41,13 @@ export class AclService {
     const ref = parseActorId(actor);
     const normalizedPrefix = normalizeAclPrefix(prefix);
     const validAccess = validateAclAccess(access);
+    if (ref.id === ANONYMOUS_ACL_ACTOR && validAccess === "write") {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `'${ANONYMOUS_ACL_ACTOR}' represents anonymous public-read visitors, which are read-only; use 'none' or 'read'`,
+        { actor: ref.id, access: validAccess },
+      );
+    }
 
     return this.#storage.transaction(async (tx) => {
       const existing = await tx.get<{ id: string }>("SELECT id FROM actors WHERE id = ?", [ref.id]);

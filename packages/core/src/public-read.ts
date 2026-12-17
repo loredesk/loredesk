@@ -236,6 +236,122 @@ interface TextRedactor {
   hasSecret(text: string): boolean;
 }
 
+const ID_CHAR_RE = /[a-zA-Z0-9_-]/;
+const TOKEN_CHAR_RE = /[a-zA-Z0-9_./%-]/;
+const AFTER_BLOCK_RE = /[a-zA-Z0-9_/-]/;
+
+function isPercentSlash(text: string, i: number): boolean {
+  return text[i] === "%" && text[i + 1] === "2" && (text[i + 2] === "f" || text[i + 2] === "F");
+}
+
+/**
+ * Reads a concept-id-like path starting at `p`: lowercase id segments joined by `/` or `%2f`.
+ * Returns the end index, or `p` when nothing was read. Linear.
+ */
+function scanIdPath(text: string, p: number, end: number): number {
+  let i = p;
+  while (i < end) {
+    const c = text[i] as string;
+    if (ID_CHAR_RE.test(c) || c === "/") {
+      i++;
+    } else if (isPercentSlash(text, i) && i + 3 <= end) {
+      i += 3;
+    } else break;
+  }
+  return i;
+}
+
+function normalizeIdPath(raw: string): string {
+  const lower = raw.toLowerCase();
+  return lower.includes("%") ? lower.replace(/%2f/g, "/") : lower;
+}
+
+/**
+ * Checks a candidate starting at `s` (inside a token run ending at `runEnd`).
+ * Mirrors `(?:(?:\\.\\.?/)+|/)?(?:(?:api/v1/)?concepts/)?ID(?:\\.md)?` and additionally
+ * accepts a `p/` public-page route prefix. Returns the end of the matched text or -1.
+ */
+function matchHiddenCandidate(
+  text: string,
+  s: number,
+  runEnd: number,
+  hidden: ReadonlySet<string>,
+): number {
+  let p = s;
+  let sawRelative = false;
+  for (;;) {
+    if (text[p] === "." && text[p + 1] === "/") {
+      p += 2;
+      sawRelative = true;
+    } else if (text[p] === "." && text[p + 1] === "." && text[p + 2] === "/") {
+      p += 3;
+      sawRelative = true;
+    } else break;
+  }
+  if (!sawRelative && text[p] === "/") p++;
+  const starts = [p];
+  const rest = text.slice(p, Math.min(runEnd, p + 16)).toLowerCase();
+  if (rest.startsWith("api/v1/concepts/")) starts.push(p + 16);
+  if (rest.startsWith("concepts/")) starts.push(p + 9);
+  if (rest.startsWith("p/")) starts.push(p + 2);
+  for (const idStart of starts) {
+    const idEnd = scanIdPath(text, idStart, runEnd);
+    if (idEnd === idStart) continue;
+    // Optional `.md` suffix.
+    let matchEnd = idEnd;
+    if (
+      idEnd + 3 <= runEnd &&
+      text[idEnd] === "." &&
+      (text[idEnd + 1] === "m" || text[idEnd + 1] === "M") &&
+      (text[idEnd + 2] === "d" || text[idEnd + 2] === "D")
+    ) {
+      matchEnd = idEnd + 3;
+    }
+    if (matchEnd < text.length && AFTER_BLOCK_RE.test(text[matchEnd] as string)) continue;
+    const id = normalizeIdPath(text.slice(idStart, idEnd));
+    if (!id.includes("/")) continue;
+    if (hidden.has(id)) return matchEnd;
+  }
+  return -1;
+}
+
+/**
+ * Replaces whole-token references to hidden concept ids with `[redacted]` in one linear pass.
+ */
+function redactHiddenIdTokens(text: string, hidden: ReadonlySet<string>): string {
+  if (text === "" || hidden.size === 0) return text;
+  let out = "";
+  let copied = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    if (!TOKEN_CHAR_RE.test(text[i] as string)) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && TOKEN_CHAR_RE.test(text[j] as string)) j++;
+    let s = i;
+    while (s < j) {
+      const end = matchHiddenCandidate(text, s, j, hidden);
+      if (end !== -1) {
+        out += `${text.slice(copied, s)}${REDACTED}`;
+        copied = end;
+        s = end;
+        // Skip the rest of the run if the match ended inside it? Continue scanning after end.
+        if (s >= j) break;
+        continue;
+      }
+      let k = s + 1;
+      while (k < j && text[k - 1] !== "%") k++;
+      s = k;
+    }
+    i = j;
+  }
+  if (copied === 0) return text;
+  return out + text.slice(copied);
+}
+
 function buildTextRedactor(options: {
   draftOnlyIds: ReadonlySet<string>;
   tokenHashes: readonly string[];
@@ -246,20 +362,19 @@ function buildTextRedactor(options: {
     .map(escapeRegex);
   const hashRe = hashPatterns.length > 0 ? new RegExp(hashPatterns.join("|"), "gi") : undefined;
 
-  // Redact only exact full `folder/slug` draft-only ids as whole tokens (including optional
-  // relative prefixes and/or `concepts/` / `api/v1/concepts/` route prefixes, percent-encoded
-  // slashes, or `.md`); ordinary prose, draft titles, bare folder names, and external URLs
-  // are never redacted.
-  const idPatterns = [...options.draftOnlyIds]
-    .filter((id) => id.includes("/"))
-    .sort((a, b) => b.length - a.length)
-    .map((id) => {
-      const escapedId = id.split("/").map(escapeRegex).join("(?:\\/|%2f)");
-      return `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/)?(?:(?:api\\/v1\\/)?concepts\\/)?${escapedId}(?:\\.md)?(?![a-zA-Z0-9_/-])`;
-    });
-  const idRe = idPatterns.length > 0 ? new RegExp(idPatterns.join("|"), "gi") : undefined;
+  // Redact only exact full `folder/slug` hidden (draft-only or anonymous-ACL-hidden) ids as
+  // whole tokens (including optional relative prefixes and/or `concepts/` /
+  // `api/v1/concepts/` / `p/` route prefixes, percent-encoded slashes, or `.md`); ordinary
+  // prose, draft titles, bare folder names, and external URLs are never redacted.
+  // A linear scan with a Set lookup replaces the former per-id alternation regex, which was
+  // superlinear and exceeded V8's regex size limit (~6.5k ids), failing with an error whose
+  // message contained every hidden id.
+  const hiddenIds = new Set<string>();
+  for (const id of options.draftOnlyIds) {
+    if (id.includes("/")) hiddenIds.add(id.toLowerCase());
+  }
 
-  const testRe = (re: RegExp, text: string): boolean => {
+  const hits = (re: RegExp, text: string): boolean => {
     re.lastIndex = 0;
     const hit = re.test(text);
     re.lastIndex = 0;
@@ -271,15 +386,13 @@ function buildTextRedactor(options: {
       if (text === "") return text;
       let out = text.replace(TOKEN_LITERAL_RE, REDACTED);
       if (hashRe) out = out.replace(hashRe, REDACTED);
-      if (idRe) out = out.replace(idRe, REDACTED);
-      return out;
+      return redactHiddenIdTokens(out, hiddenIds);
     },
     hasSecret(text: string): boolean {
       if (text === "") return false;
-      if (testRe(TOKEN_LITERAL_RE, text)) return true;
-      if (hashRe && testRe(hashRe, text)) return true;
-      if (idRe && testRe(idRe, text)) return true;
-      return false;
+      if (hits(TOKEN_LITERAL_RE, text)) return true;
+      if (hashRe && hits(hashRe, text)) return true;
+      return redactHiddenIdTokens(text, hiddenIds) !== text;
     },
   };
 }
@@ -604,22 +717,41 @@ async function loadRedactionContext(
   db: Storage,
   acl: AclView | null = null,
 ): Promise<RedactionContext> {
-  const [publicIdRows, draftIdRows, tokenHashRows, allRevIdRows] = await Promise.all([
-    db.all<{ concept_id: string }>(
-      `SELECT DISTINCT concept_id FROM concept_revisions
+  const [publicIdRows, draftIdRows, tokenHashRows, allRevIdRows, exposedTaskRows] =
+    await Promise.all([
+      db.all<{ concept_id: string }>(
+        `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
          AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
-    ),
-    db.all<{ concept_id: string }>(
-      `SELECT DISTINCT concept_id FROM concept_revisions
+      ),
+      db.all<{ concept_id: string }>(
+        `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
          AND json_extract(snapshot, '$.status') = 'draft'`,
-    ),
-    db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
-    acl !== null
-      ? db.all<{ concept_id: string }>("SELECT DISTINCT concept_id FROM concept_revisions")
-      : Promise.resolve([] as { concept_id: string }[]),
-  ]);
+      ),
+      db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
+      acl !== null
+        ? db.all<{ concept_id: string }>("SELECT DISTINCT concept_id FROM concept_revisions")
+        : Promise.resolve([] as { concept_id: string }[]),
+      acl !== null
+        ? db.all<{ concept_id: string; project_id: string | null }>(
+            // Project of the latest non-draft revision: the state anonymous readers are shown
+            // (live published state, published fallback behind a pending draft, or last state
+            // of a deleted task).
+            `SELECT r.concept_id AS concept_id, json_extract(r.snapshot, '$.task.project') AS project_id
+           FROM concept_revisions r
+           WHERE r.snapshot IS NOT NULL
+             AND json_extract(r.snapshot, '$.task') IS NOT NULL
+             AND COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft'
+             AND r.version = (
+               SELECT MAX(r2.version) FROM concept_revisions r2
+               WHERE r2.concept_id = r.concept_id
+                 AND r2.snapshot IS NOT NULL
+                 AND COALESCE(json_extract(r2.snapshot, '$.status'), 'published') <> 'draft'
+             )`,
+          )
+        : Promise.resolve([] as { concept_id: string; project_id: string | null }[]),
+    ]);
 
   const rawPublicIds = new Set(publicIdRows.map((r) => r.concept_id));
   const draftOnlyIds = new Set<string>();
@@ -630,9 +762,18 @@ async function loadRedactionContext(
     acl === null ? rawPublicIds : new Set([...rawPublicIds].filter((id) => acl.canRead(id)));
 
   const redactedIds = new Set<string>(draftOnlyIds);
+  // D3: tasks hidden only through their project are hidden as concepts for anonymous
+  // readers, so their ids are redacted from content and links exactly like prefix-hidden ids.
+  const d3HiddenTaskIds = new Set<string>();
   if (acl !== null) {
     for (const row of allRevIdRows) {
       if (!acl.canRead(row.concept_id)) {
+        redactedIds.add(row.concept_id);
+      }
+    }
+    for (const row of exposedTaskRows) {
+      if (row.project_id !== null && !canReadTask(acl, row.concept_id, row.project_id)) {
+        d3HiddenTaskIds.add(row.concept_id.toLowerCase());
         redactedIds.add(row.concept_id);
       }
     }
@@ -643,7 +784,9 @@ async function loadRedactionContext(
     .filter((h) => typeof h === "string" && h.length > 0);
 
   const isHiddenTargetRef = (id: string): boolean =>
-    draftOnlyIds.has(id) || (acl !== null && !acl.canRead(id));
+    draftOnlyIds.has(id) ||
+    (acl !== null && !acl.canRead(id)) ||
+    d3HiddenTaskIds.has(id.toLowerCase());
 
   const draftCtx: DraftResolutionContext = {
     isDraft: isHiddenTargetRef,

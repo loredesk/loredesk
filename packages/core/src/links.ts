@@ -22,6 +22,8 @@ export interface DraftResolutionContext {
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const EXTENSION = /\.([a-z0-9]+)$/i;
 export const CONCEPT_ROUTE_PREFIX_RE = /^(?:api\/v1\/)?concepts\/(.+)$/;
+/** Public-page route prefix (`/p/<id>`) used by anonymous public-read output. */
+export const PUBLIC_PAGE_ROUTE_PREFIX_RE = /^p\/(.+)$/;
 
 /** Matches Obsidian/OKF-style wiki-links: `[[target]]` or `[[target|label]]`. */
 export const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
@@ -59,7 +61,29 @@ function normalizeBundlePath(path: string, baseSegments: readonly string[]): str
   return segments.length > 0 ? segments.join("/") : undefined;
 }
 
+function checkRouteTarget(routeTarget: string, ctx: DraftResolutionContext): DraftCandidateMatch {
+  if (isValidConceptId(routeTarget)) {
+    if (ctx.isDraft(routeTarget)) return { kind: "draft", id: routeTarget };
+    if (ctx.isPublic(routeTarget)) return { kind: "public" };
+  }
+  if (routeTarget.endsWith("/history") || routeTarget.endsWith("/diff")) {
+    const base = routeTarget.replace(/\/(?:history|diff)$/, "");
+    if (base !== "" && isValidConceptId(base)) {
+      if (ctx.isDraft(base)) return { kind: "draft", id: base };
+      if (ctx.isPublic(base)) return { kind: "public" };
+    }
+  }
+  return { kind: "none" };
+}
+
 function matchDraftCandidate(candidate: string, ctx: DraftResolutionContext): DraftCandidateMatch {
+  // Public-page routes: `/p/<id>` names the concept `<id>`; the literal id `p/<id>` only wins
+  // when it is itself a visible public concept.
+  const pageTarget = PUBLIC_PAGE_ROUTE_PREFIX_RE.exec(candidate)?.[1];
+  if (pageTarget !== undefined && !(isValidConceptId(candidate) && ctx.isPublic(candidate))) {
+    const pageMatch = checkRouteTarget(pageTarget, ctx);
+    if (pageMatch.kind !== "none") return pageMatch;
+  }
   if (isValidConceptId(candidate)) {
     if (ctx.isDraft(candidate)) return { kind: "draft", id: candidate };
     if (ctx.isPublic(candidate)) return { kind: "public" };
