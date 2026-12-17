@@ -13,6 +13,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Deterministic dream packet computation for sleep cycles (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`).
 - `sleep_begin` over MCP (restricted to actors with the `sleeper` role) and REST `POST /api/v1/sleeps`.
 
+## [0.1.2] - Unreleased
+
+### Fixed
+
+- npm package bin path normalized (`"dist/bin.js"`), removing the "bin script name was invalid" warning on publish/pack.
+- Web UI: counters on the Projects and Tasks pages show an unknown marker instead of 0 when the list could not be loaded (e.g. after HTTP 429).
+- `server.json`: the `--as` argument description presents `agent:assistant` as an example value the user can change.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

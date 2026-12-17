@@ -615,6 +615,14 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(tasksBody).not.toContain("No tasks in this view.");
     expect(tasksBody).not.toContain("No open tasks assigned to");
     expect(await page.locator(".tasks-subline").innerText()).toContain("Tasks unavailable");
+    const taskTabCounts = (await page.locator(".underline-tab-count").allInnerTexts()).map((t) =>
+      t.trim(),
+    );
+    expect(taskTabCounts.length).toBeGreaterThan(0);
+    for (const countText of taskTabCounts) {
+      expect(countText).toBe("–");
+      expect(countText).not.toContain("0");
+    }
     await page.unrouteAll();
 
     // Home: orient 429 must not render empty sections / tasks / changes
@@ -648,6 +656,9 @@ describeUi("loredesk Web UI browser e2e", () => {
     await rateLimit("**/api/v1/projects*");
     await page.goto(`${server.url}/projects`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("projects-load-error").waitFor({ state: "visible" });
+    const projectsCount = (await page.getByTestId("projects-count").innerText()).trim();
+    expect(projectsCount).toContain("–");
+    expect(projectsCount).not.toContain("0");
     expect(await page.locator("body").innerText()).toContain(expected);
     expect(await page.locator("body").innerText()).not.toContain("No projects yet.");
     await page.unrouteAll();
