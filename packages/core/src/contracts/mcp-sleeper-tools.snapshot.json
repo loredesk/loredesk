@@ -20,5 +20,253 @@
       },
       "additionalProperties": false
     }
+  },
+  {
+    "name": "sleep_apply",
+    "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sleep_id": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Running sleep cycle id from sleep_begin"
+        },
+        "ops": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "rewrite"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "Target concept id"
+                  },
+                  "expected_version": {
+                    "type": "integer",
+                    "minimum": -9007199254740991,
+                    "maximum": 9007199254740991,
+                    "description": "Expected current version of the concept"
+                  },
+                  "body": {
+                    "description": "Replacement Markdown body",
+                    "type": "string"
+                  },
+                  "title": {
+                    "description": "Replacement title",
+                    "type": "string"
+                  },
+                  "description": {
+                    "description": "Replacement description",
+                    "type": "string"
+                  },
+                  "tags": {
+                    "description": "Replacement tags",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "status": {
+                    "description": "Optional status (sleep ops never publish or archive drafts)",
+                    "type": "string",
+                    "enum": ["draft", "published", "archived"]
+                  },
+                  "why": {
+                    "type": "string",
+                    "description": "Short explanation recorded in the dream journal"
+                  }
+                },
+                "required": ["op", "id", "expected_version", "why"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "merge"
+                  },
+                  "from": {
+                    "type": "string",
+                    "description": "Source concept id to archive with merged_into"
+                  },
+                  "into": {
+                    "type": "string",
+                    "description": "Destination concept id that receives the merged body"
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "New merged Markdown body for the destination concept"
+                  },
+                  "why": {
+                    "type": "string",
+                    "description": "Short explanation recorded in the dream journal"
+                  }
+                },
+                "required": ["op", "from", "into", "body", "why"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "link"
+                  },
+                  "src": {
+                    "type": "string",
+                    "description": "Source concept id of an existing link"
+                  },
+                  "dst": {
+                    "type": "string",
+                    "description": "Target concept id of an existing link"
+                  },
+                  "weight": {
+                    "type": "number",
+                    "description": "Link weight in 0..1"
+                  },
+                  "kind": {
+                    "description": "Optional link kind (e.g. supersedes, depends_on)",
+                    "type": "string"
+                  },
+                  "why": {
+                    "description": "Short explanation recorded in the dream journal",
+                    "type": "string"
+                  }
+                },
+                "required": ["op", "src", "dst", "weight"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "salience"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "Target concept id"
+                  },
+                  "value": {
+                    "type": "number",
+                    "description": "Salience score in 0..1"
+                  },
+                  "why": {
+                    "description": "Short explanation recorded in the dream journal",
+                    "type": "string"
+                  }
+                },
+                "required": ["op", "id", "value"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "archive"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "Target concept id to archive (never deleted)"
+                  },
+                  "why": {
+                    "type": "string",
+                    "description": "Short explanation recorded in the dream journal"
+                  }
+                },
+                "required": ["op", "id", "why"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "retag"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "Target concept id"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Replacement tag list"
+                  },
+                  "why": {
+                    "description": "Short explanation recorded in the dream journal",
+                    "type": "string"
+                  }
+                },
+                "required": ["op", "id", "tags"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "describe_section"
+                  },
+                  "path": {
+                    "type": "string",
+                    "description": "Folder path (e.g. 'company' or 'projects/acme')"
+                  },
+                  "description": {
+                    "type": "string",
+                    "description": "Section description shown in orient and index.md"
+                  },
+                  "why": {
+                    "description": "Short explanation recorded in the dream journal",
+                    "type": "string"
+                  }
+                },
+                "required": ["op", "path", "description"],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "description": "Operations to validate and stage for commit on sleep_end"
+        }
+      },
+      "required": ["sleep_id", "ops"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "sleep_end",
+    "description": "Commit all non-conflicting staged sleep operations and a draft dream journal in one atomic change (commit=true), or abort the sleep cycle without modifying the desk (commit=false). Requires the sleeper role.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sleep_id": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Running sleep cycle id from sleep_begin"
+        },
+        "commit": {
+          "type": "boolean",
+          "description": "True to commit staged ops in one change; false to abort"
+        },
+        "summary": {
+          "type": "string",
+          "description": "Markdown summary written to the dream journal concept"
+        }
+      },
+      "required": ["sleep_id", "commit", "summary"],
+      "additionalProperties": false
+    }
   }
 ]

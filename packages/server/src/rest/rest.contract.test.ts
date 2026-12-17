@@ -25,7 +25,9 @@ import {
   RevertOutputSchema,
   ScratchOutputSchema,
   SearchOutputSchema,
+  SleepApplyOutputSchema,
   SleepBeginOutputSchema,
+  SleepEndOutputSchema,
   TagOutputSchema,
   TaskClaimOutputSchema,
   TaskCreateOutputSchema,
@@ -532,14 +534,14 @@ describe("REST API contract tests", () => {
     expect(tokenOrient.status).toBe(200);
     expect(OrientOutputSchema.parse(await tokenOrient.json()).actor).toBe("agent:rest-token");
 
-    // Webhooks and PATCH /api/v1/sleeps/{id} arrive in later v0.2 PRs; POST /api/v1/sleeps requires sleeper role
+    // Webhooks arrive in a later v0.2 PR; POST/PATCH /api/v1/sleeps require sleeper role
     await assertErr(
       await req(app, "POST", "/api/v1/webhooks", { actor: "human:patryk", body: {} }),
       "NOT_FOUND",
     );
     await assertErr(
-      await req(app, "PATCH", "/api/v1/sleeps/1", { actor: "human:patryk", body: {} }),
-      "NOT_FOUND",
+      await req(app, "PATCH", "/api/v1/sleeps/1", { actor: "human:patryk", body: { ops: [] } }),
+      "NOT_SLEEPER",
     );
     await assertErr(
       await req(app, "POST", "/api/v1/sleeps", { actor: "human:patryk", body: {} }),
@@ -1559,6 +1561,97 @@ describe("REST API contract tests", () => {
       body: {},
     });
     expect(tokenOkRes.status).toBe(201);
-    expect(SleepBeginOutputSchema.parse(await tokenOkRes.json()).sleep_id).toBe(2);
+    const tokenBegun = SleepBeginOutputSchema.parse(await tokenOkRes.json());
+    expect(tokenBegun.sleep_id).toBe(2);
+
+    // 7. PATCH /api/v1/sleeps/{id}: apply ops, reject invalid bodies/ids, enforce ownership, commit, and SLEEP_NOT_RUNNING
+    const badIdRes = await req(app, "PATCH", "/api/v1/sleeps/abc", {
+      actor: "agent:night",
+      body: { ops: [] },
+    });
+    expect(badIdRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badIdRes.json()).error.code).toBe("INVALID_ID");
+
+    const badBodyRes = await req(app, "PATCH", `/api/v1/sleeps/${tokenBegun.sleep_id}`, {
+      actor: "agent:night",
+      body: {},
+    });
+    expect(badBodyRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badBodyRes.json()).error.code).toBe("INVALID_INPUT");
+
+    const unknownSleepRes = await req(app, "PATCH", "/api/v1/sleeps/999", {
+      actor: "agent:night",
+      body: { ops: [] },
+    });
+    expect(unknownSleepRes.status).toBe(404);
+    expect(ErrorEnvelopeSchema.parse(await unknownSleepRes.json()).error.code).toBe("NOT_FOUND");
+
+    await desk.actors.grantRole("agent:other-sleeper", "sleeper");
+    const forbiddenRes = await req(app, "PATCH", `/api/v1/sleeps/${tokenBegun.sleep_id}`, {
+      actor: "agent:other-sleeper",
+      body: { ops: [] },
+    });
+    expect(forbiddenRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await forbiddenRes.json()).error.code).toBe("FORBIDDEN");
+
+    const applyRes = await req(tokenApp, "PATCH", `/api/v1/sleeps/${tokenBegun.sleep_id}`, {
+      token: nightToken,
+      body: {
+        ops: [
+          {
+            op: "rewrite",
+            id: "company/pricing",
+            expected_version: 1,
+            body: "10% discount cap, refined via REST sleep.",
+            why: "clarify cap",
+          },
+        ],
+      },
+    });
+    expect(applyRes.status).toBe(200);
+    expect(SleepApplyOutputSchema.parse(await applyRes.json())).toEqual({
+      staged: 1,
+      rejected: [],
+      ops_left: 199,
+    });
+
+    const endRes = await req(tokenApp, "PATCH", `/api/v1/sleeps/${tokenBegun.sleep_id}`, {
+      token: nightToken,
+      body: { end: { commit: true, summary: "REST sleep commit" } },
+    });
+    expect(endRes.status).toBe(200);
+    const ended = SleepEndOutputSchema.parse(await endRes.json());
+    expect(ended).toMatchObject({
+      state: "committed",
+      report_id: "sleep/2026-12-16",
+      applied: 1,
+      conflicts: [],
+    });
+
+    const afterCommitRes = await req(tokenApp, "PATCH", `/api/v1/sleeps/${tokenBegun.sleep_id}`, {
+      token: nightToken,
+      body: { ops: [] },
+    });
+    expect(afterCommitRes.status).toBe(409);
+    expect(ErrorEnvelopeSchema.parse(await afterCommitRes.json()).error.code).toBe(
+      "SLEEP_NOT_RUNNING",
+    );
+
+    // 8. Never via REST: no route grants actor roles (returns 404/405 and leaves actor_roles unchanged)
+    for (const [method, path] of [
+      ["POST", "/api/v1/actors/agent:evil/roles"],
+      ["PUT", "/api/v1/actors/agent:evil/roles"],
+      ["PATCH", "/api/v1/actors/agent:evil/roles"],
+      ["POST", "/api/v1/actors"],
+      ["PUT", "/api/v1/actors"],
+      ["PATCH", "/api/v1/actors"],
+    ] as const) {
+      const res = await req(app, method, path, {
+        actor: "agent:night",
+        body: { id: "agent:evil", role: "sleeper", roles: ["sleeper"] },
+      });
+      expect([404, 405]).toContain(res.status);
+    }
+    expect(await desk.actors.hasRole("agent:evil", "sleeper")).toBe(false);
   });
 });

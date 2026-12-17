@@ -184,6 +184,31 @@ describe("@loredesk/client", () => {
     expect(begun.sleep_id).toBe(1);
     expect(begun.since_change).toBe("c-0");
     expect(begun.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
+
+    const applied = await client.sleepApply({
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/pricing",
+          expected_version: 1,
+          body: "10% discount cap via client.",
+          why: "clarify",
+        },
+        { op: "salience", id: "company/pricing", value: 0.8 },
+      ],
+    });
+    expect(applied).toEqual({ staged: 2, rejected: [], ops_left: 198 });
+
+    const ended = await client.sleepEnd({
+      sleep_id: begun.sleep_id,
+      commit: true,
+      summary: "Client sleep commit",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(2);
+    expect(ended.conflicts).toEqual([]);
+    expect(ended.report_id).toMatch(/^sleep\/\d{4}-\d{2}-\d{2}$/);
   });
 
   it("reaches history and diff of a concept even when child concepts named /history or /diff exist", async () => {

@@ -3,11 +3,15 @@ import { mkdir, rm } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
+  type ActorRole,
   exportBundle,
   type ImportExistingStrategy,
   importBundle,
+  isActorRole,
   isLoredeskError,
+  LoredeskError,
   openDesk,
+  parseActorId,
 } from "@loredesk/core";
 import {
   type AuthMode,
@@ -55,11 +59,15 @@ export function formatHelp(): string {
     "Usage:",
     "  loredesk init [--template <name>]  Create a new desk (templates: business, dev, personal)",
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
-    "  loredesk connect <actor>      Print client setup snippets (pass --url for network/token auth)",
+    "  loredesk connect <actor>      Print client setup snippets (pass --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import <dir>         Import an OKF bundle or Markdown folder",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
-    "  loredesk actor add <id>       Register an actor (use --print-token to generate a token)",
+    "  loredesk actor add <id>       Register an actor (--print-token, --role sleeper)",
+    "  loredesk actor list           List registered actors",
+    "  loredesk actor role grant <actor> <role>   Grant a host-level role (e.g. sleeper)",
+    "  loredesk actor role revoke <actor> <role>  Revoke a host-level role",
+    "  loredesk actor role list [<actor>]         List granted actor roles",
     "  loredesk tasks [--mine]       Show open and claimed tasks",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
@@ -79,6 +87,7 @@ export function formatHelp(): string {
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
+    "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
     "  --template <name>             Starter template for `init` (business | dev | personal)",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
@@ -226,6 +235,15 @@ function parseOnExisting(raw: string | undefined): ImportExistingStrategy {
   if (raw === undefined) return "skip";
   if (raw === "skip" || raw === "update" || raw === "error") return raw;
   throw new Error(`Invalid --on-existing value: '${raw}' (expected skip, update, or error)`);
+}
+
+function parseRoleFlag(raw: string | undefined): ActorRole | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!isActorRole(trimmed)) {
+    throw new LoredeskError("INVALID_ARGUMENT", `Unknown actor role: '${raw}'`, { role: raw });
+  }
+  return trimmed;
 }
 
 function parseVersionArg(raw: string | undefined, label: string): number {
@@ -431,9 +449,10 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         const actorId = positionals[0];
         if (!actorId) {
           throw new Error(
-            "Usage: loredesk connect <actor> [--url <base url>] [--rotate] [--db <path>] [--json]",
+            "Usage: loredesk connect <actor> [--url <base url>] [--rotate] [--role <role>] [--db <path>] [--json]",
           );
         }
+        const roleToGrant = parseRoleFlag(flags.role);
         if (config.url === undefined) {
           if (flags.rotate) {
             throw new Error(
@@ -445,13 +464,20 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             const actor = await desk.actors.ensureActor(actorId, {
               ...(flags.name !== undefined ? { name: flags.name } : {}),
             });
+            if (roleToGrant !== undefined) {
+              await desk.actors.grantRole(actor.id, roleToGrant);
+            }
             const output = buildLocalConnectOutput({
               actor: actor.id,
               ...(customDbPath !== undefined ? { customDbPath } : {}),
             });
             if (flags.json) {
-              io.stdout(`${JSON.stringify(output, null, 2)}\n`);
+              const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
+              io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
               return;
+            }
+            if (roleToGrant !== undefined) {
+              io.stdout(`Granted role ${roleToGrant} to ${actor.id}\n\n`);
             }
             io.stdout(formatConnectText(output));
           });
@@ -470,6 +496,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             rotate: flags.rotate,
             ...(flags.name !== undefined ? { name: flags.name } : {}),
           });
+          if (roleToGrant !== undefined) {
+            await desk.actors.grantRole(issued.id, roleToGrant);
+          }
           const output = buildRemoteConnectOutput({
             actor: issued.id,
             url: baseUrl,
@@ -477,8 +506,12 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             tokenIssued: issued.tokenIssued,
           });
           if (flags.json) {
-            io.stdout(`${JSON.stringify(output, null, 2)}\n`);
+            const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
+            io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
             return;
+          }
+          if (roleToGrant !== undefined) {
+            io.stdout(`Granted role ${roleToGrant} to ${issued.id}\n\n`);
           }
           io.stdout(formatConnectText(output, { rotated: issued.rotated }));
         });
@@ -539,17 +572,28 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         const sub = positionals[0];
         if (sub === "add") {
           const actorId = positionals[1];
-          if (!actorId) throw new Error("Usage: loredesk actor add <id> [--print-token]");
+          if (!actorId) {
+            throw new Error("Usage: loredesk actor add <id> [--print-token] [--role <role>]");
+          }
+          const roleToGrant = parseRoleFlag(flags.role);
           await runWithDesk(config, async (desk) => {
             const added = await desk.actors.addActor(actorId, {
               withToken: flags.printToken,
               ...(flags.name !== undefined ? { name: flags.name } : {}),
             });
+            if (roleToGrant !== undefined) {
+              await desk.actors.grantRole(added.id, roleToGrant);
+            }
             if (flags.json) {
-              io.stdout(`${JSON.stringify(added, null, 2)}\n`);
+              const jsonOut =
+                roleToGrant !== undefined ? { ...added, roles: [roleToGrant] } : added;
+              io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
               return;
             }
             io.stdout(`Added actor ${added.id} (${added.name})\n`);
+            if (roleToGrant !== undefined) {
+              io.stdout(`Granted role ${roleToGrant} to ${added.id}\n`);
+            }
             if (added.token !== undefined) {
               io.stdout(`Token: ${added.token}\n`);
             }
@@ -574,7 +618,96 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           });
           return 0;
         }
-        throw new Error("Usage: loredesk actor add <id> [--print-token] | loredesk actor list");
+        if (sub === "role") {
+          const action = positionals[1];
+          if (action === "grant") {
+            const actorId = positionals[2];
+            const role = positionals[3];
+            if (!actorId || !role) {
+              throw new Error("Usage: loredesk actor role grant <actor> <role>");
+            }
+            const validRole = parseRoleFlag(role);
+            if (!validRole) {
+              throw new Error("Usage: loredesk actor role grant <actor> <role>");
+            }
+            await runWithDesk(config, async (desk) => {
+              const record = await desk.actors.grantRole(actorId, validRole);
+              if (flags.json) {
+                io.stdout(`${JSON.stringify(record, null, 2)}\n`);
+                return;
+              }
+              io.stdout(`Granted role ${record.role} to ${record.actor}\n`);
+            });
+            return 0;
+          }
+          if (action === "revoke") {
+            const actorId = positionals[2];
+            const role = positionals[3];
+            if (!actorId || !role) {
+              throw new Error("Usage: loredesk actor role revoke <actor> <role>");
+            }
+            const validRole = parseRoleFlag(role);
+            if (!validRole) {
+              throw new Error("Usage: loredesk actor role revoke <actor> <role>");
+            }
+            await runWithDesk(config, async (desk) => {
+              const normalizedActor = parseActorId(actorId).id;
+              const revoked = await desk.actors.revokeRole(normalizedActor, validRole);
+              if (flags.json) {
+                io.stdout(
+                  `${JSON.stringify({ actor: normalizedActor, role: validRole, revoked }, null, 2)}\n`,
+                );
+                return;
+              }
+              if (revoked) {
+                io.stdout(`Revoked role ${validRole} from ${normalizedActor}\n`);
+              } else {
+                io.stdout(`Actor ${normalizedActor} did not hold role ${validRole}\n`);
+              }
+            });
+            return 0;
+          }
+          if (action === "list") {
+            const actorId = positionals[2];
+            await runWithDesk(config, async (desk) => {
+              if (actorId !== undefined) {
+                const normalizedActor = parseActorId(actorId).id;
+                const roles = await desk.actors.listRoles(normalizedActor);
+                if (flags.json) {
+                  io.stdout(`${JSON.stringify({ actor: normalizedActor, roles }, null, 2)}\n`);
+                  return;
+                }
+                if (roles.length === 0) {
+                  io.stdout(`No roles granted to ${normalizedActor}.\n`);
+                  return;
+                }
+                for (const r of roles) {
+                  io.stdout(`${r}\n`);
+                }
+                return;
+              }
+              const records = await desk.actors.listAllRoles();
+              if (flags.json) {
+                io.stdout(`${JSON.stringify({ roles: records }, null, 2)}\n`);
+                return;
+              }
+              if (records.length === 0) {
+                io.stdout("No actor roles granted.\n");
+                return;
+              }
+              for (const record of records) {
+                io.stdout(`${record.actor}\t${record.role}\t${record.granted_at}\n`);
+              }
+            });
+            return 0;
+          }
+          throw new Error(
+            "Usage: loredesk actor role grant <actor> <role> | revoke <actor> <role> | list [<actor>]",
+          );
+        }
+        throw new Error(
+          "Usage: loredesk actor add <id> [--print-token] [--role <role>] | loredesk actor list | loredesk actor role grant|revoke|list",
+        );
       }
 
       case "tasks": {

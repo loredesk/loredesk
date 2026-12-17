@@ -4,14 +4,17 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 0.2.0
+## [0.2.0] - Unreleased
 
 ### Added
 
 - Sleep storage and roles: migration `008_sleep.sql` adds `sleeps` (with `head_change`) and `actor_roles`.
-- Sleeper role stored per actor in the database via the core `ActorService` role API (`grantRole`, `revokeRole`, `hasRole`, `listRoles`).
-- Deterministic dream packet computation for sleep cycles (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`).
-- `sleep_begin` over MCP (restricted to actors with the `sleeper` role) and REST `POST /api/v1/sleeps`.
+- Sleeper role stored per actor in the database via the core `ActorService` role API (`grantRole`, `revokeRole`, `hasRole`, `listRoles`, `listAllRoles`), managed on the desk host only via `loredesk actor role grant|revoke|list` and `--role sleeper` on `loredesk actor add` / `loredesk connect` (never over REST or MCP).
+- Deterministic dream packet computation for sleep cycles (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`), with explicit draft flags (`draft`, `a_draft`, `b_draft`, `src_draft`) on all packet items.
+- `sleep_begin`, `sleep_apply`, and `sleep_end` over MCP (restricted to actors with the `sleeper` role), REST `POST /api/v1/sleeps` and `PATCH /api/v1/sleeps/{id}`, and `@loredesk/client`.
+- All seven sleep consolidation operations (`rewrite`, `merge` with `mdast` inbound link rewriting and `loredesk.merged_into` archiving, `link`, `salience`, `archive`, `retag`, `describe_section`) with op limits (`OP_LIMIT`), draft protection (`DRAFT_PROTECTED`), human-edit protection (`HUMAN_PROTECTED` / draft revisions), lease-expiry auto-abort (`SLEEP_NOT_RUNNING`, `sleep.aborted`), and per-op commit conflict skipping (`VERSION_CONFLICT`).
+- Single-transaction `kind = 'sleep'` commits writing a draft `SleepReport` dream journal at `sleep/<YYYY-MM-DD>` (with `-2`, `-3`, … suffixes if taken), resetting `concept_stats.reads_since_sleep`, and emitting `sleep.committed`.
+- Migration `009_sleep_meta.sql` (`change_meta`) recording before/after link weights/kinds, salience, and section descriptions so `revert c-<n>` atomically restores pre-sleep metadata alongside concept revisions.
 
 ## [0.1.2] - Unreleased
 

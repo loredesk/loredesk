@@ -11,6 +11,7 @@ import {
   mapError,
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
+  RestSleepPatchBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -18,6 +19,7 @@ import {
   ScratchInputSchema,
   SearchInputSchema,
   SleepBeginInputSchema,
+  type SleepOp,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
@@ -144,7 +146,7 @@ function assertPublicReadAllowed(tool: ToolName): void {
 
 /**
  * Registers the Loredesk REST API routes from docs/spec.md under `/api/v1`.
- * Sleep staging/commit (`PATCH /api/v1/sleeps/{id}`) and webhooks arrive in later v0.2 PRs.
+ * Webhooks arrive in a later v0.2 PR.
  */
 export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
   const { desk } = options;
@@ -648,6 +650,49 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const input = SleepBeginInputSchema.parse(await parseJsonBody(c.req.raw, true));
       const result = await desk.sleep.begin(actor, stripUndefined(input));
       return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PATCH /api/v1/sleeps/{id}  ({"ops":[...]} to stage ops, or {"end":{"commit":...,"summary":...}} to end)
+  app.patch("/api/v1/sleeps/:id", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const rawId = c.req.param("id");
+      if (!/^\d+$/.test(rawId)) {
+        throw new LoredeskError(
+          "INVALID_ID",
+          `Sleep id must be a positive integer, got '${rawId}'`,
+          {
+            sleep_id: rawId,
+          },
+        );
+      }
+      const sleepId = Number.parseInt(rawId, 10);
+      if (!Number.isSafeInteger(sleepId) || sleepId < 1) {
+        throw new LoredeskError(
+          "INVALID_ID",
+          `Sleep id must be a positive integer, got '${rawId}'`,
+          {
+            sleep_id: rawId,
+          },
+        );
+      }
+      const body = RestSleepPatchBodySchema.parse(await parseJsonBody(c.req.raw));
+      if ("ops" in body) {
+        const result = await desk.sleep.apply(actor, {
+          sleep_id: sleepId,
+          ops: body.ops.map((op) => stripUndefined(op) as SleepOp),
+        });
+        return c.json(result);
+      }
+      const result = await desk.sleep.end(actor, {
+        sleep_id: sleepId,
+        commit: body.end.commit,
+        summary: body.end.summary,
+      });
+      return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
     }

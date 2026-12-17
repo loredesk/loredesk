@@ -3357,6 +3357,13 @@ describe("public-read auth mode contract tests", () => {
     cleanups.push(() => desk.close());
 
     await seedPublicDesk(desk);
+    await desk.changes.write("human:patryk", {
+      id: "company/human-authored",
+      type: "Policy",
+      title: "Human Authored Policy",
+      body: "Public human policy v1.",
+      status: "published",
+    });
     const sleeper = await desk.actors.addActor("agent:night", {
       name: "Night Sleeper",
       withToken: true,
@@ -3428,5 +3435,103 @@ describe("public-read auth mode contract tests", () => {
     })) as ToolCallResult;
     expect(runningCall.isError).toBe(true);
     expect(ErrorEnvelopeSchema.parse(parseToolJson(runningCall)).error.code).toBe("SLEEP_RUNNING");
+
+    // 5. Anonymous PATCH /api/v1/sleeps/{id} (apply and end) -> 403 PUBLIC_READ_ONLY
+    for (const body of [{ ops: [] }, { end: { commit: false, summary: "anon abort attempt" } }]) {
+      const anonPatch = await fetch(`${server.url}/api/v1/sleeps/1`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          [ACTOR_HEADER]: "agent:night",
+        },
+        body: JSON.stringify(body),
+      });
+      expect(anonPatch.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await anonPatch.json()).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    // 6. Anonymous MCP cannot list or call sleep_apply / sleep_end
+    expect(anonListed.tools.map((t) => t.name)).not.toContain("sleep_apply");
+    expect(anonListed.tools.map((t) => t.name)).not.toContain("sleep_end");
+    for (const [toolName, toolArgs] of [
+      ["sleep_apply", { sleep_id: 1, ops: [] }],
+      ["sleep_end", { sleep_id: 1, commit: false, summary: "anon" }],
+    ] as const) {
+      const call = (await anonClient.callTool({
+        name: toolName,
+        arguments: toolArgs,
+      })) as ToolCallResult;
+      expect(call.isError).toBe(true);
+      expect(ErrorEnvelopeSchema.parse(parseToolJson(call)).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    // 7. Commit sleep #1 (including a human-protected rewrite -> draft revision + draft dream journal)
+    //    and abort sleep #2 so both sleep.committed and sleep.aborted exist in events.
+    const SECRET_JOURNAL_MARKER = "SecretNightlyJournalSummaryXYZ99";
+    const SECRET_HUMAN_DRAFT_MARKER = "SecretHumanProtectedDraftXYZ88";
+    const appliedHuman = await desk.sleep.apply("agent:night", {
+      sleep_id: 1,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/human-authored",
+          expected_version: 1,
+          body: SECRET_HUMAN_DRAFT_MARKER,
+          why: "human-protected edit becomes draft",
+        },
+      ],
+    });
+    expect(appliedHuman.drafted).toEqual([0]);
+    const committed = await desk.sleep.end("agent:night", {
+      sleep_id: 1,
+      commit: true,
+      summary: SECRET_JOURNAL_MARKER,
+    });
+    expect(committed.report_id).toBe("sleep/2026-12-16");
+
+    await desk.changes.write("agent:writer", {
+      id: "company/after-sleep",
+      type: "Note",
+      body: "Trigger second sleep",
+    });
+    const sleep2 = await desk.sleep.begin("agent:night");
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      commit: false,
+      summary: "Aborted run",
+    });
+
+    // 8. Anonymous REST/MCP events never expose sleep.committed or sleep.aborted
+    for (const kind of ["", "sleep.committed", "sleep.aborted"]) {
+      const qs = kind ? `?kind=${encodeURIComponent(kind)}` : "";
+      const eventsRes = await fetch(`${server.url}/api/v1/events${qs}`);
+      expect(eventsRes.status).toBe(200);
+      const eventsText = await eventsRes.text();
+      expect(eventsText).not.toContain("sleep.committed");
+      expect(eventsText).not.toContain("sleep.aborted");
+      expect(eventsText).not.toContain(SECRET_JOURNAL_MARKER);
+      expect(eventsText).not.toContain("sleep/2026-12-16");
+    }
+
+    // 9. Draft dream journal and human-protected draft revision are hidden from anonymous callers
+    const journalRes = await fetch(`${server.url}/api/v1/concepts/sleep/2026-12-16`);
+    expect(journalRes.status).toBe(404);
+
+    const searchJournal = await (
+      await fetch(
+        `${server.url}/api/v1/search?q=${encodeURIComponent(SECRET_JOURNAL_MARKER)}&include_drafts=true`,
+      )
+    ).text();
+    expect(searchJournal).not.toContain("sleep/2026-12-16");
+    expect(searchJournal).not.toContain(SECRET_JOURNAL_MARKER);
+
+    const humanAnon = await (
+      await fetch(`${server.url}/api/v1/concepts/company/human-authored`)
+    ).text();
+    expect(humanAnon).toContain("Public human policy v1.");
+    expect(humanAnon).not.toContain(SECRET_HUMAN_DRAFT_MARKER);
+
+    const conceptsAnon = await (await fetch(`${server.url}/api/v1/concepts?status=draft`)).text();
+    expect(conceptsAnon).not.toContain("sleep/2026-12-16");
   });
 });

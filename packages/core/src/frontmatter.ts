@@ -183,10 +183,19 @@ export function conceptToDocument(concept: Concept): ConceptDocument & { type: s
   if (concept.author !== undefined) loredesk.author = concept.author;
   loredesk.status = concept.status;
   loredesk.version = concept.version;
+  const extra: Record<string, unknown> = { ...concept.extra };
+  if (isPlainObject(extra.loredesk)) {
+    for (const [key, value] of Object.entries(extra.loredesk)) {
+      if (!Object.hasOwn(loredesk, key) && value !== undefined) {
+        loredesk[key] = value;
+      }
+    }
+    delete extra.loredesk;
+  }
   const doc: ConceptDocument & { type: string } = {
     type: concept.type,
     tags: [...concept.tags],
-    extra: { ...concept.extra },
+    extra,
     loredesk,
     body: concept.body,
   };

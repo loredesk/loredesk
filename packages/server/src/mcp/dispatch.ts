@@ -6,6 +6,7 @@ import {
   renderBundle,
   SLEEPER_TOOL_CONTRACTS,
   type SleeperToolName,
+  type SleepOp,
   stripUndefined,
   TOOL_CONTRACTS,
   type ToolName,
@@ -106,6 +107,17 @@ export async function callTool(
       case "sleep_begin": {
         const input = SLEEPER_TOOL_CONTRACTS.sleep_begin.input.parse(args);
         return desk.sleep.begin(actor, stripUndefined(input));
+      }
+      case "sleep_apply": {
+        const input = SLEEPER_TOOL_CONTRACTS.sleep_apply.input.parse(args);
+        return desk.sleep.apply(actor, {
+          sleep_id: input.sleep_id,
+          ops: input.ops.map((op) => stripUndefined(op) as SleepOp),
+        });
+      }
+      case "sleep_end": {
+        const input = SLEEPER_TOOL_CONTRACTS.sleep_end.input.parse(args);
+        return desk.sleep.end(actor, input);
       }
     }
   }

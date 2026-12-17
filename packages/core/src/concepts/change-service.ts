@@ -106,14 +106,29 @@ export interface ChangeScope {
    * Returns true when the stored description changed.
    */
   setSectionDescription(path: string, description: string): Promise<boolean>;
+  /**
+   * Sets `weight` and optional `kind` on existing `links` rows for `(src, dst)` within
+   * this transaction, recording before/after values in `change_meta` for atomic revert.
+   * Returns false when no matching link row exists.
+   */
+  setLinkMetadata(src: string, dst: string, weight: number, kind: string | null): Promise<boolean>;
+  /**
+   * Sets `concept_stats.salience` for an existing concept within this transaction,
+   * recording before/after values in `change_meta` for atomic revert.
+   * Returns false when the concept does not exist.
+   */
+  setSalience(conceptId: string, salience: number): Promise<boolean>;
   event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
   read(input: ReadInput): Promise<ReadResult>;
-  /** The change opened so far, if any. */
+  /** The formatted change id (`c-<n>`) opened so far, if any. */
   change(): string | undefined;
+  /** The numeric change id opened so far, if any. */
+  changeId(): number | undefined;
 }
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 const DEFAULT_LINK_WEIGHT = 0.5;
+const DEFAULT_CONCEPT_SALIENCE = 0.5;
 export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
 const READ_STATS_BATCH_SIZE = 200;
 
@@ -176,30 +191,125 @@ export async function loadSectionDescriptions(db: Storage): Promise<Record<strin
   return out;
 }
 
+interface ChangeMetaRow {
+  id: number;
+  change_id: number;
+  kind: "link" | "salience" | "section";
+  src: string;
+  dst: string;
+  before_weight: number | null;
+  before_kind: string | null;
+  after_weight: number | null;
+  after_kind: string | null;
+  before_salience: number | null;
+  after_salience: number | null;
+  before_description: string | null;
+  after_description: string | null;
+}
+
 async function writeSectionDescription(
   tx: Storage,
   path: string,
   description: string,
   now: string,
-): Promise<boolean> {
+): Promise<{ changed: boolean; normalized: string; before: string | null; after: string | null }> {
   const normalized = normalizeSectionPath(path);
   const trimmed = description.trim();
   const existing = await tx.get<{ description: string }>(
     "SELECT description FROM sections WHERE path = ?",
     [normalized],
   );
+  const before = existing?.description ?? null;
   if (trimmed === "") {
-    if (!existing) return false;
+    if (!existing) return { changed: false, normalized, before, after: null };
     await tx.run("DELETE FROM sections WHERE path = ?", [normalized]);
-    return true;
+    return { changed: true, normalized, before, after: null };
   }
-  if (existing && existing.description === trimmed) return false;
+  if (existing && existing.description === trimmed) {
+    return { changed: false, normalized, before, after: trimmed };
+  }
   await tx.run(
     `INSERT INTO sections (path, description, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(path) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
     [normalized, trimmed, now],
   );
-  return true;
+  return { changed: true, normalized, before, after: trimmed };
+}
+
+async function syncLinkMetaEntry(
+  tx: Storage,
+  src: string,
+  dst: string,
+  weight: number,
+  kind: string | null,
+): Promise<void> {
+  if (weight !== DEFAULT_LINK_WEIGHT || kind !== null) {
+    await tx.run(
+      `INSERT INTO link_meta (src, dst, weight, kind) VALUES (?, ?, ?, ?)
+       ON CONFLICT(src, dst) DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
+      [src, dst, weight, kind],
+    );
+  } else {
+    await tx.run("DELETE FROM link_meta WHERE src = ? AND dst = ?", [src, dst]);
+  }
+}
+
+async function recordChangeMeta(
+  tx: Storage,
+  changeId: number,
+  entry:
+    | {
+        kind: "link";
+        src: string;
+        dst: string;
+        beforeWeight: number;
+        beforeKind: string | null;
+        afterWeight: number;
+        afterKind: string | null;
+      }
+    | {
+        kind: "salience";
+        src: string;
+        beforeSalience: number;
+        afterSalience: number;
+      }
+    | {
+        kind: "section";
+        src: string;
+        beforeDescription: string | null;
+        afterDescription: string | null;
+      },
+): Promise<void> {
+  if (entry.kind === "link") {
+    await tx.run(
+      `INSERT INTO change_meta (
+         change_id, kind, src, dst, before_weight, before_kind, after_weight, after_kind
+       ) VALUES (?, 'link', ?, ?, ?, ?, ?, ?)`,
+      [
+        changeId,
+        entry.src,
+        entry.dst,
+        entry.beforeWeight,
+        entry.beforeKind,
+        entry.afterWeight,
+        entry.afterKind,
+      ],
+    );
+  } else if (entry.kind === "salience") {
+    await tx.run(
+      `INSERT INTO change_meta (
+         change_id, kind, src, dst, before_salience, after_salience
+       ) VALUES (?, 'salience', ?, '', ?, ?)`,
+      [changeId, entry.src, entry.beforeSalience, entry.afterSalience],
+    );
+  } else {
+    await tx.run(
+      `INSERT INTO change_meta (
+         change_id, kind, src, dst, before_description, after_description
+       ) VALUES (?, 'section', ?, '', ?, ?)`,
+      [changeId, entry.src, entry.beforeDescription, entry.afterDescription],
+    );
+  }
 }
 
 export function stateFromRow(row: ConceptRow): ConceptState {
@@ -487,11 +597,66 @@ export class ChangeService {
         },
         setLease: (id, lease) => setLease(tx, id, lease, now),
         setSectionDescription: async (path, description) => {
-          const changed = await writeSectionDescription(tx, path, description, now);
-          if (changed) {
+          const res = await writeSectionDescription(tx, path, description, now);
+          if (res.changed) {
             change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+            await recordChangeMeta(tx, change.id, {
+              kind: "section",
+              src: res.normalized,
+              beforeDescription: res.before,
+              afterDescription: res.after,
+            });
           }
-          return changed;
+          return res.changed;
+        },
+        setLinkMetadata: async (src, dst, weight, linkKind) => {
+          const existing = await tx.get<{ weight: number; kind: string | null }>(
+            "SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY rowid LIMIT 1",
+            [src, dst],
+          );
+          if (!existing) return false;
+          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+          await tx.run("UPDATE links SET weight = ?, kind = ? WHERE src = ? AND dst = ?", [
+            weight,
+            linkKind,
+            src,
+            dst,
+          ]);
+          await syncLinkMetaEntry(tx, src, dst, weight, linkKind);
+          await recordChangeMeta(tx, change.id, {
+            kind: "link",
+            src,
+            dst,
+            beforeWeight: existing.weight,
+            beforeKind: existing.kind,
+            afterWeight: weight,
+            afterKind: linkKind,
+          });
+          return true;
+        },
+        setSalience: async (conceptId, salience) => {
+          const concept = await tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ?", [
+            conceptId,
+          ]);
+          if (!concept) return false;
+          const existing = await tx.get<{ salience: number }>(
+            "SELECT salience FROM concept_stats WHERE concept_id = ?",
+            [conceptId],
+          );
+          const beforeSalience = existing?.salience ?? DEFAULT_CONCEPT_SALIENCE;
+          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+          await tx.run(
+            `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
+             ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
+            [conceptId, salience],
+          );
+          await recordChangeMeta(tx, change.id, {
+            kind: "salience",
+            src: conceptId,
+            beforeSalience,
+            afterSalience: salience,
+          });
+          return true;
         },
         event: (eventKind, conceptId, payload) =>
           appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
@@ -500,6 +665,7 @@ export class ChangeService {
             this.#enqueueReadStats(ids, at);
           }),
         change: () => (change ? formatChangeId(change.id) : undefined),
+        changeId: () => change?.id,
       };
       const result = await fn(scope);
       if (change && readyQueue.length > 0) {
@@ -659,6 +825,120 @@ export class ChangeService {
         const version = await putConcept(tx, change, item.id, item.state, current, {}, readyQueue);
         reverted.push({ id: item.id, version, deleted: item.state === null });
       }
+
+      // Restore metadata changes recorded in `change_meta` (link weights/kinds, salience,
+      // section descriptions) in reverse order AFTER concept revisions are restored so
+      // recreated links and un-archived concepts receive their exact pre-change metadata.
+      if (changeId !== undefined) {
+        const metaRows = await tx.all<ChangeMetaRow>(
+          "SELECT * FROM change_meta WHERE change_id = ? ORDER BY id DESC",
+          [changeId],
+        );
+        const now = this.#clock.now();
+        for (const row of metaRows) {
+          if (row.kind === "link") {
+            const targetWeight = row.before_weight ?? DEFAULT_LINK_WEIGHT;
+            const targetKind = row.before_kind;
+            const currentLink = await tx.get<{ weight: number; kind: string | null }>(
+              "SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY rowid LIMIT 1",
+              [row.src, row.dst],
+            );
+            const currentMeta = await tx.get<{ weight: number; kind: string | null }>(
+              "SELECT weight, kind FROM link_meta WHERE src = ? AND dst = ?",
+              [row.src, row.dst],
+            );
+            const curWeight = currentLink?.weight ?? currentMeta?.weight ?? DEFAULT_LINK_WEIGHT;
+            const curKind = currentLink ? currentLink.kind : (currentMeta?.kind ?? null);
+            const linkNeedsUpdate =
+              currentLink !== undefined &&
+              (currentLink.weight !== targetWeight || currentLink.kind !== targetKind);
+            const metaNeedsUpdate =
+              (currentMeta?.weight ?? DEFAULT_LINK_WEIGHT) !== targetWeight ||
+              (currentMeta?.kind ?? null) !== targetKind;
+            if (!linkNeedsUpdate && !metaNeedsUpdate) continue;
+            change ??= await openChange(
+              tx,
+              this.#clock,
+              actor,
+              "revert",
+              options.log ?? `revert ${target}`,
+              reverts,
+            );
+            if (currentLink !== undefined) {
+              await tx.run("UPDATE links SET weight = ?, kind = ? WHERE src = ? AND dst = ?", [
+                targetWeight,
+                targetKind,
+                row.src,
+                row.dst,
+              ]);
+            }
+            await syncLinkMetaEntry(tx, row.src, row.dst, targetWeight, targetKind);
+            await recordChangeMeta(tx, change.id, {
+              kind: "link",
+              src: row.src,
+              dst: row.dst,
+              beforeWeight: curWeight,
+              beforeKind: curKind,
+              afterWeight: targetWeight,
+              afterKind: targetKind,
+            });
+          } else if (row.kind === "salience") {
+            const concept = await tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ?", [
+              row.src,
+            ]);
+            if (!concept) continue;
+            const targetSalience = row.before_salience ?? DEFAULT_CONCEPT_SALIENCE;
+            const currentStat = await tx.get<{ salience: number }>(
+              "SELECT salience FROM concept_stats WHERE concept_id = ?",
+              [row.src],
+            );
+            const curSalience = currentStat?.salience ?? DEFAULT_CONCEPT_SALIENCE;
+            if (curSalience === targetSalience) continue;
+            change ??= await openChange(
+              tx,
+              this.#clock,
+              actor,
+              "revert",
+              options.log ?? `revert ${target}`,
+              reverts,
+            );
+            await tx.run(
+              `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
+               ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
+              [row.src, targetSalience],
+            );
+            await recordChangeMeta(tx, change.id, {
+              kind: "salience",
+              src: row.src,
+              beforeSalience: curSalience,
+              afterSalience: targetSalience,
+            });
+          } else if (row.kind === "section") {
+            const res = await writeSectionDescription(
+              tx,
+              row.src,
+              row.before_description ?? "",
+              now,
+            );
+            if (!res.changed) continue;
+            change ??= await openChange(
+              tx,
+              this.#clock,
+              actor,
+              "revert",
+              options.log ?? `revert ${target}`,
+              reverts,
+            );
+            await recordChangeMeta(tx, change.id, {
+              kind: "section",
+              src: res.normalized,
+              beforeDescription: res.before,
+              afterDescription: res.after,
+            });
+          }
+        }
+      }
+
       const result: RevertResult = { reverted, overwritten };
       if (change) {
         result.change = formatChangeId(change.id);
@@ -1367,6 +1647,8 @@ export async function putConcept(
     );
     await snapshotLinkMeta(tx, id, existingLinks);
     const dependents = await loadDependents(tx, id);
+    // Clear sleep dream-journal FK references before tombstoning (e.g. when reverting a sleep change).
+    await tx.run("UPDATE sleeps SET report_id = NULL WHERE report_id = ?", [id]);
     await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps, concept_stats cascade
     await indexConcept(tx, id, null);
     if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);

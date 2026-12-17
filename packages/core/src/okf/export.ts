@@ -142,6 +142,18 @@ function formatEventSummary(row: LogEventRow): string {
       const title = cleanSingleLine(String(payload.title ?? row.title ?? row.concept_id ?? ""));
       return `created project "${title}"`;
     }
+    case "sleep.committed": {
+      const sleepId = payload.sleep_id !== undefined ? `#${String(payload.sleep_id)}` : "";
+      const change = typeof payload.change === "string" ? ` (${payload.change})` : "";
+      const applied = typeof payload.applied === "number" ? payload.applied : 0;
+      const conflicts = typeof payload.conflicts === "number" ? payload.conflicts : 0;
+      return `committed sleep ${sleepId}${change}: ${applied} applied, ${conflicts} conflicts`.trim();
+    }
+    case "sleep.aborted": {
+      const sleepId = payload.sleep_id !== undefined ? `#${String(payload.sleep_id)}` : "";
+      const reason = typeof payload.reason === "string" ? ` (${payload.reason})` : "";
+      return `aborted sleep ${sleepId}${reason}`.trim();
+    }
     default:
       return summarizeEvent(row);
   }

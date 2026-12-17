@@ -430,10 +430,18 @@ export async function importFiles(
     }
 
     const status = parseLoredeskStatus(doc.loredesk, defaultStatus, relPath, warnings);
+    const extra: Record<string, unknown> = { ...doc.extra };
+    if (
+      doc.loredesk &&
+      typeof doc.loredesk.merged_into === "string" &&
+      doc.loredesk.merged_into.trim() !== ""
+    ) {
+      extra.loredesk = { merged_into: doc.loredesk.merged_into };
+    }
     const state: ConceptState = {
       type,
       tags: doc.tags,
-      extra: doc.extra,
+      extra,
       status,
       body: doc.body,
     };

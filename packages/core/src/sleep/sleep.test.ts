@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { createDesk, type Desk } from "../desk.js";
 import type { LoredeskError } from "../errors.js";
+import { renderBundle } from "../okf/export.js";
+import { importFiles } from "../okf/import.js";
 import { openDatabase } from "../storage/open.js";
+import { rewriteMarkdownLinks } from "./ops.js";
 import {
   COLD_AGE_DAYS,
   COLD_MAX_SALIENCE,
@@ -13,7 +16,7 @@ import {
   STALE_AGE_DAYS,
   STALE_MIN_READS,
 } from "./packet.js";
-import { DEFAULT_SLEEP_PROTECT } from "./sleep-service.js";
+import { DEFAULT_SLEEP_PROTECT, SleepService } from "./sleep-service.js";
 
 const DAY_MS = 86_400_000;
 
@@ -112,6 +115,7 @@ describe("sleep dream packet and SleepService.begin", () => {
       id: "company/beta",
       type: "Note",
       title: "Beta",
+      draft: false,
       salience: 0.5,
       reads_since_sleep: 0,
       updated_at: "2026-12-16T09:00:00.000Z",
@@ -213,8 +217,20 @@ describe("sleep dream packet and SleepService.begin", () => {
     // Ordered by similarity desc, then canonical (a, b) asc:
     // 1.0 ties: company/pricing-polska < guides/refund-a, followed by partial pairs (< 1.0).
     expect(packet.near_duplicates.slice(0, 2)).toEqual([
-      { a: "company/pricing-polska", b: "sales/pricing-lodz", similarity: 1 },
-      { a: "guides/refund-a", b: "guides/refund-z", similarity: 1 },
+      {
+        a: "company/pricing-polska",
+        b: "sales/pricing-lodz",
+        a_draft: false,
+        b_draft: false,
+        similarity: 1,
+      },
+      {
+        a: "guides/refund-a",
+        b: "guides/refund-z",
+        a_draft: false,
+        b_draft: false,
+        similarity: 1,
+      },
     ]);
     expect(packet.near_duplicates.length).toBe(4);
     expect(packet.near_duplicates[2]?.a).toBe("guides/refund-a");
@@ -328,9 +344,9 @@ describe("sleep dream packet and SleepService.begin", () => {
     });
 
     expect(packet.broken_links).toEqual([
-      { src: "company/a", dst: "other/gone" },
-      { src: "company/b", dst: "company/missing-a" },
-      { src: "company/b", dst: "company/missing-b" },
+      { src: "company/a", dst: "other/gone", src_draft: false },
+      { src: "company/b", dst: "company/missing-a", src_draft: false },
+      { src: "company/b", dst: "company/missing-b", src_draft: false },
     ]);
   });
 
@@ -685,5 +701,891 @@ describe("sleep dream packet and SleepService.begin", () => {
     await expect(desk.sleep.begin("agent:night", { max_candidates: 201 })).rejects.toMatchObject({
       code: "INVALID_ARGUMENT",
     } satisfies Partial<LoredeskError>);
+  });
+
+  it("includes explicit draft flags on every packet section while keeping drafts visible to the sleeper", async () => {
+    const { desk, storage, clock } = await openTestDesk("2026-10-01T00:00:00.000Z");
+
+    await desk.changes.write("agent:writer", {
+      id: "kb/draft-dup",
+      type: "Note",
+      title: "Billing Rules Draft",
+      body: "Standard billing rules with broken [missing](./no-target.md).",
+      status: "draft",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/pub-dup",
+      type: "Note",
+      title: "Billing Rules Draft",
+      body: "Standard billing rules with broken [missing](./no-target.md).",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/draft-orphan",
+      type: "Note",
+      title: "Lonely Draft",
+      body: "No links here.",
+      status: "draft",
+    });
+
+    clock.advance(40 * DAY_MS);
+    await storage.run(
+      "UPDATE concept_stats SET reads = 5, reads_since_sleep = 2, salience = 0.2 WHERE concept_id IN ('kb/draft-orphan', 'kb/pub-dup')",
+    );
+    await storage.run(
+      "UPDATE concept_stats SET reads = 5, reads_since_sleep = 1, salience = 0.1 WHERE concept_id = 'kb/draft-dup'",
+    );
+
+    const head =
+      (await storage.get<{ head: number }>("SELECT MAX(id) AS head FROM changes"))?.head ?? 0;
+    const packet = await computeDreamPacket({
+      storage,
+      since_change: 0,
+      head_change: head,
+      now: clock.now(),
+    });
+
+    expect(packet.changed.find((c) => c.id === "kb/draft-dup")?.draft).toBe(true);
+    expect(packet.changed.find((c) => c.id === "kb/pub-dup")?.draft).toBe(false);
+    expect(packet.orphans.find((c) => c.id === "kb/draft-orphan")?.draft).toBe(true);
+    expect(packet.hot.find((c) => c.id === "kb/draft-orphan")?.draft).toBe(true);
+    expect(packet.hot.find((c) => c.id === "kb/pub-dup")?.draft).toBe(false);
+    expect(packet.stale.find((c) => c.id === "kb/draft-dup")?.draft).toBe(true);
+    expect(packet.cold.find((c) => c.id === "kb/draft-orphan")?.draft).toBe(true);
+    expect(packet.near_duplicates).toContainEqual({
+      a: "kb/draft-dup",
+      b: "kb/pub-dup",
+      a_draft: true,
+      b_draft: false,
+      similarity: 1,
+    });
+    expect(packet.broken_links).toEqual([
+      { src: "kb/draft-dup", dst: "kb/no-target", src_draft: true },
+      { src: "kb/pub-dup", dst: "kb/no-target", src_draft: false },
+    ]);
+  });
+});
+
+describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
+  const desks: Desk[] = [];
+
+  afterEach(async () => {
+    while (desks.length > 0) {
+      await desks.pop()?.close();
+    }
+  });
+
+  async function openTestDesk(startIso = "2026-12-16T09:00:00.000Z") {
+    const clock = createFakeClock(startIso);
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:night", "sleeper");
+    await desk.actors.grantRole("agent:night-2", "sleeper");
+    return { desk, storage, clock };
+  }
+
+  it("stages all 7 ops without making them visible until sleep_end, commits in one change, resets reads_since_sleep, writes draft journal, and reverts completely", async () => {
+    const { desk, storage, clock } = await openTestDesk("2026-12-16T09:00:00.000Z");
+
+    // Seed concepts authored by an agent
+    await desk.changes.write("agent:writer", {
+      id: "company/old-pricing",
+      type: "Policy",
+      title: "Old Pricing",
+      tags: ["legacy"],
+      body: "Old pricing details.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing",
+      tags: ["sales"],
+      body: "See [terms](./terms.md) for details.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/terms",
+      type: "Policy",
+      title: "Terms",
+      body: "Standard terms.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "customers/acme",
+      type: "Customer",
+      title: "ACME",
+      body: [
+        "Uses [old pricing](../company/old-pricing.md#cap) and [ref][p].",
+        "Inline code `[not a link](../company/old-pricing.md)` stays verbatim.",
+        "",
+        "```md",
+        "[fenced](../company/old-pricing.md)",
+        "```",
+        "",
+        "[p]: ../company/old-pricing.md",
+      ].join("\n"),
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/stale-note",
+      type: "Note",
+      title: "Stale Note",
+      body: "Outdated info.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/tag-me",
+      type: "Note",
+      title: "Tag Me",
+      tags: ["old-tag"],
+      body: "Needs clean tags.",
+    });
+
+    // Give company/pricing -> company/terms a prior non-default weight/kind and prior salience
+    // to prove revert restores pre-sleep values via change_meta (not link_meta or hardcoded 0.5).
+    await storage.run(
+      "UPDATE links SET weight = 0.7, kind = 'references' WHERE src = 'company/pricing' AND dst = 'company/terms'",
+    );
+    await storage.run(
+      "UPDATE concept_stats SET salience = 0.65, reads = 4, reads_since_sleep = 4 WHERE concept_id = 'company/terms'",
+    );
+    await desk.changes.setSectionDescription(
+      "company",
+      "Original company description",
+      "agent:writer",
+    );
+
+    const sleep = await desk.sleep.begin("agent:night");
+
+    // Stage all 7 ops
+    const applied = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/terms",
+          expected_version: 1,
+          title: "Standard Terms",
+          body: "Updated standard terms.",
+          why: "clarify terms",
+        },
+        {
+          op: "merge",
+          from: "company/old-pricing",
+          into: "company/pricing",
+          body: "Consolidated pricing with [terms](./terms.md).",
+          why: "deduplicate pricing",
+        },
+        {
+          op: "link",
+          src: "company/pricing",
+          dst: "company/terms",
+          weight: 0.95,
+          kind: "depends_on",
+          why: "pricing depends on terms",
+        },
+        {
+          op: "salience",
+          id: "company/terms",
+          value: 0.9,
+          why: "frequently referenced",
+        },
+        {
+          op: "archive",
+          id: "company/stale-note",
+          why: "superseded",
+        },
+        {
+          op: "retag",
+          id: "company/tag-me",
+          tags: ["clean", "reviewed"],
+          why: "normalize tags",
+        },
+        {
+          op: "describe_section",
+          path: "company/",
+          description: "Core company policies and guides",
+          why: "improve orient summary",
+        },
+      ],
+    });
+    expect(applied).toEqual({
+      staged: 7,
+      rejected: [],
+      ops_left: DEFAULT_SLEEP_MAX_OPS - 7,
+    });
+
+    // Nothing visible before sleep_end!
+    const preRead = await desk.changes.read({
+      ids: ["company/terms", "company/old-pricing", "company/stale-note", "company/tag-me"],
+    });
+    expect(preRead.concepts.find((c) => c.id === "company/terms")?.body).toBe("Standard terms.");
+    expect(preRead.concepts.find((c) => c.id === "company/old-pricing")?.status).toBe("published");
+    expect(preRead.concepts.find((c) => c.id === "company/stale-note")?.status).toBe("published");
+    expect(preRead.concepts.find((c) => c.id === "company/tag-me")?.tags).toEqual(["old-tag"]);
+    const preLink = await storage.get<{ weight: number; kind: string | null }>(
+      "SELECT weight, kind FROM links WHERE src = 'company/pricing' AND dst = 'company/terms'",
+    );
+    expect(preLink).toEqual({ weight: 0.7, kind: "references" });
+    const preStat = await storage.get<{ salience: number }>(
+      "SELECT salience FROM concept_stats WHERE concept_id = 'company/terms'",
+    );
+    expect(preStat?.salience).toBe(0.65);
+
+    const changesBeforeCommit = await desk.changes.listChanges({ limit: 50 });
+
+    // Commit sleep
+    clock.advance(60_000);
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Nightly consolidation: merged old pricing and tuned weights.",
+    });
+    expect(ended).toEqual({
+      state: "committed",
+      change_id: expect.stringMatching(/^c-\d+$/),
+      report_id: "sleep/2026-12-16",
+      applied: 7,
+      conflicts: [],
+    });
+
+    // Exactly ONE new changes row with kind='sleep' attributed to agent:night
+    const changesAfterCommit = await desk.changes.listChanges({ limit: 50 });
+    expect(changesAfterCommit.length).toBe(changesBeforeCommit.length + 1);
+    expect(changesAfterCommit[0]).toMatchObject({
+      id: ended.change_id,
+      kind: "sleep",
+      actor: "agent:night",
+    });
+
+    // Verify all 7 ops took effect
+    const post = await desk.changes.read({
+      ids: [
+        "company/terms",
+        "company/pricing",
+        "company/old-pricing",
+        "customers/acme",
+        "company/stale-note",
+        "company/tag-me",
+        "sleep/2026-12-16",
+      ],
+    });
+    const byId = new Map(post.concepts.map((c) => [c.id, c]));
+
+    expect(byId.get("company/terms")?.body).toBe("Updated standard terms.");
+    expect(byId.get("company/terms")?.title).toBe("Standard Terms");
+    expect(byId.get("company/pricing")?.body).toBe(
+      "Consolidated pricing with [terms](./terms.md).",
+    );
+
+    // Merged source A is archived (never deleted) with loredesk.merged_into
+    const oldPricing = byId.get("company/old-pricing");
+    expect(oldPricing?.status).toBe("archived");
+    expect(oldPricing?.extra).toEqual({ loredesk: { merged_into: "company/pricing" } });
+
+    // Inbound links in customers/acme rewritten to company/pricing; code untouched
+    const acme = byId.get("customers/acme");
+    expect(acme?.body).toContain("[old pricing](../company/pricing.md#cap)");
+    expect(acme?.body).toContain("[p]: ../company/pricing.md");
+    expect(acme?.body).toContain("`[not a link](../company/old-pricing.md)`");
+    expect(acme?.body).toContain("[fenced](../company/old-pricing.md)");
+    expect(acme?.links).toEqual(["company/pricing"]);
+
+    // Export -> import round trip preserves loredesk.merged_into in the loredesk: namespace
+    const exported = await renderBundle(storage, { clock, includeDrafts: true });
+    const exportedOldPricing = exported.files.get("company/old-pricing.md") ?? "";
+    expect(exportedOldPricing).toContain("loredesk:");
+    expect(exportedOldPricing).toContain("status: archived");
+    expect(exportedOldPricing).toContain("merged_into: company/pricing");
+    const roundTripStorage = await openDatabase({ path: ":memory:", clock });
+    const roundTripDesk = createDesk({ storage: roundTripStorage, clock });
+    desks.push(roundTripDesk);
+    await importFiles(
+      roundTripDesk.changes,
+      "human:importer",
+      [...exported.files.entries()].map(([path, content]) => ({ path, content })),
+    );
+    const reimported = await roundTripDesk.changes.read({ ids: ["company/old-pricing"] });
+    expect(reimported.concepts[0]?.status).toBe("archived");
+    expect(reimported.concepts[0]?.extra).toEqual({ loredesk: { merged_into: "company/pricing" } });
+
+    // Archive, retag, link, salience, section description
+    expect(byId.get("company/stale-note")?.status).toBe("archived");
+    expect(byId.get("company/tag-me")?.tags).toEqual(["clean", "reviewed"]);
+    expect(
+      await storage.get<{ weight: number; kind: string | null }>(
+        "SELECT weight, kind FROM links WHERE src = 'company/pricing' AND dst = 'company/terms'",
+      ),
+    ).toEqual({ weight: 0.95, kind: "depends_on" });
+    expect(
+      await storage.get<{ salience: number }>(
+        "SELECT salience FROM concept_stats WHERE concept_id = 'company/terms'",
+      ),
+    ).toEqual({ salience: 0.9 });
+    const orient = await desk.inbox.orient("human:patryk");
+    expect(orient.sections.find((s) => s.path === "company")?.description).toBe(
+      "Core company policies and guides",
+    );
+
+    // reads_since_sleep reset to 0 for all concepts (Note: flush first or read before post-read;
+    // flushReadStats on preRead wasn't run during commit, verify via raw check before read or check directly)
+    const statsRows = await storage.all<{ concept_id: string; reads_since_sleep: number }>(
+      "SELECT concept_id, reads_since_sleep FROM concept_stats",
+    );
+    expect(statsRows.every((r) => r.reads_since_sleep === 0)).toBe(true);
+
+    // Dream journal written as draft with summary + applied ops + why
+    const journal = byId.get("sleep/2026-12-16");
+    expect(journal?.type).toBe("SleepReport");
+    expect(journal?.status).toBe("draft");
+    expect(journal?.body).toContain("Nightly consolidation");
+    expect(journal?.body).toContain("deduplicate pricing");
+    expect(journal?.body).toContain("pricing depends on terms");
+
+    // sleep.committed event emitted with sleep_id, change, applied, conflicts count
+    const events = await desk.changes.listEvents({ kind: "sleep.committed", limit: 5 });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.payload).toMatchObject({
+      sleep_id: sleep.sleep_id,
+      change: ended.change_id,
+      report_id: "sleep/2026-12-16",
+      applied: 7,
+      conflicts: 0,
+    });
+
+    // Single revert of the sleep change restores EVERYTHING including link weights/kinds,
+    // salience, section description, archived concepts, merged links, and removes the journal.
+    const reverted = await desk.changes.revert("human:patryk", ended.change_id as string);
+    expect(reverted.change).toBeDefined();
+
+    const restored = await desk.changes.read({
+      ids: [
+        "company/terms",
+        "company/pricing",
+        "company/old-pricing",
+        "customers/acme",
+        "company/stale-note",
+        "company/tag-me",
+        "sleep/2026-12-16",
+      ],
+    });
+    const restoredMap = new Map(restored.concepts.map((c) => [c.id, c]));
+    expect(restored.missing).toEqual(["sleep/2026-12-16"]);
+    expect(restoredMap.get("company/terms")?.body).toBe("Standard terms.");
+    expect(restoredMap.get("company/pricing")?.body).toBe("See [terms](./terms.md) for details.");
+    expect(restoredMap.get("company/old-pricing")?.status).toBe("published");
+    expect(restoredMap.get("company/old-pricing")?.extra).toEqual({});
+    expect(restoredMap.get("customers/acme")?.links).toEqual(["company/old-pricing"]);
+    expect(restoredMap.get("company/stale-note")?.status).toBe("published");
+    expect(restoredMap.get("company/tag-me")?.tags).toEqual(["old-tag"]);
+
+    // Link weight/kind, salience, and section description restored to exact pre-sleep values!
+    expect(
+      await storage.get<{ weight: number; kind: string | null }>(
+        "SELECT weight, kind FROM links WHERE src = 'company/pricing' AND dst = 'company/terms'",
+      ),
+    ).toEqual({ weight: 0.7, kind: "references" });
+    expect(
+      await storage.get<{ salience: number }>(
+        "SELECT salience FROM concept_stats WHERE concept_id = 'company/terms'",
+      ),
+    ).toEqual({ salience: 0.65 });
+    const orientAfterRevert = await desk.inbox.orient("human:patryk");
+    expect(orientAfterRevert.sections.find((s) => s.path === "company")?.description).toBe(
+      "Original company description",
+    );
+  });
+
+  it("enforces draft protection (DRAFT_PROTECTED) and allows rewrite/retag/metadata on drafts", async () => {
+    const { desk, storage } = await openTestDesk();
+
+    await desk.changes.write("agent:writer", {
+      id: "drafts/a",
+      type: "Note",
+      title: "Draft A",
+      tags: ["wip"],
+      body: "Links to [pub](../company/pub.md).",
+      status: "draft",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/pub",
+      type: "Note",
+      title: "Pub",
+      body: "Published note.",
+      status: "published",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const res = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        // Rejected: merge from draft
+        { op: "merge", from: "drafts/a", into: "company/pub", body: "x", why: "merge draft" },
+        // Rejected: merge into draft
+        { op: "merge", from: "company/pub", into: "drafts/a", body: "x", why: "merge into draft" },
+        // Rejected: archive draft
+        { op: "archive", id: "drafts/a", why: "drop draft" },
+        // Rejected: rewrite attempting to publish draft
+        {
+          op: "rewrite",
+          id: "drafts/a",
+          expected_version: 1,
+          body: "Trying to publish.",
+          status: "published",
+          why: "publish",
+        },
+        // Rejected: rewrite attempting to archive draft
+        {
+          op: "rewrite",
+          id: "drafts/a",
+          expected_version: 1,
+          body: "Trying to archive.",
+          status: "archived",
+          why: "archive via rewrite",
+        },
+        // Allowed: rewrite draft (keeps draft)
+        {
+          op: "rewrite",
+          id: "drafts/a",
+          expected_version: 1,
+          body: "Refined draft with [pub](../company/pub.md).",
+          why: "polish draft",
+        },
+        // Allowed: retag draft (keeps draft)
+        { op: "retag", id: "drafts/a", tags: ["wip", "edited"] },
+        // Allowed: link metadata on draft
+        { op: "link", src: "drafts/a", dst: "company/pub", weight: 0.85, kind: "related" },
+        // Allowed: salience on draft
+        { op: "salience", id: "drafts/a", value: 0.4 },
+        // Allowed: describe_section
+        { op: "describe_section", path: "drafts", description: "Work in progress" },
+      ],
+    });
+
+    expect(res.staged).toBe(5);
+    expect(res.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "DRAFT_PROTECTED"],
+      [1, "DRAFT_PROTECTED"],
+      [2, "DRAFT_PROTECTED"],
+      [3, "DRAFT_PROTECTED"],
+      [4, "DRAFT_PROTECTED"],
+    ]);
+
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Draft checks",
+    });
+    expect(ended.applied).toBe(5);
+    const readDraft = await desk.changes.read({ ids: ["drafts/a"] });
+    expect(readDraft.concepts[0]?.status).toBe("draft");
+    expect(readDraft.concepts[0]?.body).toBe("Refined draft with [pub](../company/pub.md).");
+    expect(readDraft.concepts[0]?.tags).toEqual(["wip", "edited"]);
+    expect(
+      await storage.get<{ weight: number; kind: string | null }>(
+        "SELECT weight, kind FROM links WHERE src = 'drafts/a' AND dst = 'company/pub'",
+      ),
+    ).toEqual({ weight: 0.85, kind: "related" });
+    expect(
+      await storage.get<{ salience: number }>(
+        "SELECT salience FROM concept_stats WHERE concept_id = 'drafts/a'",
+      ),
+    ).toEqual({ salience: 0.4 });
+  });
+
+  it("enforces human protection (protect='human'): drafts content ops, rejects archive/merge-from, allows link/salience", async () => {
+    const { desk, storage } = await openTestDesk();
+
+    await desk.changes.write("human:patryk", {
+      id: "company/human-policy",
+      type: "Policy",
+      title: "Human Policy",
+      tags: ["official"],
+      body: "Authored by Patryk. See [reference](./ref-doc.md).",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/ref-doc",
+      type: "Note",
+      title: "Reference Doc",
+      body: "Referenced doc.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/human-retag",
+      type: "Policy",
+      title: "Human Retag",
+      tags: ["v1"],
+      body: "Human text.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/human-target",
+      type: "Policy",
+      title: "Human Target",
+      body: "Original human target.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/agent-note",
+      type: "Note",
+      title: "Agent Note",
+      body: "Agent note to merge into human target.",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const res = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        // 0: archive human -> HUMAN_PROTECTED
+        { op: "archive", id: "company/human-policy", why: "try archive" },
+        // 1: merge from human -> HUMAN_PROTECTED
+        {
+          op: "merge",
+          from: "company/human-policy",
+          into: "company/agent-note",
+          body: "Merged",
+          why: "try merge from human",
+        },
+        // 2: rewrite human -> staged as draft
+        {
+          op: "rewrite",
+          id: "company/human-policy",
+          expected_version: 1,
+          body: "Suggested edit to human policy. See [reference](./ref-doc.md).",
+          why: "clarify wording",
+        },
+        // 3: retag human -> staged as draft
+        { op: "retag", id: "company/human-retag", tags: ["v2"], why: "update tag" },
+        // 4: merge agent into human -> allowed, target drafted
+        {
+          op: "merge",
+          from: "company/agent-note",
+          into: "company/human-target",
+          body: "Merged agent note into human target.",
+          why: "consolidate",
+        },
+        // 5: link from human -> allowed (not drafted)
+        { op: "link", src: "company/human-policy", dst: "company/ref-doc", weight: 0.9 },
+        // 6: salience on human -> allowed (not drafted)
+        { op: "salience", id: "company/human-policy", value: 0.95 },
+      ],
+    });
+
+    expect(res.staged).toBe(5);
+    expect(res.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "HUMAN_PROTECTED"],
+      [1, "HUMAN_PROTECTED"],
+    ]);
+    expect(res.drafted).toEqual([2, 3, 4]);
+
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Human protection run",
+    });
+    expect(ended.applied).toBe(5);
+
+    const read = await desk.changes.read({
+      ids: [
+        "company/human-policy",
+        "company/human-retag",
+        "company/human-target",
+        "company/agent-note",
+        ended.report_id as string,
+      ],
+    });
+    const byId = new Map(read.concepts.map((c) => [c.id, c]));
+    expect(byId.get("company/human-policy")?.status).toBe("draft");
+    expect(byId.get("company/human-retag")?.status).toBe("draft");
+    expect(byId.get("company/human-target")?.status).toBe("draft");
+    expect(byId.get("company/agent-note")?.status).toBe("archived");
+    expect(byId.get(ended.report_id as string)?.body).toContain("## Drafted for human review");
+
+    expect(
+      await storage.get<{ salience: number }>(
+        "SELECT salience FROM concept_stats WHERE concept_id = 'company/human-policy'",
+      ),
+    ).toEqual({ salience: 0.95 });
+
+    // Human can publish the draft via normal write
+    const published = await desk.changes.write("human:patryk", {
+      id: "company/human-policy",
+      type: "Policy",
+      body: byId.get("company/human-policy")?.body ?? "",
+      expected_version: 2,
+      status: "published",
+    });
+    expect(published.status).toBe("published");
+  });
+
+  it("enforces max_ops limit (OP_LIMIT) across multiple apply calls without charging rejected ops", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    const sleepSvc = new SleepService({
+      storage,
+      clock,
+      changes: desk.changes,
+      maxOps: 2,
+    });
+
+    await desk.changes.write("agent:writer", { id: "kb/a", type: "Note", body: "A" });
+    await desk.changes.write("agent:writer", { id: "kb/b", type: "Note", body: "B" });
+    await desk.changes.write("agent:writer", { id: "kb/c", type: "Note", body: "C" });
+
+    const s = await sleepSvc.begin("agent:night");
+    expect(s.limits.max_ops).toBe(2);
+
+    // 1 invalid (doesn't consume budget) + 1 valid -> 1 staged, 1 left
+    const r1 = await sleepSvc.apply("agent:night", {
+      sleep_id: s.sleep_id,
+      ops: [
+        { op: "salience", id: "kb/missing", value: 0.8 },
+        { op: "salience", id: "kb/a", value: 0.8 },
+      ],
+    });
+    expect(r1).toEqual({
+      staged: 1,
+      rejected: [{ index: 0, code: "NOT_FOUND", message: expect.any(String) }],
+      ops_left: 1,
+    });
+
+    // 2 valid ops when only 1 slot left -> first stages, second gets OP_LIMIT
+    const r2 = await sleepSvc.apply("agent:night", {
+      sleep_id: s.sleep_id,
+      ops: [
+        { op: "salience", id: "kb/b", value: 0.7 },
+        { op: "salience", id: "kb/c", value: 0.6 },
+      ],
+    });
+    expect(r2).toEqual({
+      staged: 1,
+      rejected: [{ index: 1, code: "OP_LIMIT", message: expect.any(String) }],
+      ops_left: 0,
+    });
+  });
+
+  it("reports per-op staging validation errors and skips commit-time VERSION_CONFLICT while committing the rest", async () => {
+    const { desk } = await openTestDesk();
+
+    await desk.changes.write("agent:writer", { id: "kb/one", type: "Note", body: "One v1" });
+    await desk.changes.write("agent:writer", { id: "kb/two", type: "Note", body: "Two v1" });
+
+    const s = await desk.sleep.begin("agent:night");
+
+    // Per-op staging validation: NOT_FOUND, INVALID_INPUT, VERSION_CONFLICT + 2 valid ops
+    const staged = await desk.sleep.apply("agent:night", {
+      sleep_id: s.sleep_id,
+      ops: [
+        { op: "archive", id: "kb/does-not-exist", why: "missing" },
+        { op: "link", src: "kb/one", dst: "kb/two", weight: 0.8 }, // link doesn't exist -> NOT_FOUND
+        { op: "salience", id: "kb/one", value: 1.5 }, // out of range -> INVALID_INPUT
+        { op: "rewrite", id: "kb/one", expected_version: 99, body: "stale", why: "bad version" }, // VERSION_CONFLICT
+        {
+          op: "rewrite",
+          id: "kb/one",
+          expected_version: 1,
+          body: "One from sleep",
+          why: "sleep edit 1",
+        },
+        {
+          op: "rewrite",
+          id: "kb/two",
+          expected_version: 1,
+          body: "Two from sleep",
+          why: "sleep edit 2",
+        },
+      ],
+    });
+    expect(staged.staged).toBe(2);
+    expect(staged.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "NOT_FOUND"],
+      [1, "NOT_FOUND"],
+      [2, "INVALID_INPUT"],
+      [3, "VERSION_CONFLICT"],
+    ]);
+
+    // External concurrent edit bumps kb/one to version 2 before sleep_end
+    await desk.changes.write("agent:other", {
+      id: "kb/one",
+      type: "Note",
+      body: "One from concurrent agent",
+      expected_version: 1,
+    });
+
+    // sleep_end skips op 0 (kb/one) as conflict, commits op 1 (kb/two) + journal in one change
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: s.sleep_id,
+      commit: true,
+      summary: "Partial commit test",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(1);
+    expect(ended.conflicts).toEqual([{ op_index: 0, id: "kb/one" }]);
+
+    const after = await desk.changes.read({
+      ids: ["kb/one", "kb/two", ended.report_id as string],
+    });
+    const map = new Map(after.concepts.map((c) => [c.id, c]));
+    expect(map.get("kb/one")?.body).toBe("One from concurrent agent");
+    expect(map.get("kb/two")?.body).toBe("Two from sleep");
+    expect(map.get(ended.report_id as string)?.body).toContain("## Conflicts skipped");
+    expect(map.get(ended.report_id as string)?.body).toContain("kb/one");
+  });
+
+  it("still commits the dream journal when all staged ops conflict and suffixes same-day reports (-2, -3)", async () => {
+    const { desk } = await openTestDesk("2026-12-16T09:00:00.000Z");
+
+    await desk.changes.write("agent:writer", { id: "kb/x", type: "Note", body: "v1" });
+
+    // Sleep 1: all ops conflict -> still commits sleep/2026-12-16
+    const s1 = await desk.sleep.begin("agent:night");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [{ op: "rewrite", id: "kb/x", expected_version: 1, body: "sleep", why: "test" }],
+    });
+    await desk.changes.write("agent:other", {
+      id: "kb/x",
+      type: "Note",
+      body: "v2",
+      expected_version: 1,
+    });
+    const e1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "All conflicted",
+    });
+    expect(e1).toMatchObject({
+      state: "committed",
+      report_id: "sleep/2026-12-16",
+      applied: 0,
+      conflicts: [{ op_index: 0, id: "kb/x" }],
+    });
+
+    // Sleep 2 on same day -> sleep/2026-12-16-2
+    await desk.changes.write("agent:writer", { id: "kb/y", type: "Note", body: "y" });
+    const s2 = await desk.sleep.begin("agent:night");
+    const e2 = await desk.sleep.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: true,
+      summary: "Second run",
+    });
+    expect(e2.report_id).toBe("sleep/2026-12-16-2");
+
+    // Sleep 3 on same day -> sleep/2026-12-16-3
+    await desk.changes.write("agent:writer", { id: "kb/z", type: "Note", body: "z" });
+    const s3 = await desk.sleep.begin("agent:night");
+    const e3 = await desk.sleep.end("agent:night", {
+      sleep_id: s3.sleep_id,
+      commit: true,
+      summary: "Third run",
+    });
+    expect(e3.report_id).toBe("sleep/2026-12-16-3");
+  });
+
+  it("handles abort (commit=false), lease expiry (SLEEP_NOT_RUNNING + sleep.aborted), ownership, and role checks", async () => {
+    const { desk, storage, clock } = await openTestDesk("2026-12-16T09:00:00.000Z");
+
+    await desk.changes.write("agent:writer", { id: "kb/a", type: "Note", body: "Original" });
+    await storage.run("UPDATE concept_stats SET reads_since_sleep = 3 WHERE concept_id = 'kb/a'");
+
+    const s1 = await desk.sleep.begin("agent:night", { lease_seconds: 600 });
+
+    // Ownership & role checks on apply and end
+    await expect(
+      desk.sleep.apply("agent:regular", { sleep_id: s1.sleep_id, ops: [] }),
+    ).rejects.toMatchObject({ code: "NOT_SLEEPER" } satisfies Partial<LoredeskError>);
+    await expect(
+      desk.sleep.apply("agent:night-2", { sleep_id: s1.sleep_id, ops: [] }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" } satisfies Partial<LoredeskError>);
+    await expect(
+      desk.sleep.apply("agent:night", { sleep_id: 9999, ops: [] }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" } satisfies Partial<LoredeskError>);
+
+    // Stage an op, then abort with commit=false
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [{ op: "archive", id: "kb/a", why: "would archive" }],
+    });
+    const changesBeforeAbort = (await desk.changes.listChanges({ limit: 50 })).length;
+    const aborted = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: false,
+      summary: "Dry run only",
+    });
+    expect(aborted).toEqual({ state: "aborted", applied: 0, conflicts: [] });
+
+    // Nothing changed in concepts, changes, or reads_since_sleep
+    expect((await desk.changes.listChanges({ limit: 50 })).length).toBe(changesBeforeAbort);
+    expect((await desk.changes.read({ ids: ["kb/a"] })).concepts[0]?.status).toBe("published");
+    expect(
+      (
+        await storage.get<{ reads_since_sleep: number }>(
+          "SELECT reads_since_sleep FROM concept_stats WHERE concept_id = 'kb/a'",
+        )
+      )?.reads_since_sleep,
+    ).toBe(3);
+
+    const abortEvents = await desk.changes.listEvents({ kind: "sleep.aborted", limit: 10 });
+    expect(
+      abortEvents.some((e) => e.payload.sleep_id === s1.sleep_id && e.payload.reason === "aborted"),
+    ).toBe(true);
+
+    // Calling apply/end on an already-aborted sleep -> SLEEP_NOT_RUNNING
+    await expect(
+      desk.sleep.apply("agent:night", { sleep_id: s1.sleep_id, ops: [] }),
+    ).rejects.toMatchObject({ code: "SLEEP_NOT_RUNNING" } satisfies Partial<LoredeskError>);
+    await expect(
+      desk.sleep.end("agent:night", { sleep_id: s1.sleep_id, commit: true, summary: "late" }),
+    ).rejects.toMatchObject({ code: "SLEEP_NOT_RUNNING" } satisfies Partial<LoredeskError>);
+
+    // Lease expiry on apply -> marks aborted, emits sleep.aborted, fails SLEEP_NOT_RUNNING
+    const s2 = await desk.sleep.begin("agent:night", { lease_seconds: 120 });
+    clock.advance(120_000);
+    await expect(
+      desk.sleep.apply("agent:night", { sleep_id: s2.sleep_id, ops: [] }),
+    ).rejects.toMatchObject({ code: "SLEEP_NOT_RUNNING" } satisfies Partial<LoredeskError>);
+    const s2Row = await storage.get<{ state: string; ended_at: string | null }>(
+      "SELECT state, ended_at FROM sleeps WHERE id = ?",
+      [s2.sleep_id],
+    );
+    expect(s2Row).toEqual({ state: "aborted", ended_at: clock.now() });
+    const expiryEvents = await desk.changes.listEvents({ kind: "sleep.aborted", limit: 10 });
+    expect(
+      expiryEvents.some(
+        (e) => e.payload.sleep_id === s2.sleep_id && e.payload.reason === "lease_expired",
+      ),
+    ).toBe(true);
+
+    // Lease expiry on end -> marks aborted, emits sleep.aborted, fails SLEEP_NOT_RUNNING
+    const s3 = await desk.sleep.begin("agent:night", { lease_seconds: 120 });
+    clock.advance(120_000);
+    await expect(
+      desk.sleep.end("agent:night", { sleep_id: s3.sleep_id, commit: true, summary: "too late" }),
+    ).rejects.toMatchObject({ code: "SLEEP_NOT_RUNNING" } satisfies Partial<LoredeskError>);
+    const s3Row = await storage.get<{ state: string }>("SELECT state FROM sleeps WHERE id = ?", [
+      s3.sleep_id,
+    ]);
+    expect(s3Row?.state).toBe("aborted");
+  });
+
+  it("rewrites relative, root-relative, titled, angle-bracket, and reference Markdown links without touching code", () => {
+    const input = [
+      'Inline [A](./old.md), titled [B](old.md "title"), root [C](/company/old.md#top), angle [D](<./old.md>), bare [E](old).',
+      "Ref [F][r1] and inline code `[G](./old.md)`.",
+      "",
+      "```markdown",
+      "[H](./old.md)",
+      "```",
+      "",
+      '[r1]: ./old.md "ref title"',
+    ].join("\n");
+
+    const out = rewriteMarkdownLinks(input, "company/doc", "company/old", "other/new");
+    expect(out).toContain("[A](../other/new.md)");
+    expect(out).toContain('[B](../other/new.md "title")');
+    expect(out).toContain("[C](/other/new.md#top)");
+    expect(out).toContain("[D](<../other/new.md>)");
+    expect(out).toContain("[E](../other/new)");
+    expect(out).toContain("`[G](./old.md)`");
+    expect(out).toContain("[H](./old.md)");
+    expect(out).toContain('[r1]: ../other/new.md "ref title"');
   });
 });

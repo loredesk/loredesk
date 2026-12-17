@@ -23,6 +23,7 @@ import {
   ProjectTaskCountsSchema,
   RevertOutputSchema,
   RevertToolInputSchema,
+  SleepOpSchema,
   TagInputSchema,
   TagOutputSchema,
   TaskListInputSchema,
@@ -40,6 +41,28 @@ export const RestTaskUpdateBodySchema = TaskUpdateInputSchema.omit({ id: true })
 
 /** POST /api/v1/changes/{target}/revert request body (target comes from URL path). */
 export const RevertInputSchema = RevertToolInputSchema.omit({ target: true });
+
+/** PATCH /api/v1/sleeps/{id} request body for staging ops (`sleep_apply`). */
+export const RestSleepApplyBodySchema = z
+  .object({
+    ops: z.array(SleepOpSchema),
+  })
+  .strict();
+
+/** PATCH /api/v1/sleeps/{id} request body for committing or aborting (`sleep_end`). */
+export const RestSleepEndBodySchema = z
+  .object({
+    end: z
+      .object({
+        commit: z.boolean(),
+        summary: z.string(),
+      })
+      .strict(),
+  })
+  .strict();
+
+/** PATCH /api/v1/sleeps/{id} request body: either `{ ops: [...] }` (apply) or `{ end: { commit, summary } }` (end). */
+export const RestSleepPatchBodySchema = z.union([RestSleepApplyBodySchema, RestSleepEndBodySchema]);
 
 // Re-export shared MCP/REST schemas under their REST-oriented names (one schema per contract).
 export {
@@ -117,6 +140,9 @@ export const GRAPH_DEFAULT_LIMIT = DEFAULT_GRAPH_LIMIT;
 
 export type RestWriteBody = z.infer<typeof RestWriteBodySchema>;
 export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;
+export type RestSleepApplyBody = z.infer<typeof RestSleepApplyBodySchema>;
+export type RestSleepEndBody = z.infer<typeof RestSleepEndBodySchema>;
+export type RestSleepPatchBody = z.infer<typeof RestSleepPatchBodySchema>;
 export type ConceptHistoryOutput = z.infer<typeof ConceptHistoryOutputSchema>;
 export type DiffOutput = z.infer<typeof DiffOutputSchema>;
 export type ChangeSummary = z.infer<typeof ChangeSummarySchema>;

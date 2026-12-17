@@ -21,6 +21,7 @@ import {
   ProjectCreateInputSchema,
   ProjectListInputSchema,
   ReadInputSchema,
+  RestSleepPatchBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -29,8 +30,12 @@ import {
   SearchInputSchema,
   SLEEPER_TOOL_CONTRACTS,
   SLEEPER_TOOL_NAMES,
+  SleepApplyInputSchema,
+  SleepApplyOutputSchema,
   SleepBeginInputSchema,
   SleepBeginOutputSchema,
+  SleepEndInputSchema,
+  SleepEndOutputSchema,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
@@ -79,9 +84,11 @@ describe("MCP tool contracts", () => {
   });
 
   it("defines sleeper tools separately and matches the sleeper MCP snapshot", () => {
-    expect(SLEEPER_TOOL_NAMES).toEqual(["sleep_begin"]);
+    expect(SLEEPER_TOOL_NAMES).toEqual(["sleep_begin", "sleep_apply", "sleep_end"]);
     expect(Object.keys(SLEEPER_TOOL_CONTRACTS)).toEqual([...SLEEPER_TOOL_NAMES]);
-    expect(TOOL_NAMES).not.toContain("sleep_begin");
+    for (const sleeperTool of SLEEPER_TOOL_NAMES) {
+      expect(TOOL_NAMES).not.toContain(sleeperTool);
+    }
 
     const generated = generateSleeperMcpTools();
     const snapshot = JSON.parse(
@@ -104,10 +111,21 @@ describe("MCP tool contracts", () => {
         sleep_id: 1,
         since_change: "c-0",
         packet: {
-          changed: [],
-          near_duplicates: [],
+          changed: [
+            {
+              id: "company/a",
+              type: "Note",
+              draft: true,
+              salience: 0.5,
+              reads_since_sleep: 0,
+              updated_at: "2026-12-16T09:00:00.000Z",
+            },
+          ],
+          near_duplicates: [
+            { a: "company/a", b: "company/b", a_draft: true, b_draft: false, similarity: 0.8 },
+          ],
           orphans: [],
-          broken_links: [],
+          broken_links: [{ src: "company/a", dst: "company/missing", src_draft: true }],
           hot: [],
           stale: [],
           cold: [],
@@ -115,6 +133,53 @@ describe("MCP tool contracts", () => {
         limits: { max_ops: 200, protect: "human" },
       }),
     ).toMatchObject({ sleep_id: 1, since_change: "c-0" });
+
+    expect(
+      SleepApplyInputSchema.parse({
+        sleep_id: 1,
+        ops: [
+          { op: "rewrite", id: "company/a", expected_version: 1, body: "New", why: "clarify" },
+          { op: "merge", from: "company/a", into: "company/b", body: "Combined", why: "dedup" },
+          { op: "link", src: "company/a", dst: "company/b", weight: 0.8, kind: "depends_on" },
+          { op: "salience", id: "company/a", value: 0.9 },
+          { op: "archive", id: "company/old", why: "obsolete" },
+          { op: "retag", id: "company/a", tags: ["core"] },
+          { op: "describe_section", path: "company", description: "Company docs" },
+        ],
+      }).ops,
+    ).toHaveLength(7);
+    expect(
+      SleepApplyOutputSchema.parse({
+        staged: 2,
+        rejected: [{ index: 0, code: "DRAFT_PROTECTED", message: "blocked" }],
+        ops_left: 198,
+        drafted: [1],
+      }),
+    ).toMatchObject({ staged: 2, ops_left: 198, drafted: [1] });
+
+    expect(SleepEndInputSchema.parse({ sleep_id: 1, commit: true, summary: "Done." })).toEqual({
+      sleep_id: 1,
+      commit: true,
+      summary: "Done.",
+    });
+    expect(
+      SleepEndOutputSchema.parse({
+        state: "committed",
+        change_id: "c-5",
+        report_id: "sleep/2026-12-16",
+        applied: 3,
+        conflicts: [{ op_index: 1, id: "company/a" }],
+      }),
+    ).toMatchObject({ state: "committed", applied: 3 });
+
+    expect(RestSleepPatchBodySchema.parse({ ops: [] })).toEqual({ ops: [] });
+    expect(RestSleepPatchBodySchema.parse({ end: { commit: false, summary: "abort" } })).toEqual({
+      end: { commit: false, summary: "abort" },
+    });
+    expect(() => RestSleepPatchBodySchema.parse({})).toThrow(z.ZodError);
+    expect(() =>
+      RestSleepPatchBodySchema.parse({ ops: [], end: { commit: true, summary: "both" } }),
+    ).toThrow(z.ZodError);
   });
 
   it("validates valid inputs and rejects out-of-range inputs", () => {

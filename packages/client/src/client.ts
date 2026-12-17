@@ -33,7 +33,9 @@ import {
   RevertOutputSchema,
   ScratchOutputSchema,
   SearchOutputSchema,
+  SleepApplyOutputSchema,
   SleepBeginOutputSchema,
+  SleepEndOutputSchema,
   type SleeperToolInput,
   type SleeperToolOutput,
   type TagOutput,
@@ -233,6 +235,18 @@ export class LoredeskClient {
     input: SleeperToolInput<"sleep_begin"> = {},
   ): Promise<SleeperToolOutput<"sleep_begin">> {
     return this.#json("POST", "/api/v1/sleeps", SleepBeginOutputSchema, { body: input });
+  }
+
+  sleepApply(input: SleeperToolInput<"sleep_apply">): Promise<SleeperToolOutput<"sleep_apply">> {
+    return this.#json("PATCH", `/api/v1/sleeps/${input.sleep_id}`, SleepApplyOutputSchema, {
+      body: { ops: input.ops },
+    });
+  }
+
+  sleepEnd(input: SleeperToolInput<"sleep_end">): Promise<SleeperToolOutput<"sleep_end">> {
+    return this.#json("PATCH", `/api/v1/sleeps/${input.sleep_id}`, SleepEndOutputSchema, {
+      body: { end: { commit: input.commit, summary: input.summary } },
+    });
   }
 
   async exportTarGz(

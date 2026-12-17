@@ -10,7 +10,9 @@ import {
   generateSleeperMcpTools,
   openDatabase,
   openDesk,
+  SleepApplyOutputSchema,
   SleepBeginOutputSchema,
+  SleepEndOutputSchema,
   TOOL_CONTRACTS,
   type ToolName,
   type ToolOutput,
@@ -1497,5 +1499,76 @@ describe("MCP contract tests", () => {
     );
     const proxyDenied = await callErr(proxyRegularClient, "sleep_begin", {});
     expect(proxyDenied.error.code).toBe("NOT_SLEEPER");
+    const proxyApplyDenied = await callErr(proxyRegularClient, "sleep_apply", {
+      sleep_id: 1,
+      ops: [],
+    });
+    expect(proxyApplyDenied.error.code).toBe("NOT_SLEEPER");
+    const proxyEndDenied = await callErr(proxyRegularClient, "sleep_end", {
+      sleep_id: 1,
+      commit: false,
+      summary: "nope",
+    });
+    expect(proxyEndDenied.error.code).toBe("NOT_SLEEPER");
+
+    // 4. Sleeper completes full sleep_apply + sleep_end lifecycle over MCP
+    const rawApply = (await night.client.callTool({
+      name: "sleep_apply",
+      arguments: {
+        sleep_id: begun.sleep_id,
+        ops: [
+          {
+            op: "rewrite",
+            id: "company/pricing",
+            expected_version: 1,
+            body: "Standard 10% cap, updated by sleeper.",
+            why: "clarify",
+          },
+          { op: "salience", id: "company/pricing", value: 0.85, why: "key policy" },
+        ],
+      },
+    })) as ToolCallResult;
+    expect(rawApply.isError).not.toBe(true);
+    const applied = SleepApplyOutputSchema.parse(parseToolJson(rawApply));
+    expect(applied).toEqual({ staged: 2, rejected: [], ops_left: 198 });
+
+    const rawEnd = (await night.client.callTool({
+      name: "sleep_end",
+      arguments: {
+        sleep_id: begun.sleep_id,
+        commit: true,
+        summary: "MCP sleep commit",
+      },
+    })) as ToolCallResult;
+    expect(rawEnd.isError).not.toBe(true);
+    const ended = SleepEndOutputSchema.parse(parseToolJson(rawEnd));
+    expect(ended).toMatchObject({
+      state: "committed",
+      report_id: "sleep/2026-12-16",
+      applied: 2,
+      conflicts: [],
+    });
+
+    // 5. Never via MCP: no role management tools exist for regular or sleeper actors
+    const regularNames = (await regular.client.listTools()).tools.map((t) => t.name);
+    const sleeperNames = (await night.client.listTools()).tools.map((t) => t.name);
+    expect(regularNames.some((n) => n.includes("role"))).toBe(false);
+    expect(sleeperNames.some((n) => n.includes("role"))).toBe(false);
+    expect(sleeperNames).toContain("sleep_apply");
+    expect(sleeperNames).toContain("sleep_end");
+
+    for (const fakeTool of ["role_grant", "actor_role_grant", "grant_role", "actor_roles"]) {
+      const regErr = await callErr(regular.client, fakeTool, {
+        actor: "agent:regular",
+        role: "sleeper",
+      });
+      expect(regErr.error.code).toBe("NOT_FOUND");
+      const nightErr = await callErr(night.client, fakeTool, {
+        actor: "agent:regular",
+        role: "sleeper",
+      });
+      expect(nightErr.error.code).toBe("NOT_FOUND");
+    }
+    expect(await running.desk.actors.hasRole("agent:regular", "sleeper")).toBe(false);
   });
 });

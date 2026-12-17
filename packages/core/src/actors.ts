@@ -344,4 +344,11 @@ export class ActorService {
     );
     return rows.map((row) => row.role);
   }
+
+  /** Lists all granted roles across all actors, ordered by actor then role (read-only). */
+  async listAllRoles(): Promise<ActorRoleRecord[]> {
+    return this.#storage.all<ActorRoleRecord>(
+      "SELECT actor, role, granted_at FROM actor_roles ORDER BY actor ASC, role ASC",
+    );
+  }
 }

@@ -64,6 +64,7 @@ export function createDesk(options: DeskOptions): Desk {
   const sleep = new SleepService({
     storage: options.storage,
     clock,
+    changes,
     flushReadStats: () => changes.flushReadStats(),
   });
   const graph = new GraphService({ storage: options.storage });

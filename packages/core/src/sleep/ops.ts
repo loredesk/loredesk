@@ -1,0 +1,772 @@
+import { posix } from "node:path";
+import type { Nodes } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { normalizeSectionPath } from "../concepts/change-service.js";
+import type { ConceptStatus } from "../frontmatter.js";
+import { isValidConceptId } from "../ids.js";
+import { resolveLinkTarget } from "../links.js";
+import type { Storage } from "../storage/types.js";
+import type { SleepProtectMode } from "./sleep-service.js";
+
+export interface SleepRewriteOp {
+  op: "rewrite";
+  id: string;
+  expected_version: number;
+  body?: string;
+  title?: string;
+  description?: string;
+  tags?: string[];
+  status?: ConceptStatus;
+  why: string;
+}
+
+export interface SleepMergeOp {
+  op: "merge";
+  from: string;
+  into: string;
+  body: string;
+  why: string;
+}
+
+export interface SleepLinkOp {
+  op: "link";
+  src: string;
+  dst: string;
+  weight: number;
+  kind?: string;
+  why?: string;
+}
+
+export interface SleepSalienceOp {
+  op: "salience";
+  id: string;
+  value: number;
+  why?: string;
+}
+
+export interface SleepArchiveOp {
+  op: "archive";
+  id: string;
+  why: string;
+}
+
+export interface SleepRetagOp {
+  op: "retag";
+  id: string;
+  tags: string[];
+  why?: string;
+}
+
+export interface SleepDescribeSectionOp {
+  op: "describe_section";
+  path: string;
+  description: string;
+  why?: string;
+}
+
+export type SleepOp =
+  | SleepRewriteOp
+  | SleepMergeOp
+  | SleepLinkOp
+  | SleepSalienceOp
+  | SleepArchiveOp
+  | SleepRetagOp
+  | SleepDescribeSectionOp;
+
+export type SleepOpRejectionCode =
+  | "OP_LIMIT"
+  | "DRAFT_PROTECTED"
+  | "HUMAN_PROTECTED"
+  | "NOT_FOUND"
+  | "INVALID_INPUT"
+  | "VERSION_CONFLICT";
+
+export interface SleepRejectedOp {
+  index: number;
+  code: SleepOpRejectionCode;
+  message: string;
+}
+
+export interface SleepConflict {
+  op_index: number;
+  id: string;
+}
+
+/** Staged op persisted in `sleeps.ops` with staging-time target versions and human-draft flag. */
+export interface StagedSleepOp {
+  op: SleepOp;
+  expected_versions: Record<string, number>;
+  drafted: boolean;
+}
+
+interface ConceptMetaRow {
+  id: string;
+  status: ConceptStatus;
+  author: string | null;
+  version: number;
+}
+
+export type StageValidationResult =
+  { ok: true; staged: StagedSleepOp } | { ok: false; code: SleepOpRejectionCode; message: string };
+
+function isHumanAuthor(author: string | null): boolean {
+  return author?.startsWith("human:") ?? false;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+function isUnitInterval(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+async function loadConceptMeta(tx: Storage, id: string): Promise<ConceptMetaRow | undefined> {
+  return tx.get<ConceptMetaRow>("SELECT id, status, author, version FROM concepts WHERE id = ?", [
+    id,
+  ]);
+}
+
+/**
+ * Validates one sleep op at staging time against live DB state, draft protection, and
+ * human-edit protection. Never throws on domain/validation failures — returns a per-op
+ * rejection code instead.
+ */
+export async function validateSleepOpForStaging(
+  tx: Storage,
+  op: SleepOp,
+  protect: SleepProtectMode,
+): Promise<StageValidationResult> {
+  if (!op || typeof op !== "object" || typeof op.op !== "string") {
+    return { ok: false, code: "INVALID_INPUT", message: "Operation must be an object with 'op'" };
+  }
+
+  switch (op.op) {
+    case "rewrite": {
+      if (!isValidConceptId(op.id)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid concept id '${op.id}'` };
+      }
+      if (
+        typeof op.expected_version !== "number" ||
+        !Number.isInteger(op.expected_version) ||
+        op.expected_version < 1
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "rewrite requires a positive integer expected_version",
+        };
+      }
+      if (!isNonEmptyString(op.why)) {
+        return { ok: false, code: "INVALID_INPUT", message: "rewrite requires a non-empty 'why'" };
+      }
+      if (
+        op.body === undefined &&
+        op.title === undefined &&
+        op.description === undefined &&
+        op.tags === undefined
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "rewrite must specify at least one of body, title, description, or tags",
+        };
+      }
+      if (op.tags !== undefined && !isStringArray(op.tags)) {
+        return { ok: false, code: "INVALID_INPUT", message: "rewrite tags must be strings" };
+      }
+
+      const row = await loadConceptMeta(tx, op.id);
+      if (!row) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+      }
+      if (row.version !== op.expected_version) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `${op.id} is at version ${row.version}, not ${op.expected_version}`,
+        };
+      }
+      if (op.status !== undefined) {
+        if (row.status === "draft" && op.status !== "draft") {
+          return {
+            ok: false,
+            code: "DRAFT_PROTECTED",
+            message: `Cannot change draft '${op.id}' status to '${op.status}' during sleep`,
+          };
+        }
+        if (op.status === "published" && row.status !== "published") {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: "Sleep ops cannot publish concepts",
+          };
+        }
+        if (op.status === "archived") {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: "Use the 'archive' op to archive a concept",
+          };
+        }
+      }
+      if (row.status === "archived") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Cannot rewrite archived concept '${op.id}'`,
+        };
+      }
+
+      const drafted = protect === "human" && isHumanAuthor(row.author);
+      const cleanOp: SleepRewriteOp = {
+        op: "rewrite",
+        id: op.id,
+        expected_version: op.expected_version,
+        why: op.why.trim(),
+      };
+      if (op.body !== undefined) cleanOp.body = op.body;
+      if (op.title !== undefined) cleanOp.title = op.title;
+      if (op.description !== undefined) cleanOp.description = op.description;
+      if (op.tags !== undefined) cleanOp.tags = [...op.tags];
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: { [op.id]: row.version },
+          drafted,
+        },
+      };
+    }
+
+    case "merge": {
+      if (!isValidConceptId(op.from)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid 'from' id '${op.from}'` };
+      }
+      if (!isValidConceptId(op.into)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid 'into' id '${op.into}'` };
+      }
+      if (op.from === op.into) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Cannot merge '${op.from}' into itself`,
+        };
+      }
+      if (typeof op.body !== "string") {
+        return { ok: false, code: "INVALID_INPUT", message: "merge requires a string 'body'" };
+      }
+      if (!isNonEmptyString(op.why)) {
+        return { ok: false, code: "INVALID_INPUT", message: "merge requires a non-empty 'why'" };
+      }
+
+      const fromRow = await loadConceptMeta(tx, op.from);
+      if (!fromRow) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.from}' does not exist` };
+      }
+      const intoRow = await loadConceptMeta(tx, op.into);
+      if (!intoRow) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.into}' does not exist` };
+      }
+      if (fromRow.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot merge draft concept '${op.from}'`,
+        };
+      }
+      if (intoRow.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot merge into draft concept '${op.into}'`,
+        };
+      }
+      if (fromRow.status === "archived") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Source concept '${op.from}' is already archived`,
+        };
+      }
+      if (intoRow.status === "archived") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Target concept '${op.into}' is archived`,
+        };
+      }
+      if (protect === "human" && isHumanAuthor(fromRow.author)) {
+        return {
+          ok: false,
+          code: "HUMAN_PROTECTED",
+          message: `Cannot merge from human-authored concept '${op.from}'`,
+        };
+      }
+
+      const drafted = protect === "human" && isHumanAuthor(intoRow.author);
+      return {
+        ok: true,
+        staged: {
+          op: {
+            op: "merge",
+            from: op.from,
+            into: op.into,
+            body: op.body,
+            why: op.why.trim(),
+          },
+          expected_versions: { [op.from]: fromRow.version, [op.into]: intoRow.version },
+          drafted,
+        },
+      };
+    }
+
+    case "link": {
+      if (!isValidConceptId(op.src)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid 'src' id '${op.src}'` };
+      }
+      if (!isValidConceptId(op.dst)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid 'dst' id '${op.dst}'` };
+      }
+      if (!isUnitInterval(op.weight)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "link weight must be a number between 0 and 1",
+        };
+      }
+      if (op.kind !== undefined && !isNonEmptyString(op.kind)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "link kind must be a non-empty string when provided",
+        };
+      }
+
+      const srcRow = await loadConceptMeta(tx, op.src);
+      if (!srcRow) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.src}' does not exist` };
+      }
+      const linkRow = await tx.get<{ src: string }>(
+        "SELECT src FROM links WHERE src = ? AND dst = ? LIMIT 1",
+        [op.src, op.dst],
+      );
+      if (!linkRow) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          message: `Link from '${op.src}' to '${op.dst}' does not exist`,
+        };
+      }
+
+      const cleanOp: SleepLinkOp = {
+        op: "link",
+        src: op.src,
+        dst: op.dst,
+        weight: op.weight,
+      };
+      if (op.kind !== undefined) cleanOp.kind = op.kind.trim();
+      if (op.why !== undefined && op.why.trim() !== "") cleanOp.why = op.why.trim();
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: { [op.src]: srcRow.version },
+          drafted: false,
+        },
+      };
+    }
+
+    case "salience": {
+      if (!isValidConceptId(op.id)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid concept id '${op.id}'` };
+      }
+      if (!isUnitInterval(op.value)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "salience value must be a number between 0 and 1",
+        };
+      }
+
+      const row = await loadConceptMeta(tx, op.id);
+      if (!row) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+      }
+
+      const cleanOp: SleepSalienceOp = {
+        op: "salience",
+        id: op.id,
+        value: op.value,
+      };
+      if (op.why !== undefined && op.why.trim() !== "") cleanOp.why = op.why.trim();
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: { [op.id]: row.version },
+          drafted: false,
+        },
+      };
+    }
+
+    case "archive": {
+      if (!isValidConceptId(op.id)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid concept id '${op.id}'` };
+      }
+      if (!isNonEmptyString(op.why)) {
+        return { ok: false, code: "INVALID_INPUT", message: "archive requires a non-empty 'why'" };
+      }
+
+      const row = await loadConceptMeta(tx, op.id);
+      if (!row) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+      }
+      if (row.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot archive draft concept '${op.id}'`,
+        };
+      }
+      if (protect === "human" && isHumanAuthor(row.author)) {
+        return {
+          ok: false,
+          code: "HUMAN_PROTECTED",
+          message: `Cannot archive human-authored concept '${op.id}'`,
+        };
+      }
+      if (row.status === "archived") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Concept '${op.id}' is already archived`,
+        };
+      }
+
+      return {
+        ok: true,
+        staged: {
+          op: {
+            op: "archive",
+            id: op.id,
+            why: op.why.trim(),
+          },
+          expected_versions: { [op.id]: row.version },
+          drafted: false,
+        },
+      };
+    }
+
+    case "retag": {
+      if (!isValidConceptId(op.id)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid concept id '${op.id}'` };
+      }
+      if (!isStringArray(op.tags)) {
+        return { ok: false, code: "INVALID_INPUT", message: "retag requires an array of strings" };
+      }
+
+      const row = await loadConceptMeta(tx, op.id);
+      if (!row) {
+        return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+      }
+      if (row.status === "archived") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Cannot retag archived concept '${op.id}'`,
+        };
+      }
+
+      const drafted = protect === "human" && isHumanAuthor(row.author);
+      const cleanOp: SleepRetagOp = {
+        op: "retag",
+        id: op.id,
+        tags: [...op.tags],
+      };
+      if (op.why !== undefined && op.why.trim() !== "") cleanOp.why = op.why.trim();
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: { [op.id]: row.version },
+          drafted,
+        },
+      };
+    }
+
+    case "describe_section": {
+      if (typeof op.path !== "string" || typeof op.description !== "string") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "describe_section requires string 'path' and 'description'",
+        };
+      }
+      let normalized: string;
+      try {
+        normalized = normalizeSectionPath(op.path);
+      } catch (error) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: error instanceof Error ? error.message : `Invalid section path '${op.path}'`,
+        };
+      }
+
+      const cleanOp: SleepDescribeSectionOp = {
+        op: "describe_section",
+        path: normalized,
+        description: op.description,
+      };
+      if (op.why !== undefined && op.why.trim() !== "") cleanOp.why = op.why.trim();
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: {},
+          drafted: false,
+        },
+      };
+    }
+
+    default: {
+      const unknownOp = op as { op?: unknown };
+      return {
+        ok: false,
+        code: "INVALID_INPUT",
+        message: `Unknown sleep op '${String(unknownOp.op)}'`,
+      };
+    }
+  }
+}
+
+function formatReplacementUrl(rawUrl: string, srcId: string, intoId: string): string {
+  const trimmed = rawUrl.trim();
+  const suffixIdx = trimmed.search(/[?#]/);
+  const pathPart = suffixIdx === -1 ? trimmed : trimmed.slice(0, suffixIdx);
+  const suffix = suffixIdx === -1 ? "" : trimmed.slice(suffixIdx);
+
+  const hasMdExt = /\.md$/i.test(pathPart);
+  const isRootRelative = pathPart.startsWith("/");
+  const hasDotSlash = pathPart.startsWith("./");
+  const ext = hasMdExt ? ".md" : "";
+
+  if (isRootRelative) {
+    return `/${intoId}${ext}${suffix}`;
+  }
+
+  const srcDir = srcId.split("/").slice(0, -1).join("/");
+  let rel = posix.relative(srcDir, intoId);
+  if (hasDotSlash && !rel.startsWith(".")) {
+    rel = `./${rel}`;
+  }
+  return `${rel}${ext}${suffix}`;
+}
+
+interface TextReplacement {
+  start: number;
+  end: number;
+  text: string;
+}
+
+function findInlineLinkDestinationSpan(
+  body: string,
+  nodeStart: number,
+  nodeEnd: number,
+  lastChildEnd: number | undefined,
+): { start: number; end: number } | undefined {
+  const searchFrom = lastChildEnd ?? nodeStart + 1;
+  const openIdx = body.indexOf("](", searchFrom);
+  if (openIdx === -1 || openIdx >= nodeEnd) return undefined;
+
+  let pos = openIdx + 2;
+  while (pos < nodeEnd && /[ \t\r\n]/.test(body[pos] ?? "")) pos++;
+  if (pos >= nodeEnd) return undefined;
+
+  if (body[pos] === "<") {
+    const start = pos + 1;
+    const closeAngle = body.indexOf(">", start);
+    if (closeAngle === -1 || closeAngle >= nodeEnd) return undefined;
+    return { start, end: closeAngle };
+  }
+
+  const start = pos;
+  let parenDepth = 0;
+  while (pos < nodeEnd) {
+    const ch = body[pos];
+    if (ch === undefined) break;
+    if (ch === "\\" && pos + 1 < nodeEnd) {
+      pos += 2;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")") {
+      if (parenDepth === 0) break;
+      parenDepth--;
+    } else if (/[ \t\r\n]/.test(ch)) {
+      break;
+    }
+    pos++;
+  }
+  return pos > start ? { start, end: pos } : undefined;
+}
+
+function findDefinitionDestinationSpan(
+  body: string,
+  nodeStart: number,
+  nodeEnd: number,
+): { start: number; end: number } | undefined {
+  const colonIdx = body.indexOf("]:", nodeStart + 1);
+  if (colonIdx === -1 || colonIdx >= nodeEnd) return undefined;
+
+  let pos = colonIdx + 2;
+  while (pos < nodeEnd && /[ \t\r\n]/.test(body[pos] ?? "")) pos++;
+  if (pos >= nodeEnd) return undefined;
+
+  if (body[pos] === "<") {
+    const start = pos + 1;
+    const closeAngle = body.indexOf(">", start);
+    if (closeAngle === -1 || closeAngle > nodeEnd) return undefined;
+    return { start, end: closeAngle };
+  }
+
+  const start = pos;
+  while (pos < nodeEnd && !/[ \t\r\n]/.test(body[pos] ?? "")) pos++;
+  return pos > start ? { start, end: pos } : undefined;
+}
+
+/**
+ * Rewrites Markdown links (inline links and reference definitions) inside `body`
+ * belonging to `srcId` that resolve to `fromId` so they resolve to `intoId`.
+ * Uses `mdast-util-from-markdown` so links inside code blocks or inline code are untouched.
+ */
+export function rewriteMarkdownLinks(
+  body: string,
+  srcId: string,
+  fromId: string,
+  intoId: string,
+): string {
+  const tree = fromMarkdown(body);
+  const replacements: TextReplacement[] = [];
+
+  const visit = (node: Nodes): void => {
+    if (node.type === "link" || node.type === "definition") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (
+        typeof start === "number" &&
+        typeof end === "number" &&
+        resolveLinkTarget(node.url, srcId) === fromId
+      ) {
+        const span =
+          node.type === "link"
+            ? findInlineLinkDestinationSpan(
+                body,
+                start,
+                end,
+                node.children[node.children.length - 1]?.position?.end.offset,
+              )
+            : findDefinitionDestinationSpan(body, start, end);
+        if (span) {
+          const originalDest = body.slice(span.start, span.end);
+          const nextDest = formatReplacementUrl(originalDest, srcId, intoId);
+          if (nextDest !== originalDest) {
+            replacements.push({ start: span.start, end: span.end, text: nextDest });
+          }
+        }
+      }
+    }
+    if ("children" in node) {
+      for (const child of node.children) visit(child as Nodes);
+    }
+  };
+  visit(tree);
+
+  if (replacements.length === 0) return body;
+  replacements.sort((a, b) => b.start - a.start);
+  let out = body;
+  for (const r of replacements) {
+    out = `${out.slice(0, r.start)}${r.text}${out.slice(r.end)}`;
+  }
+  return out;
+}
+
+/** Formats one sleep op as a single readable Markdown bullet for the dream journal. */
+export function formatOpJournalLine(staged: StagedSleepOp): string {
+  const { op, drafted } = staged;
+  const draftNote = drafted ? " *(staged as draft for human review)*" : "";
+  const why = "why" in op && op.why ? ` — ${op.why}` : "";
+
+  switch (op.op) {
+    case "rewrite":
+      return `- **rewrite** \`${op.id}\`${draftNote}${why}`;
+    case "merge":
+      return `- **merge** \`${op.from}\` → \`${op.into}\`${draftNote}${why}`;
+    case "link": {
+      const kindPart = op.kind ? `, kind=${op.kind}` : "";
+      return `- **link** \`${op.src}\` → \`${op.dst}\` (weight=${op.weight}${kindPart})${why}`;
+    }
+    case "salience":
+      return `- **salience** \`${op.id}\` = ${op.value}${why}`;
+    case "archive":
+      return `- **archive** \`${op.id}\`${why}`;
+    case "retag":
+      return `- **retag** \`${op.id}\` → [${op.tags.join(", ")}]${draftNote}${why}`;
+    case "describe_section":
+      return `- **describe_section** \`${op.path}/\`${why}`;
+  }
+}
+
+export interface DreamJournalInput {
+  summary: string;
+  applied: readonly StagedSleepOp[];
+  drafted: readonly StagedSleepOp[];
+  conflicts: readonly { op_index: number; id: string; staged: StagedSleepOp }[];
+}
+
+/** Generates the Markdown body of the `sleep/<YYYY-MM-DD>` dream journal concept. */
+export function renderDreamJournalBody(input: DreamJournalInput): string {
+  const lines: string[] = [];
+  const trimmedSummary = input.summary.trim();
+  if (trimmedSummary !== "") {
+    lines.push(trimmedSummary);
+  } else {
+    lines.push("Automated sleep consolidation summary.");
+  }
+
+  lines.push("", "## Applied operations", "");
+  if (input.applied.length === 0) {
+    lines.push("None.");
+  } else {
+    for (const item of input.applied) {
+      lines.push(formatOpJournalLine(item));
+    }
+  }
+
+  if (input.drafted.length > 0) {
+    lines.push("", "## Drafted for human review", "");
+    for (const item of input.drafted) {
+      lines.push(formatOpJournalLine(item));
+    }
+  }
+
+  if (input.conflicts.length > 0) {
+    lines.push("", "## Conflicts skipped", "");
+    for (const c of input.conflicts) {
+      lines.push(`- op #${c.op_index} (\`${c.id}\`, **${c.staged.op.op}**) — VERSION_CONFLICT`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}

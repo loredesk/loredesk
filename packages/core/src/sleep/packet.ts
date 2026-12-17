@@ -42,6 +42,7 @@ export interface CandidateRef {
   id: string;
   type: string;
   title?: string;
+  draft: boolean;
   salience: number;
   reads_since_sleep: number;
   updated_at: string;
@@ -50,12 +51,15 @@ export interface CandidateRef {
 export interface NearDuplicateCandidate {
   a: string;
   b: string;
+  a_draft: boolean;
+  b_draft: boolean;
   similarity: number;
 }
 
 export interface BrokenLinkCandidate {
   src: string;
   dst: string;
+  src_draft: boolean;
 }
 
 export interface DreamPacket {
@@ -82,9 +86,16 @@ interface CandidateRow {
   id: string;
   type: string;
   title: string | null;
+  status: string;
   salience: number;
   reads_since_sleep: number;
   updated_at: string;
+}
+
+interface BrokenLinkRow {
+  src: string;
+  dst: string;
+  src_status: string;
 }
 
 export interface NearDuplicateDoc {
@@ -92,6 +103,7 @@ export interface NearDuplicateDoc {
   title: string | null;
   description: string | null;
   body: string;
+  status?: string;
 }
 
 /** Binary lexicographical comparison matching SQLite's default ORDER BY id ASC. */
@@ -103,6 +115,7 @@ function toCandidateRef(row: CandidateRow): CandidateRef {
   const ref: CandidateRef = {
     id: row.id,
     type: row.type,
+    draft: row.status === "draft",
     salience: row.salience,
     reads_since_sleep: row.reads_since_sleep,
     updated_at: row.updated_at,
@@ -193,7 +206,7 @@ async function findNearDuplicatePartners(
     const triMatch = boundedTrigramMatchExpression(titleTerms);
     if (triMatch !== undefined) {
       const triRows = await storage.all<NearDuplicateDoc>(
-        `SELECT c.id, c.title, c.description, c.body
+        `SELECT c.id, c.title, c.description, c.body, c.status
          FROM concepts_fts_tri f
          JOIN concept_search cs ON cs.rid = f.rowid
          JOIN concepts c ON c.id = cs.concept_id
@@ -223,7 +236,7 @@ async function findNearDuplicatePartners(
   const wordMatch = wordMatchExpression(wordTerms);
   if (wordMatch !== undefined) {
     const wordRows = await storage.all<NearDuplicateDoc>(
-      `SELECT c.id, c.title, c.description, c.body
+      `SELECT c.id, c.title, c.description, c.body, c.status
        FROM concepts_fts f
        JOIN concept_search cs ON cs.rid = f.rowid
        JOIN concepts c ON c.id = cs.concept_id
@@ -265,6 +278,11 @@ function validateMaxCandidates(value: number | undefined): number {
  * Computes the deterministic dream packet for changes in `(since_change, head_change]`.
  * Purely SQL + TypeScript (no LLM calls). Identical DB state and `now` always produce
  * a byte-identical packet.
+ *
+ * TODO(PR 9 — path-prefix ACL): Once path-prefix access control lands, filter all packet
+ * sections (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`)
+ * to concepts the calling sleeper actor is permitted to read so restricted prefixes are
+ * never leaked through the dream packet.
  */
 export async function computeDreamPacket(input: ComputeDreamPacketInput): Promise<DreamPacket> {
   const { storage, since_change: sinceChange, head_change: headChange, now } = input;
@@ -283,6 +301,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
        c.id,
        c.type,
        c.title,
+       c.status,
        COALESCE(cs.salience, ?) AS salience,
        COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
        c.updated_at
@@ -303,7 +322,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
   // 2. near_duplicates: bounded to pairs where at least one side is a changed non-task concept.
   //    Seed count is capped independently of maxCandidates so small limits still find top pairs.
   const seedRows = await storage.all<NearDuplicateDoc>(
-    `SELECT c.id, c.title, c.description, c.body
+    `SELECT c.id, c.title, c.description, c.body, c.status
      FROM concepts c
      JOIN concept_revisions r ON r.concept_id = c.id
      JOIN changes ch ON ch.id = r.change_id
@@ -323,13 +342,16 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
   for (const seed of seedRows) {
     const partners = await findNearDuplicatePartners(storage, seed);
     for (const partner of partners) {
-      const [a, b] =
-        compareId(seed.id, partner.id) < 0 ? [seed.id, partner.id] : [partner.id, seed.id];
+      const seedFirst = compareId(seed.id, partner.id) < 0;
+      const a = seedFirst ? seed.id : partner.id;
+      const b = seedFirst ? partner.id : seed.id;
+      const aDraft = (seedFirst ? seed.status : partner.status) === "draft";
+      const bDraft = (seedFirst ? partner.status : seed.status) === "draft";
       const key = `${a}\0${b}`;
       if (pairMap.has(key)) continue;
       const similarity = computeNearDuplicateSimilarity(seed, partner);
       if (similarity >= NEAR_DUPLICATE_THRESHOLD) {
-        pairMap.set(key, { a, b, similarity });
+        pairMap.set(key, { a, b, a_draft: aDraft, b_draft: bDraft, similarity });
       }
     }
   }
@@ -343,6 +365,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
        c.id,
        c.type,
        c.title,
+       c.status,
        COALESCE(cs.salience, ?) AS salience,
        COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
        c.updated_at
@@ -361,8 +384,8 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
   );
 
   // 4. broken_links: links from non-archived concepts whose dst is not an existing concept.
-  const brokenLinkRows = await storage.all<BrokenLinkCandidate>(
-    `SELECT DISTINCT l.src, l.dst
+  const brokenLinkRows = await storage.all<BrokenLinkRow>(
+    `SELECT DISTINCT l.src, l.dst, src_c.status AS src_status
      FROM links l
      JOIN concepts src_c ON src_c.id = l.src
      LEFT JOIN concepts dst_c ON dst_c.id = l.dst
@@ -379,6 +402,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
        c.id,
        c.type,
        c.title,
+       c.status,
        COALESCE(cs.salience, ?) AS salience,
        COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
        c.updated_at
@@ -397,6 +421,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
        c.id,
        c.type,
        c.title,
+       c.status,
        COALESCE(cs.salience, ?) AS salience,
        COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
        c.updated_at
@@ -417,6 +442,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
        c.id,
        c.type,
        c.title,
+       c.status,
        COALESCE(cs.salience, ?) AS salience,
        COALESCE(cs.reads_since_sleep, 0) AS reads_since_sleep,
        c.updated_at
@@ -443,7 +469,11 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
     changed: changedRows.map(toCandidateRef),
     near_duplicates: nearDuplicates,
     orphans: orphanRows.map(toCandidateRef),
-    broken_links: brokenLinkRows,
+    broken_links: brokenLinkRows.map((row) => ({
+      src: row.src,
+      dst: row.dst,
+      src_draft: row.src_status === "draft",
+    })),
     hot: hotRows.map(toCandidateRef),
     stale: staleRows.map(toCandidateRef),
     cold: coldRows.map(toCandidateRef),

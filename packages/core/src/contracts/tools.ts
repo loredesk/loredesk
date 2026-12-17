@@ -569,6 +569,7 @@ export const CandidateRefSchema = z.object({
   id: z.string(),
   type: z.string(),
   title: z.string().optional(),
+  draft: z.boolean(),
   salience: z.number().min(0).max(1),
   reads_since_sleep: z.number().int().nonnegative(),
   updated_at: z.string(),
@@ -577,12 +578,15 @@ export const CandidateRefSchema = z.object({
 export const NearDuplicateCandidateSchema = z.object({
   a: z.string(),
   b: z.string(),
+  a_draft: z.boolean(),
+  b_draft: z.boolean(),
   similarity: z.number().min(0).max(1),
 });
 
 export const BrokenLinkCandidateSchema = z.object({
   src: z.string(),
   dst: z.string(),
+  src_draft: z.boolean(),
 });
 
 export const DreamPacketSchema = z.object({
@@ -622,6 +626,111 @@ export const SleepBeginOutputSchema = z.object({
   since_change: z.string(),
   packet: DreamPacketSchema,
   limits: SleepLimitsSchema,
+});
+
+export const SleepRewriteOpSchema = z.object({
+  op: z.literal("rewrite"),
+  id: z.string().describe("Target concept id"),
+  expected_version: z.number().int().describe("Expected current version of the concept"),
+  body: z.string().optional().describe("Replacement Markdown body"),
+  title: z.string().optional().describe("Replacement title"),
+  description: z.string().optional().describe("Replacement description"),
+  tags: z.array(z.string()).optional().describe("Replacement tags"),
+  status: ConceptStatusSchema.optional().describe(
+    "Optional status (sleep ops never publish or archive drafts)",
+  ),
+  why: z.string().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepMergeOpSchema = z.object({
+  op: z.literal("merge"),
+  from: z.string().describe("Source concept id to archive with merged_into"),
+  into: z.string().describe("Destination concept id that receives the merged body"),
+  body: z.string().describe("New merged Markdown body for the destination concept"),
+  why: z.string().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepLinkOpSchema = z.object({
+  op: z.literal("link"),
+  src: z.string().describe("Source concept id of an existing link"),
+  dst: z.string().describe("Target concept id of an existing link"),
+  weight: z.number().describe("Link weight in 0..1"),
+  kind: z.string().optional().describe("Optional link kind (e.g. supersedes, depends_on)"),
+  why: z.string().optional().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepSalienceOpSchema = z.object({
+  op: z.literal("salience"),
+  id: z.string().describe("Target concept id"),
+  value: z.number().describe("Salience score in 0..1"),
+  why: z.string().optional().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepArchiveOpSchema = z.object({
+  op: z.literal("archive"),
+  id: z.string().describe("Target concept id to archive (never deleted)"),
+  why: z.string().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepRetagOpSchema = z.object({
+  op: z.literal("retag"),
+  id: z.string().describe("Target concept id"),
+  tags: z.array(z.string()).describe("Replacement tag list"),
+  why: z.string().optional().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepDescribeSectionOpSchema = z.object({
+  op: z.literal("describe_section"),
+  path: z.string().describe("Folder path (e.g. 'company' or 'projects/acme')"),
+  description: z.string().describe("Section description shown in orient and index.md"),
+  why: z.string().optional().describe("Short explanation recorded in the dream journal"),
+});
+
+export const SleepOpSchema = z.discriminatedUnion("op", [
+  SleepRewriteOpSchema,
+  SleepMergeOpSchema,
+  SleepLinkOpSchema,
+  SleepSalienceOpSchema,
+  SleepArchiveOpSchema,
+  SleepRetagOpSchema,
+  SleepDescribeSectionOpSchema,
+]);
+
+export const SleepApplyInputSchema = z.object({
+  sleep_id: z.number().int().positive().describe("Running sleep cycle id from sleep_begin"),
+  ops: z.array(SleepOpSchema).describe("Operations to validate and stage for commit on sleep_end"),
+});
+
+export const SleepRejectedOpSchema = z.object({
+  index: z.number().int().nonnegative(),
+  code: z.string(),
+  message: z.string(),
+});
+
+export const SleepApplyOutputSchema = z.object({
+  staged: z.number().int().nonnegative(),
+  rejected: z.array(SleepRejectedOpSchema),
+  ops_left: z.number().int().nonnegative(),
+  drafted: z.array(z.number().int().nonnegative()).optional(),
+});
+
+export const SleepEndInputSchema = z.object({
+  sleep_id: z.number().int().positive().describe("Running sleep cycle id from sleep_begin"),
+  commit: z.boolean().describe("True to commit staged ops in one change; false to abort"),
+  summary: z.string().describe("Markdown summary written to the dream journal concept"),
+});
+
+export const SleepConflictSchema = z.object({
+  op_index: z.number().int().nonnegative(),
+  id: z.string(),
+});
+
+export const SleepEndOutputSchema = z.object({
+  state: z.enum(["committed", "aborted"]),
+  change_id: z.string().optional(),
+  report_id: z.string().optional(),
+  applied: z.number().int().nonnegative(),
+  conflicts: z.array(SleepConflictSchema),
 });
 
 // --- Tool registry & MCP JSON Schema generation ---
@@ -877,7 +986,7 @@ export function generateMcpTools(): McpToolDefinition[] {
 
 // --- Sleeper tool registry (separate from the 21 standard tools) ---
 
-export const SLEEPER_TOOL_NAMES = ["sleep_begin"] as const;
+export const SLEEPER_TOOL_NAMES = ["sleep_begin", "sleep_apply", "sleep_end"] as const;
 
 export type SleeperToolName = (typeof SLEEPER_TOOL_NAMES)[number];
 
@@ -898,6 +1007,20 @@ export const SLEEPER_TOOL_CONTRACTS = {
       "Start a sleep cycle and compute the deterministic dream packet of consolidation candidates since the last committed sleep. Requires the sleeper role.",
     input: SleepBeginInputSchema,
     output: SleepBeginOutputSchema,
+  },
+  sleep_apply: {
+    name: "sleep_apply",
+    description:
+      "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+    input: SleepApplyInputSchema,
+    output: SleepApplyOutputSchema,
+  },
+  sleep_end: {
+    name: "sleep_end",
+    description:
+      "Commit all non-conflicting staged sleep operations and a draft dream journal in one atomic change (commit=true), or abort the sleep cycle without modifying the desk (commit=false). Requires the sleeper role.",
+    input: SleepEndInputSchema,
+    output: SleepEndOutputSchema,
   },
 } as const satisfies Record<SleeperToolName, SleeperToolContract>;
 

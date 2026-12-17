@@ -664,4 +664,144 @@ describe("loredesk CLI", () => {
     expect(warnIpv6.stderr).toContain("::");
     expect(warnIpv6.stderr).toMatch(/warning:/i);
   });
+
+  it("manages actor roles on the desk host via actor role grant/revoke/list and --role on actor add and connect", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-roles-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    expect(formatHelp()).toContain("actor role grant");
+    expect(formatHelp()).toContain("--role");
+
+    // 1. actor role grant + list (with and without actor) + revoke
+    const grant = await captureCli(
+      ["actor", "role", "grant", "agent:night", "sleeper", "--db", dbPath],
+      {
+        env: {},
+      },
+    );
+    expect(grant.code).toBe(0);
+    expect(grant.stdout).toContain("Granted role sleeper to agent:night");
+
+    const listActor = await captureCli(
+      ["actor", "role", "list", "agent:night", "--db", dbPath, "--json"],
+      {
+        env: {},
+      },
+    );
+    expect(listActor.code).toBe(0);
+    expect(JSON.parse(listActor.stdout)).toEqual({ actor: "agent:night", roles: ["sleeper"] });
+
+    const listAll = await captureCli(["actor", "role", "list", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(listAll.code).toBe(0);
+    expect(JSON.parse(listAll.stdout)).toMatchObject({
+      roles: [{ actor: "agent:night", role: "sleeper" }],
+    });
+
+    const revoke = await captureCli(
+      ["actor", "role", "revoke", "agent:night", "sleeper", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(revoke.code).toBe(0);
+    expect(JSON.parse(revoke.stdout)).toEqual({
+      actor: "agent:night",
+      role: "sleeper",
+      revoked: true,
+    });
+
+    const listAfterRevoke = await captureCli(
+      ["actor", "role", "list", "agent:night", "--db", dbPath],
+      {
+        env: {},
+      },
+    );
+    expect(listAfterRevoke.code).toBe(0);
+    expect(listAfterRevoke.stdout).toContain("No roles granted");
+
+    // 2. actor add --role sleeper (--print-token + --json)
+    const addWithRole = await captureCli(
+      [
+        "actor",
+        "add",
+        "agent:added-sleeper",
+        "--print-token",
+        "--role",
+        "sleeper",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      { env: {} },
+    );
+    expect(addWithRole.code).toBe(0);
+    const addParsed = JSON.parse(addWithRole.stdout) as {
+      id: string;
+      roles: string[];
+      token: string;
+    };
+    expect(addParsed.id).toBe("agent:added-sleeper");
+    expect(addParsed.roles).toEqual(["sleeper"]);
+    expect(addParsed.token).toMatch(/^ld_/);
+
+    // 3. connect --role sleeper (local and remote --url)
+    const connectLocal = await captureCli(
+      ["connect", "agent:local-sleeper", "--role", "sleeper", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(connectLocal.code).toBe(0);
+    expect(JSON.parse(connectLocal.stdout)).toMatchObject({
+      actor: "agent:local-sleeper",
+      mode: "local",
+      role: "sleeper",
+    });
+
+    const connectRemote = await captureCli(
+      [
+        "connect",
+        "agent:remote-sleeper",
+        "--url",
+        "https://desk.example.com",
+        "--role",
+        "sleeper",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      { env: {} },
+    );
+    expect(connectRemote.code).toBe(0);
+    expect(JSON.parse(connectRemote.stdout)).toMatchObject({
+      actor: "agent:remote-sleeper",
+      mode: "remote",
+      tokenIssued: true,
+      role: "sleeper",
+    });
+
+    // Verify all three roles are persisted in SQLite
+    const desk = await openDesk({ path: dbPath });
+    try {
+      expect(await desk.actors.hasRole("agent:added-sleeper", "sleeper")).toBe(true);
+      expect(await desk.actors.hasRole("agent:local-sleeper", "sleeper")).toBe(true);
+      expect(await desk.actors.hasRole("agent:remote-sleeper", "sleeper")).toBe(true);
+    } finally {
+      await desk.close();
+    }
+
+    // 4. Unknown role fails cleanly without side-effects
+    const badRole = await captureCli(
+      ["actor", "role", "grant", "agent:evil", "admin", "--db", dbPath],
+      { env: {} },
+    );
+    expect(badRole.code).toBe(1);
+    expect(badRole.stderr).toContain("INVALID_ARGUMENT");
+
+    const badConnectRole = await captureCli(
+      ["connect", "agent:evil", "--role", "admin", "--db", dbPath],
+      { env: {} },
+    );
+    expect(badConnectRole.code).toBe(1);
+    expect(badConnectRole.stderr).toContain("INVALID_ARGUMENT");
+  });
 });

@@ -35,6 +35,7 @@ export interface ParsedCli {
     log: string | undefined;
     name: string | undefined;
     template: string | undefined;
+    role: string | undefined;
   };
 }
 
@@ -119,6 +120,7 @@ export function parseCliArgs(
       log: { type: "string" },
       name: { type: "string" },
       template: { type: "string" },
+      role: { type: "string" },
     },
   });
 
@@ -166,6 +168,7 @@ export function parseCliArgs(
       log: values.log,
       name: values.name,
       template: values.template,
+      role: values.role,
     },
   };
 }
