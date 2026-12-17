@@ -20,6 +20,7 @@ import {
   DEFAULT_LOCAL_ACTOR,
   isLoopbackHost,
   isUnspecifiedHost,
+  probeServerInfo,
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
@@ -27,9 +28,14 @@ import { type CliConfig, parseCliArgs } from "./args.js";
 import {
   buildLocalConnectOutput,
   buildRemoteConnectOutput,
+  CONNECT_PROBE_TIMEOUT_MS,
   formatConnectText,
+  formatDbMismatchError,
+  formatRejectedTokenError,
+  isSameDatabasePath,
   normalizeBaseUrl,
   resolveCustomDbPath,
+  verifyConnectToken,
 } from "./connect.js";
 import {
   buildInitNextCommands,
@@ -560,19 +566,61 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           return 0;
         }
 
+        const normalizedActor = parseActorId(actorId).id;
         const baseUrl = normalizeBaseUrl(config.url);
         const parsedBaseUrl = new URL(baseUrl);
-        if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
-          io.stderr(
-            `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
-          );
-        }
         const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
+
+        // Pre-check which database the desk at --url actually uses before opening/creating
+        // any local SQLite file or rotating an existing token in the wrong database.
+        const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS);
+        if (health?.db !== undefined) {
+          const sameDb = await isSameDatabasePath(localDbPath, health.db);
+          if (!sameDb) {
+            throw new Error(
+              formatDbMismatchError({
+                actor: normalizedActor,
+                baseUrl,
+                localDbPath,
+                serverDbPath: health.db,
+                rotate: flags.rotate,
+                ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+              }),
+            );
+          }
+        }
+
         await runWithDesk(config, async (desk) => {
-          const issued = await desk.actors.issueToken(actorId, {
+          const issued = await desk.actors.issueToken(normalizedActor, {
             rotate: flags.rotate,
             ...(flags.name !== undefined ? { name: flags.name } : {}),
           });
+
+          if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
+            const verification = await verifyConnectToken(
+              baseUrl,
+              issued.token,
+              CONNECT_PROBE_TIMEOUT_MS,
+            );
+            if (verification === "unauthorized") {
+              throw new Error(
+                formatRejectedTokenError({
+                  actor: issued.id,
+                  baseUrl,
+                  localDbPath,
+                  rotate: flags.rotate,
+                  ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+                }),
+              );
+            }
+          }
+
+          if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+            io.stderr(
+              `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+            );
+          }
+
           if (roleToGrant !== undefined) {
             await desk.actors.grantRole(issued.id, roleToGrant);
             io.stderr(

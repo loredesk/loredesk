@@ -1,4 +1,9 @@
+import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+
+export const CONNECT_PROBE_TIMEOUT_MS = 1500;
+
+export type TokenVerificationResult = "ok" | "unauthorized" | "inconclusive";
 
 export interface ConnectSnippets {
   claudeCode: string;
@@ -37,6 +42,105 @@ export function normalizeBaseUrl(rawUrl: string): string {
 function quoteShellArg(arg: string): string {
   if (/^[a-zA-Z0-9_./:@=-]+$/.test(arg)) return arg;
   return JSON.stringify(arg);
+}
+
+/**
+ * Compares the database path this CLI command would open against the path
+ * reported by a running desk's `/api/v1/health`.
+ * `:memory:` never matches any database path (two processes never share an in-memory DB).
+ * When both paths exist on disk, resolves symlinks via `realpath` so symlinked paths do not
+ * trigger false mismatches.
+ */
+export async function isSameDatabasePath(
+  localDbPath: string,
+  serverDbPath: string,
+): Promise<boolean> {
+  if (localDbPath === ":memory:" || serverDbPath === ":memory:") {
+    return false;
+  }
+  const resolvedLocal = resolve(localDbPath);
+  const resolvedServer = resolve(serverDbPath);
+  if (resolvedLocal === resolvedServer) {
+    return true;
+  }
+  try {
+    const [realLocal, realServer] = await Promise.all([
+      realpath(resolvedLocal),
+      realpath(resolvedServer),
+    ]);
+    return realLocal === realServer;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verifies a newly issued Bearer token against `<baseUrl>/api/v1/orient`.
+ * Returns `"unauthorized"` on HTTP 401 (token is not in the desk's database),
+ * `"ok"` on any other HTTP response, or `"inconclusive"` on network/timeout errors.
+ */
+export async function verifyConnectToken(
+  baseUrl: string,
+  token: string,
+  timeoutMs: number = CONNECT_PROBE_TIMEOUT_MS,
+): Promise<TokenVerificationResult> {
+  const base = baseUrl.replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const res = await fetch(`${base}/api/v1/orient`, {
+      method: "GET",
+      headers: {
+        authorization: `Bearer ${token}`,
+      },
+      signal: controller.signal,
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 401) {
+      return "unauthorized";
+    }
+    return "ok";
+  } catch {
+    return "inconclusive";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function formatDbMismatchError(options: {
+  actor: string;
+  baseUrl: string;
+  localDbPath: string;
+  serverDbPath: string;
+  rotate?: boolean;
+  role?: string;
+}): string {
+  if (options.serverDbPath === ":memory:") {
+    return `Database mismatch: the desk at ${options.baseUrl} uses ${options.serverDbPath}, but this command would open ${options.localDbPath}. Run the desk with a file-backed database and run 'loredesk connect' on the desk host with --db <path>.`;
+  }
+  const flags: string[] = [
+    "--url",
+    quoteShellArg(options.baseUrl),
+    "--db",
+    quoteShellArg(options.serverDbPath),
+  ];
+  if (options.rotate) flags.push("--rotate");
+  if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
+  return `Database mismatch: the desk at ${options.baseUrl} uses ${options.serverDbPath}, but this command would open ${options.localDbPath}. Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host instead.`;
+}
+
+export function formatRejectedTokenError(options: {
+  actor: string;
+  baseUrl: string;
+  localDbPath: string;
+  rotate?: boolean;
+  role?: string;
+}): string {
+  const flags: string[] = ["--url", quoteShellArg(options.baseUrl), "--db", "<desk-db-path>"];
+  if (options.rotate) flags.push("--rotate");
+  if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
+  return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (a token may have been written to ${options.localDbPath}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
 }
 
 /**

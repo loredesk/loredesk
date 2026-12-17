@@ -4,6 +4,12 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `loredesk connect <actor> --url <base>` now checks `<base>/api/v1/health` before opening the local database and refuses (exit `1`, without creating a stray `lore.db` or rotating/printing a token) when the desk at `--url` uses a different database, and verifies newly issued tokens against `<base>/api/v1/orient` to catch `public-read` mismatches where `/api/v1/health` hides `db` (without printing the token or granting `--role`). (#8)
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
