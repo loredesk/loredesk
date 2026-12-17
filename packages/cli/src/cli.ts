@@ -100,6 +100,9 @@ export function formatHelp(): string {
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
     "",
+    "Environment:",
+    "  LOREDESK_WEBHOOK_ALLOW_PRIVATE=1  Permit loopback/private webhook targets (default off; link-local/metadata stay blocked)",
+    "",
   ].join("\n");
 }
 

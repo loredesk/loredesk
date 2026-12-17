@@ -3,6 +3,7 @@ import {
   type ClaimedWebhookDelivery,
   type Clock,
   DEFAULT_WEBHOOK_CLAIM_LEASE_MS,
+  type PinnedAddress,
   redactWebhookSecret,
   type SafeWebhookUrlResult,
   signWebhookPayload,
@@ -17,6 +18,7 @@ import {
   sendPinnedWebhookRequest,
   type WebhookTransport,
   type WebhookTransportResponse,
+  wasWebhookErrorAfterConnect,
 } from "./transport.js";
 
 export const DEFAULT_WEBHOOK_TICK_MS = 1_000;
@@ -24,15 +26,22 @@ export const DEFAULT_WEBHOOK_REQUEST_TIMEOUT_MS = 10_000;
 export const DEFAULT_WEBHOOK_CONCURRENCY = 5;
 export const DEFAULT_WEBHOOK_MAX_DELIVERIES_PER_TICK = 50;
 
-export type WebhookFetch = (input: string, init: RequestInit) => Promise<Response>;
+const RETRYABLE_CONNECT_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+  "ETIMEDOUT",
+  "EAFNOSUPPORT",
+  "ENETDOWN",
+  "EHOSTDOWN",
+]);
 
 export interface WebhookDispatcherOptions {
   webhooks: WebhookService;
   clock: Clock;
   /** Injectable IP-pinned HTTP(S) transport (defaults to Node `http`/`https` pinned transport). */
   transport?: WebhookTransport;
-  /** Injectable HTTP fetch implementation for tests (used only when `transport` is not provided). */
-  fetch?: WebhookFetch;
   /** Injectable DNS resolver for delivery-time SSRF checks (defaults to `webhooks.lookup`). */
   lookup?: WebhookDnsLookup;
   /** Opt-in to allow loopback/private targets (defaults to `webhooks.allowPrivate`). */
@@ -72,6 +81,32 @@ export function parseWebhookAllowPrivateEnv(raw: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
+function extractErrorCodes(error: unknown): string[] {
+  const codes: string[] = [];
+  const visit = (err: unknown, depth: number) => {
+    if (depth > 4 || typeof err !== "object" || err === null) return;
+    if ("code" in err && typeof (err as { code?: unknown }).code === "string") {
+      codes.push((err as { code: string }).code);
+    }
+    if ("cause" in err) {
+      visit((err as { cause?: unknown }).cause, depth + 1);
+    }
+    if ("errors" in err && Array.isArray((err as { errors?: unknown }).errors)) {
+      for (const child of (err as { errors: unknown[] }).errors) {
+        visit(child, depth + 1);
+      }
+    }
+  };
+  visit(error, 0);
+  return codes;
+}
+
+function isRetryableConnectError(error: unknown): boolean {
+  if (wasWebhookErrorAfterConnect(error)) return false;
+  const codes = extractErrorCodes(error);
+  return codes.some((code) => RETRYABLE_CONNECT_ERROR_CODES.has(code));
+}
+
 function formatSafeError(error: unknown, secret?: string): string {
   let raw = "Network error";
   if (error instanceof Error) {
@@ -99,19 +134,40 @@ function isStorageClosedError(error: unknown): boolean {
   return error instanceof Error && error.message === "Storage is closed";
 }
 
+function deduplicateAddresses(addresses: readonly PinnedAddress[]): PinnedAddress[] {
+  const unique: PinnedAddress[] = [];
+  const seen = new Set<string>();
+  for (const addr of addresses) {
+    if (!seen.has(addr.address)) {
+      seen.add(addr.address);
+      unique.push(addr);
+    }
+  }
+  return unique;
+}
+
 type SingleDeliveryOutcome = "delivered" | "retrying" | "failed" | "disabled" | "aborted";
+
+interface TickRun {
+  result: WebhookTickResult;
+  remainingBudget: number;
+  pendingPromises: Set<Promise<void>>;
+  onError: ((error: unknown) => void) | undefined;
+}
 
 /**
  * Background outbound webhook dispatcher.
  *
- * Never runs in the write request path: each background tick enqueues new matching events
- * into `webhook_deliveries` and advances webhook cursors in one transaction, then claims
- * and delivers due head-of-line events per webhook in ascending `event_seq` order.
+ * Never runs in the write request path: each tick enqueues new matching events into
+ * `webhook_deliveries` and advances webhook cursors in one transaction, then claims and
+ * delivers due head-of-line events independently per webhook in strict ascending `event_seq`
+ * order so a slow or hanging receiver never blocks healthy webhooks.
  *
  * Security:
- * - Resolves DNS and validates all returned IPs once per attempt, then pins the HTTP(S)
- *   connection to a validated IP while preserving `Host` and TLS SNI (`servername`) so a
- *   DNS change between validation and connect cannot redirect to a blocked address.
+ * - Resolves DNS and validates every returned address once per attempt, then pins the HTTP(S)
+ *   connection to each vetted IP in order (falling back only on pre-connect connection errors)
+ *   while preserving `Host` and TLS SNI (`servername`) and re-checking the blocklist at connect
+ *   time, so a DNS change between validation and connect cannot redirect to a blocked address.
  * - Never follows HTTP redirects; treats `3xx` responses as delivery failures.
  * - Signs `${timestamp}.${rawBody}` with HMAC-SHA256 (`X-Loredesk-Timestamp`,
  *   `X-Loredesk-Signature: sha256=<hex>`) for replay protection.
@@ -131,31 +187,16 @@ export class WebhookDispatcher {
   readonly #defaultOnError: ((error: unknown) => void) | undefined;
 
   #timer: ReturnType<typeof setInterval> | undefined;
-  #tickInFlight: Promise<WebhookTickResult> | undefined;
   #shutdownController: AbortController = new AbortController();
   #stopped = false;
+  #inFlightWebhooks: Set<string> = new Set();
+  #claimLock: Promise<void> = Promise.resolve();
+  #lastClaimedWebhookId: string | undefined;
 
   constructor(options: WebhookDispatcherOptions) {
     this.#webhooks = options.webhooks;
     this.#clock = options.clock;
-    if (options.transport) {
-      this.#transport = options.transport;
-    } else if (options.fetch) {
-      const customFetch = options.fetch;
-      this.#transport = async (request) => {
-        const response = await customFetch(request.url.href, {
-          method: "POST",
-          redirect: "manual",
-          signal: request.signal,
-          headers: request.headers,
-          body: request.body,
-        });
-        await response.body?.cancel().catch(() => undefined);
-        return { status: response.status };
-      };
-    } else {
-      this.#transport = sendPinnedWebhookRequest;
-    }
+    this.#transport = options.transport ?? sendPinnedWebhookRequest;
     this.#lookup = options.lookup ?? options.webhooks.lookup;
     this.#allowPrivate = options.allowPrivate ?? options.webhooks.allowPrivate;
     this.#defaultTickIntervalMs = Math.max(
@@ -178,96 +219,162 @@ export class WebhookDispatcher {
     this.#defaultOnError = options.onError;
   }
 
-  /** Runs one enqueue + delivery pass. Coalesces overlapping calls on the same instance. */
+  /**
+   * Runs one enqueue + delivery pass and waits for deliveries started by this pass to settle.
+   * Webhooks already in-flight from an earlier pass are skipped (never double-claimed) and never
+   * block healthy webhooks from being enqueued and delivered immediately.
+   */
   async tick(): Promise<WebhookTickResult> {
-    if (this.#tickInFlight) {
-      return this.#tickInFlight;
+    const run = this.#createTickRun(this.#defaultOnError);
+    if (this.#stopped) return run.result;
+
+    await this.#withClaimLock(async () => {
+      if (this.#stopped) return;
+      run.result.enqueued = await this.#webhooks.enqueueNewEvents();
+      await this.#claimAndLaunchLocked(run);
+    });
+
+    while (run.pendingPromises.size > 0) {
+      await Promise.all([...run.pendingPromises]);
     }
-    const run = this.#runTick();
-    this.#tickInFlight = run;
+
+    return run.result;
+  }
+
+  #createTickRun(onError: ((error: unknown) => void) | undefined): TickRun {
+    return {
+      result: {
+        enqueued: 0,
+        attempted: 0,
+        delivered: 0,
+        retrying: 0,
+        failed: 0,
+        disabled: 0,
+      },
+      remainingBudget: this.#maxDeliveriesPerTick,
+      pendingPromises: new Set(),
+      onError,
+    };
+  }
+
+  async #withClaimLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.#claimLock;
+    let release!: () => void;
+    this.#claimLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
     try {
-      return await run;
+      return await fn();
     } finally {
-      if (this.#tickInFlight === run) {
-        this.#tickInFlight = undefined;
-      }
+      release();
     }
   }
 
-  async #runTick(): Promise<WebhookTickResult> {
-    const result: WebhookTickResult = {
-      enqueued: 0,
-      attempted: 0,
-      delivered: 0,
-      retrying: 0,
-      failed: 0,
-      disabled: 0,
-    };
+  /**
+   * Enqueues new events and launches available per-webhook delivery workers without awaiting
+   * slow/hanging receivers so background polling ticks are never blocked by a hanging webhook.
+   */
+  async #scheduleBackgroundTick(onError: ((error: unknown) => void) | undefined): Promise<void> {
+    if (this.#stopped) return;
+    const run = this.#createTickRun(onError);
+    await this.#withClaimLock(async () => {
+      if (this.#stopped) return;
+      run.result.enqueued = await this.#webhooks.enqueueNewEvents();
+      await this.#claimAndLaunchLocked(run);
+    });
+  }
 
-    if (this.#stopped) return result;
+  /**
+   * Must be called while holding `#claimLock`. Claims due deliveries for webhooks not currently
+   * in flight up to the remaining concurrency and per-tick budget, and starts each independently.
+   */
+  async #claimAndLaunchLocked(run: TickRun): Promise<void> {
+    if (this.#stopped || run.remainingBudget <= 0) return;
+    const availableSlots = this.#concurrency - this.#inFlightWebhooks.size;
+    if (availableSlots <= 0) return;
 
-    result.enqueued = await this.#webhooks.enqueueNewEvents();
+    const limit = Math.min(availableSlots, run.remainingBudget);
+    const batch = await this.#webhooks.claimDueDeliveries({
+      claimLeaseMs: this.#claimLeaseMs,
+      limit,
+      excludeWebhookIds: this.#inFlightWebhooks,
+      ...(this.#lastClaimedWebhookId !== undefined
+        ? { startAfterWebhookId: this.#lastClaimedWebhookId }
+        : {}),
+    });
 
-    while (!this.#stopped && result.attempted < this.#maxDeliveriesPerTick) {
-      const remaining = this.#maxDeliveriesPerTick - result.attempted;
-      const batch = await this.#webhooks.claimDueDeliveries({
-        claimLeaseMs: this.#claimLeaseMs,
-        limit: remaining,
-      });
-      if (batch.length === 0) break;
+    if (batch.length === 0) return;
 
-      const outcomes = await this.#deliverBatch(batch);
-      let progressed = false;
-      for (const outcome of outcomes) {
-        if (outcome === "aborted") continue;
-        result.attempted += 1;
+    const lastClaimed = batch[batch.length - 1];
+    if (lastClaimed) {
+      this.#lastClaimedWebhookId = lastClaimed.webhookId;
+    }
+
+    for (const item of batch) {
+      // Reserve slot synchronously before releasing #claimLock so concurrency and per-webhook
+      // single-flight invariants hold across concurrent ticks and worker completions.
+      this.#inFlightWebhooks.add(item.webhookId);
+      run.remainingBudget -= 1;
+      this.#launchDelivery(item, run);
+    }
+  }
+
+  #launchDelivery(item: ClaimedWebhookDelivery, run: TickRun): void {
+    const task = (async () => {
+      let outcome: SingleDeliveryOutcome = "aborted";
+      try {
+        outcome = await this.#deliverOne(item);
+      } catch (error) {
+        if (!this.#stopped && !isStorageClosedError(error)) {
+          run.onError?.(error);
+        }
+        return;
+      } finally {
+        this.#inFlightWebhooks.delete(item.webhookId);
+      }
+
+      if (outcome !== "aborted") {
+        run.result.attempted += 1;
         if (outcome === "delivered") {
-          result.delivered += 1;
-          progressed = true;
+          run.result.delivered += 1;
         } else if (outcome === "retrying") {
-          result.retrying += 1;
+          run.result.retrying += 1;
         } else if (outcome === "failed") {
-          result.failed += 1;
-          // Delivery permanently failed and moved past head-of-line; subsequent events may now be due.
-          progressed = true;
+          run.result.failed += 1;
         } else if (outcome === "disabled") {
-          result.failed += 1;
-          result.disabled += 1;
+          run.result.failed += 1;
+          run.result.disabled += 1;
         }
       }
 
-      if (!progressed) break;
-    }
-
-    return result;
-  }
-
-  async #deliverBatch(batch: readonly ClaimedWebhookDelivery[]): Promise<SingleDeliveryOutcome[]> {
-    const outcomes: SingleDeliveryOutcome[] = new Array(batch.length);
-    let nextIndex = 0;
-
-    const worker = async (): Promise<void> => {
-      while (true) {
-        const index = nextIndex++;
-        if (index >= batch.length) return;
-        const item = batch[index];
-        if (!item) return;
-        outcomes[index] = await this.#deliverOne(item);
+      if (!this.#stopped && run.remainingBudget > 0) {
+        try {
+          await this.#withClaimLock(async () => {
+            await this.#claimAndLaunchLocked(run);
+          });
+        } catch (error) {
+          if (!this.#stopped && !isStorageClosedError(error)) {
+            run.onError?.(error);
+          }
+        }
       }
-    };
+    })();
 
-    const workerCount = Math.min(this.#concurrency, batch.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    return outcomes;
+    run.pendingPromises.add(task);
+    void task.finally(() => {
+      run.pendingPromises.delete(task);
+    });
   }
 
   async #deliverOne(claimed: ClaimedWebhookDelivery): Promise<SingleDeliveryOutcome> {
-    if (this.#stopped) {
+    const shutdownSignal = this.#shutdownController.signal;
+    if (this.#stopped || shutdownSignal.aborted) {
       await this.#releaseBestEffort(claimed.deliveryId);
       return "aborted";
     }
 
-    // Resolve DNS and validate every address once per attempt, then pin connect to a validated IP.
+    // Resolve DNS and validate every address once per attempt, then pin connect to vetted IPs.
     let safeTarget: SafeWebhookUrlResult;
     try {
       safeTarget = await assertSafeWebhookUrl(claimed.url, {
@@ -278,8 +385,8 @@ export class WebhookDispatcher {
       return this.#recordFailureOutcome(claimed, formatSafeError(error, claimed.secret));
     }
 
-    const pinnedAddress = safeTarget.addresses[0];
-    if (!pinnedAddress) {
+    const candidateAddresses = deduplicateAddresses(safeTarget.addresses);
+    if (candidateAddresses.length === 0) {
       return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
     }
 
@@ -293,41 +400,61 @@ export class WebhookDispatcher {
     });
     const timestamp = String(Math.floor(Date.parse(this.#clock.now()) / 1000));
     const signature = signWebhookPayload(claimed.secret, timestamp, rawBody);
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
+      [WEBHOOK_SIGNATURE_HEADER]: signature,
+      [WEBHOOK_EVENT_HEADER]: claimed.event.kind,
+      [WEBHOOK_DELIVERY_HEADER]: claimed.deliveryId,
+      "User-Agent": "Loredesk-Webhook/0.2",
+    };
 
     const requestController = new AbortController();
     let timedOut = false;
     const onShutdown = () => requestController.abort(new Error("Webhook dispatcher stopped"));
-    if (this.#shutdownController.signal.aborted) {
+    if (shutdownSignal.aborted) {
       await this.#releaseBestEffort(claimed.deliveryId);
       return "aborted";
     }
-    this.#shutdownController.signal.addEventListener("abort", onShutdown, { once: true });
+    shutdownSignal.addEventListener("abort", onShutdown, { once: true });
 
+    // Single timeout bounds the entire attempt across all fallback addresses.
     const timeoutTimer = setTimeout(() => {
       timedOut = true;
       requestController.abort(new Error(`Request timed out after ${this.#requestTimeoutMs}ms`));
     }, this.#requestTimeoutMs);
     timeoutTimer.unref?.();
 
-    let response: WebhookTransportResponse;
+    let response: WebhookTransportResponse | undefined;
     try {
-      response = await this.#transport({
-        url: safeTarget.url,
-        pinnedAddress,
-        allowPrivate: this.#allowPrivate,
-        headers: {
-          "Content-Type": "application/json",
-          [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
-          [WEBHOOK_SIGNATURE_HEADER]: signature,
-          [WEBHOOK_EVENT_HEADER]: claimed.event.kind,
-          [WEBHOOK_DELIVERY_HEADER]: claimed.deliveryId,
-          "User-Agent": "Loredesk-Webhook/0.2",
-        },
-        body: rawBody,
-        signal: requestController.signal,
-      });
+      for (let i = 0; i < candidateAddresses.length; i += 1) {
+        const pinnedAddress = candidateAddresses[i];
+        if (!pinnedAddress) continue;
+        try {
+          response = await this.#transport({
+            url: safeTarget.url,
+            pinnedAddress,
+            allowPrivate: this.#allowPrivate,
+            headers,
+            body: rawBody,
+            signal: requestController.signal,
+          });
+          break;
+        } catch (error) {
+          const abortedOrStopped =
+            shutdownSignal.aborted || this.#stopped || timedOut || requestController.signal.aborted;
+          if (
+            !abortedOrStopped &&
+            i + 1 < candidateAddresses.length &&
+            isRetryableConnectError(error)
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
     } catch (error) {
-      if (this.#stopped && !timedOut) {
+      if ((shutdownSignal.aborted || this.#stopped) && !timedOut) {
         await this.#releaseBestEffort(claimed.deliveryId);
         return "aborted";
       }
@@ -337,7 +464,11 @@ export class WebhookDispatcher {
       return this.#recordFailureOutcome(claimed, message);
     } finally {
       clearTimeout(timeoutTimer);
-      this.#shutdownController.signal.removeEventListener("abort", onShutdown);
+      shutdownSignal.removeEventListener("abort", onShutdown);
+    }
+
+    if (!response) {
+      return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
     }
 
     if (response.status >= 200 && response.status < 300) {
@@ -396,18 +527,18 @@ export class WebhookDispatcher {
       Math.trunc(options.tickIntervalMs ?? this.#defaultTickIntervalMs),
     );
     const onError = options.onError ?? this.#defaultOnError;
-    let ticking = false;
+    let scheduling = false;
 
     const timer = setInterval(() => {
-      if (ticking || this.#stopped) return;
-      ticking = true;
-      void this.tick()
+      if (scheduling || this.#stopped) return;
+      scheduling = true;
+      void this.#scheduleBackgroundTick(onError)
         .catch((error: unknown) => {
           if (this.#stopped || isStorageClosedError(error)) return;
           onError?.(error);
         })
         .finally(() => {
-          ticking = false;
+          scheduling = false;
         });
     }, intervalMs);
     timer.unref?.();

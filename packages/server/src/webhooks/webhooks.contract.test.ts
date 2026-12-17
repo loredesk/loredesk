@@ -27,12 +27,13 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
 import { createApp } from "../app.js";
-import { startNodeServer } from "../node-server.js";
+import { type StartNodeServerWebhookOptions, startNodeServer } from "../node-server.js";
 import {
   createPinnedWebhookLookup,
   createPinnedWebhookTransport,
   WebhookDispatcher,
-  type WebhookFetch,
+  type WebhookDispatcherOptions,
+  type WebhookTransport,
 } from "./index.js";
 
 const PUBLIC_LOOKUP: WebhookDnsLookup = async (hostname) => {
@@ -147,14 +148,20 @@ describe("webhooks REST contracts and dispatcher", () => {
     });
     expect(badCt.status).toBe(415);
 
-    // 4. Invalid URL, SSRF URL, unknown kinds rejected with 400 INVALID_INPUT
+    // 4. Invalid URL, SSRF URL (incl. 6to4/Teredo), unknown kinds, and short/invalid secrets rejected with 400 INVALID_INPUT
     for (const payload of [
       { url: "ftp://hooks.example.com/a" },
       { url: "http://127.0.0.1:8080/hook" },
       { url: "http://169.254.169.254/latest/meta-data/" },
+      { url: "http://[2002:7f00:1::]/hook" },
+      { url: "http://[2002:a9fe:a9fe::]/hook" },
+      { url: "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/hook" },
       { url: "https://hooks.example.com/a", kinds: ["unknown.kind"] },
       { url: "https://hooks.example.com/a", kinds: [] },
       { url: "https://hooks.example.com/a", secret: "" },
+      { url: "https://hooks.example.com/a", secret: "too-short-15chr" },
+      { url: "https://hooks.example.com/a", secret: " ".repeat(20) },
+      { url: "https://hooks.example.com/a", secret: "x".repeat(513) },
     ]) {
       const res = await tokenApp.request("/api/v1/webhooks", {
         method: "POST",
@@ -405,13 +412,10 @@ describe("webhooks REST contracts and dispatcher", () => {
       url: "https://hooks.example.com/redirect",
     });
 
-    const fetchedUrls: { url: string; redirect: RequestInit["redirect"] }[] = [];
-    const fakeFetch: WebhookFetch = async (url, init) => {
-      fetchedUrls.push({ url, redirect: init.redirect });
-      return new Response(null, {
-        status: 302,
-        headers: { location: "http://127.0.0.1:9999/secret" },
-      });
+    const deliveredTargets: { url: string; pinnedAddress: string }[] = [];
+    const fakeTransport: WebhookTransport = async (req) => {
+      deliveredTargets.push({ url: req.url.href, pinnedAddress: req.pinnedAddress.address });
+      return { status: 302 };
     };
 
     // Simulate DNS rebinding of rebind.example.com to cloud metadata after registration
@@ -425,7 +429,7 @@ describe("webhooks REST contracts and dispatcher", () => {
     const dispatcher = new WebhookDispatcher({
       webhooks: desk.webhooks,
       clock,
-      fetch: fakeFetch,
+      transport: fakeTransport,
       lookup: deliveryLookup,
     });
 
@@ -440,9 +444,9 @@ describe("webhooks REST contracts and dispatcher", () => {
     expect(tick.delivered).toBe(0);
     expect(tick.retrying).toBe(2);
 
-    // Rebind target must NOT have been fetched at all
-    expect(fetchedUrls).toEqual([
-      { url: "https://hooks.example.com/redirect", redirect: "manual" },
+    // Rebind target must NOT have been sent to transport at all
+    expect(deliveredTargets).toEqual([
+      { url: "https://hooks.example.com/redirect", pinnedAddress: "93.184.216.34" },
     ]);
 
     const rebindDeliveries = await desk.webhooks.listDeliveries(whRebind.id);
@@ -483,19 +487,18 @@ describe("webhooks REST contracts and dispatcher", () => {
     const attemptedSeqs: number[] = [];
     const observedTimestamps: string[] = [];
     const failSeqs = new Set<number>([1]);
-    const fakeFetch: WebhookFetch = async (_url, init) => {
-      const headers = init.headers as Record<string, string>;
-      const ts = headers[WEBHOOK_TIMESTAMP_HEADER];
+    const fakeTransport: WebhookTransport = async (req) => {
+      const ts = req.headers[WEBHOOK_TIMESTAMP_HEADER];
       if (ts) observedTimestamps.push(ts);
-      const body = JSON.parse(String(init.body)) as { seq: number };
+      const body = JSON.parse(req.body) as { seq: number };
       attemptedSeqs.push(body.seq);
-      return new Response(null, { status: failSeqs.has(body.seq) ? 500 : 200 });
+      return { status: failSeqs.has(body.seq) ? 500 : 200 };
     };
 
     const dispatcher = new WebhookDispatcher({
       webhooks: desk.webhooks,
       clock,
-      fetch: fakeFetch,
+      transport: fakeTransport,
       lookup: PUBLIC_LOOKUP,
     });
 
@@ -600,11 +603,11 @@ describe("webhooks REST contracts and dispatcher", () => {
     const clock = createFakeClock("2026-12-16T10:00:00.000Z");
     let statusToReturn = 503;
     const deliveredBodies: unknown[] = [];
-    const fakeFetch: WebhookFetch = async (_url, init) => {
+    const fakeTransport: WebhookTransport = async (req) => {
       if (statusToReturn === 200) {
-        deliveredBodies.push(JSON.parse(String(init.body)));
+        deliveredBodies.push(JSON.parse(req.body));
       }
-      return new Response(null, { status: statusToReturn });
+      return { status: statusToReturn };
     };
 
     // Process 1: register webhook, write concept, first attempt fails (503) -> pending retry
@@ -615,7 +618,7 @@ describe("webhooks REST contracts and dispatcher", () => {
       clock,
       uiDir: false,
       writeDiscovery: false,
-      webhooks: { lookup: PUBLIC_LOOKUP, fetch: fakeFetch, enabled: false },
+      webhooks: { lookup: PUBLIC_LOOKUP, transport: fakeTransport, enabled: false },
     });
     const wh = await server1.desk.webhooks.register("human:local", {
       url: "https://hooks.example.com/persist",
@@ -640,7 +643,7 @@ describe("webhooks REST contracts and dispatcher", () => {
       clock,
       uiDir: false,
       writeDiscovery: false,
-      webhooks: { lookup: PUBLIC_LOOKUP, fetch: fakeFetch, enabled: false },
+      webhooks: { lookup: PUBLIC_LOOKUP, transport: fakeTransport, enabled: false },
     });
     cleanups.push(() => server2.close());
 
@@ -660,14 +663,14 @@ describe("webhooks REST contracts and dispatcher", () => {
       receiverStarted = resolve;
     });
 
-    const slowFetch: WebhookFetch = (_url, init) =>
-      new Promise<Response>((resolve, reject) => {
+    const slowTransport: WebhookTransport = (req) =>
+      new Promise((resolve, reject) => {
         receiverStarted();
         const onAbort = () => reject(new Error("aborted"));
-        init.signal?.addEventListener("abort", onAbort, { once: true });
+        req.signal.addEventListener("abort", onAbort, { once: true });
         releaseReceiver = () => {
-          init.signal?.removeEventListener("abort", onAbort);
-          resolve(new Response("ok", { status: 200 }));
+          req.signal.removeEventListener("abort", onAbort);
+          resolve({ status: 200 });
         };
       });
 
@@ -681,7 +684,7 @@ describe("webhooks REST contracts and dispatcher", () => {
       writeDiscovery: false,
       webhooks: {
         lookup: PUBLIC_LOOKUP,
-        fetch: slowFetch,
+        transport: slowTransport,
         requestTimeoutMs: 30_000,
         enabled: false,
       },
@@ -735,12 +738,12 @@ describe("webhooks REST contracts and dispatcher", () => {
       url: "https://hooks.example.com/error",
     });
 
-    const flakyFetch: WebhookFetch = (url, init) => {
-      if (url.endsWith("/error")) {
+    const flakyTransport: WebhookTransport = (req) => {
+      if (req.url.pathname.endsWith("/error")) {
         return Promise.reject(new Error("connect ECONNREFUSED"));
       }
-      return new Promise<Response>((_resolve, reject) => {
-        init.signal?.addEventListener("abort", () => reject(new Error("AbortError")), {
+      return new Promise((_resolve, reject) => {
+        req.signal.addEventListener("abort", () => reject(new Error("AbortError")), {
           once: true,
         });
       });
@@ -749,7 +752,7 @@ describe("webhooks REST contracts and dispatcher", () => {
     const dispatcher = new WebhookDispatcher({
       webhooks: desk.webhooks,
       clock,
-      fetch: flakyFetch,
+      transport: flakyTransport,
       lookup: PUBLIC_LOOKUP,
       requestTimeoutMs: 40,
     });
@@ -874,10 +877,10 @@ describe("webhooks REST contracts and dispatcher", () => {
       const agent = await desk.actors.addActor("agent:bot", { withToken: true });
 
       let failureMode: "network_echo_secret" | "timeout" = "network_echo_secret";
-      const flakyFetch: WebhookFetch = (_url, init) => {
+      const flakyTransport: WebhookTransport = (req) => {
         if (failureMode === "timeout") {
-          return new Promise<Response>((_resolve, reject) => {
-            init.signal?.addEventListener(
+          return new Promise((_resolve, reject) => {
+            req.signal.addEventListener(
               "abort",
               () => reject(new Error(`aborted with ${distinctiveSecret}`)),
               { once: true },
@@ -897,7 +900,7 @@ describe("webhooks REST contracts and dispatcher", () => {
         webhooks: {
           allowPrivate: false,
           lookup,
-          fetch: flakyFetch,
+          transport: flakyTransport,
           requestTimeoutMs: 25,
           enabled: false,
         },
@@ -994,7 +997,19 @@ describe("webhooks REST contracts and dispatcher", () => {
             headers: { ...humanAuth, "content-type": "application/json" },
             body: JSON.stringify({
               url: "https://hooks.example.com/events",
-              secret: "   ",
+              secret: " ".repeat(20),
+            }),
+          }),
+        },
+        {
+          name: "400 too-short secret (< 16 chars)",
+          status: 400,
+          response: await fetch(`${server.url}/api/v1/webhooks`, {
+            method: "POST",
+            headers: { ...humanAuth, "content-type": "application/json" },
+            body: JSON.stringify({
+              url: "https://hooks.example.com/events",
+              secret: "short-secret-15",
             }),
           }),
         },
@@ -1691,28 +1706,27 @@ describe("webhooks REST contracts and dispatcher", () => {
       sentAtSeconds: number;
     }[] = [];
 
-    const fakeFetch: WebhookFetch = async (_url, init) => {
+    const fakeTransport: WebhookTransport = async (req) => {
       if (shouldFail) {
-        return new Response(null, { status: 500 });
+        return { status: 500 };
       }
-      const rawBody = String(init.body);
+      const rawBody = req.body;
       const parsed = WebhookDeliveryBodySchema.parse(JSON.parse(rawBody));
-      const headers = init.headers as Record<string, string>;
       deliveredSeqs.push(parsed.seq);
       deliveredSnapshots.push({
         seq: parsed.seq,
         rawBody,
-        timestamp: headers[WEBHOOK_TIMESTAMP_HEADER] ?? "",
-        signature: headers[WEBHOOK_SIGNATURE_HEADER] ?? "",
+        timestamp: req.headers[WEBHOOK_TIMESTAMP_HEADER] ?? "",
+        signature: req.headers[WEBHOOK_SIGNATURE_HEADER] ?? "",
         sentAtSeconds: Math.floor(Date.parse(clock.now()) / 1000),
       });
-      return new Response("ok", { status: 200 });
+      return { status: 200 };
     };
 
     const dispatcher = new WebhookDispatcher({
       webhooks: desk.webhooks,
       clock,
-      fetch: fakeFetch,
+      transport: fakeTransport,
       lookup: PUBLIC_LOOKUP,
     });
 
@@ -1891,5 +1905,462 @@ describe("webhooks REST contracts and dispatcher", () => {
         }),
       ).toBe(true);
     }
+  });
+
+  it("falls back to the next vetted IP address on pre-connect errors with the real pinned transport, and records failure when all refuse", async () => {
+    const received: {
+      url: string | undefined;
+      host: string | undefined;
+      timestamp: string | undefined;
+      signature: string | undefined;
+      rawBody: string;
+    }[] = [];
+
+    // Real HTTP receiver listening ONLY on 127.0.0.1 (not ::1)
+    const receiver = await startLocalReceiver((req, rawBody, res) => {
+      received.push({
+        url: req.url,
+        host: req.headers.host,
+        timestamp: req.headers[WEBHOOK_TIMESTAMP_HEADER.toLowerCase()] as string | undefined,
+        signature: req.headers[WEBHOOK_SIGNATURE_HEADER.toLowerCase()] as string | undefined,
+        rawBody,
+      });
+      res.statusCode = 200;
+      res.end("ok");
+    }, "127.0.0.1");
+    cleanups.push(() => receiver.close());
+
+    // Bind and immediately close a temporary server to get an unused port where both ::1 and 127.0.0.1 refuse
+    const closedReceiver = await startLocalReceiver((_req, _rawBody, res) => {
+      res.statusCode = 200;
+      res.end("ok");
+    }, "127.0.0.1");
+    const closedPort = closedReceiver.port;
+    await closedReceiver.close();
+
+    // Lookup returns ::1 FIRST, then 127.0.0.1 (the classic localhost IPv6-first dual-stack case)
+    const dualStackLookup: WebhookDnsLookup = async (hostname) => {
+      if (hostname === "localhost") {
+        return [
+          { address: "::1", family: 6 },
+          { address: "127.0.0.1", family: 4 },
+        ];
+      }
+      throw new Error(`ENOTFOUND ${hostname}`);
+    };
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { allowPrivate: true, lookup: dualStackLookup },
+    });
+    cleanups.push(() => desk.close());
+
+    const whOk = await desk.webhooks.register("human:owner", {
+      url: `http://localhost:${receiver.port}/fallback`,
+    });
+    const whAllRefuse = await desk.webhooks.register("human:owner", {
+      url: `http://localhost:${closedPort}/refused`,
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "company/fallback-test",
+      type: "Note",
+      body: "Verify ::1 -> 127.0.0.1 fallback",
+    });
+
+    // Uses the REAL default pinned transport (no transport override)
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      allowPrivate: true,
+      lookup: dualStackLookup,
+    });
+
+    const tick = await dispatcher.tick();
+    expect(tick.enqueued).toBe(2);
+    expect(tick.delivered).toBe(1);
+    expect(tick.retrying).toBe(1);
+
+    // Fallback succeeded against 127.0.0.1 with original Host header and valid signature
+    expect(received).toHaveLength(1);
+    expect(received[0]?.url).toBe("/fallback");
+    expect(received[0]?.host).toBe(`localhost:${receiver.port}`);
+    expect(
+      verifyWebhookSignature(
+        whOk.secret,
+        received[0]?.timestamp ?? "",
+        received[0]?.rawBody ?? "",
+        received[0]?.signature ?? "",
+        { nowSeconds: Math.floor(Date.parse(clock.now()) / 1000) },
+      ),
+    ).toBe(true);
+
+    // When ALL addresses refuse, delivery is recorded as a single failed attempt in retry backoff
+    const refusedDeliveries = await desk.webhooks.listDeliveries(whAllRefuse.id);
+    expect(refusedDeliveries).toHaveLength(1);
+    expect(refusedDeliveries[0]?.status).toBe("pending");
+    expect(refusedDeliveries[0]?.attempts).toBe(1);
+    expect(refusedDeliveries[0]?.last_error).toBeDefined();
+  });
+
+  it("does not fall back to another address after an HTTP error status or timeout of an established request", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const multiLookup: WebhookDnsLookup = async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "93.184.216.35", family: 4 },
+    ];
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: multiLookup },
+    });
+    cleanups.push(() => desk.close());
+
+    const whHttpErr = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/http-500",
+    });
+    const whTimeout = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/established-timeout",
+    });
+    const whConnectFallback = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/connect-fallback",
+    });
+
+    const attemptedIps: Record<string, string[]> = {
+      "/http-500": [],
+      "/established-timeout": [],
+      "/connect-fallback": [],
+    };
+    const transport: WebhookTransport = (req) => {
+      attemptedIps[req.url.pathname]?.push(req.pinnedAddress.address);
+      if (req.url.pathname === "/http-500") {
+        return Promise.resolve({ status: 500 });
+      }
+      if (req.url.pathname === "/established-timeout") {
+        return new Promise((_resolve, reject) => {
+          req.signal.addEventListener("abort", () => reject(new Error("Request timed out")), {
+            once: true,
+          });
+        });
+      }
+      if (req.pinnedAddress.address === "93.184.216.34") {
+        const err = new Error("connect EHOSTUNREACH") as NodeJS.ErrnoException;
+        err.code = "EHOSTUNREACH";
+        return Promise.reject(err);
+      }
+      return Promise.resolve({ status: 200 });
+    };
+
+    await desk.changes.write("human:owner", {
+      id: "company/no-fallback-check",
+      type: "Note",
+      body: "Verify fallback boundaries",
+    });
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: multiLookup,
+      transport,
+      requestTimeoutMs: 40,
+    });
+    const tick = await dispatcher.tick();
+    expect(tick.delivered).toBe(1);
+    expect(tick.retrying).toBe(2);
+
+    // HTTP 500 and established request timeout MUST NOT try the second address
+    expect(attemptedIps["/http-500"]).toEqual(["93.184.216.34"]);
+    expect(attemptedIps["/established-timeout"]).toEqual(["93.184.216.34"]);
+    // Pre-connect EHOSTUNREACH falls back to the second vetted address
+    expect(attemptedIps["/connect-fallback"]).toEqual(["93.184.216.34", "93.184.216.35"]);
+
+    expect((await desk.webhooks.listDeliveries(whHttpErr.id))[0]?.attempts).toBe(1);
+    expect((await desk.webhooks.listDeliveries(whTimeout.id))[0]?.last_error).toContain(
+      "Request timed out after 40ms",
+    );
+    expect((await desk.webhooks.listDeliveries(whConnectFallback.id))[0]?.status).toBe("delivered");
+  });
+
+  it("disallows any unpinned fetch delivery path at both type and runtime level", async () => {
+    // Compile-time assertions: neither WebhookDispatcherOptions nor StartNodeServerWebhookOptions accepts `fetch`.
+    type AssertFalse<T extends false> = T;
+    const _noDispatcherFetch: AssertFalse<
+      "fetch" extends keyof WebhookDispatcherOptions ? true : false
+    > = false;
+    const _noServerWebhookFetch: AssertFalse<
+      "fetch" extends keyof StartNodeServerWebhookOptions ? true : false
+    > = false;
+    expect(_noDispatcherFetch).toBe(false);
+    expect(_noServerWebhookFetch).toBe(false);
+
+    // Runtime check: default transport connects to the pinned address returned by lookup
+    // even for an `.invalid` hostname that cannot resolve via real DNS, and ignores any cast `fetch` key.
+    const receivedHosts: string[] = [];
+    const receiver = await startLocalReceiver((req, _rawBody, res) => {
+      receivedHosts.push(req.headers.host ?? "");
+      res.statusCode = 200;
+      res.end("ok");
+    }, "127.0.0.1");
+    cleanups.push(() => receiver.close());
+
+    const pinnedLookup: WebhookDnsLookup = async (hostname) => {
+      if (hostname === "unpinned-proof.invalid") {
+        return [{ address: "127.0.0.1", family: 4 }];
+      }
+      throw new Error(`ENOTFOUND ${hostname}`);
+    };
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { allowPrivate: true, lookup: pinnedLookup },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.webhooks.register("human:owner", {
+      url: `http://unpinned-proof.invalid:${receiver.port}/hook`,
+    });
+    await desk.changes.write("human:owner", {
+      id: "company/pinned-only",
+      type: "Note",
+      body: "Always uses pinned transport",
+    });
+
+    let rogueFetchCalled = false;
+    const optionsWithRogueFetch = {
+      webhooks: desk.webhooks,
+      clock,
+      allowPrivate: true,
+      lookup: pinnedLookup,
+      fetch: () => {
+        rogueFetchCalled = true;
+        return Promise.reject(new Error("unpinned fetch must never be called"));
+      },
+    } as unknown as WebhookDispatcherOptions;
+
+    const dispatcher = new WebhookDispatcher(optionsWithRogueFetch);
+    const tick = await dispatcher.tick();
+    expect(tick.delivered).toBe(1);
+    expect(rogueFetchCalled).toBe(false);
+    expect(receivedHosts).toEqual([`unpinned-proof.invalid:${receiver.port}`]);
+  });
+
+  it("isolates webhooks so a hanging receiver never delays deliveries to healthy webhooks while keeping per-webhook seq ordering and concurrency cap", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: PUBLIC_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    const whHanging = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/hanging-a",
+    });
+    const whHealthy = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/healthy-b",
+    });
+
+    let hangingStarted!: () => void;
+    const hangingStartedPromise = new Promise<void>((resolve) => {
+      hangingStarted = resolve;
+    });
+    let releaseHanging: (() => void) | undefined;
+    const healthyDeliveredSeqs: number[] = [];
+    let healthyInFlight = 0;
+    let maxHealthyConcurrent = 0;
+    let totalInFlight = 0;
+    let maxTotalConcurrent = 0;
+
+    const transport: WebhookTransport = (req) => {
+      totalInFlight += 1;
+      maxTotalConcurrent = Math.max(maxTotalConcurrent, totalInFlight);
+
+      if (req.url.pathname === "/hanging-a") {
+        return new Promise((resolve, reject) => {
+          hangingStarted();
+          const onAbort = () => {
+            totalInFlight -= 1;
+            reject(new Error("aborted"));
+          };
+          req.signal.addEventListener("abort", onAbort, { once: true });
+          releaseHanging = () => {
+            req.signal.removeEventListener("abort", onAbort);
+            totalInFlight -= 1;
+            resolve({ status: 200 });
+          };
+        });
+      }
+
+      healthyInFlight += 1;
+      maxHealthyConcurrent = Math.max(maxHealthyConcurrent, healthyInFlight);
+      const parsed = JSON.parse(req.body) as { seq: number };
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          healthyDeliveredSeqs.push(parsed.seq);
+          healthyInFlight -= 1;
+          totalInFlight -= 1;
+          resolve({ status: 200 });
+        }, 5);
+      });
+    };
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: PUBLIC_LOOKUP,
+      transport,
+      requestTimeoutMs: 30_000,
+      concurrency: 2,
+    });
+    cleanups.push(async () => {
+      dispatcher.stop();
+    });
+
+    // Emit two initial events
+    await desk.changes.write("human:owner", { id: "notes/iso-1", type: "Note", body: "One" });
+    await desk.changes.write("human:owner", { id: "notes/iso-2", type: "Note", body: "Two" });
+
+    // Start background polling with short tick interval
+    const stop = dispatcher.start({ tickIntervalMs: 15 });
+    await hangingStartedPromise;
+
+    // Wait for healthy webhook B to deliver BOTH events 1 and 2 while A is STILL hanging
+    const waitUntil = async (predicate: () => Promise<boolean>, timeoutMs = 2_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error("Timed out waiting for condition");
+    };
+
+    await waitUntil(async () => {
+      const bDeliveries = await desk.webhooks.listDeliveries(whHealthy.id);
+      return bDeliveries.length === 2 && bDeliveries.every((d) => d.status === "delivered");
+    });
+
+    // Assert A's first delivery is STILL 'delivering' while B's deliveries are 'delivered'
+    const aDeliveriesMid = await desk.webhooks.listDeliveries(whHanging.id);
+    expect(aDeliveriesMid[0]?.status).toBe("delivering");
+    expect(aDeliveriesMid[1]?.status).toBe("pending");
+
+    // Emit a 3rd event WHILE A is STILL hanging; next background tick must NOT be blocked by A!
+    await desk.changes.write("human:owner", { id: "notes/iso-3", type: "Note", body: "Three" });
+
+    await waitUntil(async () => {
+      const bDeliveries = await desk.webhooks.listDeliveries(whHealthy.id);
+      return bDeliveries.length === 3 && bDeliveries.every((d) => d.status === "delivered");
+    });
+
+    // Emit a 4th event while A is STILL hanging and verify direct `await dispatcher.tick()` also
+    // resolves immediately for healthy webhook B without waiting for A.
+    await desk.changes.write("human:owner", { id: "notes/iso-4", type: "Note", body: "Four" });
+    const directTick = await dispatcher.tick();
+    expect(directTick.delivered).toBeGreaterThanOrEqual(0);
+    await waitUntil(async () => {
+      const bDeliveries = await desk.webhooks.listDeliveries(whHealthy.id);
+      return bDeliveries.length === 4 && bDeliveries.every((d) => d.status === "delivered");
+    });
+
+    // A's delivery 1 is STILL 'delivering' while B has delivered all 4 in strict ascending seq order
+    expect((await desk.webhooks.listDeliveries(whHanging.id))[0]?.status).toBe("delivering");
+    expect(healthyDeliveredSeqs).toEqual([1, 2, 3, 4]);
+    // Strict single-flight per webhook and global concurrency cap honoured
+    expect(maxHealthyConcurrent).toBe(1);
+    expect(maxTotalConcurrent).toBeLessThanOrEqual(2);
+
+    // Release hanging receiver A and stop cleanly
+    releaseHanging?.();
+    await waitUntil(async () => {
+      const aDeliveries = await desk.webhooks.listDeliveries(whHanging.id);
+      return aDeliveries[0]?.status === "delivered";
+    });
+    stop();
+  });
+
+  it("keeps delivery backoff and failure state untouched on PATCH enabled:true for an already-enabled webhook", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: {
+        lookup: PUBLIC_LOOKUP,
+        backoffMs: [30_000],
+        maxAttempts: 2,
+        maxConsecutiveFailures: 3,
+      },
+    });
+    cleanups.push(() => desk.close());
+
+    const human = await desk.actors.addActor("human:owner", { withToken: true });
+    const tokenApp = createApp({ desk, authMode: "token" });
+
+    const createRes = await tokenApp.request("/api/v1/webhooks", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${human.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        url: "https://hooks.example.com/backoff",
+        secret: "a-16-char-secret",
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = WebhookCreateOutputSchema.parse(await createRes.json());
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: PUBLIC_LOOKUP,
+      transport: async () => ({ status: 503 }),
+    });
+
+    await desk.changes.write("human:owner", { id: "notes/b1", type: "Note", body: "One" });
+    await desk.changes.write("human:owner", { id: "notes/b2", type: "Note", body: "Two" });
+
+    // Exhaust event 1 (2 attempts -> consecutive_failures = 1, still enabled) and fail event 2 once (in backoff)
+    await dispatcher.tick(); // b1 attempt 1
+    clock.advance(30_000);
+    await dispatcher.tick(); // b1 attempt 2 (failed, consecutive_failures=1) + b2 attempt 1 (pending, next_attempt_at=+30s)
+
+    const beforeDeliveries = await desk.webhooks.listDeliveries(created.id);
+    expect(beforeDeliveries[0]).toMatchObject({ status: "failed", attempts: 2 });
+    expect(beforeDeliveries[1]).toMatchObject({ status: "pending", attempts: 1 });
+    const expectedNextAttemptAt = beforeDeliveries[1]?.next_attempt_at;
+    expect(expectedNextAttemptAt).toBe("2026-12-16T10:01:00.000Z");
+
+    // Advance 5s (still inside backoff) and PATCH {"enabled": true} on the ALREADY ENABLED webhook
+    clock.advance(5_000);
+    const patchRes = await tokenApp.request(`/api/v1/webhooks/${created.id}`, {
+      method: "PATCH",
+      headers: {
+        authorization: `Bearer ${human.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchSummary = WebhookSummarySchema.parse(await patchRes.json());
+    expect(patchSummary.disabled).toBe(false);
+    expect(patchSummary.consecutive_failures).toBe(1);
+
+    // Delivery state (attempts, next_attempt_at, failed row) must be completely unchanged!
+    const afterDeliveries = await desk.webhooks.listDeliveries(created.id);
+    expect(afterDeliveries[0]).toMatchObject({ status: "failed", attempts: 2 });
+    expect(afterDeliveries[1]).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      next_attempt_at: expectedNextAttemptAt,
+    });
   });
 });

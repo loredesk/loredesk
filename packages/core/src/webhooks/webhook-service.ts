@@ -1,5 +1,6 @@
 import type { Clock } from "../clock.js";
 import { EVENT_KINDS } from "../contracts/common.js";
+import { WEBHOOK_SECRET_MAX_LENGTH, WEBHOOK_SECRET_MIN_LENGTH } from "../contracts/webhooks.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, parseActorId, type RandomBytes } from "../ids.js";
 import type { Storage } from "../storage/types.js";
@@ -298,11 +299,12 @@ export class WebhookService {
       if (
         typeof input.secret !== "string" ||
         input.secret.trim().length === 0 ||
-        input.secret.length > 512
+        input.secret.length < WEBHOOK_SECRET_MIN_LENGTH ||
+        input.secret.length > WEBHOOK_SECRET_MAX_LENGTH
       ) {
         throw new LoredeskError(
           "INVALID_INPUT",
-          "Webhook secret must be a non-empty string (max 512 characters)",
+          `Webhook secret must be a non-empty string (${WEBHOOK_SECRET_MIN_LENGTH}-${WEBHOOK_SECRET_MAX_LENGTH} characters)`,
         );
       }
     }
@@ -366,8 +368,10 @@ export class WebhookService {
   }
 
   /**
-   * Re-enables a webhook (humans only; idempotent if already enabled).
-   * Resets `disabled = 0`, clears `disabled_at` / `disabled_reason`, resets
+   * Re-enables a disabled webhook (humans only).
+   * When the webhook is already enabled, this is a strict no-op: delivery state (`attempts`,
+   * `next_attempt_at`, pending/failed deliveries) and `consecutive_failures` are preserved untouched.
+   * When disabled, resets `disabled = 0`, clears `disabled_at` / `disabled_reason`, resets
    * `consecutive_failures = 0`, resets all `failed` and `pending` deliveries back to
    * `pending` with `attempts = 0` and `next_attempt_at = now`, and enqueues any matching
    * events with `events.seq > last_delivered_seq` so delivery resumes strictly in ascending
@@ -382,13 +386,19 @@ export class WebhookService {
     const now = this.#clock.now();
 
     return this.#storage.transaction(async (tx) => {
-      const existing = await tx.get<{
-        id: string;
-        kinds: string;
-        last_delivered_seq: number;
-      }>("SELECT id, kinds, last_delivered_seq FROM webhooks WHERE id = ?", [id]);
+      const existing = await tx.get<WebhookListRow & { last_delivered_seq: number }>(
+        `SELECT id, url, kinds, created_by, created_at, disabled, disabled_at,
+                disabled_reason, consecutive_failures, last_error, last_delivered_seq
+         FROM webhooks
+         WHERE id = ?`,
+        [id],
+      );
       if (!existing) {
         throw new LoredeskError("NOT_FOUND", `Webhook '${id}' not found`, { id });
+      }
+
+      if (existing.disabled === 0) {
+        return rowToWebhookSummary(existing);
       }
 
       await tx.run(
@@ -540,12 +550,17 @@ export class WebhookService {
   async claimDueDeliveries(options?: {
     claimLeaseMs?: number;
     limit?: number;
+    excludeWebhookIds?: Iterable<string>;
+    startAfterWebhookId?: string;
   }): Promise<ClaimedWebhookDelivery[]> {
     const claimLeaseMs = Math.max(
       1_000,
       Math.trunc(options?.claimLeaseMs ?? DEFAULT_WEBHOOK_CLAIM_LEASE_MS),
     );
     const limit = Math.max(1, Math.trunc(options?.limit ?? 50));
+    const excluded =
+      options?.excludeWebhookIds !== undefined ? new Set(options.excludeWebhookIds) : undefined;
+    const startAfterWebhookId = options?.startAfterWebhookId;
     const now = this.#clock.now();
     const staleBefore = new Date(Date.parse(now) - claimLeaseMs).toISOString();
 
@@ -553,10 +568,18 @@ export class WebhookService {
       const webhooks = await tx.all<{ id: string; url: string; secret: string }>(
         "SELECT id, url, secret FROM webhooks WHERE disabled = 0 ORDER BY id ASC",
       );
+      let orderedWebhooks = webhooks;
+      if (startAfterWebhookId !== undefined) {
+        const startIndex = webhooks.findIndex((wh) => wh.id > startAfterWebhookId);
+        if (startIndex > 0) {
+          orderedWebhooks = [...webhooks.slice(startIndex), ...webhooks.slice(0, startIndex)];
+        }
+      }
       const claimed: ClaimedWebhookDelivery[] = [];
 
-      for (const wh of webhooks) {
+      for (const wh of orderedWebhooks) {
         if (claimed.length >= limit) break;
+        if (excluded?.has(wh.id)) continue;
 
         // Inspect ONLY the earliest uncompleted delivery for this webhook to preserve ordering.
         const head = await tx.get<{

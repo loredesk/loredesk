@@ -80,7 +80,6 @@ export {
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookDispatcherStartOptions,
-  type WebhookFetch,
   type WebhookTickResult,
   type WebhookTransport,
   type WebhookTransportRequest,

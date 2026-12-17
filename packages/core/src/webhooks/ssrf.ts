@@ -172,6 +172,30 @@ function classifyIpv6Groups(g: readonly number[]): IpClassification {
     return classifyIpv4Octets(embeddedIpv4);
   }
 
+  // 6to4 transition prefix 2002::/16 (embedded IPv4 in bits 16..47 = g1, g2)
+  if (g0 === 0x2002) {
+    const sixToFourIpv4: [number, number, number, number] = [
+      (g1 >>> 8) & 0xff,
+      g1 & 0xff,
+      (g2 >>> 8) & 0xff,
+      g2 & 0xff,
+    ];
+    return classifyIpv4Octets(sixToFourIpv4);
+  }
+
+  // Teredo tunneling prefix 2001:0000::/32 (obfuscated client IPv4 in g6, g7 XOR 0xffffffff)
+  if (g0 === 0x2001 && g1 === 0x0000) {
+    const invG6 = g6 ^ 0xffff;
+    const invG7 = g7 ^ 0xffff;
+    const teredoClientIpv4: [number, number, number, number] = [
+      (invG6 >>> 8) & 0xff,
+      invG6 & 0xff,
+      (invG7 >>> 8) & 0xff,
+      invG7 & 0xff,
+    ];
+    return classifyIpv4Octets(teredoClientIpv4);
+  }
+
   // Deprecated IPv4-compatible ::/96 (excluding :: and ::1 handled above)
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
     const inner = classifyIpv4Octets(embeddedIpv4);

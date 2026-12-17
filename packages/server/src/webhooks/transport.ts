@@ -26,6 +26,17 @@ export interface PinnedWebhookTransportOptions {
   ca?: string | Buffer | readonly (string | Buffer)[];
 }
 
+const connectedSocketErrors = new WeakSet<object>();
+
+/**
+ * Returns true if the given transport error occurred on a socket after TCP connect had
+ * already completed (meaning the request may already have been sent and must not fall back
+ * to another IP address).
+ */
+export function wasWebhookErrorAfterConnect(error: unknown): boolean {
+  return typeof error === "object" && error !== null && connectedSocketErrors.has(error);
+}
+
 function abortReasonToError(reason: unknown): Error {
   if (reason instanceof Error) return reason;
   if (typeof reason === "string" && reason.trim() !== "") return new Error(reason);
@@ -199,7 +210,21 @@ export function createPinnedWebhookTransport(
 
       request.signal.addEventListener("abort", onAbort, { once: true });
 
+      let connected = false;
+      req.on("socket", (socket) => {
+        if (socket.connecting) {
+          socket.once("connect", () => {
+            connected = true;
+          });
+        } else {
+          connected = true;
+        }
+      });
+
       req.on("error", (err) => {
+        if (connected) {
+          connectedSocketErrors.add(err);
+        }
         rejectOnce(err);
       });
 
