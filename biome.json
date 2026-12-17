@@ -6,7 +6,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!**/*.md", "!**/dist", "!**/coverage", "!pnpm-lock.yaml"]
+    "includes": ["**", "!**/*.md", "!fixtures", "!**/dist", "!**/coverage", "!pnpm-lock.yaml"]
   },
   "formatter": {
     "enabled": true,

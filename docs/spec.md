@@ -225,7 +225,7 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 - **Granting or revoking actor roles** (`loredesk actor role grant|revoke|list`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`): writes `actor_roles` directly in the local SQLite database; never exposed over REST or MCP. `actor role` commands and `actor add` require `--db` on the desk host and refuse `--url`; `connect --url ... --role sleeper` remains supported and prints a stderr warning naming the local database path that received the role because `--url` only sets the server address in the printed client snippets.
 - **Managing path-prefix ACL rules** (`loredesk acl set <actor> <prefix> <none|read|write>`, `loredesk acl unset <actor> <prefix>`, `loredesk acl list [<actor>]`): writes `acl` directly in the local SQLite database on the desk host and refuses `--url` (read-only inspection is available via `GET /api/v1/acl` and the `acl` field of `actors`). Because the host CLI bypasses ACL, the desk owner can never lock themselves out.
 - **Inspecting sleep status** (`loredesk sleep --status [--db <path>] [--json]`): reads recent sleeps, running sleep, last persisted server triggers, and next-due estimate from the local database on the desk host; refuses `--url`.
-- **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
+- **Importing from a local folder or archive** (`loredesk import <path> [--from okf|obsidian|notion|confluence]`): reads OKF bundles (folder) or Obsidian vaults, Notion Markdown & CSV exports, and Confluence HTML space exports (folder or `.zip`) from the desk host filesystem.
 - **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
 
 ### Path-prefix ACL
@@ -1379,7 +1379,7 @@ loredesk init [--template personal|dev|business] # new desk (empty or from start
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
 loredesk connect <actor>      # print local stdio snippets (add --url <base> [--rotate], --role sleeper)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
-loredesk import <dir>         # OKF bundle or plain Markdown folder
+loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
 loredesk export <dir>         # clean OKF bundle with index.md and log.md
 loredesk actor add <id>       # register actor (--print-token, --role sleeper)
 loredesk actor list           # list registered actors
@@ -1418,6 +1418,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `personal`) |
+| `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `obsidian`, `notion`, or `confluence` (folder or `.zip`) |
 | `--json` | – | `false` | Machine-readable JSON output |
 | `--sleep-every <duration>` | `LOREDESK_SLEEP_EVERY` | off | Emit `sleep.due` when this duration (e.g. `30m`, `6h`, `24h`, `7d`) has elapsed since the last committed sleep (or desk creation/first tick) |
 | `--sleep-after <n>` | `LOREDESK_SLEEP_AFTER` | off | Emit `sleep.due` when at least `N` non-sleep changes have occurred since the last committed sleep |
@@ -1425,6 +1426,16 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
 | `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | Opt-in: allow the sleeper to read non-expired `agent:*` (`agent` and `task` scope) scratchpads as `scratch_candidates` and stage `promote` ops creating new `draft` concepts; off by default, recorded on each `sleeps` row and persisted for `loredesk sleep --status` |
 | – | `LOREDESK_WEBHOOK_ALLOW_PRIVATE` | `0` (off) | Opt-in: permit loopback and private network webhook targets (for local runtimes); link-local/metadata, unspecified, and multicast/reserved targets remain blocked |
+
+### Importers (`--from`)
+
+`loredesk import <path> --from <okf|obsidian|notion|confluence>` imports offline from a local folder (all sources) or `.zip` archive (`obsidian`, `notion`, `confluence`; `okf` remains folder-only) as **one atomic, revertible `import` change** through `ChangeService` (default log message `import <source> <label>`). No Markdown files are written to disk during conversion.
+
+- **Common rules:** source paths are deterministically slugified to valid OKF concept IDs (ASCII-folded, lowercased, OKF-reserved `index`/`log` suffixed as `index-page`/`log-page`, collisions resolved deterministically with `-2`, `-3`, … and `ID_COLLISION` warnings), making re-imports idempotent. Internal links are rewritten to relative `.md` links resolved by `links.ts`; broken links emit `BROKEN_LINK` warnings without failing the import. Binary attachments are not stored: inline embeds become `[attachment: <filename>]` placeholders and each skipped file is reported on stderr (`skipped <path>: <reason>`) and in `--json` (`skipped_sources: [{ path, reason }]`).
+- **Obsidian (`--from obsidian`):** converts `.md` notes, mapping YAML `tags`/`tag` and inline `#tags` (outside code/headings/URLs) into OKF `tags`, preserving `aliases`/`alias` and unknown frontmatter keys in `extra`, resolving wikilinks (`[[Note]]`, `[[Note|Label]]`, `[[Note#Heading|Label]]`, `![[Note]]`) by exact path → basename → alias (case-insensitive), and skipping `.canvas` and binary attachments.
+- **Notion (`--from notion`):** imports Notion "Markdown & CSV" exports (automatically unpacking one level of nested `Export-…-Part-1.zip` archives), stripping 32-hex ID suffixes, preserving parent/child hierarchy, extracting leading `# Title` and database row `Key: Value` properties (`Tags` → `tags`, rest → `extra.notion`), converting `.csv` databases (preferring `_all.csv`) to GFM tables with title-column links to row concepts, and skipping `.html` files with a message directing users to Markdown & CSV export.
+- **Confluence (`--from confluence`):** imports Confluence Data Center/Server HTML space exports, turning `index.html` into the space home concept (slugified space name, never `index`), building parent paths from `ol#breadcrumbs` (excluding the space root), converting `#main-content` with a built-in safe HTML→Markdown converter (stripping page metadata banners and the `Attachments:` section), rewriting internal `<Title>_<pageId>.html` / `<pageId>.html` links, silently skipping `styles/` and `images/`, and reporting `attachments/`.
+- **Safety & limits:** folder walks use `lstat` and never follow symlinks (`symlink not followed`); ZIP archives enforce zip-slip (`..`, absolute, Windows drive, NUL, symlink), encrypted/unsupported method, and deflate `maxOutputLength` zip-bomb checks; all importers strip `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `<noscript>`, `<template>`, `<svg>`, `<form>`, `on*` event attributes, and `javascript:`/`data:`/`vbscript:` URLs. Resource caps: max 20,000 files, 32 MiB per file, 256 MiB total. See [`docs/importers.md`](importers.md) for per-source examples.
 
 ---
 

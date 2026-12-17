@@ -146,6 +146,18 @@ export {
   validateConceptId,
   validateSlug,
 } from "./ids.js";
+export {
+  IMPORT_FROM_FORMATS,
+  IMPORT_SOURCES,
+  type ImportFromFormat,
+  type ImportFromOptions,
+  type ImportFromResult,
+  type ImportSourceFormat,
+  importFrom,
+  isImportFromFormat,
+  isImportSourceFormat,
+  type SkippedSourceItem,
+} from "./importers/index.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
 export { exportBundle, renderBundle } from "./okf/export.js";
 export { importBundle, importFiles, walkMarkdownFiles } from "./okf/import.js";
