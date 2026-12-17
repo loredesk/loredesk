@@ -19,9 +19,9 @@ const PUBLISHED_VERSIONS = ["0.1.0", "0.1.1"] as const;
 const MIGRATION_FILE_RE = /^\d{3}_[a-z0-9_]+\.sql$/;
 const NPM_REGISTRY_URL = "https://registry.npmjs.org";
 const PREFLIGHT_FETCH_TIMEOUT_MS = 15_000;
-const PREFLIGHT_PROCESS_TIMEOUT_MS = 25_000;
-const PACK_FETCH_TIMEOUT_MS = 30_000;
-const PACK_PROCESS_TIMEOUT_MS = 120_000;
+const PREFLIGHT_PROCESS_TIMEOUT_MS = 45_000;
+const PACK_FETCH_TIMEOUT_MS = 20_000;
+const PACK_PROCESS_TIMEOUT_MS = 50_000;
 
 const NOT_FOUND_RE =
   /\bE404\b|npm (?:error|ERR!) 404\b|404\s+(?:Not Found|No match found|The requested resource)/i;
@@ -97,7 +97,7 @@ function assertPublishedVersionReachable(
         "version",
         `--registry=${NPM_REGISTRY_URL}`,
         "--prefer-online",
-        "--fetch-retries=0",
+        "--fetch-retries=1",
         `--fetch-timeout=${PREFLIGHT_FETCH_TIMEOUT_MS}`,
       ],
       {
@@ -154,7 +154,7 @@ async function listExpectedMigrationIds(): Promise<string[]> {
 async function fetchPublishedTarball(
   version: string,
   destRoot: string,
-  preflightedVersions?: Set<string>,
+  preflightedVersions: Set<string>,
 ): Promise<{ tarball: string; npxEnv: NodeJS.ProcessEnv }> {
   const packDir = join(destRoot, `pack-${version}`);
   const npmCache = join(destRoot, `npm-cache-${version}`);
@@ -164,9 +164,9 @@ async function fetchPublishedTarball(
   const npxEnv = createIsolatedNpxEnv(npmCache);
   const spec = `loredesk@${version}`;
 
-  if (!preflightedVersions?.has(version)) {
+  if (!preflightedVersions.has(version)) {
     assertPublishedVersionReachable(version, { cwd: destRoot, env: npxEnv });
-    preflightedVersions?.add(version);
+    preflightedVersions.add(version);
   }
 
   try {
@@ -178,7 +178,7 @@ async function fetchPublishedTarball(
         "--pack-destination",
         packDir,
         `--registry=${NPM_REGISTRY_URL}`,
-        "--fetch-retries=0",
+        "--fetch-retries=1",
         `--fetch-timeout=${PACK_FETCH_TIMEOUT_MS}`,
       ],
       {
