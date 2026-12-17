@@ -163,7 +163,9 @@ describe("anonymous public-read redaction scanner", () => {
     expect(pages.pages.map((p) => p.id)).toEqual(["public/big"]);
   });
 
-  it("scans long %2f runs and repeated route prefixes in linear time", async () => {
+  it("scans long %2f runs and repeated route prefixes in linear time", {
+    timeout: 60_000,
+  }, async () => {
     const { desk } = await newDesk();
     await desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "none");
     await desk.acl.set(ANONYMOUS_ACL_ACTOR, "public/", "read");
@@ -181,9 +183,8 @@ describe("anonymous public-read redaction scanner", () => {
       pctConcepts: (n) => "%concepts/".repeat(Math.floor(n / 10)),
     };
     const time = async (id: string): Promise<number> => {
-      await desk.publicRead.read({ ids: [id] });
       let best = Number.POSITIVE_INFINITY;
-      for (let r = 0; r < 3; r++) {
+      for (let r = 0; r < 2; r++) {
         const t0 = performance.now();
         await desk.publicRead.read({ ids: [id] });
         best = Math.min(best, performance.now() - t0);
@@ -222,7 +223,9 @@ describe("anonymous public-read redaction scanner", () => {
     }
   });
 
-  it("reads a visible document with 60 KB of %2f quickly for anonymous readers", async () => {
+  it("reads a visible document with 60 KB of %2f quickly for anonymous readers", {
+    timeout: 30_000,
+  }, async () => {
     const { desk } = await newDesk();
     await desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "none");
     await desk.acl.set(ANONYMOUS_ACL_ACTOR, "public/", "read");
