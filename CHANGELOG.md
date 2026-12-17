@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Claude Desktop `.mcpb` bundle (manifest, build script `scripts/build-mcpb.mjs`, CI workflow artifact `"loredesk-mcpb"`; nothing is published or attached to releases).
+
 ### Changed
 
 - CI: the `publish-mcp` workflow now waits (retrying every 30 s for up to 30 min) until the `server.json` version is visible on npm before publishing to the MCP Registry, and fails with a readable error on timeout.
