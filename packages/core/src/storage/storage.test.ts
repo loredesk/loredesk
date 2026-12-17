@@ -607,9 +607,19 @@ describe("migrations", () => {
       [now()],
     );
 
-    const applied = await migrate(s, all, now);
+    const applied = await migrate(
+      s,
+      all.filter((m) => m.id < "014"),
+      now,
+    );
     expect(applied).toEqual(["013_scratch_promotion_version"]);
-    expect(await migrate(s, all, now)).toEqual([]);
+    expect(
+      await migrate(
+        s,
+        all.filter((m) => m.id < "014"),
+        now,
+      ),
+    ).toEqual([]);
 
     const rows = await s.all<{ concept_id: string; concept_version: number | null }>(
       "SELECT concept_id, concept_version FROM scratch_promotions ORDER BY concept_id ASC",

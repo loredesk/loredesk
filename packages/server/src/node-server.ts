@@ -7,11 +7,32 @@ import {
   type Desk,
   openDesk,
   type SleepConfig,
+  type WebhookDnsLookup,
 } from "@loredesk/core";
 import type { Hono } from "hono";
 import { type AuthMode, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
+import {
+  parseWebhookAllowPrivateEnv,
+  WebhookDispatcher,
+  type WebhookFetch,
+} from "./webhooks/index.js";
+
+export interface StartNodeServerWebhookOptions {
+  /** Permit loopback/private webhook targets (default: `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1`, else false). */
+  allowPrivate?: boolean;
+  /** Injectable DNS lookup for SSRF checks (used by both registration and delivery). */
+  lookup?: WebhookDnsLookup;
+  /** Injectable fetch implementation for webhook delivery. */
+  fetch?: WebhookFetch;
+  /** Background webhook dispatcher tick interval in ms (default 1_000). */
+  tickIntervalMs?: number;
+  /** Per-request HTTP delivery timeout in ms (default 10_000). */
+  requestTimeoutMs?: number;
+  /** Start the background webhook dispatcher (default true). */
+  enabled?: boolean;
+}
 
 export interface StartNodeServerOptions {
   /** Existing desk to serve. When omitted, opens `dbPath`. */
@@ -44,6 +65,8 @@ export interface StartNodeServerOptions {
   sleep?: SleepConfig;
   /** Optional scheduler tick interval override in milliseconds (default 30_000). */
   schedulerTickMs?: number;
+  /** Optional webhook SSRF / dispatcher settings. */
+  webhooks?: StartNodeServerWebhookOptions;
 }
 
 export interface RunningNodeServer {
@@ -54,6 +77,7 @@ export interface RunningNodeServer {
   readonly authMode: AuthMode;
   readonly desk: Desk;
   readonly app: Hono;
+  readonly webhookDispatcher: WebhookDispatcher;
   close(): Promise<void>;
 }
 
@@ -93,6 +117,9 @@ export async function startNodeServer(
     ...(options.authMode !== undefined ? { authMode: options.authMode } : {}),
   });
 
+  const envAllowPrivate = parseWebhookAllowPrivateEnv(process.env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
+  const webhookAllowPrivate = options.webhooks?.allowPrivate ?? envAllowPrivate;
+
   const ownsDesk = options.desk === undefined;
   const desk =
     options.desk ??
@@ -104,7 +131,27 @@ export async function startNodeServer(
       ...(options.schedulerTickMs !== undefined
         ? { schedulerTickMs: options.schedulerTickMs }
         : {}),
+      webhooks: {
+        allowPrivate: webhookAllowPrivate,
+        ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
+      },
     }));
+
+  const effectiveAllowPrivate =
+    options.webhooks?.allowPrivate ?? (ownsDesk ? webhookAllowPrivate : desk.webhooks.allowPrivate);
+  const webhookDispatcher = new WebhookDispatcher({
+    webhooks: desk.webhooks,
+    clock: desk.clock,
+    allowPrivate: effectiveAllowPrivate,
+    ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
+    ...(options.webhooks?.fetch !== undefined ? { fetch: options.webhooks.fetch } : {}),
+    ...(options.webhooks?.tickIntervalMs !== undefined
+      ? { tickIntervalMs: options.webhooks.tickIntervalMs }
+      : {}),
+    ...(options.webhooks?.requestTimeoutMs !== undefined
+      ? { requestTimeoutMs: options.webhooks.requestTimeoutMs }
+      : {}),
+  });
 
   const app = createApp({
     desk,
@@ -121,6 +168,14 @@ export async function startNodeServer(
   const stopScheduler = desk.scheduler.start(
     options.schedulerTickMs !== undefined ? { tickIntervalMs: options.schedulerTickMs } : {},
   );
+  const stopWebhooks =
+    options.webhooks?.enabled === false
+      ? () => {}
+      : webhookDispatcher.start(
+          options.webhooks?.tickIntervalMs !== undefined
+            ? { tickIntervalMs: options.webhooks.tickIntervalMs }
+            : {},
+        );
 
   let server: ReturnType<typeof serve>;
   let actualPort: number;
@@ -139,6 +194,7 @@ export async function startNodeServer(
     server = started.server;
     actualPort = started.port;
   } catch (error) {
+    stopWebhooks();
     stopScheduler();
     stopSweep();
     if (ownsDesk) await desk.close();
@@ -161,6 +217,7 @@ export async function startNodeServer(
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    stopWebhooks();
     stopScheduler();
     stopSweep();
     if (useDiscovery) {
@@ -177,5 +234,5 @@ export async function startNodeServer(
     }
   };
 
-  return { url, host, port: actualPort, dbPath, authMode, desk, app, close };
+  return { url, host, port: actualPort, dbPath, authMode, desk, app, webhookDispatcher, close };
 }

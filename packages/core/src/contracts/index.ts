@@ -196,3 +196,20 @@ export {
   WriteInputSchema,
   WriteOutputSchema,
 } from "./tools.js";
+export {
+  WEBHOOK_KINDS,
+  type WebhookCreateContractInput,
+  type WebhookCreateContractOutput,
+  WebhookCreateInputSchema,
+  WebhookCreateOutputSchema,
+  type WebhookDeleteOutput,
+  WebhookDeleteOutputSchema,
+  type WebhookDeliveryBody,
+  WebhookDeliveryBodySchema,
+  type WebhookKind,
+  WebhookKindSchema,
+  type WebhookListOutput,
+  WebhookListOutputSchema,
+  type WebhookSummaryOutput,
+  WebhookSummarySchema,
+} from "./webhooks.js";

@@ -534,9 +534,17 @@ describe("REST API contract tests", () => {
     expect(tokenOrient.status).toBe(200);
     expect(OrientOutputSchema.parse(await tokenOrient.json()).actor).toBe("agent:rest-token");
 
-    // Webhooks arrive in a later v0.2 PR; POST/PATCH /api/v1/sleeps require sleeper role
+    // Webhooks validate input (and require human:*); POST/PATCH /api/v1/sleeps require sleeper role
     await assertErr(
       await req(app, "POST", "/api/v1/webhooks", { actor: "human:patryk", body: {} }),
+      "INVALID_INPUT",
+    );
+    await assertErr(
+      await req(app, "POST", "/api/v1/webhooks", { actor: "agent:sales", body: {} }),
+      "FORBIDDEN",
+    );
+    await assertErr(
+      await req(app, "GET", "/api/v1/nonexistent-route", { actor: "human:patryk" }),
       "NOT_FOUND",
     );
     await assertErr(

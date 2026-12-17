@@ -57,7 +57,14 @@ export type {
   WriteResult,
 } from "./concepts/types.js";
 export * from "./contracts/index.js";
-export { createDesk, type Desk, type DeskOptions, type OpenDeskOptions, openDesk } from "./desk.js";
+export {
+  createDesk,
+  type Desk,
+  type DeskOptions,
+  type OpenDeskOptions,
+  openDesk,
+  type WebhookDeskOptions,
+} from "./desk.js";
 export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
 export {
   CONCEPT_STATUSES,
@@ -321,3 +328,39 @@ export {
   type TaskUpdateInput,
   type TaskUpdateResult,
 } from "./tasks/types.js";
+export {
+  assertSafeWebhookUrl,
+  type ClaimedWebhookDelivery,
+  classifyIpAddress,
+  DEFAULT_WEBHOOK_BACKOFF_MS,
+  DEFAULT_WEBHOOK_CLAIM_LEASE_MS,
+  DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+  DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES,
+  defaultWebhookDnsLookup,
+  generateWebhookDeliveryId,
+  generateWebhookId,
+  generateWebhookSecret,
+  type IpClassification,
+  isBlockedWebhookIp,
+  type RecordFailureResult,
+  type ResolvedAddress,
+  type SafeWebhookUrlResult,
+  signWebhookPayload,
+  validateWebhookUrlSyntax,
+  verifyWebhookSignature,
+  WEBHOOK_DELIVERY_HEADER,
+  WEBHOOK_EVENT_HEADER,
+  WEBHOOK_SIGNATURE_HEADER,
+  type WebhookCreateInput,
+  type WebhookCreateResult,
+  type WebhookDeleteResult,
+  type WebhookDeliveryRecord,
+  type WebhookDeliveryStatus,
+  type WebhookDnsLookup,
+  type WebhookEventPayload,
+  WebhookService,
+  type WebhookServiceOptions,
+  type WebhookSummary,
+  type WebhookUrlCheckOptions,
+  webhookMatchesKind,
+} from "./webhooks/index.js";
