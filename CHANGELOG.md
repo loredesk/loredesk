@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Public desk indexable knowledge pages in `public-read` mode: server-rendered, JavaScript-free HTML at `/p`, `/p/`, and `/p/<concept-id>` (with Open Graph and Twitter link-preview tags, embedded 512×512 preview image at `/p/og-image.png`, breadcrumb, updated date, public-only backlinks, and `"Powered by Loredesk"` footer), `/sitemap.xml`, `/robots.txt`, `--public-url` / `LOREDESK_PUBLIC_URL` for canonical absolute URLs, anonymous rate limiting on the new routes, and strict `PublicReadService` redaction leaving `local` and `token` modes unchanged (#42).
 - Claude Desktop `.mcpb` bundle (manifest, build script `scripts/build-mcpb.mjs`, CI workflow artifact `"loredesk-mcpb"`; nothing is published or attached to releases).
 - One-click HTTPS MCP install links for Cursor (`cursor.com/en/install-mcp`) and VS Code / VS Code Insiders (`vscode.dev/redirect`), a Gemini CLI extension manifest (`gemini-extension.json`) at the repository root, and ready-made config snippets for Windsurf (Devin Desktop) and Zed, documented in `docs/install.md` and linked from the README.
 

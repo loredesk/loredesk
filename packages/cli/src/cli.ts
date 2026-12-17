@@ -97,6 +97,7 @@ export function formatHelp(): string {
     "  --require-token               Require Bearer token auth even on loopback (LOREDESK_REQUIRE_TOKEN=1)",
     "  --public-read                 Allow anonymous read-only access; writes need Bearer token (LOREDESK_PUBLIC_READ=1)",
     "  --public-rate-limit <rpm>     Anonymous requests/min in public-read mode (LOREDESK_PUBLIC_RATE_LIMIT, default 600; 0 disables)",
+    "  --public-url <url>            Public base URL for canonical/OG/sitemap/robots in public-read mode (LOREDESK_PUBLIC_URL)",
     "  --trust-proxy                 Trust CF-Connecting-IP / X-Forwarded-For for public-read rate limiting (LOREDESK_TRUST_PROXY=1; only behind a trusted proxy)",
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
@@ -405,6 +406,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     trustProxy: config.trustProxy,
     sleep: config.sleep,
     stderr: io.stderr,
+    ...(config.publicUrl !== undefined ? { publicUrl: config.publicUrl } : {}),
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
