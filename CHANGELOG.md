@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Regression test for atomic rollback on mid-commit `sleep_end` failures (rolling back revisions, change rows, `change_meta`, dream journal, `reads_since_sleep`, and events while leaving the sleep row cleanly `running` for retry or abort).
 - Promoting the same scratch note twice within one sleep under different concept ids is now rejected with `VERSION_CONFLICT` at `sleep_apply` time (including across separate `sleep_apply` calls) and skipped as a conflict at `sleep_end` commit time.
 - Migration `013_scratch_promotion_version.sql` records `scratch_promotions.concept_version` (backfilled from `concept_revisions`) so reverting a sleep promotion and later creating a new concept under the same id no longer hides the scratch candidate, while live promoted concepts (including edits and revert-of-revert restorations) still keep unchanged notes hidden.
+- Promoting a scratch note that already has a live promotion from any prior sleep (even under a new concept id) is now rejected with `VERSION_CONFLICT` at `sleep_apply` time and skipped in `conflicts` at `sleep_end` commit time, while still allowing re-promotion after the note's value changes or the promoted concept is reverted/tombstoned.
+- Ambiguous `<id>@<v>` reverts with custom `--log` messages (where state-identical earlier live revisions belong to multiple incarnations) and unresolvable/missing revert targets now start a distinct incarnation root instead of inheriting the prior incarnation, treating the promotion as not live so the scratch note is not hidden.
 
 ## [0.1.2] - Unreleased
 

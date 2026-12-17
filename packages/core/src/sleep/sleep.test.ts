@@ -15,6 +15,7 @@ import {
   computeDreamPacket,
   computeNearDuplicateSimilarity,
   DEFAULT_SLEEP_MAX_OPS,
+  loadLiveScratchPromotions,
   loadScratchCandidates,
   NEAR_DUPLICATE_THRESHOLD,
   SCRATCH_CANDIDATE_LIMIT,
@@ -2947,5 +2948,332 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toContain(
       "reused-id-note",
     );
+  });
+
+  it("blocks re-promoting a scratch note with a live promotion in later sleeps at apply and commit time, while allowing value changes and post-revert re-promotion", async () => {
+    const { desk, storage } = await openScratchDesk({ readsScratch: true });
+    await desk.actors.grantRole("agent:night-2", "sleeper");
+
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "p9-note",
+      value: "Remember to rotate signing keys quarterly.",
+    });
+
+    // 1. Sleep 1 promotes p9-note -> notes/p1 and commits
+    const s1 = await desk.sleep.begin("agent:night");
+    const origCand = s1.packet.scratch_candidates?.[0];
+    if (!origCand) throw new Error("Expected scratch candidate");
+
+    const a1 = await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: origCand.ref,
+          id: "notes/p1",
+          title: "Key Rotation",
+          why: "Promote key rotation note",
+        },
+      ],
+    });
+    expect(a1.staged).toBe(1);
+    const c1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Sleep 1 promoted notes/p1",
+    });
+    if (!c1.change_id) throw new Error("Expected sleep 1 change_id");
+    expect(c1.applied).toBe(1);
+    expect(c1.conflicts).toEqual([]);
+
+    // Trigger non-sleep work so a second sleep can begin even though scratch_candidates is empty
+    await desk.changes.write("agent:writer", {
+      id: "notes/unrelated",
+      type: "Note",
+      body: "Unrelated change to enable sleep 2",
+    });
+
+    // 2. Sleep 2 (same sleeper) remembers origCand.ref and tries to promote to a NEW id notes/p2 ->
+    //    rejected with VERSION_CONFLICT at sleep_apply time (and does not consume ops_left).
+    const s2 = await desk.sleep.begin("agent:night");
+    expect(s2.packet.scratch_candidates).toEqual([]);
+    const a2 = await desk.sleep.apply("agent:night", {
+      sleep_id: s2.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: origCand.ref,
+          id: "notes/p2",
+          why: "Re-promote remembered ref under new id",
+        },
+      ],
+    });
+    expect(a2.staged).toBe(0);
+    expect(a2.ops_left).toBe(DEFAULT_SLEEP_MAX_OPS);
+    expect(a2.rejected).toHaveLength(1);
+    expect(a2.rejected[0]).toMatchObject({ index: 0, code: "VERSION_CONFLICT" });
+    await desk.sleep.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: false,
+      summary: "Abort sleep 2",
+    });
+
+    // 3. Another sleeper actor after a human edits/publishes notes/p1 (still same incarnation) ->
+    //    still rejected with VERSION_CONFLICT at apply time.
+    await desk.changes.write("human:patryk", {
+      id: "notes/p1",
+      type: "Concept",
+      title: "Key Rotation",
+      body: "Remember to rotate signing keys quarterly (reviewed).",
+      status: "published",
+      expected_version: 1,
+    });
+    const s2b = await desk.sleep.begin("agent:night-2");
+    const a2b = await desk.sleep.apply("agent:night-2", {
+      sleep_id: s2b.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: origCand.ref,
+          id: "notes/p2-other-sleeper",
+          why: "Other sleeper tries remembered ref",
+        },
+      ],
+    });
+    expect(a2b.staged).toBe(0);
+    expect(a2b.rejected.map((r) => [r.index, r.code])).toEqual([[0, "VERSION_CONFLICT"]]);
+    await desk.sleep.end("agent:night-2", {
+      sleep_id: s2b.sleep_id,
+      commit: false,
+      summary: "Abort sleep 2b",
+    });
+
+    // 4. Commit-time guard (real race via revert-of-revert between sleep_apply and sleep_end):
+    //    Human reverts sleep 1 (tombstones notes/p1) -> sleep 3 stages promote to notes/p3 ->
+    //    before sleep_end, human reverts the revert (resurrecting notes/p1 in promoted incarnation) ->
+    //    sleep_end skips notes/p3 and reports it in conflicts.
+    const rev1 = await desk.changes.revert("human:patryk", c1.change_id);
+    if (!rev1.change) throw new Error("Expected revert change id");
+
+    const s3 = await desk.sleep.begin("agent:night");
+    expect(s3.packet.scratch_candidates?.map((c) => c.key)).toEqual(["p9-note"]);
+    const a3 = await desk.sleep.apply("agent:night", {
+      sleep_id: s3.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: origCand.ref,
+          id: "notes/p3",
+          why: "Promote after revert",
+        },
+      ],
+    });
+    expect(a3.staged).toBe(1);
+
+    // Resurrect notes/p1 before sleep 3 commits
+    const revOfRev = await desk.changes.revert("human:patryk", rev1.change);
+    if (!revOfRev.change) throw new Error("Expected revert-of-revert change id");
+
+    const c3 = await desk.sleep.end("agent:night", {
+      sleep_id: s3.sleep_id,
+      commit: true,
+      summary: "Sleep 3 commit after notes/p1 resurrected",
+    });
+    expect(c3.state).toBe("committed");
+    expect(c3.applied).toBe(0);
+    expect(c3.conflicts).toEqual([{ op_index: 0, id: "notes/p3" }]);
+    expect((await desk.changes.read({ ids: ["notes/p3"] })).missing).toEqual(["notes/p3"]);
+
+    // 5. After reverting notes/p1 again (tombstoned), re-promotion IS allowed (to a new id notes/p4)
+    await desk.changes.revert("human:patryk", revOfRev.change);
+    const s4 = await desk.sleep.begin("agent:night");
+    expect(s4.packet.scratch_candidates?.map((c) => c.key)).toEqual(["p9-note"]);
+    const a4 = await desk.sleep.apply("agent:night", {
+      sleep_id: s4.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: origCand.ref,
+          id: "notes/p4",
+          why: "Re-promote after tombstone",
+        },
+      ],
+    });
+    expect(a4.staged).toBe(1);
+    expect(a4.rejected).toEqual([]);
+    const c4 = await desk.sleep.end("agent:night", {
+      sleep_id: s4.sleep_id,
+      commit: true,
+      summary: "Sleep 4 re-promoted to notes/p4",
+    });
+    expect(c4.applied).toBe(1);
+    expect(c4.conflicts).toEqual([]);
+    expect((await desk.changes.read({ ids: ["notes/p4"] })).concepts).toHaveLength(1);
+
+    // 6. Changing the scratch note's value (different value_hash) allows promoting the updated note
+    //    even while notes/p4 is still live.
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "p9-note",
+      value: "Remember to rotate signing keys monthly (updated policy).",
+    });
+    const s5 = await desk.sleep.begin("agent:night");
+    const updatedCand = s5.packet.scratch_candidates?.find((c) => c.key === "p9-note");
+    if (!updatedCand) throw new Error("Expected updated scratch candidate");
+    expect(updatedCand.ref).not.toBe(origCand.ref);
+
+    const a5 = await desk.sleep.apply("agent:night", {
+      sleep_id: s5.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: updatedCand.ref,
+          id: "notes/p5",
+          why: "Promote updated note version",
+        },
+      ],
+    });
+    expect(a5.staged).toBe(1);
+    expect(a5.rejected).toEqual([]);
+    const c5 = await desk.sleep.end("agent:night", {
+      sleep_id: s5.sleep_id,
+      commit: true,
+      summary: "Sleep 5 promoted updated note",
+    });
+    expect(c5.applied).toBe(1);
+    expect(c5.conflicts).toEqual([]);
+    expect((await desk.changes.read({ ids: ["notes/p5"] })).concepts).toHaveLength(1);
+    expect((await loadLiveScratchPromotions(storage)).size).toBe(2);
+  });
+
+  it("treats ambiguous <id>@<v> reverts with custom --log and unresolvable revert targets as not live so the scratch note is not hidden", async () => {
+    const { desk, storage } = await openScratchDesk({ readsScratch: true });
+    const noteBody = "Keep circuit breakers per upstream.";
+
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "ambig-note",
+      value: noteBody,
+    });
+
+    // 1. Sleep 1 promotes ambig-note into guides/ambig (v1, draft, incarnation root 1)
+    const s1 = await desk.sleep.begin("agent:night");
+    const cand = s1.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: cand.ref,
+          id: "guides/ambig",
+          title: "Circuit Breakers",
+          why: "Promote circuit breaker note",
+        },
+      ],
+    });
+    const c1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Promoted guides/ambig",
+    });
+    if (!c1.change_id) throw new Error("Expected change_id");
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    // 2. Revert sleep (tombstone at v2), then human creates a brand-new concept under the same id
+    //    with the EXACT SAME state (v3, incarnation root 3) so two incarnations share the state.
+    await desk.changes.revert("human:patryk", c1.change_id);
+    await desk.changes.write("human:patryk", {
+      id: "guides/ambig",
+      type: "Concept",
+      title: "Circuit Breakers",
+      body: noteBody,
+      status: "draft",
+    });
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "ambig-note",
+    ]);
+
+    // 3. Delete (v4, tombstone) and revert back via id@1 with custom --log (v5):
+    //    earlier identical states belong to incarnations {1, 3} (ambiguous) -> NOT hidden.
+    await desk.changes.delete("human:patryk", { id: "guides/ambig" });
+    await desk.changes.revert("human:patryk", "guides/ambig@1", {
+      log: "bring back circuit breaker draft",
+    });
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "ambig-note",
+    ]);
+    expect((await loadLiveScratchPromotions(storage)).size).toBe(0);
+
+    // 4. Unambiguous default message (`revert guides/ambig@1`, v7) still hides the note:
+    await desk.changes.delete("human:patryk", { id: "guides/ambig" });
+    await desk.changes.revert("human:patryk", "guides/ambig@1");
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+    expect((await loadLiveScratchPromotions(storage)).size).toBe(1);
+
+    // 5. While LIVE in the promoted incarnation (v7 -> edit v8, currentRoot = 1),
+    //    an ambiguous id@v revert with custom --log (v9) MUST NOT inherit currentRoot = 1:
+    //    it starts a new root (9), so the note becomes a candidate again and can be promoted.
+    await desk.changes.write("human:patryk", {
+      id: "guides/ambig",
+      type: "Concept",
+      title: "Circuit Breakers",
+      body: `${noteBody}\nEdited while in promoted incarnation.`,
+      status: "draft",
+      expected_version: 7,
+    });
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    await desk.changes.revert("human:patryk", "guides/ambig@3", {
+      log: "restore identical draft over live promoted incarnation",
+    });
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "ambig-note",
+    ]);
+    expect((await loadLiveScratchPromotions(storage)).size).toBe(0);
+
+    // 6. Unresolvable/missing revert target while live in promoted incarnation also starts a
+    //    distinct root instead of inheriting currentRoot:
+    //    restore unambiguously to v1 (v10 -> hidden), then append a synthetic live revert revision
+    //    whose `reverts` change id did not touch guides/ambig (missing target).
+    await desk.changes.delete("human:patryk", { id: "guides/ambig" });
+    await desk.changes.revert("human:patryk", "guides/ambig@1");
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    const unrelated = await desk.changes.write("human:patryk", {
+      id: "guides/other",
+      type: "Note",
+      body: "Unrelated change",
+    });
+    const unrelatedChangeNum = Number(unrelated.change.slice(2));
+    const revRow = await storage.get<{
+      version: number;
+      snapshot: string | null;
+      body_hash: string | null;
+    }>(
+      "SELECT version, snapshot, body_hash FROM concept_revisions WHERE concept_id = 'guides/ambig' ORDER BY version DESC LIMIT 1",
+    );
+    if (!revRow) throw new Error("Expected latest revision");
+    const synthChange = await storage.get<{ id: number }>(
+      `INSERT INTO changes (at, actor, kind, message, reverts)
+       VALUES (?, 'human:patryk', 'revert', 'synthetic missing-target revert', ?)
+       RETURNING id`,
+      [desk.clock.now(), unrelatedChangeNum],
+    );
+    if (!synthChange) throw new Error("Expected synthetic change");
+    await storage.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta, content_author)
+       VALUES ('guides/ambig', ?, ?, ?, ?, NULL, 'human:patryk')`,
+      [revRow.version + 1, synthChange.id, revRow.snapshot, revRow.body_hash],
+    );
+    await storage.run("UPDATE concepts SET version = ? WHERE id = 'guides/ambig'", [
+      revRow.version + 1,
+    ]);
+
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "ambig-note",
+    ]);
+    expect((await loadLiveScratchPromotions(storage)).size).toBe(0);
   });
 });

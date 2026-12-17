@@ -35,6 +35,7 @@ import {
   DEFAULT_MAX_CANDIDATES,
   DEFAULT_SLEEP_MAX_OPS,
   type DreamPacket,
+  loadLiveScratchPromotions,
   loadScratchCandidates,
   MAX_MAX_CANDIDATES,
   MIN_MAX_CANDIDATES,
@@ -532,6 +533,10 @@ export class SleepService {
             if (meta) stagedPromoteNotes.add(scratchNoteKey(meta));
           }
         }
+        const livePromotedNotes =
+          sleepReadsScratch && input.ops.some((op) => op?.op === "promote")
+            ? await loadLiveScratchPromotions(tx)
+            : undefined;
         const newlyStaged: StagedSleepOp[] = [];
         const rejected: SleepRejectedOp[] = [];
         const drafted: number[] = [];
@@ -561,6 +566,7 @@ export class SleepService {
             now: scope.now,
             stagedPromoteIds,
             stagedPromoteNotes,
+            ...(livePromotedNotes !== undefined ? { livePromotedNotes } : {}),
           });
           if (!check.ok) {
             rejected.push({
@@ -704,7 +710,12 @@ export class SleepService {
         const applied: StagedSleepOp[] = [];
         const draftedApplied: StagedSleepOp[] = [];
         const promotedApplied: StagedSleepOp[] = [];
-        const committedPromoteNotes = new Set<string>();
+        // Tracks scratch notes with live promotions (from prior sleeps and earlier ops in this sleep)
+        // so re-promoting an already-live note is skipped as a conflict at commit time.
+        const livePromotedNotes =
+          sleepRow.reads_scratch === 1 && stagedOps.some((item) => item.op.op === "promote")
+            ? await loadLiveScratchPromotions(tx)
+            : new Set<string>();
         const conflicts: SleepConflict[] = [];
         const journalConflicts: { op_index: number; id: string; staged: StagedSleepOp }[] = [];
 
@@ -913,7 +924,7 @@ export class SleepService {
                 continue;
               }
               const noteKey = scratchNoteKey(meta);
-              if (committedPromoteNotes.has(noteKey)) {
+              if (livePromotedNotes.has(noteKey)) {
                 recordConflict(i, op.id, staged);
                 continue;
               }
@@ -962,7 +973,7 @@ export class SleepService {
                   scope.now,
                 ],
               );
-              committedPromoteNotes.add(noteKey);
+              livePromotedNotes.add(noteKey);
               applied.push(staged);
               promotedApplied.push(staged);
               break;
