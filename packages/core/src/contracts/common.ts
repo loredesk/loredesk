@@ -8,6 +8,42 @@ export const TaskStateNameSchema = z.enum(TASK_STATES);
 export const ProjectStateNameSchema = z.enum(PROJECT_STATES);
 export const ScratchOpSchema = z.enum(SCRATCH_OPS);
 
+/** Documented desk event kinds (docs/spec.md "Events"). */
+export const EVENT_KINDS = [
+  "concept.written",
+  "concept.status_changed",
+  "change.reverted",
+  "project.created",
+  "task.created",
+  "task.assigned",
+  "task.claimed",
+  "task.released",
+  "task.blocked",
+  "task.unblocked",
+  "task.commented",
+  "task.ready",
+  "task.done",
+  "task.cancelled",
+  "task.due",
+  "task.remind",
+  "task.recurred",
+  "lease.expired",
+  "sleep.due",
+  "sleep.committed",
+  "sleep.aborted",
+] as const;
+
+export type EventKind = (typeof EVENT_KINDS)[number];
+export const EventKindSchema = z.enum(EVENT_KINDS);
+
+/** Payload carried by `sleep.due` events emitted by the scheduler. */
+export const SleepDuePayloadSchema = z.object({
+  reason: z.enum(["every", "after"]),
+  changes_since: z.number().int().nonnegative(),
+  last_sleep_at: z.string().nullable(),
+});
+export type SleepDuePayload = z.infer<typeof SleepDuePayloadSchema>;
+
 export const TaskRefSchema = z.object({
   type: z.string().min(1).describe("Reference type, e.g. 'pr', 'branch', 'commit', 'doc'"),
   url: z.string().optional().describe("External URL for the reference"),

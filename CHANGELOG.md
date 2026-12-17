@@ -15,6 +15,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - All seven sleep consolidation operations (`rewrite`, `merge` with `mdast` inbound link rewriting and `loredesk.merged_into` archiving, `link`, `salience`, `archive`, `retag`, `describe_section`) with op limits (`OP_LIMIT`), draft protection (`DRAFT_PROTECTED`), human-edit protection (`HUMAN_PROTECTED` / draft revisions), lease-expiry auto-abort (`SLEEP_NOT_RUNNING`, `sleep.aborted`), and per-op commit conflict skipping (`VERSION_CONFLICT`).
 - Single-transaction `kind = 'sleep'` commits writing a draft `SleepReport` dream journal at `sleep/<YYYY-MM-DD>` (with `-2`, `-3`, … suffixes if taken), resetting `concept_stats.reads_since_sleep`, and emitting `sleep.committed`.
 - Migration `009_sleep_meta.sql` (`change_meta`) recording before/after link weights/kinds, salience, and section descriptions so `revert c-<n>` atomically restores pre-sleep metadata alongside concept revisions.
+- Deterministic in-process scheduler (`packages/core/src/scheduler/`) with injectable clock, active cleanup of expired sleep leases (`sleep.aborted`), and durable `sleep.due` trigger evaluation (`--sleep-every <duration>`, `--sleep-after <N>`, default off; deduplicated across restarts via `desk_settings`).
+- `sleep.due` inbox delivery for actors holding the `sleeper` role (excluded from non-sleeper inboxes and anonymous `public-read` events).
+- Sleep CLI flags and environment variables: `--sleep-every` (`LOREDESK_SLEEP_EVERY`), `--sleep-after` (`LOREDESK_SLEEP_AFTER`), `--sleep-max-ops` (`LOREDESK_SLEEP_MAX_OPS`, default `200`), and `--sleep-protect human|none` (`LOREDESK_SLEEP_PROTECT`, default `human`), wired into both `loredesk serve` and embedded stdio `loredesk mcp`, with limits recorded on each `sleeps` row (migration `011_scheduler.sql`).
+- Host-side `loredesk sleep --status [--db <path>] [--json]` showing recent sleeps, running sleep state, last persisted triggers, and next-due estimate (refuses `--url`).
+
+### Changed
+
+- Drafts are now strictly read-only during sleep: `rewrite`, `retag`, `salience`, and `link` ops whose source or target is a draft are rejected with `DRAFT_PROTECTED` (alongside `merge`, `archive`, and publish), and `merge` inbound link rewiring skips drafts.
+- Sleep human-edit protection now follows the effective content author across reverts (`migration 010_content_author.sql`, `concept_revisions.content_author`, `contentAuthorOf`): audit actors on revert changes stay attributed to the reverter, while repeated sleep + human-revert cycles no longer lock agent-authored content and agent reverts never strip human protection.
+- Sleep `merge` now also rewires inbound wikilinks (`[[slug]]` and `[[slug|label]]`) outside code blocks and inline code, in addition to Markdown links.
+
+### Fixed
+
+- Public-read redaction now applies full draft-id and draft-link/wikilink redaction to change messages and summaries (including `kind = 'sleep'` changes visible to anonymous readers) across `changes`, `orient`, and `history`.
+- CLI `actor role grant|revoke|list`, `actor add`, and `sleep --status` now refuse `--url` with a clear error before touching any local database.
+- Regression test for atomic rollback on mid-commit `sleep_end` failures (rolling back revisions, change rows, `change_meta`, dream journal, `reads_since_sleep`, and events while leaving the sleep row cleanly `running` for retry or abort).
 
 ## [0.1.2] - Unreleased
 

@@ -1,4 +1,10 @@
-import { type AgentWriteMode, type Clock, formatErrorEnvelope, parseActorId } from "@loredesk/core";
+import {
+  type AgentWriteMode,
+  type Clock,
+  formatErrorEnvelope,
+  parseActorId,
+  type SleepConfig,
+} from "@loredesk/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -141,6 +147,10 @@ export interface StartStdioMcpOptions {
   publicRateLimit?: number;
   agentWrites?: AgentWriteMode;
   clock?: Clock;
+  /** Optional sleep trigger and guardrail settings for embedded stdio mode. */
+  sleep?: SleepConfig;
+  /** Optional scheduler tick interval override in milliseconds for embedded stdio mode. */
+  schedulerTickMs?: number;
   /** Override transport (for in-memory tests). Defaults to StdioServerTransport. */
   transport?: Transport;
 }
@@ -221,6 +231,8 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
     ...(options.agentWrites !== undefined ? { agentWrites: options.agentWrites } : {}),
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
+    ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+    ...(options.schedulerTickMs !== undefined ? { schedulerTickMs: options.schedulerTickMs } : {}),
   });
 
   let effectiveActor: string;

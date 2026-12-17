@@ -137,12 +137,13 @@ export async function appendRevision(
   changeId: number,
   state: ConceptState | null,
   previousBody: string | undefined,
+  contentAuthor: string | null = null,
 ): Promise<void> {
   const insert = (snapshot: string | null, hash: string | null, delta: Uint8Array | null) =>
     tx.run(
-      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [conceptId, version, changeId, snapshot, hash, delta],
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta, content_author)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [conceptId, version, changeId, snapshot, hash, delta, contentAuthor],
     );
   if (state === null) {
     await insert(null, null, null);

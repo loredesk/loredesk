@@ -1,4 +1,4 @@
-export { type CliConfig, type ParsedCli, parseCliArgs } from "./args.js";
+export { type CliConfig, type CliSleepConfig, type ParsedCli, parseCliArgs } from "./args.js";
 export {
   CLI_VERSION,
   type CliIo,

@@ -1,6 +1,9 @@
 export {
   ConceptSchema,
   ConceptStatusSchema,
+  EVENT_KINDS,
+  type EventKind,
+  EventKindSchema,
   InboxEventSchema,
   OrientSectionSchema,
   ProjectFieldsSchema,
@@ -10,6 +13,8 @@ export {
   ScratchOpSchema,
   ScratchUsageSchema,
   SearchHitSchema,
+  type SleepDuePayload,
+  SleepDuePayloadSchema,
   stripUndefined,
   TaskFieldsSchema,
   TaskRefSchema,

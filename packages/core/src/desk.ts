@@ -4,6 +4,7 @@ import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js
 import { GraphService } from "./graph/graph-service.js";
 import type { RandomBytes } from "./ids.js";
 import { PublicReadService } from "./public-read.js";
+import { Scheduler, type SleepConfig } from "./scheduler/index.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
 import { SleepService } from "./sleep/sleep-service.js";
@@ -19,6 +20,10 @@ export interface DeskOptions {
   agentWrites?: AgentWriteMode;
   random?: RandomBytes;
   scratch?: Pick<ScratchServiceOptions, "maxBytes" | "maxKeys" | "defaultTtlMs">;
+  /** Optional sleep trigger and guardrail configuration. */
+  sleep?: SleepConfig;
+  /** Optional scheduler tick interval override in milliseconds (default 30_000). */
+  schedulerTickMs?: number;
 }
 
 export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
@@ -38,6 +43,7 @@ export interface Desk {
   readonly inbox: InboxService;
   readonly scratch: ScratchService;
   readonly sleep: SleepService;
+  readonly scheduler: Scheduler;
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
   flushReadStats(): Promise<void>;
@@ -66,6 +72,22 @@ export function createDesk(options: DeskOptions): Desk {
     clock,
     changes,
     flushReadStats: () => changes.flushReadStats(),
+    ...(options.sleep?.maxOps !== undefined ? { maxOps: options.sleep.maxOps } : {}),
+    ...(options.sleep?.protect !== undefined ? { protect: options.sleep.protect } : {}),
+  });
+  const sleepTriggers: { every?: string; after?: number } = {};
+  if (options.sleep?.every !== undefined) sleepTriggers.every = options.sleep.every;
+  if (options.sleep?.after !== undefined) sleepTriggers.after = options.sleep.after;
+  const sleepLimits: { max_ops?: number; protect?: "human" | "none" } = {};
+  if (options.sleep?.maxOps !== undefined) sleepLimits.max_ops = options.sleep.maxOps;
+  if (options.sleep?.protect !== undefined) sleepLimits.protect = options.sleep.protect;
+  const scheduler = new Scheduler({
+    storage: options.storage,
+    clock,
+    changes,
+    sleep: sleepTriggers,
+    sleepLimits,
+    ...(options.schedulerTickMs !== undefined ? { tickIntervalMs: options.schedulerTickMs } : {}),
   });
   const graph = new GraphService({ storage: options.storage });
   const publicRead = new PublicReadService({
@@ -88,10 +110,12 @@ export function createDesk(options: DeskOptions): Desk {
     inbox,
     scratch,
     sleep,
+    scheduler,
     graph,
     publicRead,
     flushReadStats: () => changes.flushReadStats(),
     close: async () => {
+      scheduler.stop();
       await changes.close();
       await options.storage.close();
     },
@@ -108,5 +132,7 @@ export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
   if (options.agentWrites !== undefined) deskOptions.agentWrites = options.agentWrites;
   if (options.random !== undefined) deskOptions.random = options.random;
   if (options.scratch !== undefined) deskOptions.scratch = options.scratch;
+  if (options.sleep !== undefined) deskOptions.sleep = options.sleep;
+  if (options.schedulerTickMs !== undefined) deskOptions.schedulerTickMs = options.schedulerTickMs;
   return createDesk(deskOptions);
 }

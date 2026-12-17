@@ -29,6 +29,8 @@ export {
   type ChangeScope,
   ChangeService,
   type CurrentConcept,
+  contentAuthorOf,
+  contentAuthorOfRevision,
   DEFAULT_READ_STATS_FLUSH_MS,
   loadSectionDescriptions,
   normalizeSectionPath,
@@ -120,6 +122,24 @@ export {
 } from "./okf/types.js";
 export { type PublicActorSummary, PublicReadService } from "./public-read.js";
 export {
+  DEFAULT_SCHEDULER_TICK_MS,
+  type PersistedSleepConfig,
+  parseSleepDuration,
+  Scheduler,
+  type SchedulerOptions,
+  type SchedulerStartOptions,
+  type SchedulerTickResult,
+  SLEEP_SETTING_ANCHOR_AT,
+  SLEEP_SETTING_CONFIG,
+  SLEEP_SETTING_DUE_PENDING,
+  type SleepConfig,
+  type SleepDuePendingState,
+  type SleepTriggerConfig,
+  validateSleepAfter,
+  validateSleepMaxOps,
+  validateSleepProtect,
+} from "./scheduler/index.js";
+export {
   DEFAULT_SCRATCH_MAX_BYTES,
   DEFAULT_SCRATCH_MAX_KEYS,
   DEFAULT_SCRATCH_SWEEP_INTERVAL_MS,
@@ -210,6 +230,7 @@ export {
 export {
   DEFAULT_SLEEP_LEASE_SECONDS,
   DEFAULT_SLEEP_PROTECT,
+  expireExpiredSleepsInScope,
   MAX_SLEEP_LEASE_SECONDS,
   MIN_SLEEP_LEASE_SECONDS,
   type SleepApplyInput,
@@ -220,9 +241,11 @@ export {
   type SleepEndResult,
   type SleepLimits,
   type SleepProtectMode,
+  type SleepRunSummary,
   SleepService,
   type SleepServiceOptions,
   type SleepState,
+  type SleepStatus,
 } from "./sleep/sleep-service.js";
 export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";

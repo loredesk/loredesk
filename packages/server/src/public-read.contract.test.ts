@@ -3501,17 +3501,34 @@ describe("public-read auth mode contract tests", () => {
       summary: "Aborted run",
     });
 
-    // 8. Anonymous REST/MCP events never expose sleep.committed or sleep.aborted
-    for (const kind of ["", "sleep.committed", "sleep.aborted"]) {
+    // 8. Anonymous REST/MCP events never expose sleep.committed, sleep.aborted, or sleep.due
+    const dueScheduler = new (await import("@loredesk/core")).Scheduler({
+      storage,
+      clock,
+      changes: desk.changes,
+      sleep: { after: 1 },
+    });
+    expect((await dueScheduler.tick()).dueEmitted).toBe(true);
+    expect(await desk.changes.listEvents({ kind: "sleep.due" })).toHaveLength(1);
+
+    for (const kind of ["", "sleep.committed", "sleep.aborted", "sleep.due"]) {
       const qs = kind ? `?kind=${encodeURIComponent(kind)}` : "";
       const eventsRes = await fetch(`${server.url}/api/v1/events${qs}`);
       expect(eventsRes.status).toBe(200);
       const eventsText = await eventsRes.text();
       expect(eventsText).not.toContain("sleep.committed");
       expect(eventsText).not.toContain("sleep.aborted");
+      expect(eventsText).not.toContain("sleep.due");
       expect(eventsText).not.toContain(SECRET_JOURNAL_MARKER);
       expect(eventsText).not.toContain("sleep/2026-12-16");
     }
+
+    const anonEventsMcp = (await anonClient.callTool({
+      name: "events",
+      arguments: { kind: "sleep.due" },
+    })) as ToolCallResult;
+    expect(anonEventsMcp.isError).not.toBe(true);
+    expect(parseToolJson(anonEventsMcp)).toEqual({ events: [] });
 
     // 9. Draft dream journal and human-protected draft revision are hidden from anonymous callers
     const journalRes = await fetch(`${server.url}/api/v1/concepts/sleep/2026-12-16`);
@@ -3533,5 +3550,107 @@ describe("public-read auth mode contract tests", () => {
 
     const conceptsAnon = await (await fetch(`${server.url}/api/v1/concepts?status=draft`)).text();
     expect(conceptsAnon).not.toContain("sleep/2026-12-16");
+  });
+
+  it("redacts draft slugs and dream journal slugs in sleep change summaries for anonymous readers while keeping kind=sleep visible", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await seedPublicDesk(desk);
+    await desk.actors.addActor("agent:night", { name: "Night Sleeper", withToken: true });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    // Sleep modifies a published concept (company/pricing) AND writes the draft dream journal
+    // sleep/2026-12-16, with a summary explicitly mentioning both a draft slug and the journal slug.
+    const sleep = await desk.sleep.begin("agent:night");
+    const applied = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/pricing",
+          expected_version: 1,
+          body: "Updated standard discount cap is 10%. See [Roadmap](./roadmap.md).",
+          why: "clarify pricing copy",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(1);
+    const committed = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary:
+        "Consolidated pricing; skipped internal/secret-draft and [[internal/secret-draft]] logged in sleep/2026-12-16",
+    });
+    expect(committed.state).toBe("committed");
+    expect(committed.report_id).toBe("sleep/2026-12-16");
+
+    // Also create a non-mixed change (no draft revision) whose message mentions a draft slug,
+    // a wikilink to a draft, and the draft journal slug.
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard discount cap is 10% (revised).",
+      status: "published",
+      expected_version: 2,
+      log: "Follow-up after sleep/2026-12-16 regarding internal/secret-draft and [[internal/secret-draft]]",
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Anonymous GET /api/v1/changes?kind=sleep sees that a sleep change happened,
+    //    without exposing the raw summary, draft slug, or draft journal slug.
+    const sleepChangesRes = await fetch(`${server.url}/api/v1/changes?kind=sleep`);
+    expect(sleepChangesRes.status).toBe(200);
+    const sleepChangesText = await sleepChangesRes.text();
+    expect(sleepChangesText).not.toContain("internal/secret-draft");
+    expect(sleepChangesText).not.toContain("sleep/2026-12-16");
+    const sleepChanges = JSON.parse(sleepChangesText) as {
+      changes: { id: string; kind: string; message?: string }[];
+    };
+    expect(
+      sleepChanges.changes.some((c) => c.id === committed.change_id && c.kind === "sleep"),
+    ).toBe(true);
+
+    // 2. Anonymous GET /api/v1/changes, /orient, and /concepts/company/pricing/history redact
+    //    draft slugs, wikilinks, and draft journal slugs everywhere.
+    for (const path of [
+      "/api/v1/changes",
+      "/api/v1/orient",
+      "/api/v1/concepts/company/pricing/history",
+    ]) {
+      const res = await fetch(`${server.url}${path}`);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).not.toContain("internal/secret-draft");
+      expect(text).not.toContain("sleep/2026-12-16");
+      expect(text).not.toContain("[[[redacted]]]");
+    }
+
+    // 3. Anonymous MCP `changes` tool matches REST redaction.
+    const anonClient = new Client({ name: "anon-changes-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+    const mcpChanges = (await anonClient.callTool({
+      name: "changes",
+      arguments: { kind: "sleep" },
+    })) as ToolCallResult;
+    expect(mcpChanges.isError).not.toBe(true);
+    const mcpText = JSON.stringify(parseToolJson(mcpChanges));
+    expect(mcpText).toContain('"kind":"sleep"');
+    expect(mcpText).not.toContain("internal/secret-draft");
+    expect(mcpText).not.toContain("sleep/2026-12-16");
   });
 });

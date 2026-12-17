@@ -426,4 +426,60 @@ describe("migrations", () => {
     ).map((r) => r.name);
     expect(indexes).toContain("sleeps_state_id");
   });
+
+  it("010_content_author and 011_scheduler migrate cleanly from 009 and backfill content_author and sleep limits", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock("2026-12-16T09:00:00.000Z").now;
+
+    await migrate(
+      s,
+      all.filter((m) => m.id < "010"),
+      now,
+    );
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "human:patryk",
+      "human",
+      "patryk",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:night",
+      "agent",
+      "night",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES ('2026-12-01T00:00:00.000Z', 'human:patryk', 'write', 'init')",
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot)
+       VALUES ('company/pricing', 1, 1, '{"type":"Policy"}')`,
+    );
+    await s.run(
+      `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, started_at)
+       VALUES ('agent:night', 'committed', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
+    );
+
+    const applied = await migrate(s, all, now);
+    expect(applied).toEqual(["010_content_author", "011_scheduler"]);
+
+    const rev = await s.get<{ content_author: string | null }>(
+      "SELECT content_author FROM concept_revisions WHERE concept_id = 'company/pricing' AND version = 1",
+    );
+    expect(rev).toEqual({ content_author: "human:patryk" });
+
+    const sleep = await s.get<{ max_ops: number; protect: string }>(
+      "SELECT max_ops, protect FROM sleeps WHERE id = 1",
+    );
+    expect(sleep).toEqual({ max_ops: 200, protect: "human" });
+
+    await s.run(
+      "INSERT INTO desk_settings (key, value, updated_at) VALUES ('sleep.config', '{}', ?)",
+      [now()],
+    );
+    expect(
+      await s.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = 'sleep.config'"),
+    ).toEqual({ value: "{}" });
+  });
 });

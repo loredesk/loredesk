@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ActorService } from "../actors.js";
+import { Scheduler } from "../scheduler/index.js";
 import { createTestDesk, type TestDesk } from "../testing.js";
 import { InboxService } from "./inbox-service.js";
 import { TaskService } from "./task-service.js";
@@ -324,5 +326,42 @@ describe("orient", () => {
         description: "Architecture decision records for ACME.",
       },
     ]);
+  });
+
+  it("delivers sleep.due via inbox only to actors holding the sleeper role", async () => {
+    const actors = new ActorService({ storage: desk.storage, clock: desk.clock });
+    await actors.grantRole("agent:night", "sleeper");
+    await desk.changes.write(HUMAN, { id: "kb/doc", type: "Note", body: "hello" });
+
+    const scheduler = new Scheduler({
+      storage: desk.storage,
+      clock: desk.clock,
+      changes: desk.changes,
+      sleep: { after: 1 },
+    });
+    const tick = await scheduler.tick();
+    expect(tick.dueEmitted).toBe(true);
+
+    // Sleeper receives sleep.due in inbox
+    const sleeperInbox = await inbox.inbox("agent:night");
+    expect(sleeperInbox.events).toHaveLength(1);
+    expect(sleeperInbox.events[0]).toMatchObject({
+      kind: "sleep.due",
+      concept_id: "",
+      actor: "system",
+    });
+    expect(sleeperInbox.events[0]?.summary).toContain("Sleep is due (after: 1 change");
+
+    // Cursor advances cleanly so repeated inbox calls do not repeat sleep.due
+    const secondPoll = await inbox.inbox("agent:night", { since: sleeperInbox.next_cursor });
+    expect(secondPoll.events).toEqual([]);
+
+    // Non-sleepers (agents and humans) do NOT receive sleep.due
+    expect((await inbox.inbox(AGENT)).events).toEqual([]);
+    expect((await inbox.inbox(HUMAN)).events).toEqual([]);
+
+    // After revoking sleeper role, the actor no longer sees sleep.due
+    await actors.revokeRole("agent:night", "sleeper");
+    expect((await inbox.inbox("agent:night")).events).toEqual([]);
   });
 });

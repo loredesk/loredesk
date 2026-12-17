@@ -48,6 +48,7 @@ import {
   extractPublicLinks,
   resolveDraftLinkTarget,
   textOf,
+  WIKI_LINK_RE,
 } from "./links.js";
 import type {
   SearchDocSnapshot,
@@ -74,7 +75,6 @@ export interface PublicActorSummary {
 
 const REDACTED = "[redacted]";
 const TOKEN_LITERAL_RE = /\bld_[A-Za-z0-9_-]{20,}\b/g;
-const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
 const AUTOLINK_RE = /<([^<>\s\r\n]+)>/g;
 const CODE_DEF_LINE_RE =
   /^[ \t]*\[([^\]\r\n]+)\]:[ \t]*(?:<([^<>\r\n]+)>|([^\s\r\n]+))(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?[ \t]*$/gm;
@@ -674,10 +674,10 @@ async function summarizePublicChange(
   );
   const names = touched.slice(0, 3).map((t) => {
     if (t.current_status !== null && t.current_status !== "draft" && t.current_title !== null) {
-      return ctx.redactText(t.current_title);
+      return ctx.redactMarkdown(t.current_title, "");
     }
     if (t.snapshot !== null) {
-      return ctx.redactText(decodeMeta(t.snapshot).title ?? t.concept_id);
+      return ctx.redactMarkdown(decodeMeta(t.snapshot).title ?? t.concept_id, "");
     }
     return t.concept_id;
   });
@@ -1086,7 +1086,7 @@ export class PublicReadService {
       if (change.has_hidden === 1 || change.message === null || change.message === "") {
         title = await summarizePublicChange(db, change.id, ctx);
       } else {
-        title = ctx.redactText(change.message);
+        title = ctx.redactMarkdown(change.message, "");
       }
       recent_changes.push({
         id: formatChangeId(change.id),
@@ -1466,7 +1466,7 @@ export class PublicReadService {
         };
         if (row.actor !== null) entry.actor = row.actor;
         if (row.has_hidden === 0 && row.message !== null) {
-          entry.message = ctx.redactText(row.message);
+          entry.message = ctx.redactMarkdown(row.message, "");
         }
         if (meta.title !== undefined) entry.title = ctx.redactText(meta.title);
         visible.push(entry);
@@ -1481,7 +1481,7 @@ export class PublicReadService {
         };
         if (row.actor !== null) entry.actor = row.actor;
         if (row.has_hidden === 0 && row.message !== null) {
-          entry.message = ctx.redactText(row.message);
+          entry.message = ctx.redactMarkdown(row.message, "");
         }
         visible.push(entry);
       }
@@ -1768,7 +1768,7 @@ export class PublicReadService {
         const publicSummary = await summarizePublicChange(this.#storage, row.id, ctx);
         if (publicSummary !== "") summary.message = publicSummary;
       } else if (row.message !== null) {
-        summary.message = ctx.redactText(row.message);
+        summary.message = ctx.redactMarkdown(row.message, "");
       }
       if (row.reverts !== null && row.reverts_public === 1) {
         summary.reverts = formatChangeId(row.reverts);

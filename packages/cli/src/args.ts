@@ -1,6 +1,22 @@
 import { parseArgs } from "node:util";
-import type { AgentWriteMode } from "@loredesk/core";
+import {
+  type AgentWriteMode,
+  DEFAULT_SLEEP_MAX_OPS,
+  DEFAULT_SLEEP_PROTECT,
+  LoredeskError,
+  parseSleepDuration,
+  type SleepConfig,
+  type SleepProtectMode,
+  validateSleepAfter,
+  validateSleepMaxOps,
+  validateSleepProtect,
+} from "@loredesk/core";
 import { DEFAULT_PUBLIC_RATE_LIMIT } from "@loredesk/server";
+
+export interface CliSleepConfig extends SleepConfig {
+  maxOps: number;
+  protect: SleepProtectMode;
+}
 
 export interface CliConfig {
   dbPath: string;
@@ -14,6 +30,7 @@ export interface CliConfig {
   publicRead: boolean;
   publicRateLimit: number;
   trustProxy: boolean;
+  sleep: CliSleepConfig;
 }
 
 export interface ParsedCli {
@@ -28,6 +45,7 @@ export interface ParsedCli {
     rotate: boolean;
     mine: boolean;
     includeDrafts: boolean;
+    status: boolean;
     explicitDb: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
@@ -83,6 +101,35 @@ function parsePublicRateLimit(raw: string | undefined, fallback: number): number
   return value;
 }
 
+function parseOptionalSleepEvery(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const trimmed = raw.trim();
+  parseSleepDuration(trimmed);
+  return trimmed;
+}
+
+function parsePositiveIntFlag(
+  flagName: string,
+  raw: string | undefined,
+  validator: (value: number) => number,
+): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected positive integer >= 1)`,
+      { flag: flagName, value: raw },
+    );
+  }
+  return validator(Number.parseInt(trimmed, 10));
+}
+
+function parseSleepProtectFlag(raw: string | undefined): SleepProtectMode {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_SLEEP_PROTECT;
+  return validateSleepProtect(raw.trim());
+}
+
 /**
  * Parses CLI argv with `LOREDESK_*` environment variable fallbacks.
  * Flags always override environment variables.
@@ -109,6 +156,11 @@ export function parseCliArgs(
       "public-read": { type: "boolean", default: false },
       "public-rate-limit": { type: "string" },
       "trust-proxy": { type: "boolean", default: false },
+      "sleep-every": { type: "string" },
+      "sleep-after": { type: "string" },
+      "sleep-max-ops": { type: "string" },
+      "sleep-protect": { type: "string" },
+      status: { type: "boolean", default: false },
       rotate: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       "print-token": { type: "boolean", default: false },
@@ -127,6 +179,27 @@ export function parseCliArgs(
   const command = positionals[0] ?? "serve";
   const restPositionals = positionals.length > 0 ? positionals.slice(1) : [];
   const explicitDb = values.db ?? env.LOREDESK_DB;
+
+  const sleepEvery = parseOptionalSleepEvery(values["sleep-every"] ?? env.LOREDESK_SLEEP_EVERY);
+  const sleepAfter = parsePositiveIntFlag(
+    "--sleep-after",
+    values["sleep-after"] ?? env.LOREDESK_SLEEP_AFTER,
+    validateSleepAfter,
+  );
+  const sleepMaxOps =
+    parsePositiveIntFlag(
+      "--sleep-max-ops",
+      values["sleep-max-ops"] ?? env.LOREDESK_SLEEP_MAX_OPS,
+      validateSleepMaxOps,
+    ) ?? DEFAULT_SLEEP_MAX_OPS;
+  const sleepProtect = parseSleepProtectFlag(values["sleep-protect"] ?? env.LOREDESK_SLEEP_PROTECT);
+
+  const sleepConfig: CliSleepConfig = {
+    maxOps: sleepMaxOps,
+    protect: sleepProtect,
+  };
+  if (sleepEvery !== undefined) sleepConfig.every = sleepEvery;
+  if (sleepAfter !== undefined) sleepConfig.after = sleepAfter;
 
   const config: CliConfig = {
     dbPath: explicitDb ?? "./lore.db",
@@ -147,6 +220,7 @@ export function parseCliArgs(
     ),
     trustProxy:
       values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
+    sleep: sleepConfig,
   };
 
   return {
@@ -161,6 +235,7 @@ export function parseCliArgs(
       rotate: values.rotate,
       mine: values.mine,
       includeDrafts: values["include-drafts"],
+      status: values.status,
       explicitDb,
       asOf: values["as-of"],
       defaultType: values["default-type"],

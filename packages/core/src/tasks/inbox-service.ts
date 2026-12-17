@@ -62,7 +62,7 @@ interface EventRow {
   at: string;
   actor: string | null;
   kind: string;
-  concept_id: string;
+  concept_id: string | null;
   payload: string;
   title: string | null;
 }
@@ -104,6 +104,16 @@ export function summarizeEvent(
       return `${who} cancelled "${title}"`;
     case "lease.expired":
       return `The lease of ${String(payload.owner)} on "${title}" expired`;
+    case "sleep.due": {
+      const reason =
+        payload.reason === "every" || payload.reason === "after" ? payload.reason : "trigger";
+      const changesSince = typeof payload.changes_since === "number" ? payload.changes_since : 0;
+      const lastSleep =
+        typeof payload.last_sleep_at === "string"
+          ? `last sleep ${payload.last_sleep_at}`
+          : "no previous sleep";
+      return `Sleep is due (${reason}: ${changesSince} change${changesSince === 1 ? "" : "s"} since ${lastSleep})`;
+    }
     default:
       return `${row.kind} on "${title}"`;
   }
@@ -142,22 +152,35 @@ export class InboxService {
     return this.#storage.transaction(async (tx) => {
       const head =
         (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
+      const isSleeper =
+        (await tx.get<{ role: string }>(
+          "SELECT role FROM actor_roles WHERE actor = ? AND role = 'sleeper'",
+          [actor],
+        )) !== undefined;
       // ASSUMPTION: relevance is judged against the current tasks table plus the
       // event-time lease holder (e.lease_owner), your own actions are not echoed
-      // back, and events with no task (concept.written…) are left out.
+      // back, and events with no task (concept.written…) are left out — except
+      // `sleep.due`, which is delivered to actors holding the `sleeper` role.
+      const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
       const rows = await tx.all<EventRow>(
         `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
          FROM events e
-         JOIN tasks t ON t.concept_id = e.concept_id
+         LEFT JOIN tasks t ON t.concept_id = e.concept_id
          LEFT JOIN concepts c ON c.id = e.concept_id
          WHERE e.seq > ? AND e.seq <= ?
-           AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
-           AND (e.actor IS NULL OR e.actor <> ?)
-           AND (t.assignee = ? OR t.created_by = ?
-                OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
-                OR e.lease_owner = ?
-                OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
-                OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
+           AND (
+             (
+               t.concept_id IS NOT NULL
+               AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
+               AND (e.actor IS NULL OR e.actor <> ?)
+               AND (t.assignee = ? OR t.created_by = ?
+                    OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
+                    OR e.lease_owner = ?
+                    OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
+                    OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
+             )
+             ${sleeperClause}
+           )
          ORDER BY e.seq LIMIT ?`,
         [since, head, actor, actor, actor, actor, now, actor, actor, actor, limit],
       );
@@ -165,7 +188,7 @@ export class InboxService {
         seq: row.seq,
         at: row.at,
         kind: row.kind,
-        concept_id: row.concept_id,
+        concept_id: row.concept_id ?? "",
         actor: row.actor ?? "system",
         summary: summarizeEvent(row),
       }));

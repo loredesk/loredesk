@@ -1,10 +1,10 @@
 import { posix } from "node:path";
 import type { Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { normalizeSectionPath } from "../concepts/change-service.js";
+import { contentAuthorOf, normalizeSectionPath } from "../concepts/change-service.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { isValidConceptId } from "../ids.js";
-import { resolveLinkTarget } from "../links.js";
+import { resolveLinkTarget, WIKI_LINK_RE } from "../links.js";
 import type { Storage } from "../storage/types.js";
 import type { SleepProtectMode } from "./sleep-service.js";
 
@@ -184,6 +184,13 @@ export async function validateSleepOpForStaging(
       if (!row) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
       }
+      if (row.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot rewrite draft concept '${op.id}' during sleep`,
+        };
+      }
       if (row.version !== op.expected_version) {
         return {
           ok: false,
@@ -192,13 +199,6 @@ export async function validateSleepOpForStaging(
         };
       }
       if (op.status !== undefined) {
-        if (row.status === "draft" && op.status !== "draft") {
-          return {
-            ok: false,
-            code: "DRAFT_PROTECTED",
-            message: `Cannot change draft '${op.id}' status to '${op.status}' during sleep`,
-          };
-        }
         if (op.status === "published" && row.status !== "published") {
           return {
             ok: false,
@@ -222,7 +222,7 @@ export async function validateSleepOpForStaging(
         };
       }
 
-      const drafted = protect === "human" && isHumanAuthor(row.author);
+      const drafted = protect === "human" && isHumanAuthor(await contentAuthorOf(tx, op.id));
       const cleanOp: SleepRewriteOp = {
         op: "rewrite",
         id: op.id,
@@ -301,7 +301,7 @@ export async function validateSleepOpForStaging(
           message: `Target concept '${op.into}' is archived`,
         };
       }
-      if (protect === "human" && isHumanAuthor(fromRow.author)) {
+      if (protect === "human" && isHumanAuthor(await contentAuthorOf(tx, op.from))) {
         return {
           ok: false,
           code: "HUMAN_PROTECTED",
@@ -309,7 +309,7 @@ export async function validateSleepOpForStaging(
         };
       }
 
-      const drafted = protect === "human" && isHumanAuthor(intoRow.author);
+      const drafted = protect === "human" && isHumanAuthor(await contentAuthorOf(tx, op.into));
       return {
         ok: true,
         staged: {
@@ -363,6 +363,21 @@ export async function validateSleepOpForStaging(
           message: `Link from '${op.src}' to '${op.dst}' does not exist`,
         };
       }
+      if (srcRow.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot modify links from draft concept '${op.src}' during sleep`,
+        };
+      }
+      const dstRow = await loadConceptMeta(tx, op.dst);
+      if (dstRow?.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot modify links targeting draft concept '${op.dst}' during sleep`,
+        };
+      }
 
       const cleanOp: SleepLinkOp = {
         op: "link",
@@ -398,6 +413,13 @@ export async function validateSleepOpForStaging(
       const row = await loadConceptMeta(tx, op.id);
       if (!row) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+      }
+      if (row.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot change salience of draft concept '${op.id}' during sleep`,
+        };
       }
 
       const cleanOp: SleepSalienceOp = {
@@ -436,7 +458,7 @@ export async function validateSleepOpForStaging(
           message: `Cannot archive draft concept '${op.id}'`,
         };
       }
-      if (protect === "human" && isHumanAuthor(row.author)) {
+      if (protect === "human" && isHumanAuthor(await contentAuthorOf(tx, op.id))) {
         return {
           ok: false,
           code: "HUMAN_PROTECTED",
@@ -477,6 +499,13 @@ export async function validateSleepOpForStaging(
       if (!row) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
       }
+      if (row.status === "draft") {
+        return {
+          ok: false,
+          code: "DRAFT_PROTECTED",
+          message: `Cannot retag draft concept '${op.id}' during sleep`,
+        };
+      }
       if (row.status === "archived") {
         return {
           ok: false,
@@ -485,7 +514,7 @@ export async function validateSleepOpForStaging(
         };
       }
 
-      const drafted = protect === "human" && isHumanAuthor(row.author);
+      const drafted = protect === "human" && isHumanAuthor(await contentAuthorOf(tx, op.id));
       const cleanOp: SleepRetagOp = {
         op: "retag",
         id: op.id,
@@ -646,9 +675,61 @@ function findDefinitionDestinationSpan(
   return pos > start ? { start, end: pos } : undefined;
 }
 
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+function overlapsSpan(
+  spans: readonly { start: number; end: number }[],
+  start: number,
+  end: number,
+): boolean {
+  return spans.some((s) => start < s.end && end > s.start);
+}
+
+function matchWikiTarget(
+  rawTarget: string,
+  srcId: string,
+  fromId: string,
+): "root" | "relative" | undefined {
+  const trimmed = rawTarget.trim();
+  if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith("//")) return undefined;
+  if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) {
+    return resolveLinkTarget(trimmed, srcId) === fromId ? "relative" : undefined;
+  }
+  if (resolveLinkTarget(`/${trimmed}`, srcId) === fromId) return "root";
+  if (resolveLinkTarget(trimmed, srcId) === fromId) return "relative";
+  return undefined;
+}
+
+function formatWikiReplacementTarget(
+  rawTarget: string,
+  matchKind: "root" | "relative",
+  srcId: string,
+  intoId: string,
+): string {
+  const leadingWs = /^\s*/.exec(rawTarget)?.[0] ?? "";
+  const trailingWs = /\s*$/.exec(rawTarget)?.[0] ?? "";
+  const trimmed = rawTarget.trim();
+  if (
+    matchKind === "relative" &&
+    (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../"))
+  ) {
+    return `${leadingWs}${formatReplacementUrl(trimmed, srcId, intoId)}${trailingWs}`;
+  }
+  const suffixIdx = trimmed.search(/[?#]/);
+  const pathPart = suffixIdx === -1 ? trimmed : trimmed.slice(0, suffixIdx);
+  const suffix = suffixIdx === -1 ? "" : trimmed.slice(suffixIdx);
+  const ext = /\.md$/i.test(pathPart) ? ".md" : "";
+  return `${leadingWs}${intoId}${ext}${suffix}${trailingWs}`;
+}
+
 /**
- * Rewrites Markdown links (inline links and reference definitions) inside `body`
- * belonging to `srcId` that resolve to `fromId` so they resolve to `intoId`.
+ * Rewrites Markdown links (inline links and reference definitions) and wikilinks
+ * (`[[slug]]` and `[[slug|label]]`) inside `body` belonging to `srcId` that resolve
+ * to `fromId` so they resolve to `intoId`.
  * Uses `mdast-util-from-markdown` so links inside code blocks or inline code are untouched.
  */
 export function rewriteMarkdownLinks(
@@ -659,8 +740,17 @@ export function rewriteMarkdownLinks(
 ): string {
   const tree = fromMarkdown(body);
   const replacements: TextReplacement[] = [];
+  const excluded: { start: number; end: number }[] = [];
 
   const visit = (node: Nodes): void => {
+    if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (typeof start === "number" && typeof end === "number" && end > start) {
+        excluded.push({ start, end });
+      }
+      return;
+    }
     if (node.type === "link" || node.type === "definition") {
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
@@ -683,6 +773,7 @@ export function rewriteMarkdownLinks(
           const nextDest = formatReplacementUrl(originalDest, srcId, intoId);
           if (nextDest !== originalDest) {
             replacements.push({ start: span.start, end: span.end, text: nextDest });
+            excluded.push({ start: span.start, end: span.end });
           }
         }
       }
@@ -692,6 +783,26 @@ export function rewriteMarkdownLinks(
     }
   };
   visit(tree);
+
+  WIKI_LINK_RE.lastIndex = 0;
+  for (let match = WIKI_LINK_RE.exec(body); match !== null; match = WIKI_LINK_RE.exec(body)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (isEscaped(body, start) || overlapsSpan(excluded, start, end)) continue;
+    const inner = match[1] ?? "";
+    const pipeIdx = inner.indexOf("|");
+    const rawTarget = pipeIdx === -1 ? inner : inner.slice(0, pipeIdx);
+    const labelPart = pipeIdx === -1 ? "" : inner.slice(pipeIdx);
+    const matchKind = matchWikiTarget(rawTarget, srcId, fromId);
+    if (matchKind === undefined) continue;
+    const nextTarget = formatWikiReplacementTarget(rawTarget, matchKind, srcId, intoId);
+    const nextWiki = `[[${nextTarget}${labelPart}]]`;
+    if (nextWiki !== match[0]) {
+      replacements.push({ start, end, text: nextWiki });
+      excluded.push({ start, end });
+    }
+  }
+  WIKI_LINK_RE.lastIndex = 0;
 
   if (replacements.length === 0) return body;
   replacements.sort((a, b) => b.start - a.start);

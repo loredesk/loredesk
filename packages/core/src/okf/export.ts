@@ -154,6 +154,8 @@ function formatEventSummary(row: LogEventRow): string {
       const reason = typeof payload.reason === "string" ? ` (${payload.reason})` : "";
       return `aborted sleep ${sleepId}${reason}`.trim();
     }
+    case "sleep.due":
+      return summarizeEvent(row);
     default:
       return summarizeEvent(row);
   }

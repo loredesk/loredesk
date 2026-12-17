@@ -23,6 +23,9 @@ const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const EXTENSION = /\.([a-z0-9]+)$/i;
 const CONCEPT_ROUTE_PREFIX_RE = /^(?:api\/v1\/)?concepts\/(.+)$/;
 
+/** Matches Obsidian/OKF-style wiki-links: `[[target]]` or `[[target|label]]`. */
+export const WIKI_LINK_RE = /\[\[([^[\]\r\n]+)\]\]/g;
+
 type DraftCandidateMatch = { kind: "draft"; id: string } | { kind: "public" } | { kind: "none" };
 
 function decodeLinkPath(rawPath: string): string | undefined {

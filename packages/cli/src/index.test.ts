@@ -63,6 +63,10 @@ describe("loredesk CLI", () => {
       publicRead: false,
       publicRateLimit: 600,
       trustProxy: false,
+      sleep: {
+        maxOps: 200,
+        protect: "human",
+      },
     });
 
     const publicFromEnv = parseCliArgs(["serve"], {
@@ -803,5 +807,243 @@ describe("loredesk CLI", () => {
     );
     expect(badConnectRole.code).toBe(1);
     expect(badConnectRole.stderr).toContain("INVALID_ARGUMENT");
+  });
+
+  it("refuses --url on actor role commands and actor add without touching any local DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-role-url-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "must-not-exist.db");
+
+    const cases: string[][] = [
+      [
+        "actor",
+        "role",
+        "grant",
+        "agent:night",
+        "sleeper",
+        "--url",
+        "http://127.0.0.1:4747",
+        "--db",
+        dbPath,
+      ],
+      [
+        "actor",
+        "role",
+        "revoke",
+        "agent:night",
+        "sleeper",
+        "--url",
+        "http://127.0.0.1:4747",
+        "--db",
+        dbPath,
+      ],
+      ["actor", "role", "list", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["actor", "role", "list", "agent:night", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      [
+        "actor",
+        "add",
+        "agent:night",
+        "--role",
+        "sleeper",
+        "--url",
+        "http://127.0.0.1:4747",
+        "--db",
+        dbPath,
+      ],
+      ["actor", "add", "agent:plain", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+    ];
+
+    for (const argv of cases) {
+      const res = await captureCli(argv, { env: {} });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/--db.*--url is not supported/i);
+    }
+
+    // Also refuses when LOREDESK_URL is set via env
+    const envUrlRes = await captureCli(
+      ["actor", "role", "grant", "agent:night", "sleeper", "--db", dbPath],
+      { env: { LOREDESK_URL: "http://127.0.0.1:4747" } },
+    );
+    expect(envUrlRes.code).toBe(1);
+    expect(envUrlRes.stderr).toMatch(/--db.*--url is not supported/i);
+
+    // Must not have created or touched any local DB file
+    await expect(readFile(dbPath)).rejects.toThrow();
+  });
+
+  it("parses --sleep-every, --sleep-after, --sleep-max-ops, --sleep-protect with env vars and rejects invalid values", () => {
+    const fromEnv = parseCliArgs(["serve"], {
+      LOREDESK_SLEEP_EVERY: "24h",
+      LOREDESK_SLEEP_AFTER: "150",
+      LOREDESK_SLEEP_MAX_OPS: "50",
+      LOREDESK_SLEEP_PROTECT: "none",
+    });
+    expect(fromEnv.config.sleep).toEqual({
+      every: "24h",
+      after: 150,
+      maxOps: 50,
+      protect: "none",
+    });
+
+    const overridden = parseCliArgs(
+      [
+        "serve",
+        "--sleep-every",
+        "6h",
+        "--sleep-after",
+        "25",
+        "--sleep-max-ops",
+        "100",
+        "--sleep-protect",
+        "human",
+      ],
+      {
+        LOREDESK_SLEEP_EVERY: "24h",
+        LOREDESK_SLEEP_AFTER: "150",
+        LOREDESK_SLEEP_MAX_OPS: "50",
+        LOREDESK_SLEEP_PROTECT: "none",
+      },
+    );
+    expect(overridden.config.sleep).toEqual({
+      every: "6h",
+      after: 25,
+      maxOps: 100,
+      protect: "human",
+    });
+
+    for (const badArgv of [
+      ["serve", "--sleep-every", "0m"],
+      ["serve", "--sleep-every", "30"],
+      ["serve", "--sleep-every", "1.5h"],
+      ["serve", "--sleep-after", "0"],
+      ["serve", "--sleep-after", "-5"],
+      ["serve", "--sleep-after", "many"],
+      ["serve", "--sleep-max-ops", "0"],
+      ["serve", "--sleep-max-ops", "-1"],
+      ["serve", "--sleep-protect", "strict"],
+    ]) {
+      expect(() => parseCliArgs(badArgv, {})).toThrow();
+    }
+
+    const help = formatHelp();
+    expect(help).toContain("loredesk sleep --status");
+    expect(help).toContain("--sleep-every");
+    expect(help).toContain("--sleep-after");
+    expect(help).toContain("--sleep-max-ops");
+    expect(help).toContain("--sleep-protect");
+  });
+
+  it("runs loredesk sleep --status on local DB (text and JSON) and refuses --url without touching any DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-sleep-status-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+    const untouchedDb = join(dir, "untouched.db");
+
+    // 1. Refuses --url without creating or touching any DB
+    const urlRefused = await captureCli(
+      ["sleep", "--status", "--url", "http://127.0.0.1:4747", "--db", untouchedDb],
+      { env: {} },
+    );
+    expect(urlRefused.code).toBe(1);
+    expect(urlRefused.stderr).toMatch(/--db.*--url is not supported/i);
+    await expect(readFile(untouchedDb)).rejects.toThrow();
+
+    // 2. Requires --status flag
+    const missingFlag = await captureCli(["sleep", "--db", dbPath], { env: {} });
+    expect(missingFlag.code).toBe(1);
+    expect(missingFlag.stderr).toContain("Usage: loredesk sleep --status");
+
+    // 3. Start a server with triggers so settings are persisted, run a sleep, then inspect --status
+    const server = await startNodeServer({
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      uiDir: false,
+      writeDiscovery: false,
+      sleep: { every: "24h", after: 5, maxOps: 80, protect: "none" },
+    });
+    await server.desk.actors.grantRole("agent:night", "sleeper");
+    await server.desk.changes.write("agent:writer", {
+      id: "kb/a",
+      type: "Note",
+      body: "Note A",
+    });
+    const s1 = await server.desk.sleep.begin("agent:night");
+    await server.desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [{ op: "salience", id: "kb/a", value: 0.8 }],
+    });
+    const ended = await server.desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Nightly test sleep",
+    });
+    // Write 2 more changes after the committed sleep
+    await server.desk.changes.write("agent:writer", {
+      id: "kb/b",
+      type: "Note",
+      body: "Note B",
+    });
+    await server.desk.changes.write("agent:writer", {
+      id: "kb/c",
+      type: "Note",
+      body: "Note C",
+    });
+    await server.close();
+
+    const jsonStatus = await captureCli(["sleep", "--status", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(jsonStatus.code).toBe(0);
+    const parsed = JSON.parse(jsonStatus.stdout) as {
+      running: unknown;
+      recent_sleeps: {
+        id: number;
+        state: string;
+        actor: string;
+        ops_count: number;
+        head_change: string;
+        report_id?: string;
+        limits: { max_ops: number; protect: string };
+      }[];
+      changes_since_last_sleep: number;
+      triggers: {
+        persisted: boolean;
+        every: string | null;
+        after: number | null;
+        max_ops: number;
+        protect: string;
+      };
+      next_due: { due_now: boolean; at: string | null; changes_remaining: number | null };
+    };
+    expect(parsed.running).toBeNull();
+    expect(parsed.changes_since_last_sleep).toBe(2);
+    expect(parsed.triggers).toMatchObject({
+      persisted: true,
+      every: "24h",
+      after: 5,
+      max_ops: 80,
+      protect: "none",
+    });
+    expect(parsed.next_due.changes_remaining).toBe(3);
+    expect(parsed.next_due.at).not.toBeNull();
+    expect(parsed.recent_sleeps).toHaveLength(1);
+    expect(parsed.recent_sleeps[0]).toMatchObject({
+      id: s1.sleep_id,
+      state: "committed",
+      actor: "agent:night",
+      ops_count: 1,
+      report_id: ended.report_id,
+      limits: { max_ops: 80, protect: "none" },
+    });
+
+    const textStatus = await captureCli(["sleep", "--status", "--db", dbPath], { env: {} });
+    expect(textStatus.code).toBe(0);
+    expect(textStatus.stdout).toContain("Running: no");
+    expect(textStatus.stdout).toContain("every 24h, after 5 changes");
+    expect(textStatus.stdout).toContain("in 3 change(s)");
+    expect(textStatus.stdout).toContain("agent:night");
+    expect(textStatus.stdout).toContain("ops=1");
+    expect(textStatus.stdout).toContain(`journal=${ended.report_id}`);
   });
 });

@@ -89,6 +89,12 @@ export interface CurrentConcept {
 export interface PutOptions {
   /** Task lease: undefined keeps it, null clears it. */
   lease?: Lease | null;
+  /**
+   * Original content author recorded on `concept_revisions.content_author`.
+   * Defaults to `change.actor`; reverts pass the content author of the restored revision
+   * so human protection follows content authorship rather than the reverter.
+   */
+  contentAuthor?: string | null;
 }
 
 /** Unit of work handed to domain services (tasks, projects) by ChangeService.transact. */
@@ -177,6 +183,51 @@ export function normalizeSectionPath(rawPath: string): string {
   const normalized = rawPath.trim().replace(/^\/+/, "").replace(/\/+$/, "");
   validateConceptId(normalized);
   return normalized;
+}
+
+/**
+ * Returns the effective content author of a specific concept revision.
+ * For normal revisions this is the revision's change actor; for reverts it is
+ * the content author of the revision whose content was restored.
+ */
+export async function contentAuthorOfRevision(
+  db: Storage,
+  conceptId: string,
+  version: number,
+): Promise<string | null> {
+  const rev = await db.get<{ content_author: string | null; change_actor: string | null }>(
+    `SELECT r.content_author, c.actor AS change_actor
+     FROM concept_revisions r
+     JOIN changes c ON c.id = r.change_id
+     WHERE r.concept_id = ? AND r.version = ?`,
+    [conceptId, version],
+  );
+  if (!rev) return null;
+  return rev.content_author ?? rev.change_actor;
+}
+
+/**
+ * Returns the effective content author of a concept's latest revision (following
+ * revert chains via `concept_revisions.content_author`). Falls back to `concepts.author`
+ * when no revision rows exist.
+ */
+export async function contentAuthorOf(db: Storage, conceptId: string): Promise<string | null> {
+  const rev = await db.get<{ content_author: string | null; change_actor: string | null }>(
+    `SELECT r.content_author, c.actor AS change_actor
+     FROM concept_revisions r
+     JOIN changes c ON c.id = r.change_id
+     WHERE r.concept_id = ?
+     ORDER BY r.version DESC
+     LIMIT 1`,
+    [conceptId],
+  );
+  if (rev) {
+    return rev.content_author ?? rev.change_actor;
+  }
+  const row = await db.get<{ author: string | null }>("SELECT author FROM concepts WHERE id = ?", [
+    conceptId,
+  ]);
+  return row?.author ?? null;
 }
 
 /** Loads all stored section descriptions keyed by normalized folder path. */
@@ -759,7 +810,8 @@ export class ChangeService {
       );
     }
     return this.#storage.transaction(async (tx) => {
-      const wanted: { id: string; state: ConceptState | null }[] = [];
+      const wanted: { id: string; state: ConceptState | null; contentAuthor?: string | null }[] =
+        [];
       const overwritten: string[] = [];
       let reverts: number | null = null;
       if (changeId !== undefined) {
@@ -775,7 +827,13 @@ export class ChangeService {
         for (const t of touched) {
           const before =
             t.min_v > 1 ? await loadRevisionState(tx, t.concept_id, t.min_v - 1) : undefined;
-          wanted.push({ id: t.concept_id, state: before ?? null });
+          const restoredAuthor =
+            t.min_v > 1 ? await contentAuthorOfRevision(tx, t.concept_id, t.min_v - 1) : undefined;
+          wanted.push({
+            id: t.concept_id,
+            state: before ?? null,
+            ...(restoredAuthor !== undefined ? { contentAuthor: restoredAuthor } : {}),
+          });
           const latest = await tx.get<{ v: number }>(
             "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ?",
             [t.concept_id],
@@ -786,10 +844,12 @@ export class ChangeService {
       } else if (at?.[1] && at[2]) {
         const id = at[1];
         validateConceptId(id);
-        const state = await loadRevisionState(tx, id, Number.parseInt(at[2], 10));
+        const targetVersion = Number.parseInt(at[2], 10);
+        const state = await loadRevisionState(tx, id, targetVersion);
         if (state === undefined)
           throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
-        wanted.push({ id, state });
+        const restoredAuthor = await contentAuthorOfRevision(tx, id, targetVersion);
+        wanted.push({ id, state, contentAuthor: restoredAuthor });
       }
 
       if (draftOnly) {
@@ -822,7 +882,17 @@ export class ChangeService {
           options.log ?? `revert ${target}`,
           reverts,
         );
-        const version = await putConcept(tx, change, item.id, item.state, current, {}, readyQueue);
+        const putOptions: PutOptions =
+          item.contentAuthor !== undefined ? { contentAuthor: item.contentAuthor } : {};
+        const version = await putConcept(
+          tx,
+          change,
+          item.id,
+          item.state,
+          current,
+          putOptions,
+          readyQueue,
+        );
         reverted.push({ id: item.id, version, deleted: item.state === null });
       }
 
@@ -1624,7 +1694,8 @@ export async function putConcept(
     );
     version = (max?.v ?? 0) + 1;
   }
-  await appendRevision(tx, id, version, change.id, next, current?.body);
+  const contentAuthor = options.contentAuthor !== undefined ? options.contentAuthor : change.actor;
+  await appendRevision(tx, id, version, change.id, next, current?.body, contentAuthor);
 
   const wasTask =
     current !== undefined &&

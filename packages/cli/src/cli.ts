@@ -12,6 +12,7 @@ import {
   LoredeskError,
   openDesk,
   parseActorId,
+  type SleepStatus,
 } from "@loredesk/core";
 import {
   type AuthMode,
@@ -73,6 +74,7 @@ export function formatHelp(): string {
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
     "  loredesk tag <name>           Tag the current state",
+    "  loredesk sleep --status       Show recent sleeps, running sleep, triggers, and next due",
     "",
     "Options (or LOREDESK_* env vars):",
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
@@ -84,6 +86,10 @@ export function formatHelp(): string {
     "  --trust-proxy                 Trust CF-Connecting-IP / X-Forwarded-For for public-read rate limiting (LOREDESK_TRUST_PROXY=1; only behind a trusted proxy)",
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
+    "  --sleep-every <duration>      Emit sleep.due after duration, e.g. 6h, 24h, 7d (LOREDESK_SLEEP_EVERY, default off)",
+    "  --sleep-after <n>             Emit sleep.due after N non-sleep changes (LOREDESK_SLEEP_AFTER, default off)",
+    "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
+    "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
@@ -246,6 +252,63 @@ function parseRoleFlag(raw: string | undefined): ActorRole | undefined {
   return trimmed;
 }
 
+function formatSleepStatusText(status: SleepStatus): string {
+  const lines: string[] = [];
+  if (status.running) {
+    const r = status.running;
+    lines.push(
+      `Running: yes (#${r.id} by ${r.actor}, started ${r.started_at}, lease until ${r.lease_until}, ops ${r.ops_count}/${r.limits.max_ops})`,
+    );
+  } else {
+    lines.push("Running: no");
+  }
+
+  const triggerParts: string[] = [];
+  if (status.triggers.every !== null) triggerParts.push(`every ${status.triggers.every}`);
+  if (status.triggers.after !== null) triggerParts.push(`after ${status.triggers.after} changes`);
+  const triggerSummary =
+    triggerParts.length > 0 ? triggerParts.join(", ") : "none (triggers off by default)";
+  const persistedNote = status.triggers.persisted ? "" : " [no server run persisted yet]";
+  lines.push(
+    `Triggers: ${triggerSummary} (max_ops=${status.triggers.max_ops}, protect=${status.triggers.protect})${persistedNote}`,
+  );
+  lines.push(`Changes since last sleep: ${status.changes_since_last_sleep}`);
+
+  const dueParts: string[] = [];
+  if (status.due_pending) {
+    dueParts.push(
+      `due now (emitted ${status.due_pending.emitted_at}, reason=${status.due_pending.reason})`,
+    );
+  } else if (status.next_due.due_now) {
+    dueParts.push("due now");
+  }
+  if (status.next_due.at !== null) {
+    dueParts.push(`at ${status.next_due.at}`);
+  }
+  if (status.next_due.changes_remaining !== null) {
+    dueParts.push(`in ${status.next_due.changes_remaining} change(s)`);
+  }
+  lines.push(
+    `Next due: ${dueParts.length > 0 ? dueParts.join("; ") : "none (no triggers configured)"}`,
+  );
+
+  lines.push("");
+  if (status.recent_sleeps.length === 0) {
+    lines.push("Recent sleeps: none");
+  } else {
+    lines.push("Recent sleeps:");
+    for (const s of status.recent_sleeps) {
+      const ended = s.ended_at ? ` ended=${s.ended_at}` : "";
+      const journal = s.report_id ? ` journal=${s.report_id}` : "";
+      const change = s.change_id ? ` change=${s.change_id}` : "";
+      lines.push(
+        `  #${s.id}  [${s.state}]  ${s.actor}  started=${s.started_at}${ended}  ops=${s.ops_count}  head=${s.head_change}${change}${journal}`,
+      );
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 function parseVersionArg(raw: string | undefined, label: string): number {
   if (raw === undefined || !/^\d+$/.test(raw)) {
     throw new Error(`Expected positive integer for ${label}, got '${raw ?? ""}'`);
@@ -269,6 +332,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     publicRead: config.publicRead,
     publicRateLimit: config.publicRateLimit,
     trustProxy: config.trustProxy,
+    sleep: config.sleep,
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
@@ -306,6 +370,7 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
     dbPath: config.dbPath,
     port: config.port,
     agentWrites: config.agentWrites,
+    sleep: config.sleep,
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.token !== undefined ? { token: config.token } : {}),
     ...(config.requireToken ? { requireToken: true } : {}),
@@ -571,6 +636,13 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       case "actor": {
         const sub = positionals[0];
         if (sub === "add") {
+          if (config.url !== undefined) {
+            throw new Error(
+              flags.role !== undefined
+                ? "Actor roles can only be managed on the desk host with --db; --url is not supported"
+                : "Actors can only be added on the desk host with --db; --url is not supported",
+            );
+          }
           const actorId = positionals[1];
           if (!actorId) {
             throw new Error("Usage: loredesk actor add <id> [--print-token] [--role <role>]");
@@ -619,6 +691,11 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           return 0;
         }
         if (sub === "role") {
+          if (config.url !== undefined) {
+            throw new Error(
+              "Actor roles can only be managed on the desk host with --db; --url is not supported",
+            );
+          }
           const action = positionals[1];
           if (action === "grant") {
             const actorId = positionals[2];
@@ -821,6 +898,26 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             return;
           }
           io.stdout(`Tagged ${result.change} as ${result.name}\n`);
+        });
+        return 0;
+      }
+
+      case "sleep": {
+        if (config.url !== undefined) {
+          throw new Error(
+            "Sleep status can only be inspected on the desk host with --db; --url is not supported",
+          );
+        }
+        if (!flags.status || positionals.length > 0) {
+          throw new Error("Usage: loredesk sleep --status [--db <path>] [--json]");
+        }
+        await runWithDesk(config, async (desk) => {
+          const status = await desk.sleep.getStatus();
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(status, null, 2)}\n`);
+            return;
+          }
+          io.stdout(formatSleepStatusText(status));
         });
         return 0;
       }

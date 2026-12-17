@@ -1,5 +1,10 @@
-import { createDesk, openDatabase } from "@loredesk/core";
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDesk, createFakeClock, openDatabase, openDesk } from "@loredesk/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   createApp,
   isJsonContentType,
@@ -8,6 +13,8 @@ import {
   isUnspecifiedHost,
   parseHostHeaderHostname,
   resolveAuthMode,
+  startNodeServer,
+  startStdioMcp,
 } from "./index.js";
 
 describe("@loredesk/server", () => {
@@ -87,5 +94,98 @@ describe("@loredesk/server", () => {
     expect(isJsonContentType("text/plain")).toBe(false);
     expect(isJsonContentType("application/x-www-form-urlencoded")).toBe(false);
     expect(isJsonContentType(null)).toBe(false);
+  });
+});
+
+describe("scheduler integration in node server and embedded stdio MCP", () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("starts scheduler in startNodeServer, persists trigger config, fires triggers, and stops on close", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-srv-sched-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+    const clock = createFakeClock("2026-12-16T08:00:00.000Z");
+
+    const server = await startNodeServer({
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      clock,
+      uiDir: false,
+      writeDiscovery: false,
+      sleep: { after: 1, every: "12h", maxOps: 75, protect: "none" },
+      schedulerTickMs: 25,
+    });
+    expect(server.desk.scheduler.isRunning()).toBe(true);
+
+    await server.desk.changes.write("agent:writer", {
+      id: "kb/trigger",
+      type: "Note",
+      body: "Trigger one change",
+    });
+
+    // Wait for background tick to fire sleep.due
+    await new Promise((r) => setTimeout(r, 80));
+    const dueEvents = await server.desk.changes.listEvents({ kind: "sleep.due" });
+    expect(dueEvents).toHaveLength(1);
+    expect(dueEvents[0]?.payload).toMatchObject({ reason: "after", changes_since: 1 });
+
+    // Trigger config is persisted for host-side `loredesk sleep --status`
+    const status = await server.desk.sleep.getStatus();
+    expect(status.triggers).toMatchObject({
+      persisted: true,
+      every: "12h",
+      after: 1,
+      max_ops: 75,
+      protect: "none",
+    });
+
+    await server.close();
+    expect(server.desk.scheduler.isRunning()).toBe(false);
+  });
+
+  it("runs scheduler in embedded stdio MCP mode and delivers sleep.due to sleeper inbox", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-stdio-sched-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    // Pre-seed sleeper role and one non-sleep change so --sleep-after 1 fires in embedded stdio mode
+    const seedDesk = await openDesk({ path: dbPath });
+    await seedDesk.actors.grantRole("agent:night", "sleeper");
+    await seedDesk.changes.write("agent:writer", {
+      id: "kb/seed",
+      type: "Note",
+      body: "Seed change",
+    });
+    await seedDesk.close();
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const handle = await startStdioMcp({
+      actor: "agent:night",
+      dbPath,
+      sleep: { after: 1 },
+      schedulerTickMs: 25,
+      transport: serverTransport,
+    });
+    cleanups.push(() => handle.close());
+    expect(handle.mode).toBe("embedded");
+
+    const client = new Client({ name: "embedded-sleeper", version: "0.1.0" });
+    await client.connect(clientTransport);
+    cleanups.push(() => client.close());
+
+    // Wait for embedded scheduler tick to emit sleep.due
+    await new Promise((r) => setTimeout(r, 90));
+
+    const inboxRes = await client.callTool({ name: "inbox", arguments: {} });
+    const text = (inboxRes.content as { type: string; text: string }[])[0]?.text ?? "{}";
+    const parsed = JSON.parse(text) as { events: { kind: string; summary: string }[] };
+    expect(parsed.events.some((e) => e.kind === "sleep.due")).toBe(true);
   });
 });

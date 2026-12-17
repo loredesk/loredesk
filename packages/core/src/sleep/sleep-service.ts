@@ -1,8 +1,17 @@
 import type { Clock } from "../clock.js";
-import { ChangeService } from "../concepts/change-service.js";
+import { type ChangeScope, ChangeService } from "../concepts/change-service.js";
 import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { formatChangeId, parseActorId } from "../ids.js";
+import {
+  type PersistedSleepConfig,
+  SLEEP_SETTING_ANCHOR_AT,
+  SLEEP_SETTING_CONFIG,
+  SLEEP_SETTING_DUE_PENDING,
+  type SleepDuePendingState,
+  validateSleepMaxOps,
+  validateSleepProtect,
+} from "../scheduler/config.js";
 import type { Storage } from "../storage/types.js";
 import {
   renderDreamJournalBody,
@@ -76,6 +85,42 @@ export interface SleepEndResult {
   conflicts: SleepConflict[];
 }
 
+export interface SleepRunSummary {
+  id: number;
+  state: SleepState;
+  actor: string;
+  started_at: string;
+  ended_at?: string;
+  lease_until: string;
+  ops_count: number;
+  since_change: string;
+  head_change: string;
+  change_id?: string;
+  report_id?: string;
+  limits: SleepLimits;
+}
+
+export interface SleepStatus {
+  running: SleepRunSummary | null;
+  recent_sleeps: SleepRunSummary[];
+  changes_since_last_sleep: number;
+  last_committed_at: string | null;
+  due_pending: { emitted_at: string; reason: "every" | "after" } | null;
+  triggers: {
+    persisted: boolean;
+    every: string | null;
+    after: number | null;
+    max_ops: number;
+    protect: SleepProtectMode;
+    updated_at: string | null;
+  };
+  next_due: {
+    due_now: boolean;
+    at: string | null;
+    changes_remaining: number | null;
+  };
+}
+
 export interface SleepServiceOptions {
   storage: Storage;
   clock: Clock;
@@ -87,6 +132,11 @@ export interface SleepServiceOptions {
   maxOps?: number;
   /** Human-edit protection mode (default "human"). */
   protect?: SleepProtectMode;
+  /**
+   * Optional hook invoked inside the commit transaction immediately after each
+   * staged op is applied (used by atomicity/rollback tests to inject mid-commit faults).
+   */
+  onOpApplied?: (index: number, op: SleepOp) => void | Promise<void>;
 }
 
 interface SleepRow {
@@ -97,6 +147,15 @@ interface SleepRow {
   head_change: number;
   lease_until: string;
   ops: string;
+  max_ops: number;
+  protect: SleepProtectMode;
+}
+
+interface SleepStatusRow extends SleepRow {
+  change_id: number | null;
+  report_id: string | null;
+  started_at: string;
+  ended_at: string | null;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -197,7 +256,7 @@ async function assertSleeperRole(tx: Storage, actorId: string): Promise<void> {
 
 async function loadOwnedSleep(tx: Storage, actorId: string, sleepId: number): Promise<SleepRow> {
   const row = await tx.get<SleepRow>(
-    "SELECT id, actor, state, since_change, head_change, lease_until, ops FROM sleeps WHERE id = ?",
+    "SELECT id, actor, state, since_change, head_change, lease_until, ops, max_ops, protect FROM sleeps WHERE id = ?",
     [sleepId],
   );
   if (!row) {
@@ -219,6 +278,53 @@ async function loadOwnedSleep(tx: Storage, actorId: string, sleepId: number): Pr
 }
 
 /**
+ * Marks any running sleeps whose lease has expired (`lease_until <= scope.now`)
+ * as `aborted` (`ended_at = scope.now`) and emits `sleep.aborted` inside the
+ * caller's `ChangeService` transaction. Shared by `SleepService.begin` (lazy
+ * expiry) and `Scheduler.tick` (active cleanup).
+ */
+export async function expireExpiredSleepsInScope(scope: ChangeScope): Promise<number[]> {
+  const expiredRows = await scope.tx.all<{ id: number }>(
+    "SELECT id FROM sleeps WHERE state = 'running' AND lease_until <= ? ORDER BY id ASC",
+    [scope.now],
+  );
+  const abortedIds: number[] = [];
+  for (const expired of expiredRows) {
+    await scope.tx.run("UPDATE sleeps SET state = 'aborted', ended_at = ? WHERE id = ?", [
+      scope.now,
+      expired.id,
+    ]);
+    await scope.event("sleep.aborted", null, {
+      sleep_id: expired.id,
+      reason: "lease_expired",
+    });
+    abortedIds.push(expired.id);
+  }
+  return abortedIds;
+}
+
+function toSleepRunSummary(row: SleepStatusRow): SleepRunSummary {
+  const summary: SleepRunSummary = {
+    id: row.id,
+    state: row.state,
+    actor: row.actor,
+    started_at: row.started_at,
+    lease_until: row.lease_until,
+    ops_count: parseStagedOps(row.ops).length,
+    since_change: formatChangeId(row.since_change),
+    head_change: formatChangeId(row.head_change),
+    limits: {
+      max_ops: row.max_ops,
+      protect: row.protect,
+    },
+  };
+  if (row.ended_at !== null) summary.ended_at = row.ended_at;
+  if (row.change_id !== null) summary.change_id = formatChangeId(row.change_id);
+  if (row.report_id !== null) summary.report_id = row.report_id;
+  return summary;
+}
+
+/**
  * Coordinates sleep cycles: enforces the sleeper role, single-sleep concurrency with
  * lease expiry, deterministic dream packet computation, staged op validation, and
  * single-transaction atomic commit/abort with a dream journal.
@@ -228,13 +334,17 @@ export class SleepService {
   readonly #flushReadStats: (() => Promise<void>) | undefined;
   readonly #maxOps: number;
   readonly #protect: SleepProtectMode;
+  readonly #onOpApplied: ((index: number, op: SleepOp) => void | Promise<void>) | undefined;
 
   constructor(options: SleepServiceOptions) {
     this.#changes =
       options.changes ?? new ChangeService({ storage: options.storage, clock: options.clock });
     this.#flushReadStats = options.flushReadStats;
-    this.#maxOps = options.maxOps ?? DEFAULT_SLEEP_MAX_OPS;
-    this.#protect = options.protect ?? DEFAULT_SLEEP_PROTECT;
+    this.#maxOps =
+      options.maxOps !== undefined ? validateSleepMaxOps(options.maxOps) : DEFAULT_SLEEP_MAX_OPS;
+    this.#protect =
+      options.protect !== undefined ? validateSleepProtect(options.protect) : DEFAULT_SLEEP_PROTECT;
+    this.#onOpApplied = options.onOpApplied;
   }
 
   /**
@@ -260,20 +370,7 @@ export class SleepService {
       await assertSleeperRole(tx, ref.id);
 
       const now = scope.now;
-      const expiredRows = await tx.all<{ id: number }>(
-        "SELECT id FROM sleeps WHERE state = 'running' AND lease_until <= ? ORDER BY id ASC",
-        [now],
-      );
-      for (const expired of expiredRows) {
-        await tx.run("UPDATE sleeps SET state = 'aborted', ended_at = ? WHERE id = ?", [
-          now,
-          expired.id,
-        ]);
-        await scope.event("sleep.aborted", null, {
-          sleep_id: expired.id,
-          reason: "lease_expired",
-        });
-      }
+      await expireExpiredSleepsInScope(scope);
 
       const running = await tx.get<{ id: number; actor: string; lease_until: string }>(
         "SELECT id, actor, lease_until FROM sleeps WHERE state = 'running' ORDER BY id ASC LIMIT 1",
@@ -316,10 +413,21 @@ export class SleepService {
 
       const leaseUntil = new Date(Date.parse(now) + leaseSeconds * 1000).toISOString();
       const inserted = await tx.run(
-        `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, ops, started_at)
-         VALUES (?, 'running', ?, ?, ?, ?, '[]', ?)`,
-        [ref.id, sinceChange, headChange, leaseUntil, JSON.stringify(packet), now],
+        `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, ops, max_ops, protect, started_at)
+         VALUES (?, 'running', ?, ?, ?, ?, '[]', ?, ?, ?)`,
+        [
+          ref.id,
+          sinceChange,
+          headChange,
+          leaseUntil,
+          JSON.stringify(packet),
+          this.#maxOps,
+          this.#protect,
+          now,
+        ],
       );
+      // Consumes any pending `sleep.due` marker so a later cycle can notify again.
+      await tx.run("DELETE FROM desk_settings WHERE key = ?", [SLEEP_SETTING_DUE_PENDING]);
 
       return {
         sleep_id: inserted.lastInsertRowid,
@@ -369,16 +477,18 @@ export class SleepService {
         }
 
         const existingStaged = parseStagedOps(sleepRow.ops);
+        const sleepMaxOps = sleepRow.max_ops;
+        const sleepProtect = sleepRow.protect;
         const newlyStaged: StagedSleepOp[] = [];
         const rejected: SleepRejectedOp[] = [];
         const drafted: number[] = [];
 
         for (let i = 0; i < input.ops.length; i++) {
-          if (existingStaged.length + newlyStaged.length >= this.#maxOps) {
+          if (existingStaged.length + newlyStaged.length >= sleepMaxOps) {
             rejected.push({
               index: i,
               code: "OP_LIMIT",
-              message: `Sleep op limit (${this.#maxOps}) reached`,
+              message: `Sleep op limit (${sleepMaxOps}) reached`,
             });
             continue;
           }
@@ -393,7 +503,7 @@ export class SleepService {
             continue;
           }
 
-          const check = await validateSleepOpForStaging(tx, op, this.#protect);
+          const check = await validateSleepOpForStaging(tx, op, sleepProtect);
           if (!check.ok) {
             rejected.push({
               index: i,
@@ -421,7 +531,7 @@ export class SleepService {
         const result: SleepApplyResult = {
           staged: newlyStaged.length,
           rejected,
-          ops_left: Math.max(0, this.#maxOps - totalStaged),
+          ops_left: Math.max(0, sleepMaxOps - totalStaged),
         };
         if (drafted.length > 0) {
           result.drafted = drafted;
@@ -599,22 +709,38 @@ export class SleepService {
               };
               await scope.put(op.into, nextInto);
 
-              // 2. Rewrite inbound Markdown links pointing to A in all other concepts to point to B.
-              const inboundRows = await tx.all<{ src: string }>(
+              // 2. Rewrite inbound Markdown links and wikilinks pointing to A in all other
+              //    non-draft, non-archived concepts to point to B.
+              const inboundLinkRows = await tx.all<{ src: string }>(
                 "SELECT DISTINCT src FROM links WHERE dst = ? AND src <> ? AND src <> ? ORDER BY src ASC",
                 [op.from, op.from, op.into],
               );
-              for (const inbound of inboundRows) {
-                const srcCur = await scope.load(inbound.src);
-                if (!srcCur) continue;
+              const inboundWikiRows = await tx.all<{ src: string }>(
+                `SELECT id AS src FROM concepts
+                 WHERE id <> ? AND id <> ? AND status <> 'draft' AND status <> 'archived'
+                   AND instr(body, '[[') > 0
+                 ORDER BY id ASC`,
+                [op.from, op.into],
+              );
+              const inboundIds = [
+                ...new Set([
+                  ...inboundLinkRows.map((r) => r.src),
+                  ...inboundWikiRows.map((r) => r.src),
+                ]),
+              ].sort();
+              for (const inboundId of inboundIds) {
+                const srcCur = await scope.load(inboundId);
+                if (!srcCur || srcCur.row.status === "draft" || srcCur.row.status === "archived") {
+                  continue;
+                }
                 const rewritten = rewriteMarkdownLinks(
                   srcCur.state.body,
-                  inbound.src,
+                  inboundId,
                   op.from,
                   op.into,
                 );
                 if (rewritten !== srcCur.state.body) {
-                  await scope.put(inbound.src, {
+                  await scope.put(inboundId, {
                     ...srcCur.state,
                     tags: [...srcCur.state.tags],
                     extra: { ...srcCur.state.extra },
@@ -710,6 +836,7 @@ export class SleepService {
               break;
             }
           }
+          await this.#onOpApplied?.(i, op);
         }
 
         // Always write the dream journal as a draft concept in the same sleep change
@@ -771,5 +898,127 @@ export class SleepService {
     }
 
     return outcome.result;
+  }
+
+  /**
+   * Read-only host-side inspection of recent sleep cycles, any running sleep,
+   * the trigger settings persisted by the last server run, and the next-due estimate.
+   * Used by `loredesk sleep --status` (never exposed on anonymous public-read endpoints).
+   */
+  async getStatus(limit = 10): Promise<SleepStatus> {
+    const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
+    return this.#changes.readOnly(async (db, now) => {
+      const [recentRows, runningRow, lastCommitted, settingsRows, createdRow, maxSleepRow] =
+        await Promise.all([
+          db.all<SleepStatusRow>(
+            `SELECT id, actor, state, since_change, head_change, lease_until, ops,
+                    change_id, report_id, max_ops, protect, started_at, ended_at
+             FROM sleeps ORDER BY id DESC LIMIT ?`,
+            [safeLimit],
+          ),
+          db.get<SleepStatusRow>(
+            `SELECT id, actor, state, since_change, head_change, lease_until, ops,
+                    change_id, report_id, max_ops, protect, started_at, ended_at
+             FROM sleeps WHERE state = 'running' ORDER BY id DESC LIMIT 1`,
+          ),
+          db.get<{ head_change: number; started_at: string; ended_at: string | null }>(
+            "SELECT head_change, started_at, ended_at FROM sleeps WHERE state = 'committed' ORDER BY id DESC LIMIT 1",
+          ),
+          db.all<{ key: string; value: string }>(
+            "SELECT key, value FROM desk_settings WHERE key IN (?, ?, ?)",
+            [SLEEP_SETTING_CONFIG, SLEEP_SETTING_DUE_PENDING, SLEEP_SETTING_ANCHOR_AT],
+          ),
+          db.get<{ at: string | null }>("SELECT MIN(applied_at) AS at FROM schema_migrations"),
+          db.get<{ max_id: number }>("SELECT COALESCE(MAX(id), 0) AS max_id FROM sleeps"),
+        ]);
+
+      const settings = new Map(settingsRows.map((r) => [r.key, r.value]));
+      const sinceChange = lastCommitted?.head_change ?? 0;
+      const lastCommittedAt = lastCommitted
+        ? (lastCommitted.ended_at ?? lastCommitted.started_at)
+        : null;
+      const changesSince =
+        (
+          await db.get<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM changes WHERE id > ? AND kind <> 'sleep'",
+            [sinceChange],
+          )
+        )?.count ?? 0;
+
+      let persistedConfig: PersistedSleepConfig | undefined;
+      const rawConfig = settings.get(SLEEP_SETTING_CONFIG);
+      if (rawConfig !== undefined) {
+        try {
+          persistedConfig = JSON.parse(rawConfig) as PersistedSleepConfig;
+        } catch {
+          persistedConfig = undefined;
+        }
+      }
+
+      const maxSleepId = maxSleepRow?.max_id ?? 0;
+      let duePending: { emitted_at: string; reason: "every" | "after" } | null = null;
+      const rawPending = settings.get(SLEEP_SETTING_DUE_PENDING);
+      if (rawPending !== undefined) {
+        try {
+          const parsed = JSON.parse(rawPending) as Partial<SleepDuePendingState>;
+          if (
+            typeof parsed.emitted_at === "string" &&
+            (parsed.reason === "every" || parsed.reason === "after") &&
+            typeof parsed.last_sleep_id === "number" &&
+            maxSleepId <= parsed.last_sleep_id
+          ) {
+            duePending = { emitted_at: parsed.emitted_at, reason: parsed.reason };
+          }
+        } catch {
+          duePending = null;
+        }
+      }
+
+      const triggers = {
+        persisted: persistedConfig !== undefined,
+        every: persistedConfig?.every ?? null,
+        after: persistedConfig?.after ?? null,
+        max_ops: persistedConfig?.max_ops ?? this.#maxOps,
+        protect: persistedConfig?.protect ?? this.#protect,
+        updated_at: persistedConfig?.updated_at ?? null,
+      };
+
+      const everyMs = persistedConfig?.every_ms ?? null;
+      let nextDueAt: string | null = null;
+      if (everyMs !== null) {
+        const persistedAnchor = settings.get(SLEEP_SETTING_ANCHOR_AT);
+        const anchor =
+          lastCommittedAt ??
+          (persistedAnchor && !Number.isNaN(Date.parse(persistedAnchor))
+            ? persistedAnchor
+            : createdRow?.at && !Number.isNaN(Date.parse(createdRow.at))
+              ? createdRow.at
+              : now);
+        nextDueAt = new Date(Date.parse(anchor) + everyMs).toISOString();
+      }
+
+      const changesRemaining =
+        triggers.after !== null ? Math.max(0, triggers.after - changesSince) : null;
+      const running = runningRow ? toSleepRunSummary(runningRow) : null;
+      const dueNow =
+        running === null &&
+        (duePending !== null ||
+          (nextDueAt !== null && Date.parse(now) >= Date.parse(nextDueAt)) ||
+          (changesRemaining !== null && changesRemaining === 0));
+
+      return {
+        running,
+        recent_sleeps: recentRows.map(toSleepRunSummary),
+        changes_since_last_sleep: changesSince,
+        last_committed_at: lastCommittedAt,
+        due_pending: duePending,
+        triggers,
+        next_due: {
+          due_now: dueNow,
+          at: nextDueAt,
+          changes_remaining: changesRemaining,
+        },
+      };
+    });
   }
 }

@@ -167,7 +167,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
     - inbox items and private task chatter (`GET /api/v1/inbox`, MCP `inbox`, `task.commented`, `lease.expired`, `task.due`, `task.remind`, `task.recurred`, `scratch.*`, `inbox.*`, `sleep.*`, and any non-allow-listed event kinds are excluded);
     - tokens (`ld_*`) or token hashes (always redacted everywhere);
     - actor fields beyond `{ id, name }` (`actors` is redacted to `{ id, name }`, never exposing `actor_roles` or token status);
-    - sleep cycles and roles (`sleeps`, `actor_roles`, and `change_meta` are never exposed on any anonymous read endpoint; anonymous `POST /api/v1/sleeps` and `PATCH /api/v1/sleeps/{id}` fail with `403 PUBLIC_READ_ONLY`, anonymous MCP `tools/list` never lists sleeper tools while calls to `sleep_*` fail with `PUBLIC_READ_ONLY`, `sleep.committed` / `sleep.aborted` events are excluded from anonymous `events`, and dream journals are written as `draft` so they stay hidden until a human publishes them);
+    - sleep cycles and roles (`sleeps`, `actor_roles`, `change_meta`, and `desk_settings` are never exposed on any anonymous read endpoint; anonymous `POST /api/v1/sleeps` and `PATCH /api/v1/sleeps/{id}` fail with `403 PUBLIC_READ_ONLY`, anonymous MCP `tools/list` never lists sleeper tools while calls to `sleep_*` fail with `PUBLIC_READ_ONLY`, `sleep.due` / `sleep.committed` / `sleep.aborted` events are excluded from anonymous `events`, anonymous `changes` may show that a `kind = 'sleep'` change touched published concepts while passing its message/summary through full draft-id/link redaction and mixed-change summarization, and dream journals are written as `draft` so they stay hidden until a human publishes them);
     - drafts: `include_drafts` is always forced to `false`; draft-only concepts are excluded from `search`, `concept_list`, `orient`, `graph`, `projects`, and `tasks`, and return `NOT_FOUND` on `read`, `history`, and `diff`; changes and events referencing only draft concepts (including draft-publish `concept.status_changed` transitions and tombstones of drafts) are excluded. Mixed changes touching both published and draft concepts remain visible with only published parts summarized (never exposing raw mixed batch messages). If a published concept (including a task or project) has a pending draft revision, anonymous visitors see only the latest published (non-draft) revision across `read`, `concept_list`, `orient`, `graph`, `projects` (including task counts), and `tasks` (including `depends_on` and child roll-ups). Outgoing `links` on `read` (current and `as_of`), `backlinks`, and `graph` edges use the same shared anonymous draft target resolver as content redaction so they never diverge. Inside published content (bodies, titles, descriptions, tags, `extra`, task results, change messages, history, event payloads, graph labels, search docs, and diffs), only **real references** to draft-only concepts are redacted — ordinary prose, bare slugs, draft titles, bare draft folder names, and external URLs are never redacted (including inside code):
       - **Shared anonymous draft target resolution:** one shared resolver first normalizes a raw link target to a bundle path (stripping query/fragment, decoding percent-encoding, resolving `./` and `../` with leading `/` as bundle root) under both standard relative Markdown resolution and a bundle-root fallback for folder-relative targets that do not start with `/` or `.`, and then checks each normalized candidate — both directly and after stripping a leading `api/v1/concepts/` or `concepts/` UI/API route prefix (including `/history` or `/diff` sub-routes) — against hidden drafts. Any target matching a hidden draft under this resolver is dropped from anonymous `links`, `backlinks`, and `graph` edges and redacted in content. Non-draft targets are **not** rewritten: current and historical (`as_of`) relative targets continue to resolve with standard Markdown semantics (and UI/API route targets are treated as concept references only in anonymous `public-read` output; token and `local` link extraction is unchanged, with cross-mode UI-route handling noted as a candidate for a later change).
       - **Link syntax redaction:** Markdown inline, titled, and reference-style links (full, collapsed, and shortcut) resolving to a draft keep only their label as plain text (`[label](drafts/x)` → `label`, `[titled](../hr/review.md "title")` → `titled`, `[ref2][]` → `ref2`); Markdown images (`![alt](draft)` / `![alt][ref]`) keep only their alt text (`alt`); angle-bracket autolinks to drafts (`<../hr/notes.md>`, `</concepts/secret/plan>`) are removed; wiki-links keep only their label (`[[drafts/x|label]]` → `label`, `[[/concepts/drafts/x|label]]` → `label`) while label-less wiki-links to drafts (`[[drafts/x]]`) are removed so the id is never revealed; and Markdown link definition lines pointing to drafts are dropped.
@@ -200,9 +200,10 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 
 While every desk-level decision (reading, writing, publishing drafts, answering tasks, viewing history/diffs/events, reverting, tagging) is available over MCP, host-level operations require running the `loredesk` CLI on the desk host (never the web UI):
 
-- **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--public-read`, `--public-rate-limit`, `--trust-proxy`, `--agent-writes draft|published`): controls process lifecycle, bind address, auth mode, rate limit, proxy trust, and write policy.
+- **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--public-read`, `--public-rate-limit`, `--trust-proxy`, `--agent-writes draft|published`, `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`): controls process lifecycle, bind address, auth mode, rate limit, proxy trust, write policy, and sleep trigger/guardrail configuration.
 - **Issuing or rotating actor tokens in OSS** (`loredesk connect <actor> --url <base> [--rotate]`, `loredesk actor add <id> --print-token`): writes the token hash directly to the local SQLite database so unauthenticated remote token issuance is impossible.
-- **Granting or revoking actor roles** (`loredesk actor role grant|revoke|list`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`): writes `actor_roles` directly in the local SQLite database; never exposed over REST or MCP.
+- **Granting or revoking actor roles** (`loredesk actor role grant|revoke|list`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`): writes `actor_roles` directly in the local SQLite database; never exposed over REST or MCP. `actor role` commands and `actor add` require `--db` on the desk host and refuse `--url`.
+- **Inspecting sleep status** (`loredesk sleep --status [--db <path>] [--json]`): reads recent sleeps, running sleep, last persisted server triggers, and next-due estimate from the local database on the desk host; refuses `--url`.
 - **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
 - **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
 
@@ -255,7 +256,7 @@ Loredesk does the bookkeeping, your agent does the thinking:
                                    (or abort ─▶ nothing happened)
 ```
 
-**1. Trigger.** *(planned)* `--sleep-every 24h` or `--sleep-after 200` (changes) will emit `sleep.due` to the inbox of actors with the `sleeper` role and to webhooks. Only one sleep runs at a time.
+**1. Trigger.** `--sleep-every <duration>` (e.g. `30m`, `6h`, `24h`, `7d`) and/or `--sleep-after <N>` (non-sleep changes since the last committed sleep) are evaluated by the in-process scheduler (running in both `loredesk serve` and embedded stdio `loredesk mcp`, default tick every `30s`; both triggers are off by default). When a trigger is met and no sleep is running, the scheduler emits `sleep.due` (`{ reason: "every" | "after", changes_since, last_sleep_at }`) to the `inbox` of actors with the `sleeper` role *(webhook delivery is planned)*. Pending `sleep.due` state is persisted durably in `desk_settings` so restarts never emit duplicates; a new `sleep.due` can fire only after a sleep begins. Only one sleep runs at a time.
 
 **2. Dream packet.** `sleep_begin` returns deterministic candidates computed from the database since the last sleep:
 
@@ -288,9 +289,9 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 **Guardrails (enforced by the database, not by prompts):**
 
 - Never deletes, only archives (`merged_into` is stored in `loredesk:` metadata on the archived concept). Everything is revertible (note: tombstone deletion continues to cascade `concept_stats`, which does not affect sleep because sleep never deletes).
-- Draft protection: sleep never publishes, merges (`from` or `into`), or archives a draft (`DRAFT_PROTECTED`). Rewriting or retagging a draft is allowed and keeps it a draft; metadata ops (`link`, `salience`, `describe_section`) are allowed.
-- Human protection (`protect: "human"`, default; `--sleep-protect` CLI flag is planned): content ops (`rewrite`, `retag`, `merge` target body) on concepts last authored by a `human:*` actor are written as `draft` revisions for a human to publish via `write`; `archive` and `merge` `from` on human-authored concepts are rejected (`HUMAN_PROTECTED`); `link` and `salience` are allowed.
-- Op limits per sleep (default `200`, `--sleep-max-ops` CLI flag is planned); the sleep lease expires and auto-aborts (`sleep.aborted`, `SLEEP_NOT_RUNNING`) if the agent dies mid-way.
+- Draft protection: drafts are read-only during sleep (someone's work in progress). Any op that modifies a draft or touches a link whose source or target is a draft (`rewrite`, `retag`, `merge` `from` or `into`, `archive`, `salience`, or `link` with a draft `src` or `dst`) is rejected with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed. Draft protection always applies even when `--sleep-protect none` is set.
+- Human protection (`--sleep-protect human`, default; `--sleep-protect none` disables only human protection while keeping draft protection): content ops (`rewrite`, `retag`, `merge` target body) on concepts whose content author is a `human:*` actor are written as `draft` revisions for a human to publish via `write`; `archive` and `merge` `from` on human-authored concepts are rejected (`HUMAN_PROTECTED`); `link` and `salience` are allowed. Human protection follows the **content author** across reverts: reverting a change keeps the reverter as the audit change/revision actor, while preserving the original content author of the restored revision so repeated sleep+revert cycles never lock agent-authored content (and agent reverts never strip human protection).
+- Op limits per sleep (`--sleep-max-ops`, default `200`, recorded on each `sleeps` row when the sleep begins); the sleep lease expires and auto-aborts (`sleep.aborted`, `SLEEP_NOT_RUNNING`) if the agent dies mid-way — both lazily on the next sleep call and actively on every scheduler tick.
 - Normal writes during sleep are allowed. If a staged op touches a concept that changed meanwhile, that op is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal), and the rest commits together in that same single change.
 
 **How weights are used.** Search ranking is BM25 × salience × recency × usage, plus link weights when expanding context in `task_claim` and `read(with_backlinks)` *(ranking integration is planned)*. Agents see better knowledge first, without anyone hand-curating it.
@@ -301,7 +302,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations`: v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `010_+` migrations.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations`: v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` so human protection follows content authorship across reverts; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `012_+` migrations.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -359,12 +360,13 @@ CREATE TABLE changes (
 
 -- Full history, append-only. The concepts table is just the latest revision
 CREATE TABLE concept_revisions (
-  concept_id  TEXT NOT NULL,
-  version     INTEGER NOT NULL,
-  change_id   INTEGER NOT NULL REFERENCES changes(id),
-  snapshot    TEXT,                             -- JSON frontmatter, incl. project/task fields; NULL = tombstone
-  body_hash   TEXT REFERENCES blobs(hash),      -- full body: version 1, every 10th version, repeated content
-  body_delta  BLOB,                             -- otherwise: compressed edit script against the previous version
+  concept_id     TEXT NOT NULL,
+  version        INTEGER NOT NULL,
+  change_id      INTEGER NOT NULL REFERENCES changes(id),
+  snapshot       TEXT,                             -- JSON frontmatter, incl. project/task fields; NULL = tombstone
+  body_hash      TEXT REFERENCES blobs(hash),      -- full body: version 1, every 10th version, repeated content
+  body_delta     BLOB,                             -- otherwise: compressed edit script against the previous version
+  content_author TEXT REFERENCES actors(id),       -- original content author (preserved across reverts)
   PRIMARY KEY (concept_id, version)
 );
 CREATE INDEX revisions_change ON concept_revisions(change_id);
@@ -433,10 +435,19 @@ CREATE TABLE sleeps (
   ops          TEXT NOT NULL DEFAULT '[]',      -- staged ops, applied on sleep_end
   change_id    INTEGER REFERENCES changes(id),  -- set on commit
   report_id    TEXT REFERENCES concepts(id),    -- sleep/<date> dream journal
+  max_ops      INTEGER NOT NULL DEFAULT 200,    -- staged op cap recorded at sleep_begin
+  protect      TEXT NOT NULL DEFAULT 'human' CHECK (protect IN ('human','none')),
   started_at   TEXT NOT NULL,
   ended_at     TEXT
 );
 CREATE INDEX sleeps_state_id ON sleeps(state, id);
+
+-- Durable key-value settings for host-side runtime config and scheduler state
+CREATE TABLE desk_settings (
+  key          TEXT PRIMARY KEY,
+  value        TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
 
 -- Per-change metadata history for atomic revert of link weights/kinds, salience and section descriptions
 CREATE TABLE change_meta (
@@ -617,7 +628,7 @@ Twenty-one tools for every agent, three more for the sleeper. Every desk decisio
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `NOT_FOUND`, `INVALID_INPUT`, `VERSION_CONFLICT`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `NOT_FOUND`, `INVALID_INPUT`, `VERSION_CONFLICT`.
 
 ### `orient`
 
@@ -1001,10 +1012,10 @@ type CandidateRef = { id: string; type: string; title?: string; draft: boolean; 
 Semantics:
 
 - Runs in one storage transaction (after flushing any buffered read counters). Does not open a `changes` row, does not reset `concept_stats.reads_since_sleep` (resets happen on commit), and emits `sleep.aborted` only when lazily aborting a previously expired sleep.
-- **Lease expiry & concurrency:** lazily marks any `running` sleep whose `lease_until <= now` as `aborted` (`ended_at = now`) and emits `sleep.aborted`. If any `running` sleep remains (by any actor), fails with `SLEEP_RUNNING` (`409`).
+- **Lease expiry & concurrency:** lazily marks any `running` sleep whose `lease_until <= now` as `aborted` (`ended_at = now`) and emits `sleep.aborted` (the background scheduler also performs this exact cleanup actively on every tick). If any `running` sleep remains (by any actor), fails with `SLEEP_RUNNING` (`409`).
 - **Change window:** `since_change` is the `head_change` of the last `committed` sleep, or `0` (`c-0`) if none; `head_change` is the current `MAX(changes.id)`. Fails with `NOTHING_TO_DO` (`409`) if there is no change with `id` in `(since_change, head_change]` whose `kind <> 'sleep'`.
-- **Limits:** currently fixed constants `{ max_ops: 200, protect: "human" }` (`--sleep-max-ops` and `--sleep-protect` CLI flags are planned).
-- **Draft visibility in the packet:** draft concepts stay in the dream packet so the sleeper can see them, and every packet entry carries an explicit draft flag (`CandidateRef.draft`, `near_duplicates[].a_draft` / `b_draft`, `broken_links[].src_draft`).
+- **Limits:** configured via `--sleep-max-ops` (default `200`) and `--sleep-protect human|none` (default `"human"`) and recorded on the `sleeps` row when the sleep begins (enforced consistently for the duration of that cycle). Beginning a sleep also consumes any pending `sleep.due` marker.
+- **Draft visibility in the packet:** draft concepts stay in the dream packet so the sleeper can see them, and every packet entry carries an explicit draft flag (`CandidateRef.draft`, `near_duplicates[].a_draft` / `b_draft`, `broken_links[].src_draft`). Drafts are read-only during sleep (someone's work in progress); the sleep may at most mention them in the dream journal.
 - **Path-prefix ACL (planned):** once path-prefix access control lands, `sleep_begin` must filter all packet sections to concepts the calling sleeper actor is permitted to read so restricted prefixes are never leaked through the dream packet.
 - **Deterministic dream packet** (no LLM calls; identical DB state and `now` produce a byte-identical packet; archived concepts are excluded everywhere; missing `concept_stats` rows default to `salience = 0.5`, `reads = 0`, `reads_since_sleep = 0`, `cited_by_tasks = 0`; every list is truncated to `max_candidates`):
   - `changed`: non-archived existing concepts and tasks with `concept_revisions` in `(since_change, head_change]` excluding changes of `kind = 'sleep'`, ordered by latest `change_id` desc then `id` asc.
@@ -1047,8 +1058,8 @@ Semantics:
 - **Ownership & lease:** only the sleep's own actor (who must still hold the `sleeper` role: `NOT_SLEEPER` `403` otherwise; another sleeper's sleep returns `FORBIDDEN` `403`). Unknown `sleep_id` returns `NOT_FOUND` (`404`). A sleep whose state is not `running` returns `SLEEP_NOT_RUNNING` (`409`). If the lease expired (`lease_until <= now`), the sleep is marked `aborted`, `sleep.aborted` is emitted, and the call fails with `SLEEP_NOT_RUNNING` (`409`).
 - **Op limit:** across the whole sleep cycle, staged ops are capped at `max_ops` (default `200`). Ops beyond the limit are rejected per-op with code `OP_LIMIT` (rejected ops do not consume the budget).
 - **Per-op validation:** invalid ops are reported in `rejected` rather than throwing: unknown concept or non-existent `(src, dst)` link (`NOT_FOUND`), invalid arguments (`INVALID_INPUT`), or `rewrite` `expected_version` mismatch at staging (`VERSION_CONFLICT`). Each staged op records the target concept version(s) seen at staging for commit-time conflict detection.
-- **Draft protection:** any op that would publish, merge, or archive a draft is rejected per-op with `DRAFT_PROTECTED` (`merge` where `from` or `into` is a draft; `archive` of a draft; `rewrite` attempting to change a draft's status). `rewrite` and `retag` on a draft are allowed and keep it a draft; `link`, `salience`, and `describe_section` are allowed.
-- **Human protection (`protect: "human"`):** for concepts whose current `author` is a `human:*` actor, content ops (`rewrite`, `retag`, and `merge` into a human-authored target) are staged as draft revisions (committed with `status: "draft"` for a human to publish via `write`) and their 0-based indexes are returned in `drafted`; `archive` of a human-authored concept and `merge` `from` a human-authored concept are rejected per-op with `HUMAN_PROTECTED`. `link` and `salience` are allowed.
+- **Draft protection:** drafts are read-only during sleep (someone's work in progress) and draft protection always stays active even when `protect: "none"`. Every op targeting a draft (`rewrite`, `retag`, `archive`, `salience`, `merge` where `from` or `into` is a draft, and `link` where `src` or `dst` is a draft) is rejected per-op with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed.
+- **Human protection (`protect: "human"`):** for concepts whose effective content author (`concept_revisions.content_author`, following revert chains while keeping the reverter as the audit actor) is a `human:*` actor, content ops (`rewrite`, `retag`, and `merge` into a human-authored target) are staged as draft revisions (committed with `status: "draft"` for a human to publish via `write`) and their 0-based indexes are returned in `drafted`; `archive` of a human-authored concept and `merge` `from` a human-authored concept are rejected per-op with `HUMAN_PROTECTED`. `link` and `salience` are allowed.
 
 Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_NOT_RUNNING` (`409`), `INVALID_ID` / `INVALID_INPUT` (`400`).
 
@@ -1069,7 +1080,7 @@ Semantics:
 - **`commit: true`:** runs in **one `ChangeService` transaction** creating **one `changes` row** (`kind = 'sleep'`, attributed to the sleeper actor):
   - Any staged op whose target concept version changed since staging (or whose target/link vanished) is skipped and listed in `conflicts` (`{ op_index, id }`), while all remaining staged ops commit together in that same change.
   - **`rewrite`:** updates body/title/description/tags (preserving unspecified fields; keeps draft status or writes `draft` if human-protected).
-  - **`merge`:** writes `body` to `into` (as `draft` if human-protected), rewrites inbound Markdown links to `from` in all other concepts to point to `into` via `mdast`, and archives `from` with `loredesk.merged_into = into` (never deletes).
+  - **`merge`:** writes `body` to `into` (as `draft` if human-protected), rewrites inbound Markdown links and wikilinks (`[[slug]]`, `[[slug|label]]`) to `from` in all other non-draft concepts to point to `into` via `mdast` (without touching code blocks or inline code), and archives `from` with `loredesk.merged_into = into` (never deletes).
   - **`link`:** updates `links.weight` and optional `links.kind` on existing `(src, dst)` rows and records prior values in `change_meta`.
   - **`salience`:** updates `concept_stats.salience` (`0..1`) and records prior values in `change_meta`.
   - **`archive`:** sets `status = "archived"` (never deletes).
@@ -1188,7 +1199,7 @@ loredesk history <id>         # revisions of a concept
 loredesk diff <id> <v1> <v2>  # what changed
 loredesk revert <c-id|id@v>   # undo a change or restore a concept version
 loredesk tag <name>           # name the current state
-loredesk sleep --status       # last sleeps, next due, link to dream journal (v0.2)
+loredesk sleep --status       # recent sleeps, running sleep, persisted triggers, next due, dream journal slugs
 ```
 
 ### Flags and environment variables
@@ -1212,9 +1223,13 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `personal`) |
 | `--json` | – | `false` | Machine-readable JSON output |
+| `--sleep-every <duration>` | `LOREDESK_SLEEP_EVERY` | off | Emit `sleep.due` when this duration (e.g. `30m`, `6h`, `24h`, `7d`) has elapsed since the last committed sleep (or desk creation/first tick) |
+| `--sleep-after <n>` | `LOREDESK_SLEEP_AFTER` | off | Emit `sleep.due` when at least `N` non-sleep changes have occurred since the last committed sleep |
+| `--sleep-max-ops <n>` | `LOREDESK_SLEEP_MAX_OPS` | `200` | Maximum staged ops per sleep cycle (recorded on the `sleeps` row at `sleep_begin`) |
+| `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
 | `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | *(planned v0.2)* Allow the sleeper to read agent and task scratchpads as promotion candidates; off by default |
 
-Planned v0.2 sleep flags: `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`, `--sleep-reads-scratch`.
+Planned v0.2 sleep flag: `--sleep-reads-scratch`.
 
 ---
 

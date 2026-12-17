@@ -1093,7 +1093,7 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
     );
   });
 
-  it("enforces draft protection (DRAFT_PROTECTED) and allows rewrite/retag/metadata on drafts", async () => {
+  it("enforces read-only draft protection (DRAFT_PROTECTED) on all ops touching a draft", async () => {
     const { desk, storage } = await openTestDesk();
 
     await desk.changes.write("agent:writer", {
@@ -1108,7 +1108,7 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
       id: "company/pub",
       type: "Note",
       title: "Pub",
-      body: "Published note.",
+      body: "Published note linking to [draft](../drafts/a.md).",
       status: "published",
     });
 
@@ -1140,7 +1140,7 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
           status: "archived",
           why: "archive via rewrite",
         },
-        // Allowed: rewrite draft (keeps draft)
+        // Rejected: plain rewrite on draft
         {
           op: "rewrite",
           id: "drafts/a",
@@ -1148,46 +1148,59 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
           body: "Refined draft with [pub](../company/pub.md).",
           why: "polish draft",
         },
-        // Allowed: retag draft (keeps draft)
+        // Rejected: retag draft
         { op: "retag", id: "drafts/a", tags: ["wip", "edited"] },
-        // Allowed: link metadata on draft
+        // Rejected: link op whose source is a draft
         { op: "link", src: "drafts/a", dst: "company/pub", weight: 0.85, kind: "related" },
-        // Allowed: salience on draft
+        // Rejected: link op whose target is a draft
+        { op: "link", src: "company/pub", dst: "drafts/a", weight: 0.85, kind: "related" },
+        // Rejected: salience on draft
         { op: "salience", id: "drafts/a", value: 0.4 },
-        // Allowed: describe_section
+        // Allowed: describe_section (does not touch draft concepts)
         { op: "describe_section", path: "drafts", description: "Work in progress" },
       ],
     });
 
-    expect(res.staged).toBe(5);
+    expect(res.staged).toBe(1);
     expect(res.rejected.map((r) => [r.index, r.code])).toEqual([
       [0, "DRAFT_PROTECTED"],
       [1, "DRAFT_PROTECTED"],
       [2, "DRAFT_PROTECTED"],
       [3, "DRAFT_PROTECTED"],
       [4, "DRAFT_PROTECTED"],
+      [5, "DRAFT_PROTECTED"],
+      [6, "DRAFT_PROTECTED"],
+      [7, "DRAFT_PROTECTED"],
+      [8, "DRAFT_PROTECTED"],
+      [9, "DRAFT_PROTECTED"],
     ]);
 
     const ended = await desk.sleep.end("agent:night", {
       sleep_id: sleep.sleep_id,
       commit: true,
-      summary: "Draft checks",
+      summary: "Draft checks: noted drafts/a in journal only.",
     });
-    expect(ended.applied).toBe(5);
+    expect(ended.applied).toBe(1);
     const readDraft = await desk.changes.read({ ids: ["drafts/a"] });
     expect(readDraft.concepts[0]?.status).toBe("draft");
-    expect(readDraft.concepts[0]?.body).toBe("Refined draft with [pub](../company/pub.md).");
-    expect(readDraft.concepts[0]?.tags).toEqual(["wip", "edited"]);
+    expect(readDraft.concepts[0]?.version).toBe(1);
+    expect(readDraft.concepts[0]?.body).toBe("Links to [pub](../company/pub.md).");
+    expect(readDraft.concepts[0]?.tags).toEqual(["wip"]);
     expect(
       await storage.get<{ weight: number; kind: string | null }>(
         "SELECT weight, kind FROM links WHERE src = 'drafts/a' AND dst = 'company/pub'",
       ),
-    ).toEqual({ weight: 0.85, kind: "related" });
+    ).toEqual({ weight: 0.5, kind: null });
+    expect(
+      await storage.get<{ weight: number; kind: string | null }>(
+        "SELECT weight, kind FROM links WHERE src = 'company/pub' AND dst = 'drafts/a'",
+      ),
+    ).toEqual({ weight: 0.5, kind: null });
     expect(
       await storage.get<{ salience: number }>(
         "SELECT salience FROM concept_stats WHERE concept_id = 'drafts/a'",
       ),
-    ).toEqual({ salience: 0.4 });
+    ).toEqual({ salience: 0.5 });
   });
 
   it("enforces human protection (protect='human'): drafts content ops, rejects archive/merge-from, allows link/salience", async () => {
@@ -1587,5 +1600,402 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
     expect(out).toContain("`[G](./old.md)`");
     expect(out).toContain("[H](./old.md)");
     expect(out).toContain('[r1]: ../other/new.md "ref title"');
+  });
+
+  it("rewires wikilinks ([[slug]] and [[slug|label]]) on merge without touching code blocks, inline code, or drafts", async () => {
+    const wikiInput = [
+      "Plain [[company/old]] and labeled [[company/old|Old Policy]] and fragment [[company/old#caps|Caps]].",
+      "Relative [[./old.md|Rel]] and sibling [[old|Sibling]].",
+      "Inline code `[[company/old]] [[company/old|Label]]` stays intact.",
+      "Escaped \\[[company/old]] stays intact.",
+      "",
+      "```markdown",
+      "[[company/old]]",
+      "[[company/old|Fenced]]",
+      "```",
+      "",
+      "    [[company/old|Indented]]",
+    ].join("\n");
+
+    const rewritten = rewriteMarkdownLinks(wikiInput, "company/doc", "company/old", "other/new");
+    expect(rewritten).toContain(
+      "Plain [[other/new]] and labeled [[other/new|Old Policy]] and fragment [[other/new#caps|Caps]].",
+    );
+    expect(rewritten).toContain(
+      "Relative [[../other/new.md|Rel]] and sibling [[other/new|Sibling]].",
+    );
+    expect(rewritten).toContain("`[[company/old]] [[company/old|Label]]`");
+    expect(rewritten).toContain("\\[[company/old]]");
+    expect(rewritten).toContain("```markdown\n[[company/old]]\n[[company/old|Fenced]]\n```");
+    expect(rewritten).toContain("    [[company/old|Indented]]");
+
+    // End-to-end merge rewires a concept that references `from` ONLY via wikilinks (not Markdown links)
+    const { desk } = await openTestDesk();
+    await desk.changes.write("agent:writer", {
+      id: "a",
+      type: "Note",
+      title: "Concept A",
+      body: "Old body.",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "b",
+      type: "Note",
+      title: "Concept B",
+      body: "Target body.",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "notes/wiki-ref",
+      type: "Note",
+      title: "Wiki Ref",
+      body: "See [[a]] and [[a|Label X]], but keep `[[a]]` and:\n\n```\n[[a|code]]\n```\n",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "drafts/wiki-draft",
+      type: "Note",
+      title: "Draft Wiki",
+      body: "Draft referencing [[a]] and [A](../a.md).",
+      status: "draft",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const applied = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [{ op: "merge", from: "a", into: "b", body: "Merged A+B.", why: "dedup" }],
+    });
+    expect(applied.staged).toBe(1);
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Merged a into b",
+    });
+    expect(ended.state).toBe("committed");
+
+    const refRead = await desk.changes.read({ ids: ["notes/wiki-ref", "drafts/wiki-draft"] });
+    const wikiRef = refRead.concepts.find((c) => c.id === "notes/wiki-ref");
+    const wikiDraft = refRead.concepts.find((c) => c.id === "drafts/wiki-draft");
+    expect(wikiRef?.body).toBe(
+      "See [[b]] and [[b|Label X]], but keep `[[a]]` and:\n\n```\n[[a|code]]\n```\n",
+    );
+    // Draft stays completely untouched during sleep merge
+    expect(wikiDraft?.version).toBe(1);
+    expect(wikiDraft?.body).toBe("Draft referencing [[a]] and [A](../a.md).");
+  });
+
+  it("uses content author across reverts so sleep+human-revert never locks agent content and reverts preserve human protection", async () => {
+    const { desk, storage, clock } = await openTestDesk();
+
+    // (a) Agent-authored concept: repeat sleep rewrite + human revert 3 times.
+    await desk.changes.write("agent:writer", {
+      id: "kb/agent-note",
+      type: "Note",
+      title: "Agent Note",
+      body: "Original agent body.",
+      status: "published",
+    });
+
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      clock.advance(60_000);
+      const before = (await desk.changes.read({ ids: ["kb/agent-note"] })).concepts[0];
+      expect(before?.status).toBe("published");
+      expect(before?.body).toBe("Original agent body.");
+      if (!before) throw new Error("expected kb/agent-note");
+
+      const sleep = await desk.sleep.begin("agent:night");
+      const applied = await desk.sleep.apply("agent:night", {
+        sleep_id: sleep.sleep_id,
+        ops: [
+          {
+            op: "rewrite",
+            id: "kb/agent-note",
+            expected_version: before.version,
+            body: `Sleep rewrite cycle ${cycle}.`,
+            why: `cycle ${cycle}`,
+          },
+        ],
+      });
+      expect(applied.staged).toBe(1);
+      expect(applied.rejected).toEqual([]);
+      // Must NOT be treated as human-protected / drafted
+      expect(applied.drafted).toBeUndefined();
+
+      const committed = await desk.sleep.end("agent:night", {
+        sleep_id: sleep.sleep_id,
+        commit: true,
+        summary: `Cycle ${cycle} sleep`,
+      });
+      expect(committed.state).toBe("committed");
+      expect(committed.change_id).toBeDefined();
+      if (!committed.change_id) throw new Error("expected change_id");
+
+      const afterSleep = (await desk.changes.read({ ids: ["kb/agent-note"] })).concepts[0];
+      expect(afterSleep?.status).toBe("published");
+      expect(afterSleep?.body).toBe(`Sleep rewrite cycle ${cycle}.`);
+
+      // Human reverts the sleep change -> audit actor is human:patryk, content author stays agent:writer
+      const reverted = await desk.changes.revert("human:patryk", committed.change_id);
+      expect(reverted.change).toBeDefined();
+
+      const history = await desk.changes.history("kb/agent-note");
+      expect(history[0]?.actor).toBe("human:patryk");
+      expect(history[0]?.kind).toBe("revert");
+      const afterRevert = (await desk.changes.read({ ids: ["kb/agent-note"] })).concepts[0];
+      expect(afterRevert?.author).toBe("human:patryk");
+      if (!afterRevert) throw new Error("expected kb/agent-note after revert");
+      const revRow = await storage.get<{ content_author: string | null }>(
+        "SELECT content_author FROM concept_revisions WHERE concept_id = ? AND version = ?",
+        ["kb/agent-note", afterRevert.version],
+      );
+      expect(revRow?.content_author).toBe("agent:writer");
+    }
+
+    // (b) Human-authored concept: sleep produces a draft revision; after an agent or human revert
+    //     it is STILL treated as human content (drafted on rewrite, HUMAN_PROTECTED on archive).
+    await desk.changes.write("human:patryk", {
+      id: "kb/human-note",
+      type: "Policy",
+      title: "Human Policy",
+      body: "Written by human.",
+      status: "published",
+    });
+
+    const sleepH1 = await desk.sleep.begin("agent:night");
+    const applyH1 = await desk.sleep.apply("agent:night", {
+      sleep_id: sleepH1.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "kb/human-note",
+          expected_version: 1,
+          body: "Sleeper proposed edit.",
+          why: "clarify",
+        },
+        { op: "archive", id: "kb/human-note", why: "try archive" },
+      ],
+    });
+    expect(applyH1.drafted).toEqual([0]);
+    expect(applyH1.rejected).toEqual([
+      expect.objectContaining({ index: 1, code: "HUMAN_PROTECTED" }),
+    ]);
+    const commitH1 = await desk.sleep.end("agent:night", {
+      sleep_id: sleepH1.sleep_id,
+      commit: true,
+      summary: "Human doc sleep",
+    });
+    if (!commitH1.change_id) throw new Error("expected commitH1 change_id");
+
+    // Agent reverts the sleep change -> restored content is STILL human-authored!
+    await desk.changes.revert("agent:writer", commitH1.change_id);
+    const afterAgentRevert = (await desk.changes.read({ ids: ["kb/human-note"] })).concepts[0];
+    expect(afterAgentRevert?.author).toBe("agent:writer");
+    expect(afterAgentRevert?.status).toBe("published");
+    if (!afterAgentRevert) throw new Error("expected kb/human-note after agent revert");
+
+    const sleepH2 = await desk.sleep.begin("agent:night");
+    const applyH2 = await desk.sleep.apply("agent:night", {
+      sleep_id: sleepH2.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "kb/human-note",
+          expected_version: afterAgentRevert.version,
+          body: "Another sleeper proposal.",
+          why: "clarify again",
+        },
+        { op: "archive", id: "kb/human-note", why: "still forbidden" },
+      ],
+    });
+    expect(applyH2.drafted).toEqual([0]);
+    expect(applyH2.rejected).toEqual([
+      expect.objectContaining({ index: 1, code: "HUMAN_PROTECTED" }),
+    ]);
+    const commitH2 = await desk.sleep.end("agent:night", {
+      sleep_id: sleepH2.sleep_id,
+      commit: true,
+      summary: "Second human doc sleep",
+    });
+
+    // Human reverts by id@version -> still treated as human content
+    await desk.changes.revert("human:patryk", `kb/human-note@${afterAgentRevert.version}`);
+    const afterHumanRevert = (await desk.changes.read({ ids: ["kb/human-note"] })).concepts[0];
+    expect(afterHumanRevert?.status).toBe("published");
+    expect(commitH2.state).toBe("committed");
+
+    const sleepH3 = await desk.sleep.begin("agent:night");
+    const applyH3 = await desk.sleep.apply("agent:night", {
+      sleep_id: sleepH3.sleep_id,
+      ops: [{ op: "archive", id: "kb/human-note", why: "still protected after human revert" }],
+    });
+    expect(applyH3.rejected).toEqual([
+      expect.objectContaining({ index: 0, code: "HUMAN_PROTECTED" }),
+    ]);
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleepH3.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+  });
+
+  it("rolls back all changes cleanly if sleep_end commit fails midway and keeps the sleep running for retry or abort", async () => {
+    const { desk, storage, clock } = await openTestDesk();
+
+    await desk.changes.write("agent:writer", {
+      id: "kb/alpha",
+      type: "Note",
+      title: "Alpha",
+      body: "Alpha links to [Beta](./beta.md).",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/beta",
+      type: "Note",
+      title: "Beta",
+      body: "Beta body.",
+      status: "published",
+    });
+    await desk.changes.read({ ids: ["kb/alpha", "kb/beta"] });
+    await desk.flushReadStats();
+
+    let shouldFail = true;
+    const flakySleep = new SleepService({
+      storage,
+      clock,
+      changes: desk.changes,
+      flushReadStats: () => desk.flushReadStats(),
+      onOpApplied: (index) => {
+        // Inject failure midway after op 0 (rewrite) and op 1 (link) have written inside the tx
+        if (shouldFail && index === 1) {
+          throw new Error("Simulated mid-commit disk fault");
+        }
+      },
+    });
+
+    const sleep = await flakySleep.begin("agent:night");
+    const staged = await flakySleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "kb/alpha",
+          expected_version: 1,
+          body: "Rewritten alpha links to [Beta](./beta.md).",
+          why: "polish alpha",
+        },
+        { op: "link", src: "kb/alpha", dst: "kb/beta", weight: 0.9, kind: "depends_on" },
+        { op: "salience", id: "kb/beta", value: 0.85 },
+        { op: "describe_section", path: "kb", description: "Knowledge base" },
+      ],
+    });
+    expect(staged.staged).toBe(4);
+
+    const beforeChanges = await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes");
+    const beforeRevs = await storage.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM concept_revisions",
+    );
+    const beforeMeta = await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM change_meta");
+    const beforeEvents = await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM events");
+
+    await expect(
+      flakySleep.end("agent:night", {
+        sleep_id: sleep.sleep_id,
+        commit: true,
+        summary: "Mid-commit failure test",
+      }),
+    ).rejects.toThrow("Simulated mid-commit disk fault");
+
+    // Everything inside the transaction must be rolled back:
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes")).toEqual(
+      beforeChanges,
+    );
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM concept_revisions")).toEqual(
+      beforeRevs,
+    );
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM change_meta")).toEqual(
+      beforeMeta,
+    );
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM events")).toEqual(
+      beforeEvents,
+    );
+    // No dream journal created
+    expect(await storage.get("SELECT id FROM concepts WHERE id LIKE 'sleep/%'")).toBeUndefined();
+    // Concept, link, salience, section, and reads_since_sleep are all unchanged
+    expect((await desk.changes.read({ ids: ["kb/alpha"] })).concepts[0]?.version).toBe(1);
+    expect(
+      await storage.get<{ weight: number; kind: string | null }>(
+        "SELECT weight, kind FROM links WHERE src = 'kb/alpha' AND dst = 'kb/beta'",
+      ),
+    ).toEqual({ weight: 0.5, kind: null });
+    expect(
+      await storage.get<{ reads_since_sleep: number; salience: number }>(
+        "SELECT reads_since_sleep, salience FROM concept_stats WHERE concept_id = 'kb/beta'",
+      ),
+    ).toEqual({ reads_since_sleep: 1, salience: 0.5 });
+    expect(await storage.get("SELECT * FROM sections WHERE path = 'kb'")).toBeUndefined();
+    // No sleep.committed event
+    expect(await desk.changes.listEvents({ kind: "sleep.committed" })).toEqual([]);
+    // Sleep row stays cleanly 'running' with staged ops intact
+    const sleepRow = await storage.get<{
+      state: string;
+      change_id: number | null;
+      report_id: string | null;
+      ended_at: string | null;
+    }>("SELECT state, change_id, report_id, ended_at FROM sleeps WHERE id = ?", [sleep.sleep_id]);
+    expect(sleepRow).toEqual({
+      state: "running",
+      change_id: null,
+      report_id: null,
+      ended_at: null,
+    });
+
+    // 1. Retry now succeeds cleanly once the transient fault is resolved
+    shouldFail = false;
+    const retried = await flakySleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Retried commit succeeds",
+    });
+    expect(retried.state).toBe("committed");
+    expect(retried.applied).toBe(4);
+    expect(retried.report_id).toBe("sleep/2026-12-16");
+
+    // 2. Also verify abort works cleanly after a mid-commit failure
+    await desk.changes.write("agent:writer", {
+      id: "kb/gamma",
+      type: "Note",
+      title: "Gamma",
+      body: "Gamma links to [Beta](./beta.md).",
+      status: "published",
+    });
+    shouldFail = true;
+    const sleep2 = await flakySleep.begin("agent:night");
+    await flakySleep.apply("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "kb/gamma",
+          expected_version: 1,
+          body: "Gamma v2 [Beta](./beta.md).",
+          why: "edit",
+        },
+        { op: "salience", id: "kb/gamma", value: 0.7 },
+      ],
+    });
+    await expect(
+      flakySleep.end("agent:night", {
+        sleep_id: sleep2.sleep_id,
+        commit: true,
+        summary: "Second failure",
+      }),
+    ).rejects.toThrow("Simulated mid-commit disk fault");
+
+    const aborted = await flakySleep.end("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      commit: false,
+      summary: "Aborting after failure",
+    });
+    expect(aborted).toEqual({ state: "aborted", applied: 0, conflicts: [] });
   });
 });

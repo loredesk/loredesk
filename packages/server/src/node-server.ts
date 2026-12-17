@@ -1,7 +1,13 @@
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
-import { type AgentWriteMode, type Clock, type Desk, openDesk } from "@loredesk/core";
+import {
+  type AgentWriteMode,
+  type Clock,
+  type Desk,
+  openDesk,
+  type SleepConfig,
+} from "@loredesk/core";
 import type { Hono } from "hono";
 import { type AuthMode, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
@@ -34,6 +40,10 @@ export interface StartNodeServerOptions {
   uiDir?: string | false;
   /** Write `<dbPath>.server.json` for single-writer stdio MCP discovery (default true for file DBs). */
   writeDiscovery?: boolean;
+  /** Optional sleep trigger and guardrail settings. */
+  sleep?: SleepConfig;
+  /** Optional scheduler tick interval override in milliseconds (default 30_000). */
+  schedulerTickMs?: number;
 }
 
 export interface RunningNodeServer {
@@ -90,6 +100,10 @@ export async function startNodeServer(
       path: dbPath,
       ...(options.clock !== undefined ? { clock: options.clock } : {}),
       ...(options.agentWrites !== undefined ? { agentWrites: options.agentWrites } : {}),
+      ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+      ...(options.schedulerTickMs !== undefined
+        ? { schedulerTickMs: options.schedulerTickMs }
+        : {}),
     }));
 
   const app = createApp({
@@ -102,7 +116,11 @@ export async function startNodeServer(
     ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
   });
 
+  await desk.scheduler.persistConfig();
   const stopSweep = desk.scratch.startSweep();
+  const stopScheduler = desk.scheduler.start(
+    options.schedulerTickMs !== undefined ? { tickIntervalMs: options.schedulerTickMs } : {},
+  );
 
   let server: ReturnType<typeof serve>;
   let actualPort: number;
@@ -121,6 +139,7 @@ export async function startNodeServer(
     server = started.server;
     actualPort = started.port;
   } catch (error) {
+    stopScheduler();
     stopSweep();
     if (ownsDesk) await desk.close();
     throw error;
@@ -142,6 +161,7 @@ export async function startNodeServer(
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    stopScheduler();
     stopSweep();
     if (useDiscovery) {
       await removeServerDiscovery(dbPath, discoveryUrl);
