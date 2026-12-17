@@ -1,0 +1,21 @@
+{
+  "name": "support",
+  "title": "Customer Support Desk",
+  "description": "Customer support knowledge base with product docs, SLA and refund policies, triage playbooks, canned replies, fictional customer accounts, and an ask-a-human refund escalation flow.",
+  "project_kinds": ["queue", "ticket"],
+  "sample_tasks": [
+    { "id": "tasks/t-s00001", "title": "Active Customer Escalations" },
+    { "id": "tasks/t-s00002", "title": "Process refund exception for Northstar Bakery" },
+    { "id": "tasks/t-s00003", "title": "Approve 30-day goodwill refund for Northstar Bakery" },
+    { "id": "tasks/t-s00004", "title": "Reproduce CSV export timeout for Harbor Logistics" },
+    { "id": "tasks/t-s00005", "title": "Send workaround and status update to Harbor Logistics" }
+  ],
+  "suggested_actors": [
+    { "id": "human:lead", "name": "Support Lead" },
+    { "id": "agent:triage", "name": "Triage Agent" },
+    { "id": "agent:support", "name": "Support Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}

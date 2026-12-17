@@ -89,6 +89,10 @@ npx loredesk export ./bundle            # back to a clean OKF bundle, any time
 npx loredesk init --template personal    # life OS for your personal agents
 npx loredesk init --template dev         # projects, epics, stories, tasks for coding agents
 npx loredesk init --template business    # small company: offer, clients, processes, decisions
+npx loredesk init --template support     # customer support: product docs, SLAs, playbooks, refund escalation
+npx loredesk init --template sales       # sales pipeline: ICP, qualification, discovery, objection handling
+npx loredesk init --template research    # research desk: hypotheses, cited sources, notes, synthesis
+npx loredesk init --template maintainer  # open-source maintainer: triage, PR checklist, release runbook
 ```
 
 | Template | Knowledge sections | Task kinds | Extras |
@@ -96,6 +100,12 @@ npx loredesk init --template business    # small company: offer, clients, proces
 | `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders, plus an access-boundary note showing how to hide `finance/` and `health/` from shopping agents with `loredesk acl set` |
 | `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation; an example receiver in `examples/` is still on the roadmap; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
+| `support` | `product/`, `policies/`, `playbooks/`, `replies/`, `customers/` | `queue` → `ticket` | ask-a-human goodwill refund escalation (`blocks` relation) plus bug reproduction `depends_on` chain; recommends `--agent-writes draft` |
+| `sales` | `icp/`, `pipeline/`, `playbooks/`, `accounts/` | `pipeline` → `deal` → `step` | ICP, qualification criteria, discovery guide, objection handling, follow-up cadence, and ordered deal-step chain; recommends `--agent-writes draft` |
+| `research` | `questions/`, `sources/`, `notes/`, `method/`, `findings/` | `project` → `question` → `task` | falsifiable hypotheses, cited sources with `resource` DOIs, literature notes, evidence matrix, and literature-review `depends_on` chain |
+| `maintainer` | `governance/`, `triage/`, `contributing/`, `releases/` | `milestone` → `issue` → `task` | triage labels/rules, PR review checklist, contributor onboarding, security policy, release runbook, and GitHub issue/PR `refs` |
+
+See the generated [Template Gallery](templates.md) (`docs/templates.md`, regenerated via `pnpm templates:gallery`) for full previews of every starter template and instructions for contributing a community template.
 
 Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
 
@@ -1375,7 +1385,7 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
 ## CLI
 
 ```bash
-loredesk init [--template personal|dev|business] # new desk (empty or from starter template)
+loredesk init [--template business|dev|maintainer|personal|research|sales|support] # new desk (empty or from starter template)
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
 loredesk connect <actor>      # print local stdio snippets (add --url <base> [--rotate], --role sleeper)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
@@ -1417,7 +1427,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy) and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
-| `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `personal`) |
+| `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `research`, `sales`, `support`; see `docs/templates.md`) |
 | `--json` | – | `false` | Machine-readable JSON output |
 | `--sleep-every <duration>` | `LOREDESK_SLEEP_EVERY` | off | Emit `sleep.due` when this duration (e.g. `30m`, `6h`, `24h`, `7d`) has elapsed since the last committed sleep (or desk creation/first tick) |
 | `--sleep-after <n>` | `LOREDESK_SLEEP_AFTER` | off | Emit `sleep.due` when at least `N` non-sleep changes have occurred since the last committed sleep |

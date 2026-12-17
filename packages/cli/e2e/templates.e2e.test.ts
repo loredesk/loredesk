@@ -158,6 +158,103 @@ describe("loredesk packed CLI templates e2e", () => {
     expect(ownerApproval?.blocks).toBe("tasks/t-b00002");
   });
 
+  it.each([
+    {
+      name: "support",
+      actor: "human:lead",
+      expectedActors: ["human:lead", "agent:triage", "agent:support"],
+      projectId: "projects/support-queue",
+      projectTitle: "Q1 Support Queue",
+      projectKinds: ["queue", "ticket"],
+      conceptId: "policies/refund-policy",
+      conceptTitle: "Refund and Credit Policy",
+      taskIds: ["tasks/t-s00001", "tasks/t-s00002", "tasks/t-s00003", "tasks/t-s00005"],
+    },
+    {
+      name: "sales",
+      actor: "human:owner",
+      expectedActors: ["human:owner", "agent:sdr", "agent:closer"],
+      projectId: "projects/q2-outbound-pipeline",
+      projectTitle: "Q2 Sales Pipeline",
+      projectKinds: ["pipeline", "deal", "step"],
+      conceptId: "icp/ideal-customer-profile",
+      conceptTitle: "Ideal Customer Profile (ICP)",
+      taskIds: ["tasks/t-a00001", "tasks/t-a00002", "tasks/t-a00003", "tasks/t-a00005"],
+    },
+    {
+      name: "research",
+      actor: "human:researcher",
+      expectedActors: ["human:researcher", "agent:scout", "agent:analyst"],
+      projectId: "projects/urban-cooling-review",
+      projectTitle: "Urban Cooling Corridors Review",
+      projectKinds: ["project", "question", "task"],
+      conceptId: "questions/hypotheses",
+      conceptTitle: "Primary Research Questions and Hypotheses",
+      taskIds: ["tasks/t-r00001", "tasks/t-r00002", "tasks/t-r00003", "tasks/t-r00005"],
+    },
+    {
+      name: "maintainer",
+      actor: "human:maintainer",
+      expectedActors: ["human:maintainer", "agent:triage", "agent:reviewer"],
+      projectId: "projects/kestrel-v1-4",
+      projectTitle: "Kestrel CLI v1.4 Release",
+      projectKinds: ["milestone", "issue", "task"],
+      conceptId: "releases/release-runbook",
+      conceptTitle: "Release Process Runbook",
+      taskIds: ["tasks/t-m00001", "tasks/t-m00002", "tasks/t-m00004", "tasks/t-m00006"],
+    },
+  ])(
+    "initializes and serves the $name template from the packed tarball",
+    async ({
+      name,
+      actor,
+      expectedActors,
+      projectId,
+      projectTitle,
+      projectKinds,
+      conceptId,
+      conceptTitle,
+      taskIds,
+    }) => {
+      if (!packed) throw new Error("Expected packed CLI in beforeAll");
+
+      const workDir = await mkdtemp(join(tmpdir(), `loredesk-tpl-${name}-`));
+      cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+      const dbPath = join(workDir, `${name}.db`);
+
+      const initOut = runNpx(
+        packed.tarball,
+        ["init", "--template", name, "--db", dbPath, "--json"],
+        { cwd: workDir, env: packed.npxEnv },
+      );
+      const initJson = JSON.parse(initOut) as InitJsonOutput;
+      expect(initJson.template).toBe(name);
+      expect(initJson.conceptsImported).toBeGreaterThanOrEqual(12);
+      expect(initJson.warnings).toEqual([]);
+      expect(initJson.actorsAdded.map((a) => a.id)).toEqual(expect.arrayContaining(expectedActors));
+
+      const server = await startPackedServer(packed.tarball, dbPath, {
+        cwd: workDir,
+        env: packed.npxEnv,
+      });
+      cleanups.push(() => server.stop());
+
+      const client = createClient({ baseUrl: server.url, actor });
+
+      const { projects } = await client.listProjects();
+      const project = projects.find((p) => p.id === projectId);
+      expect(project).toBeDefined();
+      expect(project?.title).toBe(projectTitle);
+      expect(project?.kinds).toEqual(projectKinds);
+
+      const concept = await client.readConcept(conceptId);
+      expect(concept.title).toBe(conceptTitle);
+
+      const { tasks } = await client.listTasks({ project: projectId });
+      expect(tasks.map((t) => t.id)).toEqual(expect.arrayContaining(taskIds));
+    },
+  );
+
   it("exits non-zero without creating a database when given an unknown template", async () => {
     if (!packed) throw new Error("Expected packed CLI in beforeAll");
 
@@ -172,9 +269,9 @@ describe("loredesk packed CLI templates e2e", () => {
     );
 
     expect(res.status).not.toBe(0);
-    expect(res.stderr).toContain("Unknown template 'does-not-exist'");
-    expect(res.stderr).toContain("business");
-    expect(res.stderr).toContain("personal");
+    expect(res.stderr).toContain(
+      "Unknown template 'does-not-exist' (available: business, dev, maintainer, personal, research, sales, support)",
+    );
     expect(existsSync(dbPath)).toBe(false);
   });
 });
