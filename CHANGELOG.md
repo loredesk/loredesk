@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Draft-only mode (`--agent-writes draft`) now makes sleep save changes to published concepts as drafts regardless of `--sleep-protect`; `archive` and `merge` sources become drafts instead of archived; `merge` inbound link rewrites become drafts.
 - Outbound webhook dispatcher now uses the IP-pinned transport exclusively (removed unpinned `fetch` option), falls back in order across vetted resolved addresses on pre-connect errors (e.g. `::1` → `127.0.0.1`) within a single bounded request timeout, and delivers per webhook independently under a global concurrency cap so a slow or hanging receiver never blocks healthy webhooks.
 - Caller-supplied webhook signing secrets must be at least 16 characters (16–512 characters; `400 INVALID_INPUT` otherwise), and `loredesk --help` now documents `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1`.
+- Generic `write` (`PUT /api/v1/concepts/{id}`, MCP `write`, and `ChangeService.writeBatch`) can no longer create new concepts under `tasks/` (`id === "tasks"` or `tasks/...`); callers receive `400 INVALID_INPUT` directing them to `task_create` (updating existing live tasks with `expected_version` and internal desk paths such as OKF `import`, `revert`, recurrence, and sleep are unchanged).
 
 ### Fixed
 

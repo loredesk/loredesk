@@ -100,3 +100,8 @@ export function generateTaskId(random: RandomBytes = cryptoRandomBytes): string 
   for (let i = 0; i < 6; i++) suffix += BASE32[(bytes[i] ?? 0) % 32];
   return `tasks/t-${suffix}`;
 }
+
+/** True when a concept id falls inside the reserved `tasks/` namespace (`tasks` or `tasks/...`). */
+export function isTasksNamespaceId(id: string): boolean {
+  return id === "tasks" || id.startsWith("tasks/");
+}

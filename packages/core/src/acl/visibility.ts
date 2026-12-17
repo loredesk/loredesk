@@ -2,7 +2,11 @@ import type { HistoricalConcept } from "../concepts/asof.js";
 import { decodeMeta } from "../concepts/revisions.js";
 import type { ConceptState } from "../concepts/types.js";
 import { isValidConceptId, parseChangeId } from "../ids.js";
-import { type DraftResolutionContext, resolveDraftLinkTarget } from "../links.js";
+import {
+  CONCEPT_ROUTE_PREFIX_RE,
+  type DraftResolutionContext,
+  resolveDraftLinkTarget,
+} from "../links.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskRef } from "../tasks/types.js";
 import { type AclAccess, type AclView, canReadTask, effectiveTaskAccess } from "./matcher.js";
@@ -100,26 +104,35 @@ export function canWriteSectionPath(acl: AclView, path: string): boolean {
 export interface AclVisibility {
   readonly acl: AclView;
   readonly hiddenTaskIds: ReadonlySet<string>;
+  /** Full concept/source visibility including D3 task-project inheritance. */
   canReadId(id: string): boolean;
   isHiddenId(id: string): boolean;
+  /**
+   * Prefix-only target-reference visibility (never depends on target existence or D3 project).
+   * Used for outgoing `links` and `task.refs` URLs so a link to a D3-hidden existing task
+   * behaves identically to a dangling link to a nonexistent task id.
+   */
+  canReadTargetRef(id: string): boolean;
+  isHiddenTargetRef(id: string): boolean;
   isHiddenLinkUrl(url: string, fromId: string): boolean;
   isHiddenRef(ref: TaskRef, fromId: string): boolean;
   filterTaskRefs(refs: readonly TaskRef[], fromId: string): TaskRef[];
 }
 
-function buildAclVisibility(
-  acl: AclView,
-  hiddenTaskIds: ReadonlySet<string>,
-  knownVisibleIds?: ReadonlySet<string>,
-): AclVisibility {
+function buildAclVisibility(acl: AclView, hiddenTaskIds: ReadonlySet<string>): AclVisibility {
   const canReadId = (id: string): boolean => acl.canRead(id) && !hiddenTaskIds.has(id);
   const isHiddenId = (id: string): boolean => !canReadId(id);
+  const canReadTargetRef = (id: string): boolean => acl.canRead(id);
+  const isHiddenTargetRef = (id: string): boolean => !canReadTargetRef(id);
+  // Target-reference resolution depends ONLY on ACL prefix rules (never existence or D3).
+  // Route-shaped paths (`concepts/...`, `api/v1/concepts/...`) return false from `isPublic`
+  // so `resolveDraftLinkTarget` strips the route prefix and checks the referenced concept id's prefix.
   const linkCtx: DraftResolutionContext = {
-    isDraft: isHiddenId,
-    isPublic: knownVisibleIds ? (id) => knownVisibleIds.has(id) : canReadId,
+    isDraft: isHiddenTargetRef,
+    isPublic: (id) => !CONCEPT_ROUTE_PREFIX_RE.test(id) && canReadTargetRef(id),
   };
   const refCtx: DraftResolutionContext = {
-    isDraft: isHiddenId,
+    isDraft: isHiddenTargetRef,
     isPublic: () => false,
   };
   const isHiddenLinkUrl = (url: string, fromId: string): boolean =>
@@ -134,6 +147,8 @@ function buildAclVisibility(
     hiddenTaskIds,
     canReadId,
     isHiddenId,
+    canReadTargetRef,
+    isHiddenTargetRef,
     isHiddenLinkUrl,
     isHiddenRef,
     filterTaskRefs,
@@ -165,18 +180,15 @@ export function createHistoricalAclVisibility(
   allConceptsAtChange: readonly HistoricalConcept[],
 ): AclVisibility {
   const hiddenTaskIds = new Set<string>();
-  const visibleIds = new Set<string>();
   for (const concept of allConceptsAtChange) {
     if (
       concept.state.task !== undefined &&
       !canReadTask(acl, concept.id, concept.state.task.project)
     ) {
       hiddenTaskIds.add(concept.id);
-    } else if (acl.canRead(concept.id)) {
-      visibleIds.add(concept.id);
     }
   }
-  return buildAclVisibility(acl, hiddenTaskIds, visibleIds);
+  return buildAclVisibility(acl, hiddenTaskIds);
 }
 
 export interface ClassifiedChange {

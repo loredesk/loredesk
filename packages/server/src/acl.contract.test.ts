@@ -13,6 +13,7 @@ import {
   type EventItem,
   type GraphResult,
   type InboxResult,
+  importFiles,
   type OrientResult,
   openDatabase,
   type ProjectSummary,
@@ -1759,13 +1760,24 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       normalizeIdInError(await parseErr(restUpdGhost), "notes/nonexistent"),
     );
 
-    // 1c. Create/update on hidden D3 task concept id via write
+    // 1c. Create/update on hidden D3 task concept id via write (F1 + D4):
+    // tasks/ is writable, so creating without expected_version returns INVALID_INPUT identically to a free tasks/ id.
     const restCreateHiddenTask = await req(app, "PUT", `/api/v1/concepts/${hiddenProjTask.id}`, {
       token: tok,
       body: { type: "Task", body: "Attempt create" },
     });
-    expect(restCreateHiddenTask.status).toBe(404);
-    expect((await parseErr(restCreateHiddenTask)).error.code).toBe("NOT_FOUND");
+    const restCreateFreeTask = await req(app, "PUT", "/api/v1/concepts/tasks/t-free99", {
+      token: tok,
+      body: { type: "Task", body: "Attempt create" },
+    });
+    expect(restCreateHiddenTask.status).toBe(400);
+    expect(restCreateFreeTask.status).toBe(400);
+    const restCreateHiddenTaskErr = await parseErr(restCreateHiddenTask);
+    const restCreateFreeTaskErr = await parseErr(restCreateFreeTask);
+    expect(restCreateHiddenTaskErr.error.code).toBe("INVALID_INPUT");
+    expect(normalizeIdInError(restCreateHiddenTaskErr, hiddenProjTask.id)).toEqual(
+      normalizeIdInError(restCreateFreeTaskErr, "tasks/t-free99"),
+    );
 
     const restUpdHiddenTask = await req(app, "PUT", `/api/v1/concepts/${hiddenProjTask.id}`, {
       token: tok,
@@ -3361,5 +3373,769 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(claimed.task.task.state).toBe("claimed");
     expect(claimed.task.task.ready).toBe(true);
     expect(claimed.task.task.depends_on).toEqual([]);
+  });
+
+  it("treats links to D3-hidden tasks and prefix-hidden concepts identically to nonexistent targets across REST and MCP (F2)", async () => {
+    const clock = createFakeClock("2026-12-17T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    const agent = await desk.actors.addActor("agent:f2", { withToken: true });
+    await desk.actors.grantRole("agent:f2", "sleeper");
+    const tok = agent.token ?? "";
+
+    // Prefix rule hides secret/ and projects/secret (leaving tasks/ and pub/ readable & writable).
+    await desk.acl.set("agent:f2", "secret/", "none");
+    await desk.acl.set("agent:f2", "projects/secret", "none");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret",
+      title: "Secret Project",
+      goal: "Hidden project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open",
+      title: "Open Project",
+      goal: "Visible project",
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/anchor",
+      type: "Note",
+      title: "Anchor",
+      body: "Visible anchor linking to [Target](./target-backlinks.md).",
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/target-backlinks",
+      type: "Note",
+      title: "Backlinks Target",
+      body: "Visible target for backlink checks.",
+    });
+
+    // Five targets:
+    // (a) existing task hidden only via D3 (its project is hidden; tasks/ prefix is readable)
+    const d3Task = await desk.tasks.taskCreate("human:owner", {
+      title: "D3 Hidden Task",
+      body: "Hidden task linking to [Target](../pub/target-backlinks.md).",
+      project: "projects/secret",
+    });
+    // (b) nonexistent task id under the same readable tasks/ prefix
+    const nonexistentTaskId = "tasks/t-qqqqqq";
+    // (c) existing concept hidden by prefix (secret/ => none)
+    await desk.changes.write("human:owner", {
+      id: "secret/doc",
+      type: "Note",
+      title: "Secret Doc",
+      body: "Hidden prefix concept linking to [Target](../pub/target-backlinks.md).",
+    });
+    // (d) nonexistent concept under that same hidden prefix
+    const nonexistentSecretId = "secret/ghost";
+    // (e) nonexistent concept under a readable prefix
+    const nonexistentPubId = "pub/ghost";
+
+    // One visible concept linking to all five targets + pub/anchor
+    const allTargetsBody = [
+      "See [Anchor](./anchor.md),",
+      `[A](../${d3Task.id}.md),`,
+      `[B](../${nonexistentTaskId}.md),`,
+      "[C](../secret/doc.md),",
+      `[D](../${nonexistentSecretId}.md),`,
+      `[E](./ghost.md).`,
+    ].join(" ");
+    await desk.changes.write("human:owner", {
+      id: "pub/all-links",
+      type: "Note",
+      title: "All Links",
+      body: allTargetsBody,
+    });
+
+    // Single-target visible concepts so graph degree/orphan can be compared pairwise
+    await desk.changes.write("human:owner", {
+      id: "pub/link-a",
+      type: "Note",
+      title: "Link A",
+      body: `Only [A](../${d3Task.id}.md).`,
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/link-b",
+      type: "Note",
+      title: "Link B",
+      body: `Only [B](../${nonexistentTaskId}.md).`,
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/link-c",
+      type: "Note",
+      title: "Link C",
+      body: "Only [C](../secret/doc.md).",
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/link-d",
+      type: "Note",
+      title: "Link D",
+      body: `Only [D](../${nonexistentSecretId}.md).`,
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/link-e",
+      type: "Note",
+      title: "Link E",
+      body: "Only [E](./ghost.md).",
+    });
+
+    // Visible claimable task linking to all 5 targets + pub/anchor, plus refs to all 5 targets
+    const claimAllTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Claim All Links",
+      body: [
+        "Context:",
+        "[Anchor](../pub/anchor.md),",
+        `[A](../${d3Task.id}.md),`,
+        `[B](../${nonexistentTaskId}.md),`,
+        "[C](../secret/doc.md),",
+        `[D](../${nonexistentSecretId}.md),`,
+        `[E](../${nonexistentPubId}.md).`,
+      ].join(" "),
+      project: "projects/open",
+      assignee: "agent:f2",
+      refs: [
+        { type: "doc", url: `/${d3Task.id}`, name: "Ref A" },
+        { type: "doc", url: `/${nonexistentTaskId}`, name: "Ref B" },
+        { type: "doc", url: "/secret/doc", name: "Ref C" },
+        { type: "doc", url: `/${nonexistentSecretId}`, name: "Ref D" },
+        { type: "doc", url: `/${nonexistentPubId}`, name: "Ref E" },
+      ],
+    });
+    const claimPairA = await desk.tasks.taskCreate("human:owner", {
+      title: "Claim Pair A",
+      body: `See [A](../${d3Task.id}.md) and [Anchor](../pub/anchor.md).`,
+      project: "projects/open",
+      assignee: "agent:f2",
+    });
+    const claimPairB = await desk.tasks.taskCreate("human:owner", {
+      title: "Claim Pair B",
+      body: `See [B](../${nonexistentTaskId}.md) and [Anchor](../pub/anchor.md).`,
+      project: "projects/open",
+      assignee: "agent:f2",
+    });
+    const claimPairC = await desk.tasks.taskCreate("human:owner", {
+      title: "Claim Pair C",
+      body: "See [C](../secret/doc.md) and [Anchor](../pub/anchor.md).",
+      project: "projects/open",
+      assignee: "agent:f2",
+    });
+    const claimPairD = await desk.tasks.taskCreate("human:owner", {
+      title: "Claim Pair D",
+      body: `See [D](../${nonexistentSecretId}.md) and [Anchor](../pub/anchor.md).`,
+      project: "projects/open",
+      assignee: "agent:f2",
+    });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "f2-v1");
+    clock.advance(1000);
+    // Unrelated later write so as_of=f2-v1 exercises historical reconstruction.
+    await desk.changes.write("human:owner", {
+      id: "pub/later",
+      type: "Note",
+      title: "Later",
+      body: "Written after tag.",
+    });
+
+    const app = createApp({ desk, authMode: "token" });
+    const server = await startNodeServer({ desk, host: "127.0.0.1", port: 0, authMode: "token" });
+    cleanups.push(() => server.close());
+    const mcp = new Client({ name: "acl-f2-test", version: "0.0.0" });
+    await mcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${tok}` } },
+      }),
+    );
+    cleanups.push(() => mcp.close());
+
+    // 1. read.links & task.refs & backlinks (current and as_of, REST and MCP)
+    const expectedAllLinks = ["pub/anchor", d3Task.id, nonexistentTaskId, nonexistentPubId];
+    for (const asOf of [undefined, "f2-v1"] as const) {
+      const q = asOf ? `?as_of=${asOf}` : "";
+      const qAnd = asOf ? `&as_of=${asOf}` : "";
+      const mcpAsOf = asOf ? { as_of: asOf } : {};
+
+      // REST read.links: (a) and (b) both kept; (c) and (d) both omitted; (e) kept
+      const restAll = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/all-links${q}`, { token: tok })
+      ).json()) as Concept;
+      expect(restAll.links).toEqual(expectedAllLinks);
+
+      const restA = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/link-a${q}`, { token: tok })
+      ).json()) as Concept;
+      const restB = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/link-b${q}`, { token: tok })
+      ).json()) as Concept;
+      const restC = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/link-c${q}`, { token: tok })
+      ).json()) as Concept;
+      const restD = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/link-d${q}`, { token: tok })
+      ).json()) as Concept;
+      const restE = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/link-e${q}`, { token: tok })
+      ).json()) as Concept;
+      expect(restA.links).toEqual([d3Task.id]);
+      expect(restB.links).toEqual([nonexistentTaskId]);
+      expect(restC.links).toEqual([]);
+      expect(restD.links).toEqual([]);
+      expect(restE.links).toEqual([nonexistentPubId]);
+
+      // REST task.refs: same prefix-only parity ((a)/(b)/(e) kept; (c)/(d) dropped)
+      const restClaimTask = (await (
+        await req(app, "GET", `/api/v1/concepts/${claimAllTask.id}${q}`, { token: tok })
+      ).json()) as Concept;
+      expect(restClaimTask.task?.refs).toEqual([
+        { type: "doc", url: `/${d3Task.id}`, name: "Ref A" },
+        { type: "doc", url: `/${nonexistentTaskId}`, name: "Ref B" },
+        { type: "doc", url: `/${nonexistentPubId}`, name: "Ref E" },
+      ]);
+
+      // REST direct read of all 5 targets => 404 NOT_FOUND ((a)===(b), (c)===(d))
+      for (const [hiddenId, ghostId] of [
+        [d3Task.id, nonexistentTaskId],
+        ["secret/doc", nonexistentSecretId],
+      ] as const) {
+        const rHidden = await req(app, "GET", `/api/v1/concepts/${hiddenId}${q}`, { token: tok });
+        const rGhost = await req(app, "GET", `/api/v1/concepts/${ghostId}${q}`, { token: tok });
+        expect(rHidden.status).toBe(404);
+        expect(rGhost.status).toBe(404);
+        expect(normalizeIdInError(await parseErr(rHidden), hiddenId)).toEqual(
+          normalizeIdInError(await parseErr(rGhost), ghostId),
+        );
+      }
+
+      // REST backlinks: sources (a) D3-hidden task and (c) prefix-hidden concept are BOTH omitted
+      const restBacklinks = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/target-backlinks?with_backlinks=true${qAnd}`, {
+          token: tok,
+        })
+      ).json()) as Concept;
+      expect(restBacklinks.backlinks).toEqual(["pub/anchor"]);
+
+      // MCP read.links, direct read missing, task.refs, and backlinks
+      const mcpBatch = await callOk(mcp, "read", {
+        ids: [
+          "pub/all-links",
+          "pub/link-a",
+          "pub/link-b",
+          "pub/link-c",
+          "pub/link-d",
+          "pub/link-e",
+          "pub/target-backlinks",
+          claimAllTask.id,
+          d3Task.id,
+          nonexistentTaskId,
+          "secret/doc",
+          nonexistentSecretId,
+          nonexistentPubId,
+        ],
+        with_backlinks: true,
+        ...mcpAsOf,
+      });
+      const byId = new Map(mcpBatch.concepts.map((c) => [c.id, c]));
+      expect(byId.get("pub/all-links")?.links).toEqual(expectedAllLinks);
+      expect(byId.get("pub/link-a")?.links).toEqual([d3Task.id]);
+      expect(byId.get("pub/link-b")?.links).toEqual([nonexistentTaskId]);
+      expect(byId.get("pub/link-c")?.links).toEqual([]);
+      expect(byId.get("pub/link-d")?.links).toEqual([]);
+      expect(byId.get("pub/link-e")?.links).toEqual([nonexistentPubId]);
+      expect(byId.get("pub/target-backlinks")?.backlinks).toEqual(["pub/anchor"]);
+      expect(byId.get(claimAllTask.id)?.task?.refs).toEqual([
+        { type: "doc", url: `/${d3Task.id}`, name: "Ref A" },
+        { type: "doc", url: `/${nonexistentTaskId}`, name: "Ref B" },
+        { type: "doc", url: `/${nonexistentPubId}`, name: "Ref E" },
+      ]);
+      expect(mcpBatch.missing).toEqual([
+        d3Task.id,
+        nonexistentTaskId,
+        "secret/doc",
+        nonexistentSecretId,
+        nonexistentPubId,
+      ]);
+    }
+
+    // 2. Graph degree/orphan of linking nodes and targets (current and as_of)
+    for (const asOf of [undefined, "f2-v1"] as const) {
+      const q = asOf ? `?as_of=${asOf}` : "";
+      const qAnd = asOf ? `&as_of=${asOf}` : "";
+      const graph = (await (
+        await req(app, "GET", `/api/v1/graph${q}`, { token: tok })
+      ).json()) as GraphResult;
+      const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+
+      // None of (a)-(e) appear as nodes or edge endpoints
+      for (const tid of [
+        d3Task.id,
+        nonexistentTaskId,
+        "secret/doc",
+        nonexistentSecretId,
+        nonexistentPubId,
+      ]) {
+        expect(nodeById.has(tid)).toBe(false);
+        expect(graph.edges.some((e) => e.source === tid || e.target === tid)).toBe(false);
+      }
+
+      // Pairwise linking nodes: (a) === (b), (c) === (d), and (e) all have degree 0, orphan true
+      for (const lid of ["pub/link-a", "pub/link-b", "pub/link-c", "pub/link-d", "pub/link-e"]) {
+        expect(nodeById.get(lid)?.degree).toBe(0);
+        expect(nodeById.get(lid)?.orphan).toBe(true);
+      }
+      // pub/all-links has degree 1 (only pub/anchor) and pub/target-backlinks has degree 1 (only pub/anchor)
+      expect(nodeById.get("pub/all-links")?.degree).toBe(1);
+      expect(nodeById.get("pub/all-links")?.orphan).toBe(false);
+      expect(nodeById.get("pub/target-backlinks")?.degree).toBe(1);
+      expect(nodeById.get("pub/target-backlinks")?.orphan).toBe(false);
+
+      // Centered graph on (a) vs (b) and (c) vs (d): identical 404 NOT_FOUND
+      for (const [hiddenId, ghostId] of [
+        [d3Task.id, nonexistentTaskId],
+        ["secret/doc", nonexistentSecretId],
+      ] as const) {
+        const gHidden = await req(
+          app,
+          "GET",
+          `/api/v1/graph?center=${encodeURIComponent(hiddenId)}${qAnd}`,
+          { token: tok },
+        );
+        const gGhost = await req(
+          app,
+          "GET",
+          `/api/v1/graph?center=${encodeURIComponent(ghostId)}${qAnd}`,
+          { token: tok },
+        );
+        expect(gHidden.status).toBe(404);
+        expect(gGhost.status).toBe(404);
+        expect(normalizeIdInError(await parseErr(gHidden), hiddenId)).toEqual(
+          normalizeIdInError(await parseErr(gGhost), ghostId),
+        );
+      }
+    }
+
+    // 3. write.broken_links (REST PUT and MCP write)
+    const restWriteAll = await req(app, "PUT", "/api/v1/concepts/pub/write-all-rest", {
+      token: tok,
+      body: { type: "Note", title: "Write All REST", body: allTargetsBody },
+    });
+    expect(restWriteAll.status).toBe(201);
+    const restWriteAllJson = (await restWriteAll.json()) as { broken_links: string[] };
+    expect(restWriteAllJson.broken_links).toEqual([
+      d3Task.id,
+      nonexistentTaskId,
+      "secret/doc",
+      nonexistentSecretId,
+      nonexistentPubId,
+    ]);
+
+    const mcpWriteAll = await callOk(mcp, "write", {
+      id: "pub/write-all-mcp",
+      type: "Note",
+      title: "Write All MCP",
+      body: allTargetsBody,
+    });
+    expect(mcpWriteAll.broken_links).toEqual([
+      d3Task.id,
+      nonexistentTaskId,
+      "secret/doc",
+      nonexistentSecretId,
+      nonexistentPubId,
+    ]);
+
+    // 4. export (current and as_of, REST and MCP)
+    for (const asOf of [undefined, "f2-v1"] as const) {
+      const q = asOf ? `?as_of=${asOf}` : "";
+      const restExpRes = await req(app, "GET", `/api/v1/export${q}`, { token: tok });
+      expect(restExpRes.status).toBe(200);
+      const restFiles = extractTarGzEntries(new Uint8Array(await restExpRes.arrayBuffer()));
+
+      const mcpExpRes = await callOk(mcp, "export", asOf ? { as_of: asOf } : {});
+      const mcpFiles = extractTarGzEntries(Buffer.from(mcpExpRes.data, "base64"));
+
+      for (const files of [restFiles, mcpFiles]) {
+        for (const tid of [
+          d3Task.id,
+          nonexistentTaskId,
+          "secret/doc",
+          nonexistentSecretId,
+          nonexistentPubId,
+        ]) {
+          expect(files.has(`${tid}.md`)).toBe(false);
+        }
+        const indexMd = files.get("index.md") ?? "";
+        const logMd = files.get("log.md") ?? "";
+        expect(indexMd).not.toContain(d3Task.id);
+        expect(indexMd).not.toContain("secret/doc");
+        expect(logMd).not.toContain(d3Task.id);
+        expect(logMd).not.toContain("secret/doc");
+
+        // Task refs exported in frontmatter keep (a)/(b)/(e) and omit (c)/(d)
+        const claimTaskMd = files.get(`${claimAllTask.id}.md`) ?? "";
+        const claimTaskFrontmatter = claimTaskMd.split("---")[1] ?? "";
+        expect(claimTaskFrontmatter).toContain(`/${d3Task.id}`);
+        expect(claimTaskFrontmatter).toContain(`/${nonexistentTaskId}`);
+        expect(claimTaskFrontmatter).toContain(`/${nonexistentPubId}`);
+        expect(claimTaskFrontmatter).not.toContain("/secret/doc");
+        expect(claimTaskFrontmatter).not.toContain(`/${nonexistentSecretId}`);
+      }
+    }
+
+    // 5. Sleeper packet broken_links (REST POST /api/v1/sleeps and MCP sleep_begin)
+    const restSleepRes = await req(app, "POST", "/api/v1/sleeps", {
+      token: tok,
+      body: { max_candidates: 200 },
+    });
+    expect(restSleepRes.status).toBe(201);
+    const restSleep = (await restSleepRes.json()) as SleepBeginResult;
+    const restBrokenFromAll = restSleep.packet.broken_links
+      .filter((b) => b.src === "pub/all-links")
+      .map((b) => b.dst)
+      .sort();
+    expect(restBrokenFromAll).toEqual(
+      [d3Task.id, nonexistentTaskId, "secret/doc", nonexistentSecretId, nonexistentPubId].sort(),
+    );
+    expect(restSleep.packet.broken_links.some((b) => b.src === d3Task.id)).toBe(false);
+    expect(restSleep.packet.broken_links.some((b) => b.src === "secret/doc")).toBe(false);
+    const restAbortRes = await req(app, "PATCH", `/api/v1/sleeps/${restSleep.sleep_id}`, {
+      token: tok,
+      body: { end: { commit: false, summary: "test done" } },
+    });
+    expect(restAbortRes.status).toBe(200);
+
+    const mcpSleep = await callSleeperOk(mcp, "sleep_begin", { max_candidates: 200 });
+    const mcpBrokenFromAll = mcpSleep.packet.broken_links
+      .filter((b) => b.src === "pub/all-links")
+      .map((b) => b.dst)
+      .sort();
+    expect(mcpBrokenFromAll).toEqual(
+      [d3Task.id, nonexistentTaskId, "secret/doc", nonexistentSecretId, nonexistentPubId].sort(),
+    );
+    expect(mcpSleep.packet.broken_links.some((b) => b.src === d3Task.id)).toBe(false);
+    expect(mcpSleep.packet.broken_links.some((b) => b.src === "secret/doc")).toBe(false);
+    await callSleeperOk(mcp, "sleep_end", {
+      sleep_id: mcpSleep.sleep_id,
+      commit: false,
+      summary: "test done",
+    });
+
+    // 6. task_claim context & links (REST and MCP)
+    const checkClaim = (claimed: TaskClaimResult, expectedLinks: string[]) => {
+      expect(claimed.task.links).toEqual(expectedLinks);
+      expect(claimed.context.map((c) => c.id)).toEqual(["pub/anchor"]);
+    };
+
+    // REST claim on claimAllTask + pairwise (a)/(b) and (c)/(d)
+    const restClaimAll = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", { token: tok, body: { id: claimAllTask.id } })
+    ).json()) as TaskClaimResult;
+    checkClaim(restClaimAll, expectedAllLinks);
+
+    const restClaimA = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", { token: tok, body: { id: claimPairA.id } })
+    ).json()) as TaskClaimResult;
+    const restClaimB = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", { token: tok, body: { id: claimPairB.id } })
+    ).json()) as TaskClaimResult;
+    checkClaim(restClaimA, [d3Task.id, "pub/anchor"]);
+    checkClaim(restClaimB, [nonexistentTaskId, "pub/anchor"]);
+
+    const restClaimC = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", { token: tok, body: { id: claimPairC.id } })
+    ).json()) as TaskClaimResult;
+    const restClaimD = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", { token: tok, body: { id: claimPairD.id } })
+    ).json()) as TaskClaimResult;
+    checkClaim(restClaimC, ["pub/anchor"]);
+    checkClaim(restClaimD, ["pub/anchor"]);
+
+    // Release tasks so MCP task_claim can claim the same tasks cleanly
+    for (const tid of [
+      claimAllTask.id,
+      claimPairA.id,
+      claimPairB.id,
+      claimPairC.id,
+      claimPairD.id,
+    ]) {
+      await desk.tasks.taskUpdate("agent:f2", { id: tid, state: "open" });
+    }
+
+    const mcpClaimAll = await callOk(mcp, "task_claim", { id: claimAllTask.id });
+    checkClaim(mcpClaimAll as unknown as TaskClaimResult, expectedAllLinks);
+    const mcpClaimA = await callOk(mcp, "task_claim", { id: claimPairA.id });
+    const mcpClaimB = await callOk(mcp, "task_claim", { id: claimPairB.id });
+    checkClaim(mcpClaimA as unknown as TaskClaimResult, [d3Task.id, "pub/anchor"]);
+    checkClaim(mcpClaimB as unknown as TaskClaimResult, [nonexistentTaskId, "pub/anchor"]);
+    const mcpClaimC = await callOk(mcp, "task_claim", { id: claimPairC.id });
+    const mcpClaimD = await callOk(mcp, "task_claim", { id: claimPairD.id });
+    checkClaim(mcpClaimC as unknown as TaskClaimResult, ["pub/anchor"]);
+    checkClaim(mcpClaimD as unknown as TaskClaimResult, ["pub/anchor"]);
+  });
+
+  it("rejects creating new concepts under tasks/ via generic write/PUT across REST, MCP, and batch writes (F1)", async () => {
+    const clock = createFakeClock("2026-12-17T11:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    const d3Agent = await desk.actors.addActor("agent:d3-writer", { withToken: true });
+    const roTasksAgent = await desk.actors.addActor("agent:ro-tasks", { withToken: true });
+    const noTasksAgent = await desk.actors.addActor("agent:no-tasks", { withToken: true });
+    const d3Tok = d3Agent.token ?? "";
+    const roTok = roTasksAgent.token ?? "";
+    const noTok = noTasksAgent.token ?? "";
+
+    // agent:d3-writer can write tasks/, cannot see projects/secret
+    await desk.acl.set("agent:d3-writer", "projects/secret", "none");
+    // agent:ro-tasks has read-only on tasks/ AND hidden projects/secret (FORBIDDEN must win before INVALID_INPUT)
+    await desk.acl.set("agent:ro-tasks", "tasks/", "read");
+    await desk.acl.set("agent:ro-tasks", "projects/secret", "none");
+    // agent:no-tasks has none on tasks/ (NOT_FOUND must win before INVALID_INPUT)
+    await desk.acl.set("agent:no-tasks", "tasks/", "none");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open",
+      title: "Open Project",
+      goal: "Visible",
+    });
+    const hiddenD3Task = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task",
+      body: "Secret work",
+      project: "projects/secret",
+    });
+    const visibleTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Visible Task",
+      body: "Initial body",
+      project: "projects/open",
+    });
+    const deletedTask = await desk.tasks.taskCreate("human:owner", {
+      title: "To Be Deleted",
+      body: "Will be tombstoned",
+      project: "projects/open",
+    });
+    await desk.changes.delete("human:owner", { id: deletedTask.id });
+
+    // --- 1. Local mode (no ACL, no token): REST & MCP reject new tasks/ creates ---
+    const localApp = createApp({ desk, authMode: "local" });
+    const localServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      authMode: "local",
+    });
+    cleanups.push(() => localServer.close());
+    const localMcp = new Client({ name: "acl-f1-local", version: "0.0.0" });
+    await localMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${localServer.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "human:owner" } },
+      }),
+    );
+    cleanups.push(() => localMcp.close());
+
+    for (const badId of ["tasks/t-new", "tasks", deletedTask.id]) {
+      const restRes = await req(localApp, "PUT", `/api/v1/concepts/${badId}`, {
+        actor: "human:owner",
+        body: { type: "Task", body: "Should fail" },
+      });
+      expect(restRes.status).toBe(400);
+      const restErr = await parseErr(restRes);
+      expect(restErr.error.code).toBe("INVALID_INPUT");
+      expect(restErr.error.message).toContain("task_create");
+
+      const mcpErr = await callErr(localMcp, "write", {
+        id: badId,
+        type: "Task",
+        body: "Should fail",
+      });
+      expect(mcpErr.error.code).toBe("INVALID_INPUT");
+      expect(mcpErr.error.message).toContain("task_create");
+    }
+
+    // Batch write rejects atomically when any item creates a new concept under tasks/
+    await expect(
+      desk.changes.writeBatch("human:owner", [
+        { id: "notes/batch-ok", type: "Note", body: "Should roll back" },
+        { id: "tasks/t-batch1", type: "Task", body: "Should fail" },
+      ]),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    expect((await desk.changes.read({ ids: ["notes/batch-ok"] })).missing).toEqual([
+      "notes/batch-ok",
+    ]);
+
+    // Updating an existing visible task via REST PUT & MCP write still works
+    const restUpdateVis = await req(localApp, "PUT", `/api/v1/concepts/${visibleTask.id}`, {
+      actor: "human:owner",
+      body: { type: "Task", title: "Visible Task", body: "Updated via REST", expected_version: 1 },
+    });
+    expect(restUpdateVis.status).toBe(200);
+    expect(((await restUpdateVis.json()) as { version: number }).version).toBe(2);
+
+    const mcpUpdateVis = await callOk(localMcp, "write", {
+      id: visibleTask.id,
+      type: "Task",
+      title: "Visible Task",
+      body: "Updated via MCP",
+      expected_version: 2,
+    });
+    expect(mcpUpdateVis.version).toBe(3);
+    const readVis = await desk.changes.read({ ids: [visibleTask.id] });
+    expect(readVis.concepts[0]?.body).toBe("Updated via MCP");
+    expect(readVis.concepts[0]?.task?.project).toBe("projects/open");
+
+    // Non-task concepts (including sibling prefix "tasks-notes/a") create & update unchanged
+    const restNonTask = await req(localApp, "PUT", "/api/v1/concepts/tasks-notes/a", {
+      actor: "human:owner",
+      body: { type: "Note", body: "Allowed sibling prefix" },
+    });
+    expect(restNonTask.status).toBe(201);
+    const mcpNonTask = await callOk(localMcp, "write", {
+      id: "tasks-notes/a",
+      type: "Note",
+      body: "Updated sibling prefix",
+      expected_version: 1,
+    });
+    expect(mcpNonTask.version).toBe(2);
+
+    // --- 2. Token mode with ACL: hidden D3 task === free tasks/t-new across REST & MCP ---
+    const tokenApp = createApp({ desk, authMode: "token" });
+    const tokenServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      authMode: "token",
+    });
+    cleanups.push(() => tokenServer.close());
+    const connectTokenMcp = async (name: string, token: string): Promise<Client> => {
+      const client = new Client({ name, version: "0.0.0" });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`${tokenServer.url}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${token}` } },
+        }),
+      );
+      cleanups.push(() => client.close());
+      return client;
+    };
+    const d3Mcp = await connectTokenMcp("acl-f1-d3", d3Tok);
+    const roMcp = await connectTokenMcp("acl-f1-ro", roTok);
+    const noMcp = await connectTokenMcp("acl-f1-no", noTok);
+
+    // 2a. Writable tasks/ prefix: hidden D3 task and free tasks/t-new both return IDENTICAL INVALID_INPUT (no expected_version)
+    const restD3Create = await req(tokenApp, "PUT", `/api/v1/concepts/${hiddenD3Task.id}`, {
+      token: d3Tok,
+      body: { type: "Task", body: "Create probe" },
+    });
+    const restFreeCreate = await req(tokenApp, "PUT", "/api/v1/concepts/tasks/t-new", {
+      token: d3Tok,
+      body: { type: "Task", body: "Create probe" },
+    });
+    expect(restD3Create.status).toBe(400);
+    expect(restFreeCreate.status).toBe(400);
+    const restD3CreateErr = await parseErr(restD3Create);
+    const restFreeCreateErr = await parseErr(restFreeCreate);
+    expect(restD3CreateErr.error.code).toBe("INVALID_INPUT");
+    expect(restD3CreateErr.error.message).toContain("task_create");
+    expect(normalizeIdInError(restD3CreateErr, hiddenD3Task.id)).toEqual(
+      normalizeIdInError(restFreeCreateErr, "tasks/t-new"),
+    );
+
+    const mcpD3Create = await callErr(d3Mcp, "write", {
+      id: hiddenD3Task.id,
+      type: "Task",
+      body: "Create probe",
+    });
+    const mcpFreeCreate = await callErr(d3Mcp, "write", {
+      id: "tasks/t-new",
+      type: "Task",
+      body: "Create probe",
+    });
+    expect(mcpD3Create.error.code).toBe("INVALID_INPUT");
+    expect(normalizeIdInError(mcpD3Create, hiddenD3Task.id)).toEqual(
+      normalizeIdInError(mcpFreeCreate, "tasks/t-new"),
+    );
+
+    // With expected_version: hidden D3 task and free tasks/t-new both return IDENTICAL VERSION_CONFLICT (current_version: null)
+    const restD3Upd = await req(tokenApp, "PUT", `/api/v1/concepts/${hiddenD3Task.id}`, {
+      token: d3Tok,
+      body: { type: "Task", body: "Update probe", expected_version: 1 },
+    });
+    const restFreeUpd = await req(tokenApp, "PUT", "/api/v1/concepts/tasks/t-new", {
+      token: d3Tok,
+      body: { type: "Task", body: "Update probe", expected_version: 1 },
+    });
+    expect(restD3Upd.status).toBe(409);
+    expect(restFreeUpd.status).toBe(409);
+    expect(normalizeIdInError(await parseErr(restD3Upd), hiddenD3Task.id)).toEqual(
+      normalizeIdInError(await parseErr(restFreeUpd), "tasks/t-new"),
+    );
+
+    // Updating a visible writable task under ACL still works
+    const restAclVisUpd = await req(tokenApp, "PUT", `/api/v1/concepts/${visibleTask.id}`, {
+      token: d3Tok,
+      body: { type: "Task", title: "Visible Task", body: "Updated under ACL", expected_version: 3 },
+    });
+    expect(restAclVisUpd.status).toBe(200);
+    expect(((await restAclVisUpd.json()) as { version: number }).version).toBe(4);
+
+    // 2b. Read-only tasks/ prefix: FORBIDDEN runs BEFORE INVALID_INPUT (and hides D3 existence)
+    for (const targetId of [hiddenD3Task.id, "tasks/t-new", visibleTask.id]) {
+      const restRo = await req(tokenApp, "PUT", `/api/v1/concepts/${targetId}`, {
+        token: roTok,
+        body: { type: "Task", body: "Denied" },
+      });
+      expect(restRo.status).toBe(403);
+      expect((await parseErr(restRo)).error.code).toBe("FORBIDDEN");
+
+      const mcpRo = await callErr(roMcp, "write", { id: targetId, type: "Task", body: "Denied" });
+      expect(mcpRo.error.code).toBe("FORBIDDEN");
+    }
+
+    // 2c. None tasks/ prefix: NOT_FOUND runs BEFORE INVALID_INPUT (both hidden D3 and free get NOT_FOUND)
+    for (const targetId of [hiddenD3Task.id, "tasks/t-new"]) {
+      const restNo = await req(tokenApp, "PUT", `/api/v1/concepts/${targetId}`, {
+        token: noTok,
+        body: { type: "Task", body: "Denied" },
+      });
+      expect(restNo.status).toBe(404);
+      expect((await parseErr(restNo)).error.code).toBe("NOT_FOUND");
+
+      const mcpNo = await callErr(noMcp, "write", { id: targetId, type: "Task", body: "Denied" });
+      expect(mcpNo.error.code).toBe("NOT_FOUND");
+    }
+
+    // --- 3. Internal desk paths (OKF import & revert) still create/restore tasks under tasks/ ---
+    const imported = await importFiles(desk.changes, "human:owner", [
+      {
+        path: "tasks/t-imp001.md",
+        content: [
+          "---",
+          "type: Task",
+          "title: Imported Task",
+          "task:",
+          "  kind: task",
+          "  state: open",
+          "  created_by: human:owner",
+          "  project: projects/open",
+          "---",
+          "Imported via OKF bundle.",
+        ].join("\n"),
+      },
+    ]);
+    expect(imported.created).toBe(1);
+    expect(imported.concepts).toContain("tasks/t-imp001");
+    const importedRead = await desk.changes.read({ ids: ["tasks/t-imp001"] });
+    expect(importedRead.concepts[0]?.task?.project).toBe("projects/open");
+
+    // Reverting tombstoned task restores it cleanly
+    const reverted = await desk.changes.revert("human:owner", `${deletedTask.id}@1`);
+    expect(reverted.reverted).toHaveLength(1);
+    expect((await desk.changes.read({ ids: [deletedTask.id] })).concepts).toHaveLength(1);
   });
 });

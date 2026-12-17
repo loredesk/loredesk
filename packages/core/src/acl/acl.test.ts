@@ -14,6 +14,7 @@ import {
   createAclView,
   effectiveTaskAccess,
   isAclAccess,
+  loadCurrentAclVisibility,
   matchesAclPrefix,
   minAclAccess,
   normalizeAclPrefix,
@@ -393,5 +394,64 @@ describe("AclService & migration 015_acl", () => {
     expect(fks).toHaveLength(1);
     expect(fks[0]?.table).toBe("actors");
     expect(fks[0]?.on_delete).toBe("NO ACTION");
+  });
+
+  it("splits target-reference visibility (prefix-only) from concept/source visibility (incl. D3)", async () => {
+    const clock = createFakeClock("2026-12-17T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    await desk.actors.addActor("agent:scoped");
+    await desk.acl.set("agent:scoped", "", "none");
+    await desk.acl.set("agent:scoped", "secret/pub/", "read");
+    await desk.acl.set("agent:scoped", "tasks/", "write");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "hidden",
+      title: "Hidden",
+      goal: "Hidden",
+    });
+    const d3Task = await desk.tasks.taskCreate("human:owner", {
+      title: "D3 Task",
+      body: "Hidden via projects/hidden",
+      project: "projects/hidden",
+    });
+
+    const view = await desk.acl.viewFor("agent:scoped");
+    if (!view) throw new Error("Expected ACL view for agent:scoped");
+    const vis = await loadCurrentAclVisibility(storage, view);
+
+    // Concept/source visibility applies D3: existing D3 task is hidden
+    expect(vis.canReadId(d3Task.id)).toBe(false);
+    expect(vis.isHiddenId(d3Task.id)).toBe(true);
+
+    // Target-reference visibility uses prefix only: D3 task matches nonexistent task id
+    expect(vis.canReadTargetRef(d3Task.id)).toBe(true);
+    expect(vis.canReadTargetRef("tasks/t-qqqqqq")).toBe(true);
+    expect(vis.isHiddenLinkUrl(`/${d3Task.id}`, "secret/pub/doc")).toBe(false);
+    expect(vis.isHiddenLinkUrl("/tasks/t-qqqqqq", "secret/pub/doc")).toBe(false);
+    // Under '' => none, literal concepts/... paths match '' => none identically for D3 and ghost tasks
+    expect(vis.isHiddenLinkUrl(`/concepts/${d3Task.id}`, "secret/pub/doc")).toBe(true);
+    expect(vis.isHiddenLinkUrl("/concepts/tasks/t-qqqqqq", "secret/pub/doc")).toBe(true);
+
+    // Relative link inside an allowed sub-prefix under a default-deny root stays visible
+    expect(vis.isHiddenLinkUrl("sibling.md", "secret/pub/doc")).toBe(false);
+
+    // Without '' => none, route-shaped URLs unwrap concepts/ and check target prefix only
+    await desk.actors.addActor("agent:denylist");
+    await desk.acl.set("agent:denylist", "secret/", "none");
+    await desk.acl.set("agent:denylist", "projects/hidden", "none");
+    const denyView = await desk.acl.viewFor("agent:denylist");
+    if (!denyView) throw new Error("Expected ACL view for agent:denylist");
+    const denyVis = await loadCurrentAclVisibility(storage, denyView);
+
+    expect(denyVis.canReadId(d3Task.id)).toBe(false);
+    expect(denyVis.canReadTargetRef(d3Task.id)).toBe(true);
+    expect(denyVis.isHiddenLinkUrl(`/concepts/${d3Task.id}`, "pub/doc")).toBe(false);
+    expect(denyVis.isHiddenLinkUrl("/concepts/tasks/t-qqqqqq", "pub/doc")).toBe(false);
+    expect(denyVis.isHiddenLinkUrl("/concepts/secret/private", "pub/doc")).toBe(true);
+    expect(denyVis.isHiddenLinkUrl("/api/v1/concepts/secret/ghost", "pub/doc")).toBe(true);
   });
 });

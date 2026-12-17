@@ -27,7 +27,13 @@ import type {
 } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
-import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
+import {
+  formatChangeId,
+  isTasksNamespaceId,
+  parseActorId,
+  parseChangeId,
+  validateConceptId,
+} from "../ids.js";
 import { type ExtractedLink, extractLinks, extractLinksWithUrls } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
@@ -1771,17 +1777,46 @@ async function planWrite(
   draftOnly: boolean,
   acl: AclView | null,
 ): Promise<PlannedWrite> {
+  const inTasksNamespace = isTasksNamespaceId(input.id);
+
   if (acl !== null) {
-    const effectiveAccess = await effectiveLiveConceptAccess(tx, acl, input.id);
-    if (effectiveAccess === "none") {
-      // D4: ACL runs before VERSION_CONFLICT/existence checks.
-      // - Update with expected_version behaves identically to a nonexistent id (VERSION_CONFLICT, current_version: null).
-      // - Create without expected_version returns NOT_FOUND (never VERSION_CONFLICT).
+    const idAccess = acl.accessFor(input.id);
+    if (idAccess === "none") {
+      // D4: prefix-level none runs before existence/version/tasks-namespace checks so
+      // hidden existing ids and free ids under a none prefix return identical errors.
       if (input.expected_version !== undefined) {
         throw new LoredeskError("VERSION_CONFLICT", `${input.id} does not exist`, {
           id: input.id,
           current_version: null,
         });
+      }
+      throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+    }
+    if (idAccess === "read") {
+      // D4: prefix-level read without write returns FORBIDDEN before existence,
+      // VERSION_CONFLICT, or tasks/ INVALID_INPUT.
+      throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+        id: input.id,
+      });
+    }
+
+    const effectiveAccess = await effectiveLiveConceptAccess(tx, acl, input.id);
+    if (effectiveAccess === "none") {
+      // Reached only when the prefix rule for input.id allows write while D3 hides an
+      // existing live task via its project. Return the exact same error as a free id
+      // under the same writable prefix.
+      if (input.expected_version !== undefined) {
+        throw new LoredeskError("VERSION_CONFLICT", `${input.id} does not exist`, {
+          id: input.id,
+          current_version: null,
+        });
+      }
+      if (inTasksNamespace) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Cannot create concepts under 'tasks/' via write; use task_create instead",
+          { id: input.id },
+        );
       }
       throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
     }
@@ -1792,6 +1827,13 @@ async function planWrite(
     }
   }
   const current = await getRow(tx, input.id);
+  if (!current && input.expected_version === undefined && inTasksNamespace) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      "Cannot create concepts under 'tasks/' via write; use task_create instead",
+      { id: input.id },
+    );
+  }
   if (current && input.expected_version !== current.version) {
     throw new LoredeskError(
       "VERSION_CONFLICT",
@@ -1979,7 +2021,7 @@ export async function readConcepts(
       const vis = await getHistoricalVisibility();
       for (const c of await allVisibleAt()) {
         for (const link of extractLinksWithUrls(c.state.body, c.id)) {
-          if (vis && (!vis.canReadId(link.dst) || vis.isHiddenLinkUrl(link.url, c.id))) {
+          if (vis && (!vis.canReadTargetRef(link.dst) || vis.isHiddenLinkUrl(link.url, c.id))) {
             continue;
           }
           let set = backlinks.get(link.dst);
@@ -2012,7 +2054,9 @@ export async function readConcepts(
           const vis = await getHistoricalVisibility();
           outLinks = uniqueInOrder(
             rawBodyLinks
-              .filter((l) => !vis || (vis.canReadId(l.dst) && !vis.isHiddenLinkUrl(l.url, id)))
+              .filter(
+                (l) => !vis || (vis.canReadTargetRef(l.dst) && !vis.isHiddenLinkUrl(l.url, id)),
+              )
               .map((l) => l.dst),
           );
         }
@@ -2069,7 +2113,9 @@ export async function readConcepts(
       const bodyAllDsts = new Set(bodyLinks.map((l) => l.dst));
       const bodyVisibleDsts = new Set(
         bodyLinks
-          .filter((l) => visibility.canReadId(l.dst) && !visibility.isHiddenLinkUrl(l.url, id))
+          .filter(
+            (l) => visibility.canReadTargetRef(l.dst) && !visibility.isHiddenLinkUrl(l.url, id),
+          )
           .map((l) => l.dst),
       );
       outLinks = uniqueInOrder(
@@ -2078,7 +2124,7 @@ export async function readConcepts(
           .filter((dst) =>
             bodyAllDsts.has(dst)
               ? bodyVisibleDsts.has(dst)
-              : visibility.canReadId(dst) && !visibility.isHiddenLinkUrl(`/${dst}`, id),
+              : visibility.canReadTargetRef(dst) && !visibility.isHiddenLinkUrl(`/${dst}`, id),
           ),
       );
     }
