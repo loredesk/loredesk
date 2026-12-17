@@ -4,6 +4,12 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Tests: the upgrade e2e test (`packages/cli/e2e/upgrade.e2e.test.ts`) checks that the published `loredesk@0.1.0` / `0.1.1` versions are reachable on npm before downloading them, and fails quickly with a readable `npm registry unreachable` error instead of hanging when the registry cannot be reached.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
