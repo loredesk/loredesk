@@ -1,3 +1,5 @@
+import { stripDangerousHtmlInMarkdown, stripUnsafeMarkdownLinks } from "./common.js";
+
 /**
  * RFC 4180 CSV parser supporting quoted fields, escaped quotes (`""`),
  * embedded commas, and embedded newlines (LF, CRLF, CR).
@@ -69,11 +71,32 @@ export function parseCsv(input: string): string[][] {
   return rows;
 }
 
-/** Escapes text for safe inclusion inside a GFM pipe table cell. */
+/** Escapes already-sanitized Markdown text for safe inclusion inside a GFM pipe table cell. */
 export function escapeMarkdownTableCell(raw: string): string {
   return raw
     .replace(/\r\n|\r|\n/g, " ")
     .replace(/\s+/g, " ")
     .trim()
+    .replaceAll("|", "\\|");
+}
+
+/**
+ * Sanitizes an untrusted CSV cell for safe inclusion inside a GFM Markdown table:
+ * - drops dangerous HTML elements, `on*` event handlers, unsafe raw anchors/images, and
+ *   unsafe autolinks, and neutralizes any remaining raw HTML tags;
+ * - reduces Markdown links/images with unsafe URLs (including `javascript:`, `vbscript:`,
+ *   `data:`, protocol-relative `//`, and backslash-containing relative URLs) to plain text;
+ * - collapses newlines and runs of whitespace to single spaces;
+ * - escapes `\` (before `|`) and `|` so cell values cannot break GFM table columns.
+ */
+export function sanitizeCsvTableCell(raw: string): string {
+  const step1 = stripUnsafeMarkdownLinks(raw);
+  const step2 = stripDangerousHtmlInMarkdown(step1, { escapeRemainingTags: true });
+  const safeLinks = step2 !== step1 ? stripUnsafeMarkdownLinks(step2) : step2;
+  return safeLinks
+    .replace(/\r\n|\r|\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replaceAll("\\", "\\\\")
     .replaceAll("|", "\\|");
 }

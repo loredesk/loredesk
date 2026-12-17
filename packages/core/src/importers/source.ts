@@ -16,6 +16,11 @@ function comparePaths(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function compareSkipped(a: SkippedSourceItem, b: SkippedSourceItem): number {
+  const byPath = comparePaths(a.path, b.path);
+  return byPath !== 0 ? byPath : comparePaths(a.reason, b.reason);
+}
+
 function stripZipExtension(name: string): string {
   return name.toLowerCase().endsWith(".zip") ? name.slice(0, -4) : name;
 }
@@ -152,7 +157,7 @@ export async function readSource(
 
   await walk(sourcePath, "");
   files.sort((a, b) => comparePaths(a.path, b.path));
-  skipped.sort((a, b) => comparePaths(a.path, b.path));
+  skipped.sort(compareSkipped);
   const label = basename(sourcePath) || sourcePath;
   return { files, skipped, label };
 }
@@ -172,12 +177,12 @@ export function readZipWithOneNestedLevel(
     outer.files.every((f) => !f.path.includes("/") && f.path.toLowerCase().endsWith(".zip"));
 
   if (!isNestedZipContainer) {
-    outer.skipped.sort((a, b) => comparePaths(a.path, b.path));
+    outer.skipped.sort(compareSkipped);
     return { files: outer.files, skipped: outer.skipped, label };
   }
 
-  // Share one cumulative budget across all nested part archives (no deeper recursion).
-  const sharedState = { fileCount: 0, totalBytes: 0 };
+  // Share one cumulative budget and deduplication map across all nested part archives.
+  const sharedState = { fileCount: 0, totalBytes: 0, seenPaths: new Map<string, string>() };
   const mergedFiles: SourceFile[] = [];
   const mergedSkipped: SkippedSourceItem[] = [...outer.skipped];
 
@@ -188,6 +193,6 @@ export function readZipWithOneNestedLevel(
   }
 
   mergedFiles.sort((a, b) => comparePaths(a.path, b.path));
-  mergedSkipped.sort((a, b) => comparePaths(a.path, b.path));
+  mergedSkipped.sort(compareSkipped);
   return { files: mergedFiles, skipped: mergedSkipped, label };
 }

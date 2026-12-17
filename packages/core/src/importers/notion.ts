@@ -9,31 +9,54 @@ import {
   formatMarkdownLink,
   relativeConceptLink,
   resolveRelativePosixPath,
+  rewriteMarkdownLinksLinear,
   safeDecodeUriComponent,
   slugifyPath,
   stripDangerousHtmlInMarkdown,
+  stripQuery,
+  stripUnsafeMarkdownLinks,
   transformOutsideCode,
 } from "./common.js";
-import { escapeMarkdownTableCell, parseCsv } from "./csv.js";
+import { parseCsv, sanitizeCsvTableCell } from "./csv.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
 const ATTACHMENT_REASON = "attachment (binary files are not imported)";
 const HTML_EXPORT_REASON = "Notion HTML export is not supported, export as Markdown & CSV";
 const SUPERSEDED_CSV_REASON = "superseded by _all.csv variant";
 
-const NOTION_HEX_SUFFIX_RE = /^(.*)\s+([0-9a-f]{32})$/i;
 const PROPERTY_LINE_RE = /^([A-Za-z0-9][A-Za-z0-9 _\-/.]{0,60}):[ \t]+(.+)$/;
-const MD_LINK_RE = /(!?)\[([^\]]*)\]\(([^)\r\n]+)\)/g;
 const URL_SCHEMES = new Set(["http", "https", "mailto", "ftp", "file"]);
 
-/** Strips Notion's trailing ` <32-hex>` identifier from a file or folder name. */
+function isWhitespaceChar(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+}
+
+function isHexCharCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+/** Strips Notion's trailing ` <32-hex>` identifier from a file or folder name in O(1) time. */
 export function stripNotionIdSuffix(name: string): { clean: string; notionId?: string } {
-  const match = NOTION_HEX_SUFFIX_RE.exec(name);
-  if (!match?.[1] || !match[2]) return { clean: name.trim() };
-  const cleaned = match[1].trim();
-  return cleaned === ""
-    ? { clean: name.trim(), notionId: match[2].toLowerCase() }
-    : { clean: cleaned, notionId: match[2].toLowerCase() };
+  if (name.length >= 34) {
+    const hexStart = name.length - 32;
+    let allHex = true;
+    for (let i = hexStart; i < name.length; i++) {
+      if (!isHexCharCode(name.charCodeAt(i))) {
+        allHex = false;
+        break;
+      }
+    }
+    if (allHex && isWhitespaceChar(name[hexStart - 1])) {
+      let sepStart = hexStart - 1;
+      while (sepStart > 0 && isWhitespaceChar(name[sepStart - 1])) sepStart--;
+      const prefix = name.slice(0, sepStart).trim();
+      const notionId = name.slice(hexStart).toLowerCase();
+      if (prefix !== "") {
+        return { clean: prefix, notionId };
+      }
+    }
+  }
+  return { clean: name.trim() };
 }
 
 function stripCsvStem(pathWithoutExt: string): { baseStem: string; isAll: boolean } {
@@ -58,7 +81,7 @@ function stripWrapperDir(files: readonly SourceFile[]): {
     const rootDir = [...firstSegments][0] ?? "";
     // ASSUMPTION: Notion page/database child folders always carry a 32-hex id suffix, so
     // a single top-level directory without one wrapping 100% of files is an export container.
-    if (!NOTION_HEX_SUFFIX_RE.test(rootDir)) {
+    if (stripNotionIdSuffix(rootDir).notionId === undefined) {
       const prefix = `${rootDir}/`;
       return {
         normalized: files.map((f) => ({
@@ -74,24 +97,19 @@ function stripWrapperDir(files: readonly SourceFile[]): {
   };
 }
 
-function parseLinkDestination(rawDest: string): { url: string; titleSuffix: string } {
-  const trimmed = rawDest.trim();
-  if (trimmed.startsWith("<")) {
-    const close = trimmed.indexOf(">");
-    if (close !== -1) {
-      return { url: trimmed.slice(1, close).trim(), titleSuffix: trimmed.slice(close + 1) };
-    }
-  }
-  const spaceIdx = trimmed.search(/\s/);
-  if (spaceIdx === -1) return { url: trimmed, titleSuffix: "" };
-  return { url: trimmed.slice(0, spaceIdx), titleSuffix: trimmed.slice(spaceIdx) };
-}
-
 interface ParsedNotionPage {
   title: string;
   tags: string[];
   notionProps: Record<string, string>;
   body: string;
+}
+
+function parseLeadingH1(line: string): string | undefined {
+  if (!line.startsWith("#") || line.length < 2 || !isWhitespaceChar(line[1])) return undefined;
+  let end = line.length;
+  while (end > 1 && line[end - 1] === "#") end--;
+  const candidate = line.slice(1, end).trim();
+  return candidate !== "" ? candidate : undefined;
 }
 
 function extractNotionTitleAndProperties(
@@ -105,9 +123,9 @@ function extractNotionTitleAndProperties(
 
   let title = fallbackTitle;
   const firstLine = lines[idx] ?? "";
-  const h1Match = /^#\s+(.+?)\s*#*$/.exec(firstLine);
-  if (h1Match?.[1]) {
-    title = h1Match[1].trim();
+  const h1Title = parseLeadingH1(firstLine);
+  if (h1Title !== undefined) {
+    title = h1Title;
     idx++;
     while (idx < lines.length && (lines[idx] ?? "").trim() === "") idx++;
   }
@@ -139,7 +157,7 @@ function extractNotionTitleAndProperties(
   const tags: string[] = [];
   const notionProps: Record<string, string> = {};
 
-  if (allLookLikeProps && candidateProps.length > 0 && h1Match !== null) {
+  if (allLookLikeProps && candidateProps.length > 0 && h1Title !== undefined) {
     for (const [key, value] of candidateProps) {
       if (key.toLowerCase() === "tags" || key.toLowerCase() === "tag") {
         for (const part of value.split(",")) {
@@ -297,71 +315,67 @@ export function convertNotion(
   // Emit Markdown pages.
   for (const { entry, conceptId, parsed } of parsedMd.values()) {
     const rewrittenBody = transformOutsideCode(parsed.body, (segment) => {
-      const safeSegment = stripDangerousHtmlInMarkdown(segment);
-      return safeSegment.replace(
-        MD_LINK_RE,
-        (_full, bang: string, label: string, rawDest: string) => {
-          const { url, titleSuffix } = parseLinkDestination(rawDest);
-          const schemeKind = classifyUrlScheme(url);
-          if (schemeKind === "unsafe") return label;
-          if (schemeKind === "safe-external") return `${bang}[${label}](${rawDest})`;
-          if (url === "" || url.startsWith("#")) return `${bang}[${label}](${rawDest})`;
+      const safeSegment = stripDangerousHtmlInMarkdown(stripUnsafeMarkdownLinks(segment));
+      return rewriteMarkdownLinksLinear(safeSegment, ({ full, bang, label, url, titleSuffix }) => {
+        const schemeKind = classifyUrlScheme(url, { isImage: bang === "!" });
+        if (schemeKind === "unsafe") return label;
+        if (schemeKind === "safe-external") return full;
+        if (url === "" || url.startsWith("#")) return full;
 
-          const hashIdx = url.indexOf("#");
-          const pathOnly = (hashIdx === -1 ? url : url.slice(0, hashIdx)).replace(/\?.*$/, "");
-          const fragment = hashIdx === -1 ? undefined : url.slice(hashIdx + 1);
-          const decoded = safeDecodeUriComponent(pathOnly);
+        const hashIdx = url.indexOf("#");
+        const pathOnly = stripQuery(hashIdx === -1 ? url : url.slice(0, hashIdx));
+        const fragment = hashIdx === -1 ? undefined : url.slice(hashIdx + 1);
+        const decoded = safeDecodeUriComponent(pathOnly);
 
-          if (bang === "!") {
+        if (bang === "!") {
+          return attachmentPlaceholder(decoded);
+        }
+
+        const resolved = resolveRelativePosixPath(entry.relPath, decoded);
+        if (resolved !== null) {
+          const direct = idByRelPathLower.get(resolved.toLowerCase());
+          if (direct) {
+            return formatMarkdownLink(
+              label || decoded,
+              relativeConceptLink(conceptId, direct, fragment),
+            );
+          }
+          if (attachmentRelPaths.has(resolved.toLowerCase())) {
             return attachmentPlaceholder(decoded);
           }
-
-          const resolved = resolveRelativePosixPath(entry.relPath, decoded);
-          if (resolved !== null) {
-            const direct = idByRelPathLower.get(resolved.toLowerCase());
-            if (direct) {
+          // Try matching by trailing 32-hex Notion id if the path was renamed slightly.
+          const resolvedLeaf =
+            resolved
+              .replace(/\.(md|csv)$/i, "")
+              .split("/")
+              .pop() ?? "";
+          const { notionId } = stripNotionIdSuffix(resolvedLeaf);
+          if (notionId) {
+            const byHex = idByNotionHex.get(notionId);
+            if (byHex) {
               return formatMarkdownLink(
                 label || decoded,
-                relativeConceptLink(conceptId, direct, fragment),
-              );
-            }
-            if (attachmentRelPaths.has(resolved.toLowerCase())) {
-              return attachmentPlaceholder(decoded);
-            }
-            // Try matching by trailing 32-hex Notion id if the path was renamed slightly.
-            const resolvedLeaf =
-              resolved
-                .replace(/\.(md|csv)$/i, "")
-                .split("/")
-                .pop() ?? "";
-            const { notionId } = stripNotionIdSuffix(resolvedLeaf);
-            if (notionId) {
-              const byHex = idByNotionHex.get(notionId);
-              if (byHex) {
-                return formatMarkdownLink(
-                  label || decoded,
-                  relativeConceptLink(conceptId, byHex, fragment),
-                );
-              }
-            }
-            if (resolved.toLowerCase().endsWith(".md") || resolved.toLowerCase().endsWith(".csv")) {
-              const stem = resolved.toLowerCase().endsWith(".csv")
-                ? stripCsvStem(resolved.slice(0, -4)).baseStem
-                : resolved.slice(0, -3);
-              const fallbackId = desiredNotionConceptId(stem);
-              return formatMarkdownLink(
-                label || decoded,
-                relativeConceptLink(conceptId, fallbackId, fragment),
+                relativeConceptLink(conceptId, byHex, fragment),
               );
             }
           }
-
-          if (/\.[a-z0-9]{1,8}$/i.test(decoded) && !/\.(md|csv)$/i.test(decoded)) {
-            return attachmentPlaceholder(decoded);
+          if (resolved.toLowerCase().endsWith(".md") || resolved.toLowerCase().endsWith(".csv")) {
+            const stem = resolved.toLowerCase().endsWith(".csv")
+              ? stripCsvStem(resolved.slice(0, -4)).baseStem
+              : resolved.slice(0, -3);
+            const fallbackId = desiredNotionConceptId(stem);
+            return formatMarkdownLink(
+              label || decoded,
+              relativeConceptLink(conceptId, fallbackId, fragment),
+            );
           }
-          return `${bang}[${label}](${url}${titleSuffix})`;
-        },
-      );
+        }
+
+        if (/\.[a-z0-9]{1,8}$/i.test(decoded) && !/\.(md|csv)$/i.test(decoded)) {
+          return attachmentPlaceholder(decoded);
+        }
+        return `${bang}[${label}](${url}${titleSuffix})`;
+      });
     });
 
     const extra: Record<string, unknown> = {};
@@ -396,20 +410,20 @@ export function convertNotion(
           const out: string[] = [];
           for (let c = 0; c < colCount; c++) {
             const rawCell = cells[c] ?? "";
-            const escaped = escapeMarkdownTableCell(rawCell);
+            const sanitized = sanitizeCsvTableCell(rawCell);
             if (isDataRow && c === 0 && rowLookup) {
               const targetId = rowLookup.get(rawCell.trim().toLowerCase());
               if (targetId) {
                 out.push(
                   formatMarkdownLink(
-                    escaped || rawCell.trim(),
+                    sanitized || targetId,
                     relativeConceptLink(conceptId, targetId),
                   ),
                 );
                 continue;
               }
             }
-            out.push(escaped);
+            out.push(sanitized);
           }
           return `| ${out.join(" | ")} |`;
         };

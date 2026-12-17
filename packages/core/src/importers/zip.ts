@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { crc32, inflateRawSync } from "node:zlib";
 import { LoredeskError } from "../errors.js";
+import { trimTrailingChar } from "./common.js";
 import {
   MAX_SOURCE_FILE_BYTES,
   MAX_SOURCE_FILES,
@@ -33,6 +34,13 @@ export interface ZipReadResult {
   totalBytes: number;
 }
 
+export interface ZipReadState {
+  fileCount: number;
+  totalBytes: number;
+  /** Maps normalized archive path -> first raw ZIP entry name (for deduplication). */
+  seenPaths?: Map<string, string>;
+}
+
 /**
  * Validates and normalizes a ZIP entry path against zip-slip attacks.
  * Returns `null` when the entry is unsafe (absolute, drive-prefixed, NUL, or `..`).
@@ -44,7 +52,7 @@ export function sanitizeArchivePath(rawName: string): { path: string; isDir: boo
     return null;
   }
   const isDir = slashNormalized.endsWith("/");
-  const trimmed = slashNormalized.replace(/\/+$/, "");
+  const trimmed = trimTrailingChar(slashNormalized, "/");
   const parts = trimmed.split("/");
   const clean: string[] = [];
   for (const part of parts) {
@@ -90,11 +98,13 @@ function isMaxOutputError(error: unknown): boolean {
 export function readZipBytes(
   input: Uint8Array,
   limits: SourceLimits = {},
-  state: { fileCount: number; totalBytes: number } = { fileCount: 0, totalBytes: 0 },
+  state: ZipReadState = { fileCount: 0, totalBytes: 0 },
 ): ZipReadResult {
   const maxFiles = limits.maxFiles ?? MAX_SOURCE_FILES;
   const maxFileBytes = limits.maxFileBytes ?? MAX_SOURCE_FILE_BYTES;
   const maxTotalBytes = limits.maxTotalBytes ?? MAX_SOURCE_TOTAL_BYTES;
+  const seenPaths = state.seenPaths ?? new Map<string, string>();
+  state.seenPaths = seenPaths;
 
   const buf = Buffer.isBuffer(input)
     ? input
@@ -203,6 +213,17 @@ export function readZipBytes(
     }
 
     if (isHiddenOrOsMeta(sanitized.path)) {
+      continue;
+    }
+
+    // Deduplicate after path normalization (`dup.md`, `./dup.md`, `a//dup.md`, `a\dup.md`):
+    // keep the first copy under the base path and report later duplicates clearly.
+    const firstRawName = seenPaths.get(sanitized.path);
+    if (firstRawName !== undefined) {
+      skipped.push({
+        path: sanitized.path,
+        reason: `duplicate path "${rawName}" (same as "${firstRawName}")`,
+      });
       continue;
     }
 
@@ -325,6 +346,7 @@ export function readZipBytes(
 
     state.fileCount++;
     state.totalBytes += data.byteLength;
+    seenPaths.set(sanitized.path, rawName);
     files.push({
       path: sanitized.path,
       bytes: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),

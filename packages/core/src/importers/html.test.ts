@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { decodeHtmlEntities, htmlToMarkdown } from "./html.js";
+import {
+  decodeHtmlEntities,
+  elementText,
+  findAllElements,
+  findElement,
+  type HtmlElementNode,
+  htmlNodeToMarkdown,
+  htmlToMarkdown,
+  MAX_HTML_NESTING_DEPTH,
+  parseHtml,
+} from "./html.js";
 
 describe("HTML-to-Markdown converter", () => {
   it("converts headings, formatting, code, blockquotes, nested lists, and GFM tables", () => {
@@ -85,5 +95,86 @@ describe("HTML-to-Markdown converter", () => {
     expect(decodeHtmlEntities("&lt;a&gt; &amp; &quot;hi&quot; &#39;ok&#39; &#x41; &#0;")).toBe(
       "<a> & \"hi\" 'ok' A \uFFFD",
     );
+  });
+
+  it("drops obfuscated URLs (entity without ';', percent-encoded, //, /\\) in links and images", () => {
+    const html = `
+      <body>
+        <a href="&#106avascript:alert(1)">NoSemi</a>
+        <a href="&#x6a;avascript:alert(1)">HexSemi</a>
+        <a href="%6a%61%76%61%73%63%72%69%70%74%3aalert(1)">PctJS</a>
+        <a href="javascript&colon;alert(1)">NamedColon</a>
+        <a href="//evil.example/phish">ProtoRel</a>
+        <a href="/\\evil.example/bs">Backslash</a>
+        <a href="/%5cevil.example/pctbs">PctBackslash</a>
+        <img src="&#106avascript:alert(1)" alt="BadImg" />
+        <img src="//evil.example/a.png" alt="ProtoImg" />
+        <img src="mailto:x@example.com" alt="MailtoImg" />
+        <a href="mailto:team@example.com">Email</a>
+        <a href="#details">Anchor</a>
+      </body>
+    `;
+    const md = htmlToMarkdown(html);
+    expect(md).toContain("NoSemi");
+    expect(md).toContain("HexSemi");
+    expect(md).toContain("PctJS");
+    expect(md).toContain("NamedColon");
+    expect(md).toContain("ProtoRel");
+    expect(md).toContain("Backslash");
+    expect(md).toContain("PctBackslash");
+    expect(md).toContain("BadImg");
+    expect(md).toContain("ProtoImg");
+    expect(md).toContain("MailtoImg");
+    expect(md).toContain("[Email](mailto:team@example.com)");
+    expect(md).toContain("[Anchor](#details)");
+    expect(md).not.toContain("javascript:");
+    expect(md).not.toContain("evil.example");
+    expect(md).not.toContain("x@example.com");
+  });
+
+  it("handles 10,000 nested <div> elements without stack overflow by capping depth at 512", () => {
+    const deepHtml = `<body>${"<div>".repeat(10_000)}<script>alert(1)</script><p>Deep content</p>${"</div>".repeat(10_000)}</body>`;
+    const doc = parseHtml(deepHtml);
+
+    // Measure actual tree depth iteratively to assert MAX_HTML_NESTING_DEPTH bound.
+    let maxDepth = 0;
+    const stack: { node: HtmlElementNode; depth: number }[] = [{ node: doc, depth: 0 }];
+    while (stack.length > 0) {
+      const item = stack.pop();
+      if (!item) continue;
+      if (item.depth > maxDepth) maxDepth = item.depth;
+      for (const child of item.node.children) {
+        if (child.kind === "element") {
+          stack.push({ node: child, depth: item.depth + 1 });
+        }
+      }
+    }
+    expect(maxDepth).toBeLessThanOrEqual(MAX_HTML_NESTING_DEPTH + 1);
+
+    const md = htmlToMarkdown(deepHtml);
+    expect(md).toContain("Deep content");
+    expect(md).not.toContain("alert(1)");
+  });
+
+  it("traverses and renders a manually constructed 6,000-deep DOM tree iteratively without stack overflow", () => {
+    const root: HtmlElementNode = { kind: "element", tag: "body", attrs: {}, children: [] };
+    let cur = root;
+    for (let i = 0; i < 6_000; i++) {
+      const next: HtmlElementNode = { kind: "element", tag: "div", attrs: {}, children: [] };
+      cur.children.push(next);
+      cur = next;
+    }
+    cur.children.push({
+      kind: "element",
+      tag: "span",
+      attrs: { id: "leaf" },
+      children: [{ kind: "text", value: "Bottom" }],
+    });
+
+    const found = findElement(root, (el) => el.attrs.id === "leaf");
+    expect(found?.tag).toBe("span");
+    expect(findAllElements(root, (el) => el.tag === "span")).toHaveLength(1);
+    expect(elementText(root)).toBe("Bottom");
+    expect(htmlNodeToMarkdown(root)).toBe("Bottom\n");
   });
 });

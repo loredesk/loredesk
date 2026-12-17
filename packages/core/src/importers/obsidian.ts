@@ -10,10 +10,13 @@ import {
   formatMarkdownLink,
   relativeConceptLink,
   resolveRelativePosixPath,
+  rewriteMarkdownLinksLinear,
   safeDecodeUriComponent,
   slugifyPath,
   slugifySegment,
   stripDangerousHtmlInMarkdown,
+  stripQuery,
+  stripUnsafeMarkdownLinks,
   transformOutsideCode,
 } from "./common.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
@@ -23,7 +26,6 @@ const CANVAS_REASON = "Obsidian .canvas file is not imported";
 
 const NON_MD_EXT_RE = /\.([a-z0-9]{1,8})$/i;
 const WIKILINK_RE = /(!?)\[\[([^[\]\r\n]+)\]\]/g;
-const MD_LINK_RE = /(!?)\[([^\]]*)\]\(([^)\r\n]+)\)/g;
 const INLINE_TAG_RE = /(^|[\s(,;:])#([A-Za-z0-9_\p{L}][A-Za-z0-9_\-/\p{L}]*)/gu;
 
 interface ObsidianNote {
@@ -41,18 +43,22 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function stripTrailingCr(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
 function splitYamlFrontmatter(text: string): { yaml: string; body: string } | undefined {
   const lines = text.split("\n");
-  if (lines[0]?.replace(/\r$/, "").trimEnd() !== "---") return undefined;
+  if (stripTrailingCr(lines[0] ?? "").trimEnd() !== "---") return undefined;
   for (let i = 1; i < lines.length; i++) {
-    const line = (lines[i] ?? "").replace(/\r$/, "").trimEnd();
+    const line = stripTrailingCr(lines[i] ?? "").trimEnd();
     if (line === "---" || line === "...") {
       let body = lines.slice(i + 1).join("\n");
       if (body.startsWith("\r\n")) body = body.slice(2);
       else if (body.startsWith("\n")) body = body.slice(1);
       const yaml = lines
         .slice(1, i)
-        .map((l) => l.replace(/\r$/, ""))
+        .map((l) => stripTrailingCr(l))
         .join("\n");
       return { yaml, body };
     }
@@ -202,10 +208,8 @@ function extractInlineTags(text: string): string[] {
   const found: string[] = [];
   transformOutsideCode(text, (segment) => {
     // Mask wikilinks, Markdown links/images, and bare URLs so `#anchor` fragments are not tagged.
-    const masked = segment
-      .replace(WIKILINK_RE, " ")
-      .replace(MD_LINK_RE, " ")
-      .replace(/https?:\/\/\S+/gi, " ");
+    const maskedLinks = rewriteMarkdownLinksLinear(segment.replace(WIKILINK_RE, " "), () => " ");
+    const masked = maskedLinks.replace(/https?:\/\/\S+/gi, " ");
     for (const match of masked.matchAll(INLINE_TAG_RE)) {
       const candidate = match[2];
       // Obsidian ignores pure numeric hashes such as `#123`.
@@ -216,25 +220,6 @@ function extractInlineTags(text: string): string[] {
     return segment;
   });
   return found;
-}
-
-function parseLinkDestination(rawDest: string): { url: string; titleSuffix: string } {
-  const trimmed = rawDest.trim();
-  if (trimmed.startsWith("<")) {
-    const close = trimmed.indexOf(">");
-    if (close !== -1) {
-      return {
-        url: trimmed.slice(1, close).trim(),
-        titleSuffix: trimmed.slice(close + 1),
-      };
-    }
-  }
-  const spaceIdx = trimmed.search(/\s/);
-  if (spaceIdx === -1) return { url: trimmed, titleSuffix: "" };
-  return {
-    url: trimmed.slice(0, spaceIdx),
-    titleSuffix: trimmed.slice(spaceIdx),
-  };
 }
 
 function hasNonMdFileExtension(target: string): boolean {
@@ -387,7 +372,7 @@ export function convertObsidian(
     note.doc.tags = dedupePreserveOrder([...note.doc.tags, ...inlineTags]);
 
     const rewrittenBody = transformOutsideCode(note.rawBody, (segment) => {
-      let out = stripDangerousHtmlInMarkdown(segment);
+      let out = stripDangerousHtmlInMarkdown(stripUnsafeMarkdownLinks(segment));
 
       // Rewrite Obsidian wikilinks & note/attachment embeds.
       out = out.replace(
@@ -433,21 +418,20 @@ export function convertObsidian(
       );
 
       // Rewrite standard Markdown links and images (relative paths + strip unsafe URL schemes).
-      out = out.replace(MD_LINK_RE, (_full, bang: string, label: string, rawDest: string) => {
-        const { url, titleSuffix } = parseLinkDestination(rawDest);
-        const schemeKind = classifyUrlScheme(url);
+      out = rewriteMarkdownLinksLinear(out, ({ full, bang, label, url, titleSuffix }) => {
+        const schemeKind = classifyUrlScheme(url, { isImage: bang === "!" });
         if (schemeKind === "unsafe") {
           return label;
         }
         if (schemeKind === "safe-external") {
-          return `${bang}[${label}](${rawDest})`;
+          return full;
         }
         if (url === "" || url.startsWith("#")) {
-          return `${bang}[${label}](${rawDest})`;
+          return full;
         }
 
         const hashIdx = url.indexOf("#");
-        const pathOnly = (hashIdx === -1 ? url : url.slice(0, hashIdx)).replace(/\?.*$/, "");
+        const pathOnly = stripQuery(hashIdx === -1 ? url : url.slice(0, hashIdx));
         const fragment = hashIdx === -1 ? undefined : url.slice(hashIdx + 1);
         const decoded = safeDecodeUriComponent(pathOnly);
 

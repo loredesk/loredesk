@@ -1,5 +1,16 @@
-import { classifyUrlScheme, formatMarkdownLink } from "./common.js";
+import {
+  classifyUrlScheme,
+  DANGEROUS_HTML_TAGS,
+  decodeHtmlEntities,
+  formatMarkdownLink,
+  skipDangerousHtmlSubtree,
+} from "./common.js";
 import { escapeMarkdownTableCell } from "./csv.js";
+
+export { decodeHtmlEntities };
+
+/** Maximum element nesting depth preserved in the parsed HTML tree; deeper nodes are flattened. */
+export const MAX_HTML_NESTING_DEPTH = 512;
 
 export interface HtmlTextNode {
   kind: "text";
@@ -32,22 +43,6 @@ const VOID_ELEMENTS = new Set([
   "wbr",
 ]);
 
-/** Elements dropped completely along with their subtree (never executed or rendered). */
-const DROPPED_ELEMENTS = new Set([
-  "script",
-  "style",
-  "iframe",
-  "object",
-  "embed",
-  "noscript",
-  "template",
-  "svg",
-  "form",
-]);
-
-/** Raw-text tags whose content may contain `<` without opening child tags. */
-const RAW_TEXT_DROPPED = new Set(["script", "style", "noscript", "template"]);
-
 const BLOCK_CLOSES_P = new Set([
   "address",
   "article",
@@ -77,72 +72,14 @@ const BLOCK_CLOSES_P = new Set([
   "ul",
 ]);
 
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: "\u00A0",
-  ndash: "\u2013",
-  mdash: "\u2014",
-  lsquo: "\u2018",
-  rsquo: "\u2019",
-  ldquo: "\u201C",
-  rdquo: "\u201D",
-  hellip: "\u2026",
-  copy: "\u00A9",
-  reg: "\u00AE",
-  trade: "\u2122",
-  bull: "\u2022",
-  middot: "\u00B7",
-  rarr: "\u2192",
-  larr: "\u2190",
-  uarr: "\u2191",
-  darr: "\u2193",
-  times: "\u00D7",
-  divide: "\u00F7",
-  plusmn: "\u00B1",
-  deg: "\u00B0",
-  euro: "\u20AC",
-  pound: "\u00A3",
-  yen: "\u00A5",
-  cent: "\u00A2",
-  sect: "\u00A7",
-  para: "\u00B6",
-  laquo: "\u00AB",
-  raquo: "\u00BB",
-  shy: "\u00AD",
-  zwj: "\u200D",
-  zwnj: "\u200C",
-};
-
-/** Decodes common named HTML entities and numeric decimal/hex character references. */
-export function decodeHtmlEntities(input: string): string {
-  if (!input.includes("&")) return input;
-  return input.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);/g, (full, body: string) => {
-    if (body.startsWith("#x") || body.startsWith("#X")) {
-      const cp = Number.parseInt(body.slice(2), 16);
-      return safeCodePoint(cp);
-    }
-    if (body.startsWith("#")) {
-      const cp = Number.parseInt(body.slice(1), 10);
-      return safeCodePoint(cp);
-    }
-    const named = NAMED_ENTITIES[body] ?? NAMED_ENTITIES[body.toLowerCase()];
-    return named ?? full;
-  });
-}
-
-function safeCodePoint(cp: number): string {
-  if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
-    return "\uFFFD";
-  }
-  return String.fromCodePoint(cp);
-}
-
 function isAsciiWhitespace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  if (ch === undefined) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
 function isTagNameChar(ch: string | undefined): boolean {
@@ -158,20 +95,64 @@ function isTagNameChar(ch: string | undefined): boolean {
   );
 }
 
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0d ||
+    code === 0x0c ||
+    code === 0x0b ||
+    code === 0x00a0 ||
+    code === 0xfeff
+  );
+}
+
+function trimLeadingTrailingNewlines(input: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && input[start] === "\n") start++;
+  while (end > start && input[end - 1] === "\n") end--;
+  return start === 0 && end === input.length ? input : input.slice(start, end);
+}
+
+function incrementCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function decrementCount(map: Map<string, number>, key: string): void {
+  const next = (map.get(key) ?? 0) - 1;
+  if (next <= 0) map.delete(key);
+  else map.set(key, next);
+}
+
 /**
- * Parses HTML into a safe lightweight DOM tree.
+ * Parses HTML into a safe lightweight DOM tree with nesting depth bounded at
+ * `MAX_HTML_NESTING_DEPTH` (512); content nested deeper is flattened into the
+ * deepest open element so adversarial inputs never overflow the call stack.
+ *
  * Drops `<script>`, `<style>`, `<iframe>`, `<object>`, `<embed>`, `<noscript>`,
  * `<template>`, `<svg>`, `<form>` (with all their contents), HTML comments, and all
- * `on*` event-handler attributes.
+ * `on*` event-handler attributes, inline `style`, and `srcdoc`.
  */
 export function parseHtml(html: string): HtmlElementNode {
   const root: HtmlElementNode = { kind: "element", tag: "#document", attrs: {}, children: [] };
   const stack: HtmlElementNode[] = [root];
+  const stackTagCounts = new Map<string, number>();
+  const overflowTags: string[] = [];
+  const overflowTagCounts = new Map<string, number>();
 
   let i = 0;
   const len = html.length;
 
   const current = (): HtmlElementNode => stack[stack.length - 1] ?? root;
+
+  const popStack = (): HtmlElementNode | undefined => {
+    if (stack.length <= 1) return undefined;
+    const popped = stack.pop();
+    if (popped) decrementCount(stackTagCounts, popped.tag);
+    return popped;
+  };
 
   const pushText = (raw: string) => {
     if (raw === "") return;
@@ -185,33 +166,15 @@ export function parseHtml(html: string): HtmlElementNode {
     }
   };
 
-  const skipDroppedSubtree = (tag: string, startIndex: number): number => {
-    if (VOID_ELEMENTS.has(tag)) return startIndex;
-    if (RAW_TEXT_DROPPED.has(tag)) {
-      const closeRe = new RegExp(`</${tag}(?=[\\s/>]|$)`, "gi");
-      closeRe.lastIndex = startIndex;
-      const m = closeRe.exec(html);
-      if (!m) return len;
-      const gt = html.indexOf(">", m.index + m[0].length);
-      return gt === -1 ? len : gt + 1;
+  const ensureFlattenedSpace = () => {
+    const parent = current();
+    const prev = parent.children[parent.children.length - 1];
+    if (prev && prev.kind === "text" && prev.value.length > 0) {
+      const last = prev.value[prev.value.length - 1];
+      if (!isAsciiWhitespace(last)) {
+        prev.value += " ";
+      }
     }
-    // Track nesting depth for non-raw dropped elements like <svg> or <form>.
-    const openOrClose = new RegExp(`<(/?)${tag}(?=[\\s/>]|$)`, "gi");
-    openOrClose.lastIndex = startIndex;
-    let depth = 1;
-    let match = openOrClose.exec(html);
-    while (match !== null) {
-      const isClosing = match[1] === "/";
-      const gt = html.indexOf(">", match.index + match[0].length);
-      if (gt === -1) return len;
-      const selfClosing = !isClosing && html[gt - 1] === "/";
-      if (isClosing) depth--;
-      else if (!selfClosing) depth++;
-      if (depth === 0) return gt + 1;
-      openOrClose.lastIndex = gt + 1;
-      match = openOrClose.exec(html);
-    }
-    return len;
   };
 
   while (i < len) {
@@ -249,10 +212,24 @@ export function parseHtml(html: string): HtmlElementNode {
       i = gt === -1 ? len : gt + 1;
 
       if (closeTag !== "") {
-        for (let s = stack.length - 1; s >= 1; s--) {
-          if (stack[s]?.tag === closeTag) {
-            stack.length = s;
-            break;
+        if ((overflowTagCounts.get(closeTag) ?? 0) > 0) {
+          while (overflowTags.length > 0) {
+            const popped = overflowTags.pop();
+            if (popped !== undefined) {
+              decrementCount(overflowTagCounts, popped);
+              if (popped === closeTag) break;
+            }
+          }
+          if (BLOCK_CLOSES_P.has(closeTag)) ensureFlattenedSpace();
+        } else if ((stackTagCounts.get(closeTag) ?? 0) > 0) {
+          // Closing an ancestor on the main stack unwinds any flattened descendants too.
+          if (overflowTags.length > 0) {
+            overflowTags.length = 0;
+            overflowTagCounts.clear();
+          }
+          while (stack.length > 1) {
+            const popped = popStack();
+            if (popped?.tag === closeTag) break;
           }
         }
       }
@@ -261,7 +238,7 @@ export function parseHtml(html: string): HtmlElementNode {
 
     // Opening tag: <tag ...>
     let pos = lt + 1;
-    if (!isTagNameChar(html[pos]) || !/[a-zA-Z]/.test(html[pos] ?? "")) {
+    if (!isAsciiLetter(html[pos])) {
       pushText("<");
       i = lt + 1;
       continue;
@@ -341,9 +318,22 @@ export function parseHtml(html: string): HtmlElementNode {
 
     i = pos;
 
-    if (DROPPED_ELEMENTS.has(tag)) {
+    if (DANGEROUS_HTML_TAGS.has(tag)) {
       if (!selfClosing) {
-        i = skipDroppedSubtree(tag, i);
+        i = skipDangerousHtmlSubtree(html, tag, i);
+      }
+      continue;
+    }
+
+    // Depth guard: flatten non-void elements opened at or past MAX_HTML_NESTING_DEPTH
+    // into the current node without growing the tree deeper.
+    if (stack.length - 1 >= MAX_HTML_NESTING_DEPTH) {
+      if (!selfClosing && !VOID_ELEMENTS.has(tag)) {
+        if (BLOCK_CLOSES_P.has(tag)) ensureFlattenedSpace();
+        overflowTags.push(tag);
+        incrementCount(overflowTagCounts, tag);
+      } else {
+        current().children.push({ kind: "element", tag, attrs, children: [] });
       }
       continue;
     }
@@ -351,17 +341,17 @@ export function parseHtml(html: string): HtmlElementNode {
     // Basic HTML implicit tag closing for cleaner trees.
     const topTag = current().tag;
     if (topTag === "p" && BLOCK_CLOSES_P.has(tag)) {
-      stack.pop();
+      popStack();
     } else if (tag === "li" && topTag === "li") {
-      stack.pop();
+      popStack();
     } else if ((tag === "td" || tag === "th") && (topTag === "td" || topTag === "th")) {
-      stack.pop();
+      popStack();
     } else if (tag === "tr" && (topTag === "td" || topTag === "th" || topTag === "tr")) {
       while (
         stack.length > 1 &&
         (current().tag === "td" || current().tag === "th" || current().tag === "tr")
       ) {
-        stack.pop();
+        popStack();
       }
     }
 
@@ -369,47 +359,76 @@ export function parseHtml(html: string): HtmlElementNode {
     current().children.push(node);
     if (!selfClosing && !VOID_ELEMENTS.has(tag)) {
       stack.push(node);
+      incrementCount(stackTagCounts, tag);
     }
   }
 
   return root;
 }
 
-/** Finds the first element matching a predicate in depth-first order. */
+/** Finds the first element matching a predicate in depth-first order (iterative, stack-safe). */
 export function findElement(
   root: HtmlElementNode,
   predicate: (el: HtmlElementNode) => boolean,
 ): HtmlElementNode | undefined {
-  for (const child of root.children) {
-    if (child.kind !== "element") continue;
-    if (predicate(child)) return child;
-    const nested = findElement(child, predicate);
-    if (nested) return nested;
+  const stack: HtmlElementNode[] = [];
+  for (let idx = root.children.length - 1; idx >= 0; idx--) {
+    const child = root.children[idx];
+    if (child && child.kind === "element") stack.push(child);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop();
+    if (!el) continue;
+    if (predicate(el)) return el;
+    for (let idx = el.children.length - 1; idx >= 0; idx--) {
+      const child = el.children[idx];
+      if (child && child.kind === "element") stack.push(child);
+    }
   }
   return undefined;
 }
 
-/** Collects all elements matching a predicate in depth-first order. */
+/** Collects all elements matching a predicate in depth-first order (iterative, stack-safe). */
 export function findAllElements(
   root: HtmlElementNode,
   predicate: (el: HtmlElementNode) => boolean,
 ): HtmlElementNode[] {
   const out: HtmlElementNode[] = [];
-  const visit = (node: HtmlElementNode) => {
-    for (const child of node.children) {
-      if (child.kind !== "element") continue;
-      if (predicate(child)) out.push(child);
-      visit(child);
+  const stack: HtmlElementNode[] = [];
+  for (let idx = root.children.length - 1; idx >= 0; idx--) {
+    const child = root.children[idx];
+    if (child && child.kind === "element") stack.push(child);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop();
+    if (!el) continue;
+    if (predicate(el)) out.push(el);
+    for (let idx = el.children.length - 1; idx >= 0; idx--) {
+      const child = el.children[idx];
+      if (child && child.kind === "element") stack.push(child);
     }
-  };
-  visit(root);
+  }
   return out;
 }
 
-/** Extracts plain text content of an HTML node subtree. */
+/** Extracts plain text content of an HTML node subtree (iterative, stack-safe). */
 export function elementText(node: HtmlNode): string {
   if (node.kind === "text") return node.value;
-  return node.children.map((child) => elementText(child)).join("");
+  const parts: string[] = [];
+  const stack: HtmlNode[] = [node];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.kind === "text") {
+      parts.push(cur.value);
+    } else {
+      for (let idx = cur.children.length - 1; idx >= 0; idx--) {
+        const child = cur.children[idx];
+        if (child) stack.push(child);
+      }
+    }
+  }
+  return parts.join("");
 }
 
 /** Checks whether an element's `class` attribute contains a specific class token. */
@@ -440,16 +459,13 @@ function defaultResolveLink(href: string, label: string): string {
   if (trimmed === "") return label;
   const kind = classifyUrlScheme(trimmed);
   if (kind === "unsafe") return label;
-  if (kind === "safe-external" || trimmed.startsWith("#")) {
-    return formatMarkdownLink(label || trimmed, trimmed);
-  }
   return formatMarkdownLink(label || trimmed, trimmed);
 }
 
 function defaultResolveImage(src: string, alt: string): string {
   const trimmed = src.trim();
   if (trimmed === "") return alt;
-  const kind = classifyUrlScheme(trimmed);
+  const kind = classifyUrlScheme(trimmed, { isImage: true });
   if (kind === "unsafe") return alt;
   const safeAlt = alt
     .replace(/([[\]])/g, "\\$1")
@@ -459,18 +475,26 @@ function defaultResolveImage(src: string, alt: string): string {
 }
 
 function wrapInlineMarker(content: string, marker: string): string {
-  if (content.trim() === "") return content;
-  const leading = /^\s*/.exec(content)?.[0] ?? "";
-  const trailing = /\s*$/.exec(content)?.[0] ?? "";
-  const inner = content.slice(leading.length, content.length - trailing.length);
-  return `${leading}${marker}${inner}${marker}${trailing}`;
+  const len = content.length;
+  let start = 0;
+  while (start < len && isWhitespaceCode(content.charCodeAt(start))) start++;
+  if (start === len) return content;
+  let end = len;
+  while (end > start && isWhitespaceCode(content.charCodeAt(end - 1))) end--;
+  return `${content.slice(0, start)}${marker}${content.slice(start, end)}${marker}${content.slice(end)}`;
 }
 
 function wrapInlineCode(content: string): string {
   if (content === "") return "";
   let maxRun = 0;
-  for (const m of content.matchAll(/`+/g)) {
-    if (m[0].length > maxRun) maxRun = m[0].length;
+  let run = 0;
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] === "`") {
+      run++;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 0;
+    }
   }
   const fence = "`".repeat(maxRun + 1);
   const needsSpace = content.startsWith("`") || content.endsWith("`");
@@ -497,158 +521,53 @@ function detectCodeLanguage(pre: HtmlElementNode): string {
 }
 
 function renderPre(el: HtmlElementNode): string {
-  const raw = elementText(el).replace(/\r\n?/g, "\n").replace(/^\n/, "").replace(/\n$/, "");
+  let raw = elementText(el).replace(/\r\n?/g, "\n");
+  if (raw.startsWith("\n")) raw = raw.slice(1);
+  if (raw.endsWith("\n")) raw = raw.slice(0, -1);
   const lang = detectCodeLanguage(el);
   let maxTicks = 2;
-  for (const m of raw.matchAll(/`{3,}/g)) {
-    if (m[0].length > maxTicks) maxTicks = m[0].length;
+  let run = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "`") {
+      run++;
+      if (run > maxTicks) maxTicks = run;
+    } else {
+      run = 0;
+    }
   }
   const fence = "`".repeat(Math.max(3, maxTicks + 1));
   return `\n\n${fence}${lang}\n${raw}\n${fence}\n\n`;
 }
 
-function renderTable(table: HtmlElementNode, ctx: RenderContext): string {
+function collectTableRows(table: HtmlElementNode, ctx: RenderContext): HtmlElementNode[] {
   const rowEls: HtmlElementNode[] = [];
-  const collectRows = (node: HtmlElementNode) => {
-    for (const child of node.children) {
-      if (child.kind !== "element") continue;
-      if (ctx.options.shouldSkipElement?.(child)) continue;
-      if (child.tag === "tr") {
-        rowEls.push(child);
-      } else if (child.tag === "thead" || child.tag === "tbody" || child.tag === "tfoot") {
-        collectRows(child);
-      }
-    }
-  };
-  collectRows(table);
-  if (rowEls.length === 0) return "";
-
-  const cellCtx: RenderContext = { ...ctx, inTableCell: true };
-  const rows: string[][] = [];
-  for (const tr of rowEls) {
-    const cells: string[] = [];
-    for (const child of tr.children) {
-      if (child.kind !== "element") continue;
-      if (child.tag !== "td" && child.tag !== "th") continue;
-      if (ctx.options.shouldSkipElement?.(child)) continue;
-      const rendered = renderChildren(child, cellCtx);
-      cells.push(escapeMarkdownTableCell(rendered));
-    }
-    if (cells.length > 0) rows.push(cells);
+  const stack: HtmlElementNode[] = [];
+  for (let idx = table.children.length - 1; idx >= 0; idx--) {
+    const child = table.children[idx];
+    if (child && child.kind === "element") stack.push(child);
   }
-  if (rows.length === 0) return "";
-
-  const colCount = Math.max(...rows.map((r) => r.length));
-  if (colCount === 0) return "";
-
-  const padRow = (cells: string[]): string => {
-    const padded = [...cells];
-    while (padded.length < colCount) padded.push("");
-    return `| ${padded.join(" | ")} |`;
-  };
-
-  const header = padRow(rows[0] ?? []);
-  const sep = `| ${Array<string>(colCount).fill("---").join(" | ")} |`;
-  const body = rows.slice(1).map(padRow);
-  return `\n\n${[header, sep, ...body].join("\n")}\n\n`;
-}
-
-function renderList(el: HtmlElementNode, ctx: RenderContext, ordered: boolean): string {
-  const startAttr = ordered ? Number.parseInt(el.attrs.start ?? "1", 10) : 1;
-  const start = Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
-  const depth = ctx.listStack.length;
-  const indent = "  ".repeat(depth);
-  const nextStack = [...ctx.listStack, { ordered, index: start }];
-  const listCtx: RenderContext = { ...ctx, listStack: nextStack };
-
-  const lines: string[] = [];
-  let itemIndex = start;
-
-  for (const child of el.children) {
-    if (child.kind !== "element") continue;
+  while (stack.length > 0) {
+    const child = stack.pop();
+    if (!child) continue;
     if (ctx.options.shouldSkipElement?.(child)) continue;
-    if (child.tag !== "li") continue;
-
-    const bullet = ordered ? `${itemIndex}. ` : "- ";
-    itemIndex++;
-
-    // Render inline content vs nested lists cleanly so nested lists stay indented.
-    const inlineParts: string[] = [];
-    const nestedBlocks: string[] = [];
-
-    for (const liChild of child.children) {
-      if (liChild.kind === "element" && (liChild.tag === "ul" || liChild.tag === "ol")) {
-        const renderedNested = renderNode(liChild, listCtx).replace(/^\n+|\n+$/g, "");
-        if (renderedNested !== "") nestedBlocks.push(renderedNested);
-      } else {
-        inlineParts.push(renderNode(liChild, listCtx));
+    if (child.tag === "tr") {
+      rowEls.push(child);
+    } else if (child.tag === "thead" || child.tag === "tbody" || child.tag === "tfoot") {
+      for (let idx = child.children.length - 1; idx >= 0; idx--) {
+        const sub = child.children[idx];
+        if (sub && sub.kind === "element") stack.push(sub);
       }
-    }
-
-    const firstText = inlineParts
-      .join("")
-      .replace(/\n{2,}/g, "\n")
-      .trim();
-
-    if (firstText !== "") {
-      const subLines = firstText.split("\n");
-      lines.push(`${indent}${bullet}${subLines[0] ?? ""}`);
-      for (const extraLine of subLines.slice(1)) {
-        const trimmedLine = extraLine.trim();
-        if (trimmedLine !== "") lines.push(`${indent}  ${trimmedLine}`);
-      }
-    } else if (nestedBlocks.length > 0) {
-      lines.push(`${indent}${bullet}`.trimEnd());
-    }
-
-    for (const block of nestedBlocks) {
-      lines.push(block);
     }
   }
-
-  if (lines.length === 0) return "";
-  return depth === 0 ? `\n\n${lines.join("\n")}\n\n` : `\n${lines.join("\n")}`;
+  return rowEls;
 }
 
 function isBlockTag(tag: string): boolean {
   return BLOCK_CLOSES_P.has(tag);
 }
 
-function renderChildren(el: HtmlElementNode, ctx: RenderContext): string {
-  if (ctx.inPre) {
-    return el.children.map((child) => renderNode(child, ctx)).join("");
-  }
-  const parts: string[] = [];
-  for (let i = 0; i < el.children.length; i++) {
-    const child = el.children[i];
-    if (!child) continue;
-    // Drop HTML source indentation whitespace nodes sitting directly beside block elements.
-    if (child.kind === "text" && child.value.trim() === "") {
-      const prev = el.children[i - 1];
-      const next = el.children[i + 1];
-      const besideBlock =
-        (prev !== undefined && prev.kind === "element" && isBlockTag(prev.tag)) ||
-        (next !== undefined && next.kind === "element" && isBlockTag(next.tag)) ||
-        prev === undefined ||
-        next === undefined;
-      if (besideBlock) continue;
-    }
-    parts.push(renderNode(child, ctx));
-  }
-  return parts.join("");
-}
-
-function renderNode(node: HtmlNode, ctx: RenderContext): string {
-  if (node.kind === "text") {
-    if (ctx.inPre) return node.value;
-    // Collapse HTML source whitespace to single spaces per HTML rendering rules.
-    return node.value.replace(/\u00A0/g, " ").replace(/[ \t\r\n\f]+/g, " ");
-  }
-
-  if (ctx.options.shouldSkipElement?.(node)) return "";
-
+function finalizeElement(node: HtmlElementNode, ctx: RenderContext, inner: string): string {
   const tag = node.tag;
-
   switch (tag) {
     case "h1":
     case "h2":
@@ -657,67 +576,46 @@ function renderNode(node: HtmlNode, ctx: RenderContext): string {
     case "h5":
     case "h6": {
       const level = Number.parseInt(tag.slice(1), 10);
-      const text = renderChildren(node, ctx).replace(/\s+/g, " ").trim();
+      const text = inner.replace(/\s+/g, " ").trim();
       if (text === "") return "";
       if (ctx.inTableCell) return `**${text}**`;
       return `\n\n${"#".repeat(level)} ${text}\n\n`;
     }
     case "p": {
-      const text = renderChildren(node, ctx).trim();
+      const text = inner.trim();
       if (text === "") return "";
       return ctx.inTableCell ? `${text} ` : `\n\n${text}\n\n`;
     }
-    case "br":
-      return ctx.inTableCell ? " " : "  \n";
-    case "hr":
-      return ctx.inTableCell ? " " : "\n\n---\n\n";
     case "strong":
     case "b":
-      return wrapInlineMarker(renderChildren(node, ctx), "**");
+      return wrapInlineMarker(inner, "**");
     case "em":
     case "i":
-      return wrapInlineMarker(renderChildren(node, ctx), "*");
+      return wrapInlineMarker(inner, "*");
     case "del":
     case "s":
     case "strike":
-      return wrapInlineMarker(renderChildren(node, ctx), "~~");
-    case "code":
-      if (ctx.inPre) return elementText(node);
-      return wrapInlineCode(elementText(node).replace(/\s+/g, " ").trim());
-    case "pre":
-      return ctx.inTableCell ? wrapInlineCode(elementText(node).trim()) : renderPre(node);
+      return wrapInlineMarker(inner, "~~");
     case "blockquote": {
-      const inner = renderChildren(node, ctx).trim();
-      if (inner === "") return "";
-      if (ctx.inTableCell) return inner;
-      const quoted = inner
+      const trimmed = inner.trim();
+      if (trimmed === "") return "";
+      if (ctx.inTableCell) return trimmed;
+      const quoted = trimmed
         .split("\n")
         .map((line) => (line.trim() === "" ? ">" : `> ${line}`))
         .join("\n");
       return `\n\n${quoted}\n\n`;
     }
-    case "ul":
-      return ctx.inTableCell ? renderChildren(node, ctx) : renderList(node, ctx, false);
-    case "ol":
-      return ctx.inTableCell ? renderChildren(node, ctx) : renderList(node, ctx, true);
     case "li": {
-      const text = renderChildren(node, ctx).trim();
+      const text = inner.trim();
       return text === "" ? "" : `${text}; `;
     }
     case "a": {
       const href = node.attrs.href ?? "";
-      const label = renderChildren(node, ctx).replace(/\s+/g, " ").trim();
+      const label = inner.replace(/\s+/g, " ").trim();
       const resolver = ctx.options.resolveLink ?? defaultResolveLink;
       return resolver(href, label);
     }
-    case "img": {
-      const src = node.attrs.src ?? "";
-      const alt = (node.attrs.alt ?? "").trim();
-      const resolver = ctx.options.resolveImage ?? defaultResolveImage;
-      return resolver(src, alt);
-    }
-    case "table":
-      return renderTable(node, ctx);
     case "div":
     case "section":
     case "article":
@@ -731,16 +629,348 @@ function renderNode(node: HtmlNode, ctx: RenderContext): string {
     case "dl":
     case "dt":
     case "dd": {
-      const inner = renderChildren(node, ctx);
       if (inner.trim() === "") return "";
       return ctx.inTableCell ? `${inner} ` : `\n\n${inner.trim()}\n\n`;
     }
     default:
-      return renderChildren(node, ctx);
+      return inner;
   }
 }
 
-/** Converts an already-parsed HTML DOM subtree to clean Markdown. */
+interface ElementFrame {
+  kind: "element";
+  node: HtmlElementNode;
+  ctx: RenderContext;
+  childIndex: number;
+  parts: string[];
+  rawChildrenOnly: boolean;
+}
+
+interface ListFrame {
+  kind: "list";
+  node: HtmlElementNode;
+  listCtx: RenderContext;
+  ordered: boolean;
+  depth: number;
+  indent: string;
+  itemIndex: number;
+  childIndex: number;
+  lines: string[];
+}
+
+interface ListItemFrame {
+  kind: "list-item";
+  node: HtmlElementNode;
+  listCtx: RenderContext;
+  bullet: string;
+  indent: string;
+  childIndex: number;
+  inlineParts: string[];
+  nestedBlocks: string[];
+  waitingForNested: boolean;
+}
+
+interface TableFrame {
+  kind: "table";
+  rowEls: HtmlElementNode[];
+  cellCtx: RenderContext;
+  rowIndex: number;
+  cellIndex: number;
+  currentRowCells: string[];
+  rows: string[][];
+}
+
+type RenderFrame = ElementFrame | ListFrame | ListItemFrame | TableFrame;
+
+function renderHtmlTreeIterative(root: HtmlElementNode, initialCtx: RenderContext): string {
+  const frames: RenderFrame[] = [
+    {
+      kind: "element",
+      node: root,
+      ctx: initialCtx,
+      childIndex: 0,
+      parts: [],
+      rawChildrenOnly: true,
+    },
+  ];
+  let finalResult = "";
+
+  const deliver = (value: string): void => {
+    const parent = frames[frames.length - 1];
+    if (!parent) {
+      finalResult = value;
+      return;
+    }
+    if (parent.kind === "element") {
+      parent.parts.push(value);
+    } else if (parent.kind === "list-item") {
+      if (parent.waitingForNested) {
+        const cleaned = trimLeadingTrailingNewlines(value);
+        if (cleaned !== "") parent.nestedBlocks.push(cleaned);
+        parent.waitingForNested = false;
+      } else {
+        parent.inlineParts.push(value);
+      }
+    } else if (parent.kind === "table") {
+      parent.currentRowCells.push(escapeMarkdownTableCell(value));
+    }
+  };
+
+  const pushNode = (node: HtmlNode, ctx: RenderContext): void => {
+    if (node.kind === "text") {
+      if (ctx.inPre) {
+        deliver(node.value);
+      } else {
+        deliver(node.value.replace(/\u00A0/g, " ").replace(/[ \t\r\n\f]+/g, " "));
+      }
+      return;
+    }
+
+    if (ctx.options.shouldSkipElement?.(node)) {
+      deliver("");
+      return;
+    }
+
+    const tag = node.tag;
+    switch (tag) {
+      case "br":
+        deliver(ctx.inTableCell ? " " : "  \n");
+        return;
+      case "hr":
+        deliver(ctx.inTableCell ? " " : "\n\n---\n\n");
+        return;
+      case "code":
+        deliver(
+          ctx.inPre
+            ? elementText(node)
+            : wrapInlineCode(elementText(node).replace(/\s+/g, " ").trim()),
+        );
+        return;
+      case "pre":
+        deliver(ctx.inTableCell ? wrapInlineCode(elementText(node).trim()) : renderPre(node));
+        return;
+      case "img": {
+        const src = node.attrs.src ?? "";
+        const alt = (node.attrs.alt ?? "").trim();
+        const resolver = ctx.options.resolveImage ?? defaultResolveImage;
+        deliver(resolver(src, alt));
+        return;
+      }
+      case "table": {
+        const rowEls = collectTableRows(node, ctx);
+        if (rowEls.length === 0) {
+          deliver("");
+          return;
+        }
+        frames.push({
+          kind: "table",
+          rowEls,
+          cellCtx: { ...ctx, inTableCell: true },
+          rowIndex: 0,
+          cellIndex: 0,
+          currentRowCells: [],
+          rows: [],
+        });
+        return;
+      }
+      case "ul":
+      case "ol": {
+        if (!ctx.inTableCell) {
+          const ordered = tag === "ol";
+          const startAttr = ordered ? Number.parseInt(node.attrs.start ?? "1", 10) : 1;
+          const start = Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
+          const depth = ctx.listStack.length;
+          frames.push({
+            kind: "list",
+            node,
+            listCtx: { ...ctx, listStack: [...ctx.listStack, { ordered, index: start }] },
+            ordered,
+            depth,
+            indent: "  ".repeat(depth),
+            itemIndex: start,
+            childIndex: 0,
+            lines: [],
+          });
+          return;
+        }
+        frames.push({
+          kind: "element",
+          node,
+          ctx,
+          childIndex: 0,
+          parts: [],
+          rawChildrenOnly: false,
+        });
+        return;
+      }
+      default:
+        frames.push({
+          kind: "element",
+          node,
+          ctx,
+          childIndex: 0,
+          parts: [],
+          rawChildrenOnly: false,
+        });
+    }
+  };
+
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1];
+    if (!frame) break;
+
+    if (frame.kind === "element") {
+      const children = frame.node.children;
+      if (frame.childIndex >= children.length) {
+        frames.pop();
+        const inner = frame.parts.join("");
+        deliver(frame.rawChildrenOnly ? inner : finalizeElement(frame.node, frame.ctx, inner));
+        continue;
+      }
+
+      const idx = frame.childIndex++;
+      const child = children[idx];
+      if (!child) continue;
+
+      if (!frame.ctx.inPre && child.kind === "text" && child.value.trim() === "") {
+        const prev = children[idx - 1];
+        const next = children[idx + 1];
+        const besideBlock =
+          (prev !== undefined && prev.kind === "element" && isBlockTag(prev.tag)) ||
+          (next !== undefined && next.kind === "element" && isBlockTag(next.tag)) ||
+          prev === undefined ||
+          next === undefined;
+        if (besideBlock) continue;
+      }
+
+      pushNode(child, frame.ctx);
+      continue;
+    }
+
+    if (frame.kind === "list") {
+      const children = frame.node.children;
+      if (frame.childIndex >= children.length) {
+        frames.pop();
+        if (frame.lines.length === 0) {
+          deliver("");
+        } else {
+          deliver(
+            frame.depth === 0 ? `\n\n${frame.lines.join("\n")}\n\n` : `\n${frame.lines.join("\n")}`,
+          );
+        }
+        continue;
+      }
+
+      const child = children[frame.childIndex++];
+      if (child?.kind !== "element") continue;
+      if (frame.listCtx.options.shouldSkipElement?.(child)) continue;
+      if (child.tag !== "li") continue;
+
+      const bullet = frame.ordered ? `${frame.itemIndex}. ` : "- ";
+      frame.itemIndex++;
+      frames.push({
+        kind: "list-item",
+        node: child,
+        listCtx: frame.listCtx,
+        bullet,
+        indent: frame.indent,
+        childIndex: 0,
+        inlineParts: [],
+        nestedBlocks: [],
+        waitingForNested: false,
+      });
+      continue;
+    }
+
+    if (frame.kind === "list-item") {
+      const children = frame.node.children;
+      if (frame.childIndex >= children.length) {
+        frames.pop();
+        const listParent = frames[frames.length - 1];
+        if (listParent && listParent.kind === "list") {
+          const firstText = frame.inlineParts
+            .join("")
+            .replace(/\n{2,}/g, "\n")
+            .trim();
+          if (firstText !== "") {
+            const subLines = firstText.split("\n");
+            listParent.lines.push(`${frame.indent}${frame.bullet}${subLines[0] ?? ""}`);
+            for (const extraLine of subLines.slice(1)) {
+              const trimmedLine = extraLine.trim();
+              if (trimmedLine !== "") listParent.lines.push(`${frame.indent}  ${trimmedLine}`);
+            }
+          } else if (frame.nestedBlocks.length > 0) {
+            listParent.lines.push(`${frame.indent}${frame.bullet}`.trimEnd());
+          }
+          for (const block of frame.nestedBlocks) {
+            listParent.lines.push(block);
+          }
+        }
+        continue;
+      }
+
+      const liChild = children[frame.childIndex++];
+      if (!liChild) continue;
+      frame.waitingForNested =
+        liChild.kind === "element" && (liChild.tag === "ul" || liChild.tag === "ol");
+      pushNode(liChild, frame.listCtx);
+      continue;
+    }
+
+    // TableFrame
+    if (frame.rowIndex >= frame.rowEls.length) {
+      frames.pop();
+      if (frame.rows.length === 0) {
+        deliver("");
+        continue;
+      }
+      const colCount = Math.max(...frame.rows.map((r) => r.length));
+      if (colCount === 0) {
+        deliver("");
+        continue;
+      }
+      const padRow = (cells: string[]): string => {
+        const padded = [...cells];
+        while (padded.length < colCount) padded.push("");
+        return `| ${padded.join(" | ")} |`;
+      };
+      const header = padRow(frame.rows[0] ?? []);
+      const sep = `| ${Array<string>(colCount).fill("---").join(" | ")} |`;
+      const body = frame.rows.slice(1).map(padRow);
+      deliver(`\n\n${[header, sep, ...body].join("\n")}\n\n`);
+      continue;
+    }
+
+    const tr = frame.rowEls[frame.rowIndex];
+    if (!tr || frame.cellIndex >= tr.children.length) {
+      if (frame.currentRowCells.length > 0) {
+        frame.rows.push(frame.currentRowCells);
+        frame.currentRowCells = [];
+      }
+      frame.rowIndex++;
+      frame.cellIndex = 0;
+      continue;
+    }
+
+    const cell = tr.children[frame.cellIndex++];
+    if (cell?.kind !== "element") continue;
+    if (cell.tag !== "td" && cell.tag !== "th") continue;
+    if (frame.cellCtx.options.shouldSkipElement?.(cell)) continue;
+
+    frames.push({
+      kind: "element",
+      node: cell,
+      ctx: frame.cellCtx,
+      childIndex: 0,
+      parts: [],
+      rawChildrenOnly: true,
+    });
+  }
+
+  return finalResult;
+}
+
+/** Converts an already-parsed HTML DOM subtree to clean Markdown (iterative, stack-safe). */
 export function htmlNodeToMarkdown(
   node: HtmlElementNode,
   options: HtmlToMarkdownOptions = {},
@@ -751,7 +981,7 @@ export function htmlNodeToMarkdown(
     inTableCell: false,
     listStack: [],
   };
-  const raw = renderChildren(node, ctx);
+  const raw = renderHtmlTreeIterative(node, ctx);
   const cleaned = raw.replace(/\n{3,}/g, "\n\n").trim();
   return cleaned === "" ? "" : `${cleaned}\n`;
 }

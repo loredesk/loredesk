@@ -407,4 +407,147 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
       expect(item.reason).toContain("unsafe path");
     }
   });
+
+  it("keeps first copy under base id and reports normalized duplicate ZIP paths in skipped_sources", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-zipdup-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const zip = buildTestZip([
+      { name: "dup.md", data: "# Dup\n\nFirst root version.\n" },
+      { name: "./dup.md", data: "# Dup\n\nSecond root duplicate.\n" },
+      { name: "a/dup.md", data: "# Nested Dup\n\nFirst nested version.\n" },
+      { name: "a//dup.md", data: "# Nested Dup\n\nDouble slash duplicate.\n" },
+      { name: "a\\dup.md", data: "# Nested Dup\n\nBackslash duplicate.\n" },
+    ]);
+    const zipPath = join(dir, "dups.zip");
+    await writeFile(zipPath, zip);
+
+    const desk = await createTestDesk();
+    const res = await importFrom(desk.changes, ACTOR, { source: "obsidian", path: zipPath });
+    expect(res.concepts).toEqual(["a/dup", "dup"]);
+    expect(res.warnings).toEqual([]);
+    expect(res.skipped_sources).toEqual([
+      { path: "a/dup.md", reason: 'duplicate path "a//dup.md" (same as "a/dup.md")' },
+      { path: "a/dup.md", reason: 'duplicate path "a\\dup.md" (same as "a/dup.md")' },
+      { path: "dup.md", reason: 'duplicate path "./dup.md" (same as "dup.md")' },
+    ]);
+
+    const read = await desk.changes.read({ ids: ["dup", "a/dup"] });
+    const byId = new Map(read.concepts.map((c) => [c.id, c]));
+    expect(byId.get("dup")?.body).toContain("First root version.");
+    expect(byId.get("dup")?.body).not.toContain("Second root duplicate.");
+    expect(byId.get("a/dup")?.body).toContain("First nested version.");
+  });
+
+  it("handles 10,000 nested <div> elements in Confluence imports without crashing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-conf-deep-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const deepHtml = `<html><head><title>ENG : Deep Page</title></head><body><div id="main-content">${"<div>".repeat(10_000)}<p>Reached bottom safely</p>${"</div>".repeat(10_000)}</div></body></html>`;
+    await writeFile(join(dir, "Deep_42.html"), deepHtml);
+
+    const desk = await createTestDesk();
+    const res = await importFrom(desk.changes, ACTOR, { source: "confluence", path: dir });
+    expect(res.concepts).toEqual(["deep-page"]);
+    const read = await desk.changes.read({ ids: ["deep-page"] });
+    expect(read.concepts[0]?.body).toContain("Reached bottom safely");
+  });
+
+  it("neutralizes obfuscated URLs, raw unsafe anchors, and unsafe Notion CSV cells across all importers", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-url-sec-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    // 1. Obsidian
+    const obsDir = join(dir, "obs");
+    await mkdir(obsDir);
+    await writeFile(
+      join(obsDir, "Links.md"),
+      [
+        "[js](javascript:alert(1))",
+        "[angle](<javascript:alert(1)>)",
+        "[nosemi](&#106avascript:alert(1))",
+        "[hex](&#x6a;avascript:alert(1))",
+        "[pct](%6a%61%76%61%73%63%72%69%70%74%3aalert(1))",
+        "[proto](//evil.example)",
+        "[bs](/\\evil.example)",
+        "[pctbs](/%255cevil.example)",
+        '<a href="javascript:alert(1)">RawAnchor</a>',
+        '<a href="&#106avascript:alert(1)">RawEntity</a>',
+        "[safe](https://example.com/ok)",
+      ].join("\n"),
+    );
+
+    const obsDesk = await createTestDesk();
+    await importFrom(obsDesk.changes, ACTOR, { source: "obsidian", path: obsDir });
+    const obsBody = (await obsDesk.changes.read({ ids: ["links"] })).concepts[0]?.body ?? "";
+    expect(obsBody).toContain(
+      "js\nangle\nnosemi\nhex\npct\nproto\nbs\npctbs\nRawAnchor\nRawEntity",
+    );
+    expect(obsBody).not.toContain("js)");
+    expect(obsBody).not.toContain("javascript:");
+    expect(obsBody).not.toContain("evil.example");
+    expect(obsBody).toContain("[safe](https://example.com/ok)");
+
+    // 2. Notion (page + CSV database)
+    const notionDir = join(dir, "notion");
+    await mkdir(notionDir);
+    await writeFile(
+      join(notionDir, "Page 0123456789abcdef0123456789abcdef.md"),
+      [
+        "# Page",
+        "",
+        "[js](javascript:alert(1)) [angle](<&#106avascript:alert(1)>) [proto](//evil.example) [bs](/\\evil.example)",
+        '<a href="javascript:alert(1)">RawNotion</a>',
+        "[ok](https://example.com)",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(notionDir, "DB 11111111111111111111111111111111.csv"),
+      [
+        "Name,Notes",
+        '"Item 1","[x](javascript:alert(1)) | C:\\dir | <script>alert(1)</script><img src=x onerror=alert(1)> | <a href=""javascript:alert(1)"">raw</a> | <javascript:alert(1)> | [ok](https://example.com)"',
+      ].join("\n"),
+    );
+
+    const notionDesk = await createTestDesk();
+    await importFrom(notionDesk.changes, ACTOR, { source: "notion", path: notionDir });
+    const notionPage = (await notionDesk.changes.read({ ids: ["page"] })).concepts[0]?.body ?? "";
+    expect(notionPage).toContain("js angle proto bs\nRawNotion\n[ok](https://example.com)");
+    expect(notionPage).not.toContain("js)");
+    expect(notionPage).not.toContain("javascript:");
+    expect(notionPage).not.toContain("evil.example");
+
+    const notionDb = (await notionDesk.changes.read({ ids: ["db"] })).concepts[0]?.body ?? "";
+    expect(notionDb).not.toContain("<script");
+    expect(notionDb).not.toContain("onerror");
+    expect(notionDb).not.toContain("javascript:");
+    expect(notionDb).not.toContain("<img");
+    expect(notionDb).toContain("C:\\\\dir");
+    expect(notionDb).toContain("\\|");
+    expect(notionDb).toContain("[ok](https://example.com)");
+    expect(notionDb).toContain("raw");
+
+    // 3. Confluence
+    const confDir = join(dir, "conf");
+    await mkdir(confDir);
+    await writeFile(
+      join(confDir, "Security_99.html"),
+      `<html><head><title>ENG : Security</title></head><body><div id="main-content">
+        <p><a href="&#106avascript:alert(1)">NoSemi</a></p>
+        <p><a href="%6aavascript:alert(1)">Pct</a></p>
+        <p><a href="//evil.example">Proto</a></p>
+        <p><a href="/\\evil.example">BS</a></p>
+        <p><a href="https://example.com/safe">Safe</a></p>
+      </div></body></html>`,
+    );
+
+    const confDesk = await createTestDesk();
+    await importFrom(confDesk.changes, ACTOR, { source: "confluence", path: confDir });
+    const confBody = (await confDesk.changes.read({ ids: ["security"] })).concepts[0]?.body ?? "";
+    expect(confBody).toContain("NoSemi");
+    expect(confBody).toContain("Pct");
+    expect(confBody).toContain("Proto");
+    expect(confBody).toContain("BS");
+    expect(confBody).toContain("[Safe](https://example.com/safe)");
+    expect(confBody).not.toContain("javascript:");
+    expect(confBody).not.toContain("evil.example");
+  });
 });

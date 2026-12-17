@@ -19,23 +19,32 @@ import {
 export {
   allocateConceptIds,
   attachmentPlaceholder,
+  type ClassifyUrlOptions,
   clampConceptId,
   classifyUrlScheme,
+  DANGEROUS_HTML_TAGS,
+  type DecodeHtmlEntitiesOptions,
+  decodeHtmlEntities,
   decodeUtf8,
   formatMarkdownLink,
   type IdAllocationInput,
   type IdAllocationResult,
+  type ParsedMarkdownLink,
   relativeConceptLink,
   resolveRelativePosixPath,
+  rewriteMarkdownLinksLinear,
+  type StripDangerousHtmlOptions,
+  skipDangerousHtmlSubtree,
   slugifyPath,
   slugifySegment,
   stripDangerousHtmlInMarkdown,
+  stripUnsafeMarkdownLinks,
   transformOutsideCode,
+  type UrlClassification,
 } from "./common.js";
 export { convertConfluence } from "./confluence.js";
-export { escapeMarkdownTableCell, parseCsv } from "./csv.js";
+export { escapeMarkdownTableCell, parseCsv, sanitizeCsvTableCell } from "./csv.js";
 export {
-  decodeHtmlEntities,
   elementText,
   findAllElements,
   findElement,
@@ -46,6 +55,7 @@ export {
   hasClass,
   htmlNodeToMarkdown,
   htmlToMarkdown,
+  MAX_HTML_NESTING_DEPTH,
   parseHtml,
 } from "./html.js";
 export { convertNotion, stripNotionIdSuffix } from "./notion.js";
@@ -68,7 +78,7 @@ export {
   type SourceFile,
   type SourceLimits,
 } from "./types.js";
-export { readZipBytes, sanitizeArchivePath, type ZipReadResult } from "./zip.js";
+export { readZipBytes, sanitizeArchivePath, type ZipReadResult, type ZipReadState } from "./zip.js";
 
 export function isImportSourceFormat(value: string): value is ImportSourceFormat {
   return (IMPORT_SOURCES as readonly string[]).includes(value);
@@ -114,9 +124,10 @@ export async function importFrom(
     log: options.log ?? `import ${source} ${read.label}`,
   });
 
-  const skippedSources = [...read.skipped, ...converted.skipped].sort((a, b) =>
-    compareStrings(a.path, b.path),
-  );
+  const skippedSources = [...read.skipped, ...converted.skipped].sort((a, b) => {
+    const byPath = compareStrings(a.path, b.path);
+    return byPath !== 0 ? byPath : compareStrings(a.reason, b.reason);
+  });
 
   return {
     ...imported,

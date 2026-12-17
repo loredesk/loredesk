@@ -12,6 +12,8 @@ import {
   safeDecodeUriComponent,
   slugifyPath,
   slugifySegment,
+  stripQuery,
+  stripQueryAndHash,
 } from "./common.js";
 import {
   elementText,
@@ -280,7 +282,7 @@ export function convertConfluence(
       const crumb = page.breadcrumbs[i];
       if (!crumb) continue;
       const hrefClean = crumb.href
-        ? safeDecodeUriComponent(crumb.href.replace(/[?#].*$/, "")).replaceAll("\\", "/")
+        ? safeDecodeUriComponent(stripQueryAndHash(crumb.href)).replaceAll("\\", "/")
         : undefined;
       const hrefLeaf = hrefClean ? (hrefClean.split("/").pop() ?? hrefClean).toLowerCase() : "";
 
@@ -357,14 +359,14 @@ export function convertConfluence(
       resolveLink: (rawHref, label) => {
         const href = rawHref.trim();
         if (href === "") return label;
-        if (href.startsWith("#")) return formatMarkdownLink(label || href, href);
 
         const schemeKind = classifyUrlScheme(href);
         if (schemeKind === "unsafe") return label;
+        if (href.startsWith("#")) return formatMarkdownLink(label || href, href);
         if (schemeKind === "safe-external") return formatMarkdownLink(label || href, href);
 
         const hashIdx = href.indexOf("#");
-        const pathOnly = (hashIdx === -1 ? href : href.slice(0, hashIdx)).replace(/\?.*$/, "");
+        const pathOnly = stripQuery(hashIdx === -1 ? href : href.slice(0, hashIdx));
         const anchor = hashIdx === -1 ? undefined : href.slice(hashIdx + 1);
         const decoded = safeDecodeUriComponent(pathOnly).replaceAll("\\", "/");
         const resolved = resolveRelativePosixPath(page.relPath, decoded) ?? decoded;
@@ -403,7 +405,7 @@ export function convertConfluence(
       resolveImage: (rawSrc, alt) => {
         const src = rawSrc.trim();
         if (src === "") return alt;
-        const schemeKind = classifyUrlScheme(src);
+        const schemeKind = classifyUrlScheme(src, { isImage: true });
         if (schemeKind === "unsafe") return alt;
         if (schemeKind === "safe-external") {
           const safeAlt = alt
@@ -413,7 +415,7 @@ export function convertConfluence(
           return `![${safeAlt}](${src})`;
         }
 
-        const decoded = safeDecodeUriComponent(src.replace(/[?#].*$/, "")).replaceAll("\\", "/");
+        const decoded = safeDecodeUriComponent(stripQueryAndHash(src)).replaceAll("\\", "/");
         const resolved = resolveRelativePosixPath(page.relPath, decoded) ?? decoded;
         const lower = resolved.toLowerCase();
 

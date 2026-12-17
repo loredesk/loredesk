@@ -118,4 +118,42 @@ describe("ZIP reader", () => {
     const badCrc = buildTestZip([{ name: "a.md", data: "hello", overrideCrc: 0xdeadbeef }]);
     expect(await errorCode(async () => readZipBytes(badCrc))).toBe("INVALID_INPUT");
   });
+
+  it("deduplicates normalized ZIP paths (dup.md, ./dup.md, a//dup.md, a\\dup.md) keeping the first copy", () => {
+    const zip = buildTestZip([
+      { name: "dup.md", data: "first root copy" },
+      { name: "./dup.md", data: "second root copy" },
+      { name: "a/dup.md", data: "first nested copy" },
+      { name: "a//dup.md", data: "double slash copy" },
+      { name: "a\\dup.md", data: "backslash copy" },
+      { name: "unique.md", data: "unique" },
+    ]);
+
+    const res = readZipBytes(zip);
+    expect(res.files.map((f) => f.path)).toEqual(["a/dup.md", "dup.md", "unique.md"]);
+    const byPath = new Map(res.files.map((f) => [f.path, decodeUtf8(f.bytes)]));
+    expect(byPath.get("dup.md")).toBe("first root copy");
+    expect(byPath.get("a/dup.md")).toBe("first nested copy");
+    expect(res.skipped).toEqual([
+      { path: "dup.md", reason: 'duplicate path "./dup.md" (same as "dup.md")' },
+      { path: "a/dup.md", reason: 'duplicate path "a//dup.md" (same as "a/dup.md")' },
+      { path: "a/dup.md", reason: 'duplicate path "a\\dup.md" (same as "a/dup.md")' },
+    ]);
+  });
+
+  it("deduplicates normalized paths across nested multi-part Notion ZIPs", () => {
+    const part1 = buildTestZip([{ name: "Note.md", data: "part 1 copy" }]);
+    const part2 = buildTestZip([{ name: "./Note.md", data: "part 2 duplicate" }]);
+    const outer = buildTestZip([
+      { name: "Export-Part-1.zip", data: part1, method: 0 },
+      { name: "Export-Part-2.zip", data: part2, method: 0 },
+    ]);
+
+    const res = readZipWithOneNestedLevel(outer, "Export");
+    expect(res.files.map((f) => f.path)).toEqual(["Note.md"]);
+    expect(decodeUtf8(res.files[0]?.bytes ?? new Uint8Array())).toBe("part 1 copy");
+    expect(res.skipped).toEqual([
+      { path: "Note.md", reason: 'duplicate path "./Note.md" (same as "Note.md")' },
+    ]);
+  });
 });
