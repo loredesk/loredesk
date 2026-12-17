@@ -11,7 +11,7 @@ import {
   validateSleepMaxOps,
   validateSleepProtect,
 } from "@loredesk/core";
-import { DEFAULT_PUBLIC_RATE_LIMIT } from "@loredesk/server";
+import { DEFAULT_PUBLIC_RATE_LIMIT, normalizePublicUrl } from "@loredesk/server";
 
 export interface CliSleepConfig extends SleepConfig {
   maxOps: number;
@@ -30,6 +30,7 @@ export interface CliConfig {
   requireToken: boolean;
   publicRead: boolean;
   publicRateLimit: number;
+  publicUrl: string | undefined;
   trustProxy: boolean;
   sleep: CliSleepConfig;
 }
@@ -102,6 +103,17 @@ function parsePublicRateLimit(raw: string | undefined, fallback: number): number
   return value;
 }
 
+function parseOptionalPublicUrl(
+  flagRaw: string | undefined,
+  envRaw: string | undefined,
+): string | undefined {
+  if (flagRaw !== undefined) {
+    return normalizePublicUrl(flagRaw);
+  }
+  if (envRaw === undefined || envRaw.trim() === "") return undefined;
+  return normalizePublicUrl(envRaw);
+}
+
 function parseOptionalSleepEvery(raw: string | undefined): string | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const trimmed = raw.trim();
@@ -156,6 +168,7 @@ export function parseCliArgs(
       "require-token": { type: "boolean", default: false },
       "public-read": { type: "boolean", default: false },
       "public-rate-limit": { type: "string" },
+      "public-url": { type: "string" },
       "trust-proxy": { type: "boolean", default: false },
       "sleep-every": { type: "string" },
       "sleep-after": { type: "string" },
@@ -224,6 +237,7 @@ export function parseCliArgs(
       values["public-rate-limit"] ?? env.LOREDESK_PUBLIC_RATE_LIMIT,
       DEFAULT_PUBLIC_RATE_LIMIT,
     ),
+    publicUrl: parseOptionalPublicUrl(values["public-url"], env.LOREDESK_PUBLIC_URL),
     trustProxy:
       values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
     sleep: sleepConfig,

@@ -62,6 +62,7 @@ describe("loredesk CLI", () => {
       requireToken: true,
       publicRead: false,
       publicRateLimit: 600,
+      publicUrl: undefined,
       trustProxy: false,
       sleep: {
         maxOps: 200,
@@ -73,23 +74,51 @@ describe("loredesk CLI", () => {
     const publicFromEnv = parseCliArgs(["serve"], {
       LOREDESK_PUBLIC_READ: "1",
       LOREDESK_PUBLIC_RATE_LIMIT: "60",
+      LOREDESK_PUBLIC_URL: "https://docs.example.com/",
       LOREDESK_TRUST_PROXY: "1",
     });
     expect(publicFromEnv.config.publicRead).toBe(true);
     expect(publicFromEnv.config.publicRateLimit).toBe(60);
+    expect(publicFromEnv.config.publicUrl).toBe("https://docs.example.com");
     expect(publicFromEnv.config.trustProxy).toBe(true);
 
     const publicFromFlags = parseCliArgs(
-      ["serve", "--public-read", "--public-rate-limit", "0", "--trust-proxy"],
+      [
+        "serve",
+        "--public-read",
+        "--public-rate-limit",
+        "0",
+        "--public-url",
+        "https://kb.example.com/desk///",
+        "--trust-proxy",
+      ],
       {
         LOREDESK_PUBLIC_RATE_LIMIT: "60",
+        LOREDESK_PUBLIC_URL: "https://docs.example.com",
         LOREDESK_TRUST_PROXY: "0",
       },
     );
     expect(publicFromFlags.config.publicRead).toBe(true);
     expect(publicFromFlags.config.publicRateLimit).toBe(0);
+    expect(publicFromFlags.config.publicUrl).toBe("https://kb.example.com/desk");
     expect(publicFromFlags.config.trustProxy).toBe(true);
 
+    expect(() => parseCliArgs(["serve", "--public-url", "ftp://docs.example.com"])).toThrow(
+      /Invalid --public-url/,
+    );
+    expect(() => parseCliArgs(["serve", "--public-url", "https://docs.example.com?a=1"])).toThrow(
+      /Invalid --public-url/,
+    );
+    expect(() => parseCliArgs(["serve", "--public-url", "https://docs.example.com#top"])).toThrow(
+      /Invalid --public-url/,
+    );
+    expect(() =>
+      parseCliArgs(["serve", "--public-url", "https://user:pass@docs.example.com"]),
+    ).toThrow(/Invalid --public-url/);
+    expect(() => parseCliArgs(["serve", "--public-url", ""])).toThrow(/Invalid --public-url/);
+    expect(() => parseCliArgs(["serve"], { LOREDESK_PUBLIC_URL: "not-a-url" })).toThrow(
+      /Invalid --public-url/,
+    );
     expect(() => parseCliArgs(["serve"], { LOREDESK_TRUST_PROXY: "maybe" })).toThrow(
       /Invalid LOREDESK_TRUST_PROXY/,
     );
@@ -104,6 +133,7 @@ describe("loredesk CLI", () => {
     );
     expect(formatHelp()).toContain("--public-read");
     expect(formatHelp()).toContain("--public-rate-limit");
+    expect(formatHelp()).toContain("--public-url");
     expect(formatHelp()).toContain("default 600");
     expect(formatHelp()).toContain("--trust-proxy");
 

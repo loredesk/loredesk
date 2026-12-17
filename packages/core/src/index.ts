@@ -164,6 +164,33 @@ export {
   type RenderBundleOptions,
   type RenderedBundle,
 } from "./okf/types.js";
+export {
+  buildPageDescription,
+  DEFAULT_DESK_TITLE,
+  DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
+  escapeHtml,
+  escapeXml,
+  extractPlainText,
+  isPublicPageConceptId,
+  LOREDESK_REPO_URL,
+  MAX_SITEMAP_URLS,
+  OG_IMAGE_HEIGHT,
+  OG_IMAGE_PATH,
+  OG_IMAGE_WIDTH,
+  PUBLIC_PAGE_CSP,
+  type PublicPageBacklink,
+  type PublicPageData,
+  type PublicPageEntry,
+  type PublicPageIndex,
+  type PublicPageSection,
+  type RenderMarkdownOptions,
+  renderConceptPageHtml,
+  renderIndexPageHtml,
+  renderMarkdownToHtml,
+  renderNotFoundPageHtml,
+  renderRobotsTxt,
+  renderSitemapXml,
+} from "./public-pages/index.js";
 export { type PublicActorSummary, PublicReadService } from "./public-read.js";
 export {
   DEFAULT_SCHEDULER_TICK_MS,

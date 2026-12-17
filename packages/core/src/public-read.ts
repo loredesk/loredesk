@@ -56,6 +56,15 @@ import {
   textOf,
   WIKI_LINK_RE,
 } from "./links.js";
+import {
+  DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
+  isPublicPageConceptId,
+  MAX_SITEMAP_URLS,
+  type PublicPageBacklink,
+  type PublicPageData,
+  type PublicPageEntry,
+  type PublicPageIndex,
+} from "./public-pages/render.js";
 import type {
   SearchDocSnapshot,
   SearchInput,
@@ -1996,6 +2005,131 @@ export class PublicReadService {
         return { ...edge, label: ctx.redactText(edge.label) };
       }),
     };
+  }
+
+  async #loadAllPublicPageEntries(): Promise<PublicPageEntry[]> {
+    const db = this.#storage;
+    const [ctx, rows, fallbacks] = await Promise.all([
+      loadRedactionContext(db),
+      db.all<{
+        id: string;
+        type: string;
+        title: string | null;
+        description: string | null;
+        updated_at: string;
+      }>(
+        `SELECT c.id, c.type, c.title, c.description, c.updated_at
+         FROM concepts c
+         LEFT JOIN tasks t ON t.concept_id = c.id
+         LEFT JOIN projects p ON p.concept_id = c.id
+         WHERE c.status = 'published'
+           AND t.concept_id IS NULL
+           AND p.concept_id IS NULL
+           AND c.id <> 'tasks' AND substr(c.id, 1, 6) <> 'tasks/'
+           AND c.id <> 'projects' AND substr(c.id, 1, 9) <> 'projects/'
+         ORDER BY c.id ASC`,
+      ),
+      fallbackPublicConcepts(db),
+    ]);
+
+    const byId = new Map<string, PublicPageEntry>();
+    for (const row of rows) {
+      if (!isPublicPageConceptId(row.id)) continue;
+      const entry: PublicPageEntry = {
+        id: row.id,
+        type: row.type,
+        updated_at: row.updated_at,
+      };
+      if (row.title !== null) entry.title = ctx.redactText(row.title);
+      if (row.description !== null) entry.description = ctx.redactText(row.description);
+      byId.set(row.id, entry);
+    }
+
+    for (const fb of fallbacks) {
+      if (fb.state.status !== "published") continue;
+      if (fb.state.task !== undefined || fb.state.project !== undefined) continue;
+      if (!isPublicPageConceptId(fb.id)) continue;
+      const entry: PublicPageEntry = {
+        id: fb.id,
+        type: fb.state.type,
+        updated_at: fb.at,
+      };
+      if (fb.state.title !== undefined) entry.title = ctx.redactText(fb.state.title);
+      if (fb.state.description !== undefined) {
+        entry.description = ctx.redactText(fb.state.description);
+      }
+      byId.set(fb.id, entry);
+    }
+
+    return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }
+
+  /**
+   * Lists public knowledge concept pages (sorted by `id` asc) using the same
+   * anonymous `public-read` redaction and published-fallback rules as `listConcepts`.
+   * Excludes drafts, archived concepts, tasks, and projects.
+   */
+  async listPublicPages(options: { limit?: number } = {}): Promise<PublicPageIndex> {
+    const entries = await this.#loadAllPublicPageEntries();
+    const limit = Math.min(
+      Math.max(Math.trunc(options.limit ?? DEFAULT_PUBLIC_PAGES_INDEX_LIMIT), 1),
+      MAX_SITEMAP_URLS,
+    );
+
+    const sectionCounts = new Map<string, number>();
+    for (const entry of entries) {
+      const folder = folderOf(entry.id);
+      if (folder !== "") {
+        sectionCounts.set(folder, (sectionCounts.get(folder) ?? 0) + 1);
+      }
+    }
+    const sections = [...sectionCounts.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([path, concepts]) => ({ path, concepts }));
+
+    return {
+      pages: entries.slice(0, limit),
+      sections,
+      total: entries.length,
+      truncated: entries.length > limit,
+    };
+  }
+
+  /**
+   * Loads a single public knowledge concept page via `PublicReadService.read`,
+   * enforcing published status, excluding tasks/projects/drafts/archived concepts,
+   * and filtering backlinks to public pages only. Returns `undefined` when absent
+   * or hidden so callers render an identical 404 page.
+   */
+  async readPublicPage(id: string): Promise<PublicPageData | undefined> {
+    if (!isPublicPageConceptId(id)) return undefined;
+    const [readResult, allEntries] = await Promise.all([
+      this.read({ ids: [id], with_backlinks: true }),
+      this.#loadAllPublicPageEntries(),
+    ]);
+    const concept = readResult.concepts[0];
+    if (
+      concept === undefined ||
+      concept.status !== "published" ||
+      concept.task !== undefined ||
+      concept.project !== undefined
+    ) {
+      return undefined;
+    }
+
+    const titleById = new Map<string, string | undefined>();
+    for (const entry of allEntries) {
+      titleById.set(entry.id, entry.title);
+    }
+    const publicPageIds = new Set<string>(titleById.keys());
+    const backlinks: PublicPageBacklink[] = [];
+    for (const srcId of concept.backlinks ?? []) {
+      if (!publicPageIds.has(srcId)) continue;
+      const title = titleById.get(srcId);
+      backlinks.push(title !== undefined ? { id: srcId, title } : { id: srcId });
+    }
+
+    return { concept, backlinks, publicPageIds };
   }
 }
 

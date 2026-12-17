@@ -1251,6 +1251,11 @@ describe("public-read auth mode contract tests", () => {
       "export",
       "webhooks",
       "acl",
+      "public-pages/index",
+      "public-pages/concept",
+      "public-pages/og-image",
+      "public-pages/sitemap",
+      "public-pages/robots",
     ] as const;
     type RestGetRouteKey = (typeof ALL_REST_GET_ROUTE_KEYS)[number];
 
@@ -1490,6 +1495,21 @@ describe("public-read auth mode contract tests", () => {
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
       { route: "webhooks", path: "/api/v1/webhooks", expectedStatus: 403 },
       { route: "acl", path: "/api/v1/acl", expectedStatus: 403 },
+      // public pages, og-image, sitemap, robots
+      { route: "public-pages/index", path: "/p", expectedStatus: 200 },
+      { route: "public-pages/index", path: "/p/", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/company/pricing", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/company/handbook", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/company/release-notes", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/knowledge/ref-matrix", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/docs/variants", expectedStatus: 200 },
+      { route: "public-pages/concept", path: "/p/root-variants", expectedStatus: 200 },
+      { route: "public-pages/concept", path: `/p/${DRAFT_ID}`, expectedStatus: 404 },
+      { route: "public-pages/concept", path: `/p/${draftRefTaskId}`, expectedStatus: 404 },
+      { route: "public-pages/concept", path: "/p/projects/launch-ops", expectedStatus: 404 },
+      { route: "public-pages/og-image", path: "/p/og-image.png", expectedStatus: 200 },
+      { route: "public-pages/sitemap", path: "/sitemap.xml", expectedStatus: 200 },
+      { route: "public-pages/robots", path: "/robots.txt", expectedStatus: 200 },
     ];
 
     // Sanity check: table must cover every REST GET route in the canonical list
@@ -1994,6 +2014,13 @@ describe("public-read auth mode contract tests", () => {
       "/api/v1/events",
       "/api/v1/actors",
       "/api/v1/graph",
+      "/p",
+      "/p/",
+      "/p/company/pricing",
+      "/p/company/roadmap",
+      "/p/og-image.png",
+      "/sitemap.xml",
+      "/robots.txt",
     ];
     for (const path of anonRestPaths) {
       const res = await fetch(`${server.url}${path}`);
