@@ -14,7 +14,7 @@ import {
 } from "./components/Icons.js";
 import { Link } from "./components/Link.js";
 import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
-import { ApiError, createApiClient } from "./lib/api.js";
+import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
 import {
   actorDisplayName,
   actorInitials,
@@ -41,7 +41,7 @@ type ThemeMode = "light" | "dark";
 
 type AuthState =
   | { status: "checking" }
-  | { status: "error"; message: string }
+  | { status: "error"; message: string; rateLimited?: boolean }
   | { status: "local"; deskName: string }
   | { status: "public_readonly"; deskName: string }
   | {
@@ -775,9 +775,11 @@ export function App() {
       }
     } catch (err: unknown) {
       if (initSeqRef.current !== seq) return;
+      const rateLimited = isRateLimitError(err);
       setAuthState({
         status: "error",
-        message: err instanceof Error ? err.message : "Could not reach Loredesk server.",
+        message: formatApiError(err, { fallback: "Could not reach Loredesk server." }),
+        ...(rateLimited ? { rateLimited: true } : {}),
       });
     }
   }, []);
@@ -893,7 +895,9 @@ export function App() {
             <LoredeskLogo size={32} variant={isDark ? "indigo" : "ink"} />
             <div class="auth-brand-text">
               <span class="auth-desk-name">Loredesk</span>
-              <span class="auth-desk-sub">Connection error</span>
+              <span class="auth-desk-sub">
+                {authState.rateLimited ? "Rate limited" : "Connection error"}
+              </span>
             </div>
           </div>
           <div class="banner banner-error" role="alert">

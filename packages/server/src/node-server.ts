@@ -21,7 +21,7 @@ export interface StartNodeServerOptions {
   requireToken?: boolean;
   /** Enable public read-only mode (token auth for writers plus anonymous reads). */
   publicRead?: boolean;
-  /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
+  /** Anonymous requests-per-minute limit in `public-read` mode (default 600; `0` disables). */
   publicRateLimit?: number;
   /**
    * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in

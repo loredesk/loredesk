@@ -3,8 +3,7 @@ import { useCallback, useEffect, useState } from "preact/hooks";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
 import { navigateTo, projectHref } from "../lib/router.js";
 import type { ProjectSummary } from "../lib/types.js";
@@ -35,7 +34,7 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
       const res = await api.listProjects();
       setProjects(res.projects);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -63,7 +62,7 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
       });
       navigateTo(projectHref(res.id));
     } catch (err: unknown) {
-      setCreateError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setCreateError(formatApiError(err, { includeCode: true }));
     } finally {
       setCreating(false);
     }
@@ -152,6 +151,10 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
             <div class="card muted ld-loading-state">
               <TurningPages mode="loop" size={26} />
               <span>Loading projects...</span>
+            </div>
+          ) : error && projects.length === 0 ? (
+            <div class="card muted" data-testid="projects-load-error">
+              Could not load projects. See the error above.
             </div>
           ) : projects.length === 0 ? (
             <div class="card muted">

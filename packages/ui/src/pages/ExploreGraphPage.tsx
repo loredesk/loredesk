@@ -4,7 +4,7 @@ import { Link } from "../components/Link.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { buildTimelineTicks, folderLabel } from "../lib/format.js";
 import {
   buildExploreGraph,
@@ -46,7 +46,7 @@ export function ExploreGraphPage({
   // Filter state (folders are all checked by default; track unchecked ones)
   const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
-  const [sizeBy, setSizeBy] = useState<GraphSizeMetric>("salience");
+  const [sizeBy, setSizeBy] = useState<GraphSizeMetric>("reads");
   const [showTasks, setShowTasks] = useState(true);
   const [showDrafts, setShowDrafts] = useState(!readOnly);
   const [includeArchived, setIncludeArchived] = useState(false);
@@ -210,7 +210,7 @@ export function ExploreGraphPage({
       });
     } catch (err: unknown) {
       if (reqId !== requestIdRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       if (reqId === requestIdRef.current) setLoading(false);
     }
@@ -497,7 +497,6 @@ export function ExploreGraphPage({
               value={sizeBy}
               onChange={(e) => setSizeBy(e.currentTarget.value as GraphSizeMetric)}
             >
-              <option value="salience">Salience</option>
               <option value="reads">Reads</option>
               <option value="degree">Degree (links)</option>
             </select>
@@ -607,6 +606,8 @@ export function ExploreGraphPage({
               <div class="explore-stats-text">
                 {loading && !graph ? (
                   "Loading..."
+                ) : error && !graph ? (
+                  "Graph unavailable"
                 ) : (
                   <>
                     <span data-testid="explore-node-count">
@@ -659,6 +660,16 @@ export function ExploreGraphPage({
                   controllerRef.current = ctrl;
                 }}
               />
+            ) : error && !loading ? (
+              <div
+                class="ld-loading-state-center"
+                data-testid="explore-graph-error"
+                style={{ padding: "64px 20px" }}
+              >
+                <div class="banner banner-error" role="alert">
+                  Could not load the desk graph. {error}
+                </div>
+              </div>
             ) : (
               <div
                 class="muted ld-loading-state ld-loading-state-center"
@@ -796,10 +807,6 @@ export function ExploreGraphPage({
 
               <div class="inspector-tile-grid">
                 <div class="inspector-tile">
-                  <div class="inspector-tile-label">Salience</div>
-                  <div class="inspector-tile-value">{selectedNode.salience.toFixed(2)}</div>
-                </div>
-                <div class="inspector-tile">
                   <div class="inspector-tile-label">Reads</div>
                   <div class="inspector-tile-value">{selectedNode.reads}</div>
                 </div>
@@ -879,8 +886,8 @@ export function ExploreGraphPage({
             <div class="stack" style={{ gap: "8px", paddingTop: "8px" }}>
               <strong style={{ fontSize: "13.5px" }}>Concept inspector</strong>
               <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
-                Click any node on the graph to inspect its salience, reads, incoming and outgoing
-                links, or focus on its 2-hop neighborhood.
+                Click any node on the graph to inspect its reads, incoming and outgoing links, or
+                focus on its 2-hop neighborhood.
               </p>
               <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
                 Double-click a node to open the concept directly.

@@ -2,7 +2,7 @@ import { isIPv4, isIPv6 } from "node:net";
 import type { Context } from "hono";
 
 /** Default anonymous requests-per-minute limit in `public-read` mode. */
-export const DEFAULT_PUBLIC_RATE_LIMIT = 120;
+export const DEFAULT_PUBLIC_RATE_LIMIT = 600;
 
 const DEFAULT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_BUCKETS = 10_000;

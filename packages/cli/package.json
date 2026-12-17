@@ -1,6 +1,6 @@
 {
   "name": "loredesk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "mcpName": "io.github.loredesk/loredesk",
   "description": "Shared knowledge and task desk for AI agents and humans. OKF knowledge, tasks and the agent-human loop in one SQLite file, over MCP, REST and an optional web UI.",
   "keywords": [

@@ -61,7 +61,7 @@ describe("loredesk CLI", () => {
       token: "ld_abc",
       requireToken: true,
       publicRead: false,
-      publicRateLimit: 120,
+      publicRateLimit: 600,
       trustProxy: false,
     });
 
@@ -99,6 +99,7 @@ describe("loredesk CLI", () => {
     );
     expect(formatHelp()).toContain("--public-read");
     expect(formatHelp()).toContain("--public-rate-limit");
+    expect(formatHelp()).toContain("default 600");
     expect(formatHelp()).toContain("--trust-proxy");
 
     const overridden = parseCliArgs(

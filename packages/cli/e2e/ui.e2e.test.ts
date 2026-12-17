@@ -240,6 +240,8 @@ describeUi("loredesk Web UI browser e2e", () => {
       .waitFor({ state: "visible" });
     await page.getByText(/Up to 10% off list price/).waitFor({ state: "visible" });
     await page.getByText(/Net-14 from invoice date/).waitFor({ state: "visible" });
+    await page.locator(".prop-key", { hasText: "Reads" }).waitFor({ state: "visible" });
+    expect(await page.locator(".prop-key", { hasText: "Salience" }).count()).toBe(0);
 
     await page
       .getByRole("navigation", { name: "Primary navigation" })
@@ -515,4 +517,148 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 60_000);
+  it("hides salience in the Explore graph view (inspector tile, node-size option and help text)", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-graph-salience-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "business-graph.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    // Help text (no node selected)
+    await page.goto(`${server.url}/graph`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("explore-node-count").waitFor({ state: "visible" });
+    await page.getByText("Concept inspector").waitFor({ state: "visible" });
+    expect((await page.locator("body").innerText()).toLowerCase()).not.toContain("salience");
+
+    // Node-size options
+    const sizeOptions = await page.locator("#explore-size-by option").allTextContents();
+    expect(sizeOptions.map((t) => t.trim())).toEqual(["Reads", "Degree (links)"]);
+    expect(await page.locator("#explore-size-by").inputValue()).toBe("reads");
+
+    // Inspector tiles of a selected node
+    await page.goto(`${server.url}/graph?select=` + encodeURIComponent("company/pricing-policy"), {
+      waitUntil: "domcontentloaded",
+    });
+    await page.locator(".inspector-tile-label", { hasText: "Reads" }).waitFor({ state: "visible" });
+    expect(await page.locator(".inspector-tile-label", { hasText: /salience/i }).count()).toBe(0);
+    expect((await page.locator("body").innerText()).toLowerCase()).not.toContain("salience");
+  }, 60_000);
+
+  it("shows a formatted error instead of loading or empty states when API calls return 429", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-429-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "business-429.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    // Force a 429 with Retry-After: 7 on the given API path prefix.
+    const rateLimit = async (pattern: string) => {
+      await page.route(pattern, (route) =>
+        route.fulfill({
+          status: 429,
+          contentType: "application/json",
+          headers: { "retry-after": "7" },
+          body: JSON.stringify({ error: { code: "RATE_LIMITED", message: "Too many requests" } }),
+        }),
+      );
+    };
+    const expected = "Too many requests, retry in 7s";
+
+    // Explore graph: error instead of "Loading desk graph..."
+    await rateLimit("**/api/v1/graph?*");
+    await rateLimit("**/api/v1/graph");
+    await page.goto(`${server.url}/graph`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("explore-graph-error").waitFor({ state: "visible" });
+    expect(await page.getByTestId("explore-graph-error").innerText()).toContain(expected);
+    expect(await page.getByText("Loading desk graph...").count()).toBe(0);
+    await page.unrouteAll();
+
+    // Tasks list: error instead of "0 tasks" / empty list
+    await rateLimit("**/api/v1/tasks?*");
+    await rateLimit("**/api/v1/tasks");
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("tasks-load-error").waitFor({ state: "visible" });
+    expect(await page.getByTestId("tasks-load-error").innerText()).toContain(expected);
+    const tasksBody = await page.locator("body").innerText();
+    expect(tasksBody).not.toContain("No tasks in this view.");
+    expect(tasksBody).not.toContain("No open tasks assigned to");
+    expect(await page.locator(".tasks-subline").innerText()).toContain("Tasks unavailable");
+    await page.unrouteAll();
+
+    // Home: orient 429 must not render empty sections / tasks / changes
+    await rateLimit("**/api/v1/orient*");
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("home-sections-error").waitFor({ state: "visible" });
+    const homeBody = await page.locator("body").innerText();
+    expect(homeBody).toContain(expected);
+    expect(homeBody).not.toContain("No sections yet.");
+    expect(homeBody).not.toContain("No changes recorded yet.");
+    expect(homeBody).not.toContain("No open tasks assigned to");
+    await page.unrouteAll();
+
+    // Home search: error instead of "No matching concepts."
+    await rateLimit("**/api/v1/search?*");
+    await page.goto(`${server.url}/?q=pricing`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("home-search-error").waitFor({ state: "visible" });
+    expect(await page.getByTestId("home-search-error").innerText()).toContain(expected);
+    expect(await page.locator("body").innerText()).not.toContain("No matching concepts.");
+    await page.unrouteAll();
+
+    // Home folder concepts: error instead of "No concepts in this section."
+    await rateLimit("**/api/v1/concepts?*");
+    await page.goto(`${server.url}/?under=company`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("home-folder-error").waitFor({ state: "visible" });
+    expect(await page.getByTestId("home-folder-error").innerText()).toContain(expected);
+    expect(await page.locator("body").innerText()).not.toContain("No concepts in this section.");
+    await page.unrouteAll();
+
+    // Projects list
+    await rateLimit("**/api/v1/projects*");
+    await page.goto(`${server.url}/projects`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("projects-load-error").waitFor({ state: "visible" });
+    expect(await page.locator("body").innerText()).toContain(expected);
+    expect(await page.locator("body").innerText()).not.toContain("No projects yet.");
+    await page.unrouteAll();
+
+    // History list
+    await rateLimit("**/api/v1/changes?*");
+    await rateLimit("**/api/v1/changes");
+    await page.goto(`${server.url}/history`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("history-load-error").waitFor({ state: "visible" });
+    expect(await page.locator("body").innerText()).toContain(expected);
+    expect(await page.locator("body").innerText()).not.toContain("No changes recorded yet.");
+    await page.unrouteAll();
+  }, 120_000);
 });

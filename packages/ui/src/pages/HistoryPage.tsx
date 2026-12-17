@@ -3,8 +3,7 @@ import { useCallback, useEffect, useState } from "preact/hooks";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
 import { graphHref } from "../lib/router.js";
 import type { ChangeSummary } from "../lib/types.js";
@@ -48,7 +47,7 @@ export function HistoryPage({
       setChanges(res.changes);
       setNextCursor(res.next_cursor);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -71,7 +70,7 @@ export function HistoryPage({
       setChanges((prev) => [...prev, ...res.changes]);
       setNextCursor(res.next_cursor);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoadingMore(false);
     }
@@ -91,7 +90,7 @@ export function HistoryPage({
       await loadInitial();
       onDeskChanged?.();
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setRevertingId(null);
     }
@@ -110,7 +109,7 @@ export function HistoryPage({
       setTagName("");
       setShowTagForm(false);
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setTagging(false);
     }
@@ -191,6 +190,10 @@ export function HistoryPage({
             <div class="card muted ld-loading-state">
               <TurningPages mode="loop" size={26} />
               <span>Loading history...</span>
+            </div>
+          ) : error && changes.length === 0 ? (
+            <div class="card muted" data-testid="history-load-error">
+              Could not load history. See the error above.
             </div>
           ) : changes.length === 0 ? (
             <div class="card muted">No changes recorded yet.</div>

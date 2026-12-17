@@ -6,8 +6,7 @@ import { LocalGraphPanel } from "../components/LocalGraphPanel.js";
 import { Markdown } from "../components/Markdown.js";
 import { type BreadcrumbItem, TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import type { ApiClient } from "../lib/api.js";
-import { ApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError } from "../lib/api.js";
 import { formatRelativeTime, formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
 import { conceptHref, graphHref, navigateTo, projectHref, tasksHref } from "../lib/router.js";
 import type {
@@ -120,7 +119,7 @@ export function ConceptPage({
     } catch (err: unknown) {
       setConcept(null);
       setGraphData(null);
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoading(false);
     }
@@ -236,7 +235,7 @@ export function ConceptPage({
       setMode("view");
       await Promise.all([loadConcept(), loadHistory()]);
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setSaving(false);
     }
@@ -259,7 +258,7 @@ export function ConceptPage({
       setNotice(`Published ${concept.id} as v${res.version}.`);
       await Promise.all([loadConcept(), loadHistory()]);
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setSaving(false);
     }
@@ -273,7 +272,7 @@ export function ConceptPage({
     try {
       setDiffResult(await api.diff(conceptId, from, to));
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setLoadingDiff(false);
     }
@@ -293,7 +292,7 @@ export function ConceptPage({
       setAsOf(undefined);
       await Promise.all([loadConcept(), loadHistory()]);
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setReverting(false);
     }
@@ -312,7 +311,7 @@ export function ConceptPage({
       setTagName("");
       setShowTagForm(false);
     } catch (err: unknown) {
-      setError(err instanceof ApiError ? `[${err.code}] ${err.message}` : String(err));
+      setError(formatApiError(err, { includeCode: true }));
     } finally {
       setTagging(false);
     }
@@ -814,28 +813,10 @@ export function ConceptPage({
                 </div>
               )}
               {graphNode && (
-                <>
-                  <div class="prop-row">
-                    <span class="prop-key">Reads</span>
-                    <span class="prop-val">{graphNode.reads}</span>
-                  </div>
-                  <div class="prop-row">
-                    <span class="prop-key">Salience</span>
-                    <span class="salience-bar-row">
-                      <span class="salience-track">
-                        <span
-                          class="salience-fill"
-                          style={{
-                            width: `${Math.round(Math.max(0, Math.min(1, graphNode.salience)) * 100)}%`,
-                          }}
-                        />
-                      </span>
-                      <span class="mono" style={{ fontSize: "12px" }}>
-                        {graphNode.salience.toFixed(2)}
-                      </span>
-                    </span>
-                  </div>
-                </>
+                <div class="prop-row">
+                  <span class="prop-key">Reads</span>
+                  <span class="prop-val">{graphNode.reads}</span>
+                </div>
               )}
               {concept.resource && (
                 <div class="prop-row">

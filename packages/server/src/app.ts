@@ -20,7 +20,7 @@ export interface CreateAppOptions {
   defaultActor?: string;
   /** Authentication mode for REST and `/mcp` (defaults to `"local"`). */
   authMode?: AuthMode;
-  /** Anonymous requests-per-minute limit in `public-read` mode (default 120; `0` disables). */
+  /** Anonymous requests-per-minute limit in `public-read` mode (default 600; `0` disables). */
   publicRateLimit?: number;
   /**
    * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
@@ -54,6 +54,12 @@ export function createApp(options: CreateAppOptions): Hono {
     });
 
     const rateLimitMiddleware = async (c: Context, next: Next) => {
+      if ((c.req.method === "GET" || c.req.method === "HEAD") && c.req.path === "/api/v1/health") {
+        // /api/v1/health is exempt from anonymous rate limiting so UI boots and health probes succeed.
+        await next();
+        return;
+      }
+
       const authHeader = c.req.raw.headers.get("authorization");
       if (authHeader !== null && authHeader.trim() !== "") {
         try {
@@ -67,11 +73,8 @@ export function createApp(options: CreateAppOptions): Hono {
             return;
           }
         } catch (error) {
-          if (c.req.path !== "/api/v1/health") {
-            const mapped = mapError(error);
-            return c.json(mapped.body, mapped.status as ContentfulStatusCode);
-          }
-          // /api/v1/health stays reachable without valid auth, counted as anonymous.
+          const mapped = mapError(error);
+          return c.json(mapped.body, mapped.status as ContentfulStatusCode);
         }
       }
 
@@ -90,7 +93,7 @@ export function createApp(options: CreateAppOptions): Hono {
       await next();
     };
 
-    // Only API and MCP endpoints count toward the anonymous rate limit; static UI assets do not.
+    // Only API (excluding GET/HEAD /api/v1/health) and MCP endpoints count toward the anonymous rate limit; static UI assets do not.
     app.use("/api/v1/*", rateLimitMiddleware);
     app.use("/mcp", rateLimitMiddleware);
   }
