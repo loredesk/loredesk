@@ -17,6 +17,130 @@ import {
 
 const PUBLISHED_VERSIONS = ["0.1.0", "0.1.1"] as const;
 const MIGRATION_FILE_RE = /^\d{3}_[a-z0-9_]+\.sql$/;
+const NPM_REGISTRY_URL = "https://registry.npmjs.org";
+const PREFLIGHT_FETCH_TIMEOUT_MS = 15_000;
+const PREFLIGHT_PROCESS_TIMEOUT_MS = 25_000;
+const PACK_FETCH_TIMEOUT_MS = 30_000;
+const PACK_PROCESS_TIMEOUT_MS = 120_000;
+
+const NOT_FOUND_RE =
+  /\bE404\b|npm (?:error|ERR!) 404\b|404\s+(?:Not Found|No match found|The requested resource)/i;
+const NETWORK_OR_REGISTRY_ERROR_RE =
+  /\b(?:ENOTFOUND|EAI_AGAIN|EAI_FAIL|ECONNREFUSED|ETIMEDOUT|ECONNRESET|ECONNABORTED|EHOSTUNREACH|ENETUNREACH|ESOCKETTIMEDOUT|EIDLETIMEOUT|EPIPE|EPROTO|E429|E5\d{2}|FetchError|ERR_TLS_\w+|CERT_\w+)\b|npm (?:error|ERR!) (?:429|5\d{2})\b|status(?: code)? (?:429|5\d{2})\b|\bnetwork\b|socket hang up|timed?\s*out/i;
+
+interface ExecErrorInfo {
+  message: string;
+  stderr: string;
+  stdout: string;
+  code: string | undefined;
+  signal: string | undefined;
+  timedOut: boolean;
+  detail: string;
+}
+
+function inspectExecError(error: unknown): ExecErrorInfo {
+  if (!(error instanceof Error)) {
+    const text = String(error);
+    return {
+      message: text,
+      stderr: "",
+      stdout: "",
+      code: undefined,
+      signal: undefined,
+      timedOut: false,
+      detail: text,
+    };
+  }
+
+  const errObj = error as Error & {
+    code?: unknown;
+    signal?: unknown;
+    stderr?: unknown;
+    stdout?: unknown;
+  };
+  const code = typeof errObj.code === "string" ? errObj.code : undefined;
+  const signal = typeof errObj.signal === "string" ? errObj.signal : undefined;
+  const stderr = errObj.stderr ? String(errObj.stderr).trim() : "";
+  const stdout = errObj.stdout ? String(errObj.stdout).trim() : "";
+  const timedOut = code === "ETIMEDOUT" || error.message.includes("ETIMEDOUT");
+
+  const parts = [error.message.trim()];
+  if (signal) parts.push(`signal: ${signal}`);
+  if (stderr && !error.message.includes(stderr)) {
+    parts.push(`stderr: ${stderr}`);
+  }
+
+  return {
+    message: error.message,
+    stderr,
+    stdout,
+    code,
+    signal,
+    timedOut,
+    detail: parts.join("\n"),
+  };
+}
+
+function assertPublishedVersionReachable(
+  version: string,
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+): void {
+  const spec = `loredesk@${version}`;
+
+  let resolved: string;
+  try {
+    resolved = execFileSync(
+      "npm",
+      [
+        "view",
+        spec,
+        "version",
+        `--registry=${NPM_REGISTRY_URL}`,
+        "--prefer-online",
+        "--fetch-retries=0",
+        `--fetch-timeout=${PREFLIGHT_FETCH_TIMEOUT_MS}`,
+      ],
+      {
+        cwd: options.cwd,
+        env: options.env,
+        encoding: "utf8",
+        stdio: "pipe",
+        timeout: PREFLIGHT_PROCESS_TIMEOUT_MS,
+      },
+    ).trim();
+  } catch (error) {
+    const info = inspectExecError(error);
+    const combined = `${info.message}\n${info.stderr}\n${info.stdout}`;
+
+    if (!info.timedOut && NOT_FOUND_RE.test(combined)) {
+      throw new Error(
+        `Published version ${spec} was not found on the npm registry (${NPM_REGISTRY_URL}):\n${info.detail}`,
+      );
+    }
+
+    if (info.timedOut) {
+      throw new Error(
+        `npm registry unreachable: could not check ${spec} on ${NPM_REGISTRY_URL} (timed out after ${PREFLIGHT_PROCESS_TIMEOUT_MS}ms; check network access):\n${info.detail}`,
+      );
+    }
+
+    if (info.signal !== undefined || NETWORK_OR_REGISTRY_ERROR_RE.test(combined)) {
+      throw new Error(
+        `npm registry unreachable: could not check ${spec} on ${NPM_REGISTRY_URL} (check network access):\n${info.detail}`,
+      );
+    }
+
+    throw new Error(
+      `npm registry unreachable: could not check ${spec} on ${NPM_REGISTRY_URL} (npm view failed; check network access):\n${info.detail}`,
+    );
+  }
+
+  if (!resolved) {
+    throw new Error(
+      `Published version ${spec} was not found on the npm registry (${NPM_REGISTRY_URL}): npm view returned empty output.`,
+    );
+  }
+}
 
 async function listExpectedMigrationIds(): Promise<string[]> {
   const migrationsDir = join(REPO_ROOT, "packages/core/src/storage/migrations");
@@ -30,6 +154,7 @@ async function listExpectedMigrationIds(): Promise<string[]> {
 async function fetchPublishedTarball(
   version: string,
   destRoot: string,
+  preflightedVersions?: Set<string>,
 ): Promise<{ tarball: string; npxEnv: NodeJS.ProcessEnv }> {
   const packDir = join(destRoot, `pack-${version}`);
   const npmCache = join(destRoot, `npm-cache-${version}`);
@@ -39,22 +164,38 @@ async function fetchPublishedTarball(
   const npxEnv = createIsolatedNpxEnv(npmCache);
   const spec = `loredesk@${version}`;
 
+  if (!preflightedVersions?.has(version)) {
+    assertPublishedVersionReachable(version, { cwd: destRoot, env: npxEnv });
+    preflightedVersions?.add(version);
+  }
+
   try {
-    execFileSync("npm", ["pack", spec, "--pack-destination", packDir], {
-      cwd: destRoot,
-      env: npxEnv,
-      encoding: "utf8",
-      stdio: "pipe",
-    });
+    execFileSync(
+      "npm",
+      [
+        "pack",
+        spec,
+        "--pack-destination",
+        packDir,
+        `--registry=${NPM_REGISTRY_URL}`,
+        "--fetch-retries=0",
+        `--fetch-timeout=${PACK_FETCH_TIMEOUT_MS}`,
+      ],
+      {
+        cwd: destRoot,
+        env: npxEnv,
+        encoding: "utf8",
+        stdio: "pipe",
+        timeout: PACK_PROCESS_TIMEOUT_MS,
+      },
+    );
   } catch (error) {
-    const detail =
-      error instanceof Error
-        ? `${error.message}${
-            "stderr" in error && error.stderr ? `\nstderr: ${String(error.stderr)}` : ""
-          }`
-        : String(error);
+    const info = inspectExecError(error);
+    const reason = info.timedOut
+      ? `timed out after ${PACK_PROCESS_TIMEOUT_MS}ms; check network access`
+      : "check network access";
     throw new Error(
-      `Failed to fetch published tarball ${spec} from the npm registry (check network access): ${detail}`,
+      `Failed to fetch published tarball ${spec} from the npm registry (${reason}):\n${info.detail}`,
     );
   }
 
@@ -72,11 +213,24 @@ async function fetchPublishedTarball(
 describe("loredesk upgrade e2e (published releases -> current 0.2.0)", () => {
   let currentPacked: PackedCli | undefined;
   let expectedMigrations: string[] = [];
+  const preflightedVersions = new Set<string>();
   const cleanups: (() => Promise<void>)[] = [];
 
   beforeAll(async () => {
     expectedMigrations = await listExpectedMigrationIds();
     expect(expectedMigrations).toContain("015_acl");
+
+    const preflightRoot = await mkdtemp(join(tmpdir(), "loredesk-upgrade-preflight-"));
+    try {
+      const preflightEnv = createIsolatedNpxEnv(preflightRoot);
+      for (const version of PUBLISHED_VERSIONS) {
+        assertPublishedVersionReachable(version, { cwd: preflightRoot, env: preflightEnv });
+        preflightedVersions.add(version);
+      }
+    } finally {
+      await rm(preflightRoot, { recursive: true, force: true });
+    }
+
     currentPacked = await packLoredeskCli("loredesk-upgrade-e2e-pack-");
   }, 180_000);
 
@@ -97,7 +251,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.0)", () => {
       const workDir = await mkdtemp(join(tmpdir(), `loredesk-upgrade-${oldVersion}-`));
       cleanups.push(() => rm(workDir, { recursive: true, force: true }));
 
-      const oldPkg = await fetchPublishedTarball(oldVersion, workDir);
+      const oldPkg = await fetchPublishedTarball(oldVersion, workDir, preflightedVersions);
       const dbPath = join(workDir, "lore.db");
 
       // 1. Confirm the fetched tarball runs the expected legacy CLI version
@@ -341,7 +495,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.0)", () => {
     const workDir = await mkdtemp(join(tmpdir(), "loredesk-upgrade-concurrent-"));
     cleanups.push(() => rm(workDir, { recursive: true, force: true }));
 
-    const oldPkg = await fetchPublishedTarball("0.1.1", workDir);
+    const oldPkg = await fetchPublishedTarball("0.1.1", workDir, preflightedVersions);
     const dbPath = join(workDir, "lore.db");
 
     runNpx(oldPkg.tarball, ["init", "--template", "dev", "--db", dbPath, "--json"], {

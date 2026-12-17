@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - `loredesk connect <actor> --url <base>` now probes `<base>/api/v1/health` (with `redirect: "manual"`, requiring a direct `200` `ok: true` response) before opening the local database, compares paths via resolved path, `realpath`, and `stat` `dev`/`ino`, and refuses (exit `1`, without creating a stray `lore.db` or rotating/printing a token) when the desk uses a different database. When a new token is issued, it verifies the token against `<base>/api/v1/orient` with `redirect: "manual"` (`2xx` = ok, `401` = mismatch, `3xx`/other errors = inconclusive so cross-origin redirects never cause false `401`s); on `401`, it rolls back the local actor/token write, deletes the SQLite files (`-wal`/`-shm`/`-journal`) only if this run created the DB file, does not grant `--role` or print the token, and exits `1`. When `connect --url` exits `0` without confirming a database match (unreachable, redirect/inconclusive, or hidden `db` with no new token issued), stdout stays unchanged and stderr prints a single unverified-database note (without any token). (#8)
 
+### Changed
+
+- CI: the `publish-mcp` workflow now waits (retrying every 30 s for up to 30 min) until the `server.json` version is visible on npm before publishing to the MCP Registry, and fails with a readable error on timeout.
+- Tests: the upgrade e2e test (`packages/cli/e2e/upgrade.e2e.test.ts`) checks that the published `loredesk@0.1.0` / `0.1.1` versions are reachable on npm before downloading them, and fails quickly with a readable `npm registry unreachable` error instead of hanging when the registry cannot be reached.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
