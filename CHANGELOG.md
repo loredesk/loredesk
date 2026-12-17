@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- One-click MCP install links for Cursor and VS Code (including Insiders), a Gemini CLI extension manifest (`gemini-extension.json`) at the repository root, and ready-made config snippets for Windsurf (Devin Desktop) and Zed, documented in `docs/install.md` and linked from the README.
+- One-click HTTPS MCP install links for Cursor (`cursor.com/en/install-mcp`) and VS Code / VS Code Insiders (`vscode.dev/redirect`), a Gemini CLI extension manifest (`gemini-extension.json`) at the repository root, and ready-made config snippets for Windsurf (Devin Desktop) and Zed, documented in `docs/install.md` and linked from the README.
 
 ## [0.2.0] - 2026-12-17
 

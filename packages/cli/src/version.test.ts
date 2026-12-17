@@ -8,6 +8,7 @@ import { CLI_VERSION } from "./cli.js";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI_PKG_PATH = resolve(HERE, "../package.json");
 const SERVER_JSON_PATH = resolve(HERE, "../../../server.json");
+const GEMINI_EXTENSION_JSON_PATH = resolve(HERE, "../../../gemini-extension.json");
 
 describe("version consistency", () => {
   it("keeps CLI_VERSION, MCP_SERVER_VERSION, packages/cli/package.json, and server.json in sync", async () => {
@@ -21,5 +22,14 @@ describe("version consistency", () => {
     expect(serverJson.version).toBe(cliPkg.version);
     expect(serverJson.packages[0]?.version).toBe(cliPkg.version);
     expect(MCP_SERVER_VERSION).toBe(cliPkg.version);
+  });
+
+  it("keeps gemini-extension.json version in sync with packages/cli/package.json", async () => {
+    const cliPkg = JSON.parse(await readFile(CLI_PKG_PATH, "utf8")) as { version: string };
+    const geminiExtensionJson = JSON.parse(await readFile(GEMINI_EXTENSION_JSON_PATH, "utf8")) as {
+      version: string;
+    };
+
+    expect(geminiExtensionJson.version).toBe(cliPkg.version);
   });
 });

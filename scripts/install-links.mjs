@@ -13,14 +13,26 @@ export const SERVER_NAME = "loredesk";
 export const STDIO_COMMAND = "npx";
 export const STDIO_ARGS = ["-y", "loredesk", "mcp", "--as", "agent:assistant"];
 
+function cursorQuery() {
+  const payload = JSON.stringify({ command: STDIO_COMMAND, args: STDIO_ARGS });
+  const encoded = encodeURIComponent(Buffer.from(payload, "utf8").toString("base64"));
+  return `name=${encodeURIComponent(SERVER_NAME)}&config=${encoded}`;
+}
+
 /**
  * Builds the Cursor one-click MCP install deeplink.
  * @returns {string}
  */
 export function cursorInstallLink() {
-  const payload = JSON.stringify({ command: STDIO_COMMAND, args: STDIO_ARGS });
-  const encoded = encodeURIComponent(Buffer.from(payload, "utf8").toString("base64"));
-  return `cursor://anysphere.cursor-deeplink/mcp/install?name=${encodeURIComponent(SERVER_NAME)}&config=${encoded}`;
+  return `cursor://anysphere.cursor-deeplink/mcp/install?${cursorQuery()}`;
+}
+
+/**
+ * Builds the Cursor HTTPS web install link (clickable on GitHub and other web pages).
+ * @returns {string}
+ */
+export function cursorWebInstallLink() {
+  return `https://cursor.com/en/install-mcp?${cursorQuery()}`;
 }
 
 /**
@@ -46,13 +58,44 @@ export function vscodeRedirectLink(scheme = "vscode") {
   return `https://vscode.dev/redirect?url=${encodeURIComponent(vscodeInstallLink(scheme))}`;
 }
 
+const INSTALL_LINK_RE =
+  /(?:https?:\/\/cursor\.com\/(?:[a-zA-Z0-9-]+\/)?install-mcp\?|cursor:\/\/anysphere\.cursor-deeplink\/|(?<![\w-])vscode(?:-insiders)?:mcp\/install\?|https?:\/\/vscode\.dev\/redirect\?url=vscode)[^\s)`"'<>]*/g;
+
 /**
- * Checks that README.md and docs/install.md contain every expected generated install link.
+ * Finds any Cursor or VS Code MCP install links in `content` that do not exactly match
+ * one of the generated install links.
+ * @param {string} file
+ * @param {string} content
+ * @returns {Array<{ file: string, url: string }>}
+ */
+export function findUnexpectedInstallLinks(file, content) {
+  const allowed = new Set([
+    cursorWebInstallLink(),
+    cursorInstallLink(),
+    vscodeInstallLink("vscode"),
+    vscodeInstallLink("vscode-insiders"),
+    vscodeRedirectLink("vscode"),
+    vscodeRedirectLink("vscode-insiders"),
+  ]);
+
+  const unexpected = [];
+  for (const match of content.matchAll(INSTALL_LINK_RE)) {
+    const url = match[0];
+    if (!allowed.has(url)) {
+      unexpected.push({ file, url });
+    }
+  }
+  return unexpected;
+}
+
+/**
+ * Checks that README.md and docs/install.md contain every expected generated install link
+ * and no stale or unexpected install links.
  * @param {string} rootDir
- * @returns {Array<{ file: string, label: string, url: string }>}
+ * @returns {Array<{ kind: "missing", file: string, label: string, url: string } | { kind: "unexpected", file: string, url: string }>}
  */
 export function checkInstallLinks(rootDir) {
-  const cursor = cursorInstallLink();
+  const cursorWeb = cursorWebInstallLink();
   const vscode = vscodeInstallLink("vscode");
   const insiders = vscodeInstallLink("vscode-insiders");
   const vscodeRedirect = vscodeRedirectLink("vscode");
@@ -62,7 +105,7 @@ export function checkInstallLinks(rootDir) {
     {
       file: "README.md",
       links: [
-        { label: "Cursor", url: cursor },
+        { label: "Cursor (web)", url: cursorWeb },
         { label: "VS Code redirect", url: vscodeRedirect },
         { label: "VS Code Insiders redirect", url: insidersRedirect },
       ],
@@ -70,7 +113,7 @@ export function checkInstallLinks(rootDir) {
     {
       file: "docs/install.md",
       links: [
-        { label: "Cursor", url: cursor },
+        { label: "Cursor (web)", url: cursorWeb },
         { label: "VS Code", url: vscode },
         { label: "VS Code Insiders", url: insiders },
         { label: "VS Code redirect", url: vscodeRedirect },
@@ -79,26 +122,33 @@ export function checkInstallLinks(rootDir) {
     },
   ];
 
-  const missing = [];
+  const issues = [];
   for (const { file, links } of expectations) {
     const content = readFileSync(join(rootDir, file), "utf8");
     for (const { label, url } of links) {
       if (!content.includes(url)) {
-        missing.push({ file, label, url });
+        issues.push({ kind: "missing", file, label, url });
       }
     }
+    for (const item of findUnexpectedInstallLinks(file, content)) {
+      issues.push({ kind: "unexpected", ...item });
+    }
   }
-  return missing;
+  return issues;
 }
 
 function main() {
   const args = process.argv.slice(2);
   if (args.includes("--check")) {
     const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const missing = checkInstallLinks(rootDir);
-    if (missing.length > 0) {
-      for (const item of missing) {
-        console.error(`missing ${item.label} link in ${item.file}: ${item.url}`);
+    const issues = checkInstallLinks(rootDir);
+    if (issues.length > 0) {
+      for (const item of issues) {
+        if (item.kind === "unexpected") {
+          console.error(`unexpected install link in ${item.file}: ${item.url}`);
+        } else {
+          console.error(`missing ${item.label} link in ${item.file}: ${item.url}`);
+        }
       }
       process.exit(1);
     }
@@ -106,7 +156,8 @@ function main() {
     return;
   }
 
-  console.log(`Cursor: ${cursorInstallLink()}`);
+  console.log(`Cursor (web): ${cursorWebInstallLink()}`);
+  console.log(`Cursor (deeplink): ${cursorInstallLink()}`);
   console.log(`VS Code: ${vscodeInstallLink("vscode")}`);
   console.log(`VS Code Insiders: ${vscodeInstallLink("vscode-insiders")}`);
   console.log(`VS Code (web redirect): ${vscodeRedirectLink("vscode")}`);

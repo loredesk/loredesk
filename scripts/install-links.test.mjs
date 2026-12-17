@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -6,6 +7,8 @@ import { buildLocalConnectOutput } from "../packages/cli/src/connect.ts";
 import {
   checkInstallLinks,
   cursorInstallLink,
+  cursorWebInstallLink,
+  findUnexpectedInstallLinks,
   SERVER_NAME,
   STDIO_ARGS,
   STDIO_COMMAND,
@@ -17,6 +20,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const EXPECTED_CURSOR_LINK =
   "cursor://anysphere.cursor-deeplink/mcp/install?name=loredesk&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImxvcmVkZXNrIiwibWNwIiwiLS1hcyIsImFnZW50OmFzc2lzdGFudCJdfQ%3D%3D";
+const EXPECTED_CURSOR_WEB_LINK =
+  "https://cursor.com/en/install-mcp?name=loredesk&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImxvcmVkZXNrIiwibWNwIiwiLS1hcyIsImFnZW50OmFzc2lzdGFudCJdfQ%3D%3D";
 const EXPECTED_VSCODE_LINK =
   "vscode:mcp/install?%7B%22name%22%3A%22loredesk%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22loredesk%22%2C%22mcp%22%2C%22--as%22%2C%22agent%3Aassistant%22%5D%7D";
 const EXPECTED_INSIDERS_LINK =
@@ -28,6 +33,20 @@ describe("install links", () => {
   it("generates the exact Cursor deeplink and round-trips its config", () => {
     const link = cursorInstallLink();
     expect(link).toBe(EXPECTED_CURSOR_LINK);
+
+    const parsed = new URL(link);
+    expect(parsed.searchParams.get("name")).toBe(SERVER_NAME);
+    const rawConfigParam = link.split("&config=")[1];
+    const decodedJson = Buffer.from(decodeURIComponent(rawConfigParam), "base64").toString("utf8");
+    expect(JSON.parse(decodedJson)).toEqual({
+      command: STDIO_COMMAND,
+      args: STDIO_ARGS,
+    });
+  });
+
+  it("generates the exact Cursor HTTPS install link and round-trips its config", () => {
+    const link = cursorWebInstallLink();
+    expect(link).toBe(EXPECTED_CURSOR_WEB_LINK);
 
     const parsed = new URL(link);
     expect(parsed.searchParams.get("name")).toBe(SERVER_NAME);
@@ -115,12 +134,70 @@ describe("install links", () => {
     const installDoc = readFileSync(join(ROOT, "docs/install.md"), "utf8");
 
     for (const content of [readme, installDoc]) {
-      expect(content).toContain(cursorInstallLink());
+      expect(content).toContain(cursorWebInstallLink());
       expect(content).toContain(vscodeRedirectLink("vscode"));
       expect(content).toContain(vscodeRedirectLink("vscode-insiders"));
     }
 
+    expect(readme).not.toContain("cursor://");
+    expect(installDoc).toContain(cursorInstallLink());
     expect(installDoc).toContain(vscodeInstallLink("vscode"));
     expect(installDoc).toContain(vscodeInstallLink("vscode-insiders"));
+  });
+
+  it("detects stale or unexpected install links in markdown content", () => {
+    const validMarkdown = [
+      `[Add to Cursor](${cursorWebInstallLink()})`,
+      `[VS Code](${vscodeRedirectLink("vscode")})`,
+      `[Insiders](${vscodeRedirectLink("vscode-insiders")})`,
+      `Direct: \`${cursorInstallLink()}\` \`${vscodeInstallLink("vscode")}\` \`${vscodeInstallLink("vscode-insiders")}\``,
+      "Docs: `https://vscode.dev/redirect?url=...` and <https://cursor.com/docs/mcp/install-links>",
+    ].join("\n");
+
+    expect(findUnexpectedInstallLinks("docs/install.md", validMarkdown)).toEqual([]);
+
+    const staleCursorWeb = "https://cursor.com/en/install-mcp?name=loredesk&config=c3RhbGU%3D";
+    const staleCursorNoLocale = "https://cursor.com/install-mcp?name=loredesk&config=c3RhbGU%3D";
+    const staleCursorDeeplink =
+      "cursor://anysphere.cursor-deeplink/mcp/install?name=loredesk&config=c3RhbGU%3D";
+    const staleVscode = "vscode:mcp/install?%7B%22name%22%3A%22stale%22%7D";
+    const staleInsiders = "vscode-insiders:mcp/install?%7B%22name%22%3A%22stale%22%7D";
+    const staleRedirect = "https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3Fstale";
+
+    const staleMarkdown = [
+      `[Add to Cursor](${cursorWebInstallLink()})`,
+      `[Old Cursor](${staleCursorWeb})`,
+      `[Old Cursor no locale](${staleCursorNoLocale})`,
+      `Old deeplink: \`${staleCursorDeeplink}\``,
+      `Old VS Code: \`${staleVscode}\` and \`${staleInsiders}\``,
+      `[Old redirect](${staleRedirect})`,
+    ].join("\n");
+
+    expect(findUnexpectedInstallLinks("README.md", staleMarkdown)).toEqual([
+      { file: "README.md", url: staleCursorWeb },
+      { file: "README.md", url: staleCursorNoLocale },
+      { file: "README.md", url: staleCursorDeeplink },
+      { file: "README.md", url: staleVscode },
+      { file: "README.md", url: staleInsiders },
+      { file: "README.md", url: staleRedirect },
+    ]);
+  });
+
+  it("reports stale extra install links from checkInstallLinks", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "loredesk-install-links-"));
+    try {
+      mkdirSync(join(tmp, "docs"), { recursive: true });
+      const staleLink = "https://cursor.com/en/install-mcp?name=loredesk&config=stale";
+      const readme = `${readFileSync(join(ROOT, "README.md"), "utf8")}\n[Stale](${staleLink})\n`;
+      const installDoc = readFileSync(join(ROOT, "docs/install.md"), "utf8");
+      writeFileSync(join(tmp, "README.md"), readme, "utf8");
+      writeFileSync(join(tmp, "docs/install.md"), installDoc, "utf8");
+
+      expect(checkInstallLinks(tmp)).toEqual([
+        { kind: "unexpected", file: "README.md", url: staleLink },
+      ]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

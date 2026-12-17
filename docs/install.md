@@ -13,14 +13,30 @@ npx -y loredesk mcp --as agent:assistant
 
 ## One-click install (Cursor, VS Code, VS Code Insiders)
 
-- [Add to Cursor](cursor://anysphere.cursor-deeplink/mcp/install?name=loredesk&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImxvcmVkZXNrIiwibWNwIiwiLS1hcyIsImFnZW50OmFzc2lzdGFudCJdfQ%3D%3D)
+- [Add to Cursor](https://cursor.com/en/install-mcp?name=loredesk&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImxvcmVkZXNrIiwibWNwIiwiLS1hcyIsImFnZW50OmFzc2lzdGFudCJdfQ%3D%3D)
 - [Install in VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522loredesk%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522loredesk%2522%252C%2522mcp%2522%252C%2522--as%2522%252C%2522agent%253Aassistant%2522%255D%257D)
 - [Install in VS Code Insiders](https://vscode.dev/redirect?url=vscode-insiders%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522loredesk%2522%252C%2522command%2522%253A%2522npx%2522%252C%2522args%2522%253A%255B%2522-y%2522%252C%2522loredesk%2522%252C%2522mcp%2522%252C%2522--as%2522%252C%2522agent%253Aassistant%2522%255D%257D)
 
+**Recommended: pin the database with `--db /absolute/path/to/lore.db`.** The one-click links and the snippets below start the server without `--db`, so it opens `./lore.db` in the client's working directory. Append `"--db", "/absolute/path/to/lore.db"` to `args` so every client opens the same desk:
+
+```json
+{
+  "mcpServers": {
+    "loredesk": {
+      "command": "npx",
+      "args": ["-y", "loredesk", "mcp", "--as", "agent:assistant", "--db", "/absolute/path/to/lore.db"]
+    }
+  }
+}
+```
+
+Or run `npx loredesk connect agent:assistant --db /absolute/path/to/lore.db` to print ready-to-paste client snippets with that path.
+
 One-click links only work when the client is already installed on your machine, and the client will ask you to confirm before adding the server.
 
-The VS Code links above use `https://vscode.dev/redirect?url=...` because many web pages (including GitHub) do not make custom URL schemes clickable. Direct protocol URIs if you open them from a terminal or launcher:
+The links above use HTTPS wrappers (`https://cursor.com/en/install-mcp` and `https://vscode.dev/redirect?url=...`) because many web pages (including GitHub) do not make custom URL schemes clickable. Direct protocol URIs if you open them from a browser, terminal, or launcher:
 
+- Cursor: `cursor://anysphere.cursor-deeplink/mcp/install?name=loredesk&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImxvcmVkZXNrIiwibWNwIiwiLS1hcyIsImFnZW50OmFzc2lzdGFudCJdfQ%3D%3D`
 - VS Code: `vscode:mcp/install?%7B%22name%22%3A%22loredesk%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22loredesk%22%2C%22mcp%22%2C%22--as%22%2C%22agent%3Aassistant%22%5D%7D`
 - VS Code Insiders: `vscode-insiders:mcp/install?%7B%22name%22%3A%22loredesk%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22loredesk%22%2C%22mcp%22%2C%22--as%22%2C%22agent%3Aassistant%22%5D%7D`
 
