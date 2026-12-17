@@ -70,8 +70,37 @@ jobs:
               exit 0
             fi
 
-            last_err="$(tr '\r\n' '  ' < "$err_file" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g')"
-            if [ -z "$last_err" ]; then
+            err_code=""
+            err_msg=""
+            first_line=""
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line//$'\r'/}"
+              trimmed="${line#"${line%%[![:space:]]*}"}"
+              trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+              if [ -z "$trimmed" ]; then
+                continue
+              fi
+              if [ -z "$first_line" ]; then
+                first_line="$trimmed"
+              fi
+              if [[ "$trimmed" =~ ^npm[[:space:]]+(error|ERR!)[[:space:]]+code[[:space:]]+([^[:space:]]+)$ ]]; then
+                if [ -z "$err_code" ]; then
+                  err_code="${BASH_REMATCH[2]}"
+                fi
+              elif [[ "$trimmed" =~ ^npm[[:space:]]+(error|ERR!)[[:space:]]+(.+)$ ]]; then
+                if [ -z "$err_msg" ]; then
+                  err_msg="${BASH_REMATCH[2]}"
+                fi
+              fi
+            done < "$err_file"
+
+            if [ -n "$err_code" ] && [ -n "$err_msg" ]; then
+              last_err="${err_code} ${err_msg}"
+            elif [ -n "$err_code" ]; then
+              last_err="${err_code}"
+            elif [ -n "$first_line" ]; then
+              last_err="${first_line}"
+            else
               last_err="(empty stderr)"
             fi
 

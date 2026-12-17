@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openDesk } from "@loredesk/core";
@@ -1279,5 +1280,101 @@ describe("loredesk CLI", () => {
     expect(envUrlRes.stderr).toMatch(/--db.*--url is not supported/i);
 
     await expect(readFile(dbPath)).rejects.toThrow();
+  });
+
+  it("rejects leading-dash --db and LOREDESK_DB values with a friendly one-line error without creating files", async () => {
+    const cases: {
+      argv: string[];
+      env: Record<string, string | undefined>;
+      expectedName: string;
+    }[] = [
+      { argv: ["tasks", "--db", "-x"], env: {}, expectedName: "-x" },
+      { argv: ["tasks", "--db=-x"], env: {}, expectedName: "-x" },
+      { argv: ["tasks", "--db", "-"], env: {}, expectedName: "-" },
+      { argv: ["tasks"], env: { LOREDESK_DB: "-x" }, expectedName: "-x" },
+    ];
+
+    for (const c of cases) {
+      const res = await captureCli(c.argv, { env: c.env });
+      expect(res.code).toBe(1);
+      expect(res.stdout).toBe("");
+      expect(res.stderr.trim().split("\n")).toHaveLength(1);
+      expect(res.stderr).toContain("must not start with '-'");
+      expect(res.stderr).toContain("--db=<path>");
+      expect(res.stderr).toContain("./-");
+      expect(res.stderr.toLowerCase()).not.toContain("ambiguous");
+      expect(existsSync(resolve(c.expectedName))).toBe(false);
+    }
+
+    // Paths with a directory prefix or separator remain allowed
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-dash-ok-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dashInDir = join(dir, "-desk.db");
+    const ok = await captureCli(["tasks", `--db=${dashInDir}`], { env: {} });
+    expect(ok.code).toBe(0);
+    expect(existsSync(dashInDir)).toBe(true);
+
+    expect(parseCliArgs(["tasks", "--db=./-x"], {}).config.dbPath).toBe("./-x");
+    expect(parseCliArgs(["tasks", "--db", "./-x"], {}).config.dbPath).toBe("./-x");
+    expect(parseCliArgs(["tasks", "--db=-dir/lore.db"], {}).config.dbPath).toBe("-dir/lore.db");
+
+    // Non-DB commands (help, version) are unaffected even when LOREDESK_DB starts with '-'
+    const helpRes = await captureCli(["--help"], { env: { LOREDESK_DB: "-x" } });
+    expect(helpRes.code).toBe(0);
+    expect(helpRes.stdout).toContain("Usage:");
+    const verRes = await captureCli(["--version"], { env: { LOREDESK_DB: "-x" } });
+    expect(verRes.code).toBe(0);
+  });
+
+  it("prints a friendly one-line error when --db or LOREDESK_DB has a missing or non-directory parent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-db-parent-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    // Missing parent directory via --db and LOREDESK_DB
+    const missingParent = join(dir, "missing", "nested");
+    const missingDb = join(missingParent, "lore.db");
+    for (const [argv, env] of [
+      [["tasks", "--db", missingDb], {}],
+      [["tasks"], { LOREDESK_DB: missingDb }],
+      [["serve", "--db", missingDb], {}],
+      [["mcp", "--as", "agent:x", "--db", missingDb], {}],
+    ] as [string[], Record<string, string | undefined>][]) {
+      const res = await captureCli(argv, { env });
+      expect(res.code).toBe(1);
+      expect(res.stdout).toBe("");
+      expect(res.stderr.trim().split("\n")).toHaveLength(1);
+      expect(res.stderr).toContain(missingDb);
+      expect(res.stderr).toContain(`parent directory '${missingParent}' does not exist`);
+      expect(res.stderr.toLowerCase()).not.toContain("unable to open database file");
+    }
+    expect(existsSync(join(dir, "missing"))).toBe(false);
+
+    // File as direct parent and file as higher ancestor
+    const blockingFile = join(dir, "afile");
+    await writeFile(blockingFile, "occupied", "utf8");
+    for (const badDb of [join(blockingFile, "lore.db"), join(blockingFile, "nested", "n.db")]) {
+      const res = await captureCli(["tasks", "--db", badDb], { env: {} });
+      expect(res.code).toBe(1);
+      expect(res.stdout).toBe("");
+      expect(res.stderr.trim().split("\n")).toHaveLength(1);
+      expect(res.stderr).toContain(badDb);
+      expect(res.stderr).toContain(`'${blockingFile}' exists and is not a directory`);
+      expect(res.stderr.toLowerCase()).not.toContain("unable to open database file");
+    }
+
+    // Existing directory passed as DB path
+    const dirAsDb = await captureCli(["tasks", "--db", dir], { env: {} });
+    expect(dirAsDb.code).toBe(1);
+    expect(dirAsDb.stderr.trim().split("\n")).toHaveLength(1);
+    expect(dirAsDb.stderr).toContain(dir);
+    expect(dirAsDb.stderr).toContain("is a directory");
+
+    // :memory: and non-DB commands (help, version) remain unaffected
+    const memRes = await captureCli(["tasks", "--db", ":memory:"], { env: {} });
+    expect(memRes.code).toBe(0);
+    const helpRes = await captureCli(["--help", "--db", missingDb], { env: {} });
+    expect(helpRes.code).toBe(0);
+    const verRes = await captureCli(["--version", "--db", missingDb], { env: {} });
+    expect(verRes.code).toBe(0);
   });
 });

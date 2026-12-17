@@ -279,7 +279,11 @@ export function formatRejectedTokenError(options: {
   const rollbackNote = options.createdDbFile
     ? `${rollbackSummary}; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
     : rollbackSummary;
-  return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (${rollbackNote}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
+  const rotateFailureNote =
+    rollbackStatus === "failed" && options.rotate
+      ? " The previous token no longer works because it was already replaced by the rotation, and the new token was rejected, so this actor currently has no working token until you re-run connect on the desk host."
+      : "";
+  return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (${rollbackNote}).${rotateFailureNote} Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
 }
 
 export function formatUnverifiedDbNote(options: {
