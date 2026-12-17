@@ -8,11 +8,12 @@ import {
   COLD_MAX_SALIENCE,
   computeDreamPacket,
   computeNearDuplicateSimilarity,
+  DEFAULT_SLEEP_MAX_OPS,
   NEAR_DUPLICATE_THRESHOLD,
   STALE_AGE_DAYS,
   STALE_MIN_READS,
 } from "./packet.js";
-import { DEFAULT_SLEEP_MAX_OPS, DEFAULT_SLEEP_PROTECT } from "./sleep-service.js";
+import { DEFAULT_SLEEP_PROTECT } from "./sleep-service.js";
 
 const DAY_MS = 86_400_000;
 

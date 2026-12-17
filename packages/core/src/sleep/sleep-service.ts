@@ -5,6 +5,7 @@ import type { Storage } from "../storage/types.js";
 import {
   computeDreamPacket,
   DEFAULT_MAX_CANDIDATES,
+  DEFAULT_SLEEP_MAX_OPS,
   type DreamPacket,
   MAX_MAX_CANDIDATES,
   MIN_MAX_CANDIDATES,
@@ -14,8 +15,6 @@ export const DEFAULT_SLEEP_LEASE_SECONDS = 1800;
 export const MIN_SLEEP_LEASE_SECONDS = 60;
 export const MAX_SLEEP_LEASE_SECONDS = 86400;
 
-/** Default per-sleep op limit (configurable via CLI flag in a later PR). */
-export const DEFAULT_SLEEP_MAX_OPS = 200;
 /** Default human-edit protection mode (configurable via CLI flag in a later PR). */
 export const DEFAULT_SLEEP_PROTECT = "human" as const;
 

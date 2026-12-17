@@ -4,6 +4,15 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 0.2.0
+
+### Added
+
+- Sleep storage and roles: migration `008_sleep.sql` adds `sleeps` (with `head_change`) and `actor_roles`.
+- Sleeper role stored per actor in the database via the core `ActorService` role API (`grantRole`, `revokeRole`, `hasRole`, `listRoles`).
+- Deterministic dream packet computation for sleep cycles (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`).
+- `sleep_begin` over MCP (restricted to actors with the `sleeper` role) and REST `POST /api/v1/sleeps`.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added

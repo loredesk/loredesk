@@ -172,6 +172,7 @@ export {
   computeDreamPacket,
   computeNearDuplicateSimilarity,
   DEFAULT_MAX_CANDIDATES,
+  DEFAULT_SLEEP_MAX_OPS,
   type DreamPacket,
   MAX_MAX_CANDIDATES,
   MIN_MAX_CANDIDATES,
@@ -188,7 +189,6 @@ export {
 } from "./sleep/packet.js";
 export {
   DEFAULT_SLEEP_LEASE_SECONDS,
-  DEFAULT_SLEEP_MAX_OPS,
   DEFAULT_SLEEP_PROTECT,
   MAX_SLEEP_LEASE_SECONDS,
   MIN_SLEEP_LEASE_SECONDS,

@@ -33,6 +33,9 @@ export const COLD_MAX_SALIENCE = 0.3;
 /** Age in days without reads and without updates before a low-salience concept is cold. */
 export const COLD_AGE_DAYS = 30;
 
+/** Default per-sleep op limit (configurable via CLI flag in a later PR). */
+export const DEFAULT_SLEEP_MAX_OPS = 200;
+
 const MS_PER_DAY = 86_400_000;
 
 export interface CandidateRef {
