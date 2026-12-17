@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import {
   type ActorRole,
   exportBundle,
+  hashActorToken,
   type ImportExistingStrategy,
   importBundle,
   isActorRole,
@@ -20,6 +21,7 @@ import {
   DEFAULT_LOCAL_ACTOR,
   isLoopbackHost,
   isUnspecifiedHost,
+  probeServerInfo,
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
@@ -27,9 +29,17 @@ import { type CliConfig, parseCliArgs } from "./args.js";
 import {
   buildLocalConnectOutput,
   buildRemoteConnectOutput,
+  CONNECT_PROBE_TIMEOUT_MS,
   formatConnectText,
+  formatDbMismatchError,
+  formatRejectedTokenError,
+  formatUnverifiedDbNote,
+  isSameDatabasePath,
   normalizeBaseUrl,
+  type RollbackConnectTokenStatus,
   resolveCustomDbPath,
+  rollbackConnectToken,
+  verifyConnectToken,
 } from "./connect.js";
 import {
   buildInitNextCommands,
@@ -560,25 +570,107 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           return 0;
         }
 
+        const normalizedActor = parseActorId(actorId).id;
         const baseUrl = normalizeBaseUrl(config.url);
         const parsedBaseUrl = new URL(baseUrl);
-        if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
-          io.stderr(
-            `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
-          );
-        }
         const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
+
+        // Pre-check which database the desk at --url actually uses before opening/creating
+        // any local SQLite file or rotating an existing token in the wrong database.
+        // Use manual redirects so 3xx responses stay inconclusive instead of producing false decisions.
+        const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
+          redirect: "manual",
+        });
+        let dbConfirmed = false;
+        if (health?.db !== undefined) {
+          const sameDb = await isSameDatabasePath(localDbPath, health.db);
+          if (!sameDb) {
+            throw new Error(
+              formatDbMismatchError({
+                actor: normalizedActor,
+                baseUrl,
+                localDbPath,
+                serverDbPath: health.db,
+                rotate: flags.rotate,
+                ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+              }),
+            );
+          }
+          dbConfirmed = true;
+        }
+
+        const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
         await runWithDesk(config, async (desk) => {
-          const issued = await desk.actors.issueToken(actorId, {
+          const previousActor = await desk.storage.get<{
+            token_hash: string | null;
+          }>("SELECT token_hash FROM actors WHERE id = ?", [normalizedActor]);
+
+          const issued = await desk.actors.issueToken(normalizedActor, {
             rotate: flags.rotate,
             ...(flags.name !== undefined ? { name: flags.name } : {}),
           });
+
+          if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
+            const verification = await verifyConnectToken(
+              baseUrl,
+              issued.token,
+              CONNECT_PROBE_TIMEOUT_MS,
+            );
+            if (verification === "ok") {
+              dbConfirmed = true;
+            } else if (verification === "unauthorized") {
+              let rollbackStatus: RollbackConnectTokenStatus = "failed";
+              try {
+                rollbackStatus = await rollbackConnectToken(desk.storage, {
+                  actorId: normalizedActor,
+                  issuedTokenHash: hashActorToken(issued.token),
+                  previousActor,
+                });
+              } catch (rollbackError) {
+                rollbackStatus = "failed";
+                const reason =
+                  rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+                io.stderr(
+                  `note: could not roll back the token written to ${localDbPath}: ${reason}\n`,
+                );
+              }
+              throw new Error(
+                formatRejectedTokenError({
+                  actor: issued.id,
+                  baseUrl,
+                  localDbPath,
+                  rotate: flags.rotate,
+                  ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+                  createdDbFile,
+                  rollbackStatus,
+                }),
+              );
+            }
+          }
+
+          if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+            io.stderr(
+              `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+            );
+          }
+
           if (roleToGrant !== undefined) {
             await desk.actors.grantRole(issued.id, roleToGrant);
             io.stderr(
               `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
             );
           }
+
+          if (!dbConfirmed) {
+            io.stderr(
+              `${formatUnverifiedDbNote({
+                baseUrl,
+                localDbPath,
+                tokenIssued: issued.tokenIssued,
+              })}\n`,
+            );
+          }
+
           const output = buildRemoteConnectOutput({
             actor: issued.id,
             url: baseUrl,

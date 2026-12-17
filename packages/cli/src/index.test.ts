@@ -547,7 +547,8 @@ describe("loredesk CLI", () => {
       { env: {} },
     );
     expect(first.code).toBe(0);
-    expect(first.stderr).toBe("");
+    expect(first.stderr).toContain("note: could not verify");
+    expect(first.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     const tokenMatch = /Token: (ld_[A-Za-z0-9_-]+)/.exec(first.stdout);
     expect(tokenMatch?.[1]).toBeDefined();
     const firstToken = tokenMatch?.[1] ?? "";
@@ -817,7 +818,9 @@ describe("loredesk CLI", () => {
       { env: {} },
     );
     expect(connectRemoteNoRole.code).toBe(0);
-    expect(connectRemoteNoRole.stderr).toBe("");
+    expect(connectRemoteNoRole.stderr).not.toContain("warning: role");
+    expect(connectRemoteNoRole.stderr).toContain("note: could not verify");
+    expect(connectRemoteNoRole.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
 
     // Verify granted roles are persisted in SQLite
     const desk = await openDesk({ path: dbPath });
