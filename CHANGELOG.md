@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Sleep human-edit protection uses the effective content author (`concept_revisions.content_author`, `contentAuthorOf`): a revert keeps the reverter as the audit actor while carrying over the content author of the restored revision across revert chains, including revert revisions written before the upgrade (backfilled by migration `010_content_author` with conservative resolution toward human protection for ambiguous pre-upgrade `<id>@<version>` reverts and unmatched agent reverts on concepts with earlier human revisions). So restoring an earlier revision preserves whether its content counts as human-authored: repeated sleep + human-revert cycles no longer lock agent-authored content, and reverting back to human-authored content keeps it protected.
 - Sleep `merge` now also rewires inbound wikilinks (`[[slug]]` and `[[slug|label]]`) outside code blocks and inline code, in addition to Markdown links.
 - Current-state `read(with_backlinks)` (including anonymous `public-read`, which continues to exclude drafts) now orders backlinks by link weight descending (default `0.5`) then source `id` ascending, and `task_claim` orders expanded `context` concepts (still capped at 10) by outgoing link weight descending then body link order.
+=======
+- Documented and regression-tested how `--agent-writes draft` applies to v0.2 paths (sleep, scratch promotion, tasks/projects, desk-host import); recorded that sleep ops on already-published concepts are not constrained by draft-only mode.
 
 ### Fixed
 
