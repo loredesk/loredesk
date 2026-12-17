@@ -336,7 +336,94 @@ describe("Claude Desktop .mcpb bundle e2e", () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("cannot create the parent directory of database");
-    expect(result.stderr).toContain("exists and is not a directory");
+    expect(result.stderr).toContain(`'${blockingFile}' exists and is not a directory`);
     expect(result.stderr).not.toContain("at async");
+  });
+
+  it("names the actual blocking file ancestor when DB parent has nested non-existent segments under a file", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-nested-file-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-nested-file-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const blockingFile = join(workDir, "afile");
+    await writeFile(blockingFile, "occupied", "utf8");
+    const nestedParent = join(blockingFile, "nested");
+    const badDbPath = join(nestedParent, "n.db");
+
+    const result = spawnSync(process.execPath, [entryPath], {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: badDbPath,
+        LOREDESK_AS: "agent:assistant",
+      }),
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim().split("\n")).toHaveLength(1);
+    expect(result.stderr).toContain(`'${blockingFile}' exists and is not a directory`);
+    expect(result.stderr).not.toContain(`'${nestedParent}' exists and is not a directory`);
+    expect(result.stderr).not.toContain("at async");
+  });
+
+  for (const [label, rawValue] of [
+    ["bare ~", "~"],
+    ["~/", "~/"],
+    ["bare $HOME", "$HOME"],
+    ["$HOME/", "$HOME/"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing literal HOME placeholder expansion
+    ["bare ${HOME}", "${HOME}"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing literal HOME placeholder expansion
+    ["${HOME}/", "${HOME}/"],
+    ["bare %USERPROFILE%", "%USERPROFILE%"],
+    ["lowercase %userprofile%/", "%userprofile%/"],
+  ] as const) {
+    it(`maps ${label} in LOREDESK_DB to ~/.loredesk/lore.db`, async () => {
+      const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-bare-home-"));
+      cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+      const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-bare-cwd-"));
+      cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+      const expectedDb = join(tmpHome, ".loredesk", "lore.db");
+      expect(existsSync(expectedDb)).toBe(false);
+
+      const { client, close } = await connectMcpbServer(entryPath, {
+        cwd: workDir,
+        env: buildCleanEnv(tmpHome, {
+          LOREDESK_DB: rawValue,
+          LOREDESK_AS: "agent:assistant",
+        }),
+      });
+      cleanups.push(close);
+
+      const orientOut = parseToolOutput(
+        "orient",
+        (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+      );
+      expect(orientOut.actor).toBe("agent:assistant");
+      expect((await stat(expectedDb)).isFile()).toBe(true);
+    });
+  }
+
+  it("exits with a friendly one-line error when LOREDESK_DB points to an existing directory", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-dir-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-dir-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const result = spawnSync(process.execPath, [entryPath], {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: workDir,
+        LOREDESK_AS: "agent:assistant",
+      }),
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim().split("\n")).toHaveLength(1);
+    expect(result.stderr).toContain(`database path '${workDir}' is an existing directory`);
+    expect(result.stderr).not.toContain("unable to open database file");
   });
 });
