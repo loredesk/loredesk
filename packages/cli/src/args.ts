@@ -3,6 +3,8 @@ import {
   type AgentWriteMode,
   DEFAULT_SLEEP_MAX_OPS,
   DEFAULT_SLEEP_PROTECT,
+  type ImportFromFormat,
+  isImportFromFormat,
   LoredeskError,
   parseSleepDuration,
   type SleepConfig,
@@ -51,6 +53,7 @@ export interface ParsedCli {
     explicitDb: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
+    from: ImportFromFormat | undefined;
     onExisting: string | undefined;
     log: string | undefined;
     name: string | undefined;
@@ -143,6 +146,13 @@ function parseSleepProtectFlag(raw: string | undefined): SleepProtectMode {
   return validateSleepProtect(raw.trim());
 }
 
+function parseImportFromFlag(raw: string | undefined): ImportFromFormat | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (isImportFromFormat(normalized)) return normalized;
+  throw new Error(`Invalid --from value: '${raw}' (expected okf, obsidian, notion, or confluence)`);
+}
+
 function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string): Error {
   const target = raw !== undefined ? `${source} value '${raw}'` : `${source} value`;
   const example = raw?.startsWith("-") ? `./${raw}` : "./-x";
@@ -185,6 +195,7 @@ function parseRawArgs(argv: readonly string[]) {
         "include-drafts": { type: "boolean", default: false },
         "as-of": { type: "string" },
         "default-type": { type: "string" },
+        from: { type: "string" },
         "on-existing": { type: "string" },
         log: { type: "string" },
         name: { type: "string" },
@@ -294,6 +305,7 @@ export function parseCliArgs(
       explicitDb,
       asOf: values["as-of"],
       defaultType: values["default-type"],
+      from: parseImportFromFlag(values.from),
       onExisting: values["on-existing"],
       log: values.log,
       name: values.name,

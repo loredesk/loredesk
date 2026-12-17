@@ -1,7 +1,9 @@
+import { Buffer } from "node:buffer";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { crc32, deflateRawSync } from "node:zlib";
 import { openDesk } from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -1474,5 +1476,162 @@ describe("loredesk CLI", () => {
     expect(helpRes.code).toBe(0);
     const verRes = await captureCli(["--version", "--db", missingDb], { env: {} });
     expect(verRes.code).toBe(0);
+  });
+
+  it("supports import --from obsidian|notion|confluence (folder and .zip) and rejects unknown --from", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-importers-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+    const obsidianFixture = resolve(process.cwd(), "fixtures/importers/obsidian-vault");
+
+    // Unknown --from fails with a friendly error.
+    const badFrom = await captureCli(["import", obsidianFixture, "--from", "roam", "--db", dbPath]);
+    expect(badFrom.code).toBe(1);
+    expect(badFrom.stderr).toContain("Invalid --from value");
+    expect(badFrom.stderr).toContain("obsidian, notion, or confluence");
+
+    // --from obsidian --json returns ImportResult + skipped_sources array.
+    const obsJson = await captureCli([
+      "import",
+      obsidianFixture,
+      "--from",
+      "obsidian",
+      "--db",
+      dbPath,
+      "--as",
+      "human:patryk",
+      "--json",
+    ]);
+    expect(obsJson.code).toBe(0);
+    const parsedObs = JSON.parse(obsJson.stdout) as {
+      change: string;
+      concepts: string[];
+      created: number;
+      skipped_sources: { path: string; reason: string }[];
+    };
+    expect(parsedObs.change).toBe("c-1");
+    expect(parsedObs.created).toBe(4);
+    expect(parsedObs.concepts).toEqual([
+      "architecture",
+      "guides/api-guide",
+      "projects/roadmap",
+      "welcome",
+    ]);
+    expect(parsedObs.skipped_sources).toEqual([
+      { path: "Board.canvas", reason: "Obsidian .canvas file is not imported" },
+      { path: "assets/diagram.png", reason: "attachment (binary files are not imported)" },
+    ]);
+
+    // Text mode prints summary to stdout and skipped lines to stderr.
+    const dbTextPath = join(dir, "text.db");
+    const obsText = await captureCli([
+      "import",
+      obsidianFixture,
+      "--from",
+      "obsidian",
+      "--db",
+      dbTextPath,
+    ]);
+    expect(obsText.code).toBe(0);
+    expect(obsText.stdout).toContain("Imported 4 concept(s)");
+    expect(obsText.stderr).toContain("skipped assets/diagram.png: attachment");
+
+    // Build a minimal Notion .zip archive in temp dir and import with --from notion --json.
+    const makeZip = (files: { name: string; data: string }[]): Uint8Array => {
+      const localParts: Buffer[] = [];
+      const cdParts: Buffer[] = [];
+      let offset = 0;
+      for (const f of files) {
+        const raw = Buffer.from(f.data, "utf8");
+        const name = Buffer.from(f.name, "utf8");
+        const compressed = deflateRawSync(raw);
+        const crc = crc32(raw) >>> 0;
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(8, 8);
+        lh.writeUInt32LE(crc, 14);
+        lh.writeUInt32LE(compressed.byteLength, 18);
+        lh.writeUInt32LE(raw.byteLength, 22);
+        lh.writeUInt16LE(name.byteLength, 26);
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE((3 << 8) | 20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(8, 10);
+        cd.writeUInt32LE(crc, 16);
+        cd.writeUInt32LE(compressed.byteLength, 20);
+        cd.writeUInt32LE(raw.byteLength, 24);
+        cd.writeUInt16LE(name.byteLength, 28);
+        cd.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+        cd.writeUInt32LE(offset, 42);
+        localParts.push(lh, name, compressed);
+        cdParts.push(cd, name);
+        offset += lh.byteLength + name.byteLength + compressed.byteLength;
+      }
+      const cdBuf = Buffer.concat(cdParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(cdBuf.byteLength, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return new Uint8Array(Buffer.concat([...localParts, cdBuf, eocd]));
+    };
+
+    const notionZipPath = join(dir, "notion-export.zip");
+    await writeFile(
+      notionZipPath,
+      makeZip([
+        {
+          name: "Team Wiki 0123456789abcdef0123456789abcdef.md",
+          data: "# Team Wiki\n\nSee [Runbook](Team%20Wiki%200123456789abcdef0123456789abcdef/Runbook%2011111111111111111111111111111111.md).\n",
+        },
+        {
+          name: "Team Wiki 0123456789abcdef0123456789abcdef/Runbook 11111111111111111111111111111111.md",
+          data: "# Runbook\n\nRestart carefully.\n",
+        },
+        {
+          name: "Team Wiki 0123456789abcdef0123456789abcdef/diagram.png",
+          data: "PNG",
+        },
+      ]),
+    );
+
+    const notionDbPath = join(dir, "notion.db");
+    const notionRes = await captureCli([
+      "import",
+      notionZipPath,
+      "--from",
+      "notion",
+      "--db",
+      notionDbPath,
+      "--json",
+    ]);
+    expect(notionRes.code).toBe(0);
+    const parsedNotion = JSON.parse(notionRes.stdout) as {
+      change: string;
+      concepts: string[];
+      skipped_sources: { path: string; reason: string }[];
+    };
+    expect(parsedNotion.change).toBe("c-1");
+    expect(parsedNotion.concepts).toEqual(["team-wiki", "team-wiki/runbook"]);
+    expect(parsedNotion.skipped_sources).toEqual([
+      {
+        path: "Team Wiki 0123456789abcdef0123456789abcdef/diagram.png",
+        reason: "attachment (binary files are not imported)",
+      },
+    ]);
+
+    // Reverting c-1 undoes the entire Notion import.
+    const rev = await captureCli(["revert", "c-1", "--db", notionDbPath]);
+    expect(rev.code).toBe(0);
+    const desk = await openDesk({ path: notionDbPath });
+    try {
+      const read = await desk.changes.read({ ids: ["team-wiki", "team-wiki/runbook"] });
+      expect(read.concepts).toEqual([]);
+    } finally {
+      await desk.close();
+    }
   });
 });

@@ -9,6 +9,7 @@ import {
   hashActorToken,
   type ImportExistingStrategy,
   importBundle,
+  importFrom,
   isActorRole,
   isLoredeskError,
   LoredeskError,
@@ -96,7 +97,7 @@ export function formatHelp(): string {
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
     "  loredesk connect <actor>      Print client setup snippets (pass --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
-    "  loredesk import <dir>         Import an OKF bundle or Markdown folder",
+    "  loredesk import <path>        Import an OKF bundle, or --from obsidian|notion|confluence (folder or .zip)",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk actor add <id>       Register an actor (--print-token, --role sleeper)",
     "  loredesk actor list           List registered actors",
@@ -134,6 +135,7 @@ export function formatHelp(): string {
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
+    "  --from <source>               Import source format: okf (default) | obsidian | notion | confluence",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
@@ -794,12 +796,40 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       }
 
       case "import": {
-        const dir = positionals[0];
-        if (!dir) throw new Error("Usage: loredesk import <dir>");
+        const sourcePath = positionals[0];
+        if (!sourcePath) {
+          throw new Error("Usage: loredesk import <path> [--from okf|obsidian|notion|confluence]");
+        }
+        const from = flags.from ?? "okf";
         const onExisting = parseOnExisting(flags.onExisting);
         await runWithDesk(config, async (desk) => {
-          const result = await importBundle(desk.changes, defaultActor, {
-            dir,
+          if (from === "okf") {
+            const result = await importBundle(desk.changes, defaultActor, {
+              dir: sourcePath,
+              onExisting,
+              ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
+              ...(flags.log !== undefined ? { log: flags.log } : {}),
+            });
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+              return;
+            }
+            const changeText = result.change ? ` (${result.change})` : "";
+            const sectionText = result.sections_updated
+              ? `, ${result.sections_updated} section(s) updated`
+              : "";
+            io.stdout(
+              `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
+            );
+            for (const w of result.warnings) {
+              io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
+            }
+            return;
+          }
+
+          const result = await importFrom(desk.changes, defaultActor, {
+            source: from,
+            path: sourcePath,
             onExisting,
             ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
             ...(flags.log !== undefined ? { log: flags.log } : {}),
@@ -815,6 +845,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           io.stdout(
             `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
           );
+          for (const item of result.skipped_sources) {
+            io.stderr(`skipped ${item.path}: ${item.reason}\n`);
+          }
           for (const w of result.warnings) {
             io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
           }
