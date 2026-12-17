@@ -1,5 +1,9 @@
 import type { Clock } from "../clock.js";
-import { type ChangeScope, ChangeService } from "../concepts/change-service.js";
+import {
+  type AgentWriteMode,
+  type ChangeScope,
+  ChangeService,
+} from "../concepts/change-service.js";
 import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { formatChangeId, parseActorId } from "../ids.js";
@@ -82,7 +86,7 @@ export interface SleepApplyResult {
   staged: number;
   rejected: SleepRejectedOp[];
   ops_left: number;
-  /** 0-based indexes of ops in this batch staged as drafts due to human-edit protection. */
+  /** 0-based indexes of ops in this batch staged as drafts due to human-edit protection or draft-only mode. */
   drafted?: number[];
 }
 
@@ -151,6 +155,8 @@ export interface SleepServiceOptions {
   protect?: SleepProtectMode;
   /** Opt-in: allow sleep to read agent/task scratchpads for draft promotion (default false). */
   readsScratch?: boolean;
+  /** Desk write policy ("draft" makes sleep commit changes to published concepts as drafts). */
+  agentWrites?: AgentWriteMode;
   /**
    * Optional hook invoked inside the commit transaction immediately after each
    * staged op is applied (used by atomicity/rollback tests to inject mid-commit faults).
@@ -228,6 +234,27 @@ function validateSleepId(value: number): number {
 function parseStagedOps(raw: string): StagedSleepOp[] {
   const parsed = JSON.parse(raw) as unknown;
   return Array.isArray(parsed) ? (parsed as StagedSleepOp[]) : [];
+}
+
+async function isDraftedByDraftOnly(tx: Storage, op: SleepOp): Promise<boolean> {
+  let targetIds: string[];
+  switch (op.op) {
+    case "rewrite":
+    case "retag":
+    case "archive":
+      targetIds = [op.id];
+      break;
+    case "merge":
+      targetIds = [op.from, op.into];
+      break;
+    default:
+      return false;
+  }
+  for (const id of targetIds) {
+    const row = await tx.get<{ status: string }>("SELECT status FROM concepts WHERE id = ?", [id]);
+    if (row?.status === "published") return true;
+  }
+  return false;
 }
 
 function sleepChangeMessage(sleepId: number, summary: string): string {
@@ -356,6 +383,7 @@ export class SleepService {
   readonly #maxOps: number;
   readonly #protect: SleepProtectMode;
   readonly #readsScratch: boolean;
+  readonly #agentWrites: AgentWriteMode;
   readonly #onOpApplied: ((index: number, op: SleepOp) => void | Promise<void>) | undefined;
 
   constructor(options: SleepServiceOptions) {
@@ -367,6 +395,7 @@ export class SleepService {
     this.#protect =
       options.protect !== undefined ? validateSleepProtect(options.protect) : DEFAULT_SLEEP_PROTECT;
     this.#readsScratch = options.readsScratch ?? DEFAULT_SLEEP_READS_SCRATCH;
+    this.#agentWrites = options.agentWrites ?? "published";
     this.#onOpApplied = options.onOpApplied;
   }
 
@@ -577,14 +606,21 @@ export class SleepService {
             continue;
           }
 
-          newlyStaged.push(check.staged);
-          if (check.staged.op.op === "promote") {
-            stagedPromoteIds.add(check.staged.op.id);
-            if (check.staged.promote) {
-              stagedPromoteNotes.add(scratchNoteKey(check.staged.promote));
+          const staged =
+            this.#agentWrites === "draft" &&
+            !check.staged.drafted &&
+            (await isDraftedByDraftOnly(tx, check.staged.op))
+              ? { ...check.staged, drafted: true }
+              : check.staged;
+
+          newlyStaged.push(staged);
+          if (staged.op.op === "promote") {
+            stagedPromoteIds.add(staged.op.id);
+            if (staged.promote) {
+              stagedPromoteNotes.add(scratchNoteKey(staged.promote));
             }
           }
-          if (check.staged.drafted) {
+          if (staged.drafted) {
             drafted.push(i);
           }
         }
@@ -688,6 +724,7 @@ export class SleepService {
         }
 
         const stagedOps = parseStagedOps(sleepRow.ops);
+        const draftOnly = this.#agentWrites === "draft";
 
         // Snapshot current concept versions before applying any staged op so intra-sleep
         // mutations on the same concept do not falsely conflict with later ops in this batch,
@@ -749,18 +786,20 @@ export class SleepService {
                 recordConflict(i, op.id, staged);
                 continue;
               }
+              const drafted = staged.drafted || (draftOnly && current.row.status === "published");
               const next: ConceptState = {
                 ...current.state,
                 tags: op.tags !== undefined ? [...op.tags] : [...current.state.tags],
                 extra: { ...current.state.extra },
                 body: op.body !== undefined ? op.body : current.state.body,
-                status: staged.drafted ? "draft" : current.state.status,
+                status: drafted ? "draft" : current.state.status,
               };
               if (op.title !== undefined) next.title = op.title;
               if (op.description !== undefined) next.description = op.description;
               await scope.put(op.id, next);
-              applied.push(staged);
-              if (staged.drafted) draftedApplied.push(staged);
+              const item = drafted && !staged.drafted ? { ...staged, drafted: true } : staged;
+              applied.push(item);
+              if (drafted) draftedApplied.push(item);
               break;
             }
 
@@ -776,18 +815,20 @@ export class SleepService {
                 continue;
               }
 
-              // 1. Update target concept B with the merged body (draft if human-protected).
+              // 1. Update target concept B with the merged body (draft if human-protected or draft-only).
+              const draftInto = staged.drafted || (draftOnly && intoCur.row.status === "published");
               const nextInto: ConceptState = {
                 ...intoCur.state,
                 tags: [...intoCur.state.tags],
                 extra: { ...intoCur.state.extra },
                 body: op.body,
-                status: staged.drafted ? "draft" : intoCur.state.status,
+                status: draftInto ? "draft" : intoCur.state.status,
               };
               await scope.put(op.into, nextInto);
 
               // 2. Rewrite inbound Markdown links and wikilinks pointing to A in all other
               //    non-draft, non-archived concepts to point to B.
+              let mergeDrafted = draftInto;
               const inboundLinkRows = await tx.all<{ src: string }>(
                 "SELECT DISTINCT src FROM links WHERE dst = ? AND src <> ? AND src <> ? ORDER BY src ASC",
                 [op.from, op.from, op.into],
@@ -817,20 +858,24 @@ export class SleepService {
                   op.into,
                 );
                 if (rewritten !== srcCur.state.body) {
+                  const draftInbound = draftOnly && srcCur.row.status === "published";
                   await scope.put(inboundId, {
                     ...srcCur.state,
                     tags: [...srcCur.state.tags],
                     extra: { ...srcCur.state.extra },
                     body: rewritten,
+                    status: draftInbound ? "draft" : srcCur.state.status,
                   });
+                  if (draftInbound) mergeDrafted = true;
                 }
               }
 
-              // 3. Archive source concept A with `loredesk.merged_into` (never delete).
+              // 3. Archive source concept A with `loredesk.merged_into` (or save as draft in draft-only mode).
+              const draftFrom = draftOnly;
               const prevLoredesk = isPlainObject(fromCur.state.extra.loredesk)
                 ? fromCur.state.extra.loredesk
                 : {};
-              const archivedFrom: ConceptState = {
+              const nextFrom: ConceptState = {
                 ...fromCur.state,
                 tags: [...fromCur.state.tags],
                 extra: {
@@ -840,12 +885,14 @@ export class SleepService {
                     merged_into: op.into,
                   },
                 },
-                status: "archived",
+                status: draftFrom ? "draft" : "archived",
               };
-              await scope.put(op.from, archivedFrom);
+              await scope.put(op.from, nextFrom);
+              if (draftFrom) mergeDrafted = true;
 
-              applied.push(staged);
-              if (staged.drafted) draftedApplied.push(staged);
+              const item = mergeDrafted && !staged.drafted ? { ...staged, drafted: true } : staged;
+              applied.push(item);
+              if (mergeDrafted) draftedApplied.push(item);
               break;
             }
 
@@ -880,13 +927,16 @@ export class SleepService {
                 recordConflict(i, op.id, staged);
                 continue;
               }
+              const drafted = draftOnly;
               await scope.put(op.id, {
                 ...current.state,
                 tags: [...current.state.tags],
                 extra: { ...current.state.extra },
-                status: "archived",
+                status: drafted ? "draft" : "archived",
               });
-              applied.push(staged);
+              const item = drafted && !staged.drafted ? { ...staged, drafted: true } : staged;
+              applied.push(item);
+              if (drafted) draftedApplied.push(item);
               break;
             }
 
@@ -896,14 +946,16 @@ export class SleepService {
                 recordConflict(i, op.id, staged);
                 continue;
               }
+              const drafted = staged.drafted || (draftOnly && current.row.status === "published");
               await scope.put(op.id, {
                 ...current.state,
                 tags: [...op.tags],
                 extra: { ...current.state.extra },
-                status: staged.drafted ? "draft" : current.state.status,
+                status: drafted ? "draft" : current.state.status,
               });
-              applied.push(staged);
-              if (staged.drafted) draftedApplied.push(staged);
+              const item = drafted && !staged.drafted ? { ...staged, drafted: true } : staged;
+              applied.push(item);
+              if (drafted) draftedApplied.push(item);
               break;
             }
 

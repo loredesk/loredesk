@@ -108,6 +108,180 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
     expect(republished.version).toBe(4);
   });
 
+  it("forbids agents from archiving published concepts via write in draft-only mode while allowing draft archiving and human archiving", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+
+    const seed = createDesk({ storage, clock, agentWrites: "published" });
+    await seed.changes.write("agent:writer", {
+      id: "company/agent-published",
+      type: "Note",
+      title: "Agent Published",
+      body: "Published by agent before draft-only mode.",
+    });
+    await seed.changes.write("human:patryk", {
+      id: "company/human-published",
+      type: "Policy",
+      title: "Human Published",
+      body: "Published by human.",
+      status: "published",
+    });
+    await seed.changes.close();
+
+    const desk = createDesk({ storage, clock, agentWrites: "draft" });
+    desks.push(desk);
+
+    // Agent attempting to archive a human-authored published concept -> FORBIDDEN
+    await expect(
+      desk.changes.write("agent:writer", {
+        id: "company/human-published",
+        type: "Policy",
+        body: "Published by human.",
+        status: "archived",
+        expected_version: 1,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" } satisfies Partial<LoredeskError>);
+
+    // Agent attempting to archive an agent-authored published concept -> FORBIDDEN
+    await expect(
+      desk.changes.write("agent:writer", {
+        id: "company/agent-published",
+        type: "Note",
+        body: "Published by agent before draft-only mode.",
+        status: "archived",
+        expected_version: 1,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" } satisfies Partial<LoredeskError>);
+
+    // Both published concepts remain unchanged
+    const unchanged = await desk.changes.read({
+      ids: ["company/human-published", "company/agent-published"],
+    });
+    const unchangedById = new Map(unchanged.concepts.map((c) => [c.id, c]));
+    expect(unchangedById.get("company/human-published")).toMatchObject({
+      status: "published",
+      version: 1,
+      body: "Published by human.",
+    });
+    expect(unchangedById.get("company/agent-published")).toMatchObject({
+      status: "published",
+      version: 1,
+      body: "Published by agent before draft-only mode.",
+    });
+
+    // Agent may still archive its own draft
+    const draft = await desk.changes.write("agent:writer", {
+      id: "notes/temp-draft",
+      type: "Note",
+      body: "Temporary draft.",
+    });
+    expect(draft.status).toBe("draft");
+    const archivedDraft = await desk.changes.write("agent:writer", {
+      id: "notes/temp-draft",
+      type: "Note",
+      body: "Temporary draft.",
+      status: "archived",
+      expected_version: 1,
+    });
+    expect(archivedDraft.status).toBe("archived");
+
+    // Human can still archive published concepts
+    const humanArchived = await desk.changes.write("human:patryk", {
+      id: "company/human-published",
+      type: "Policy",
+      body: "Published by human.",
+      status: "archived",
+      expected_version: 1,
+    });
+    expect(humanArchived.status).toBe("archived");
+    expect(humanArchived.version).toBe(2);
+  });
+
+  it("forbids agents from deleting published concepts in draft-only mode while allowing draft deletes and human deletes", async () => {
+    const { desk } = await openTestDesk({ agentWrites: "draft" });
+
+    await desk.changes.write("human:patryk", {
+      id: "company/published-policy",
+      type: "Policy",
+      title: "Published Policy",
+      body: "Important policy.",
+      status: "published",
+    });
+    const draft = await desk.changes.write("agent:writer", {
+      id: "notes/agent-draft",
+      type: "Note",
+      body: "Scratch draft.",
+    });
+    expect(draft.status).toBe("draft");
+
+    // Agent delete of a published concept -> FORBIDDEN, concept unchanged
+    await expect(
+      desk.changes.delete("agent:writer", { id: "company/published-policy" }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" } satisfies Partial<LoredeskError>);
+
+    const stillPublished = await desk.changes.read({ ids: ["company/published-policy"] });
+    expect(stillPublished.concepts[0]).toMatchObject({
+      id: "company/published-policy",
+      status: "published",
+      version: 1,
+    });
+
+    // Agent delete of a draft still works
+    const deletedDraft = await desk.changes.delete("agent:writer", { id: "notes/agent-draft" });
+    expect(deletedDraft.version).toBe(2);
+    const afterDraftDelete = await desk.changes.read({ ids: ["notes/agent-draft"] });
+    expect(afterDraftDelete.missing).toEqual(["notes/agent-draft"]);
+
+    // Human delete of a published concept still works
+    const deletedPublished = await desk.changes.delete("human:patryk", {
+      id: "company/published-policy",
+    });
+    expect(deletedPublished.version).toBe(2);
+    const afterHumanDelete = await desk.changes.read({ ids: ["company/published-policy"] });
+    expect(afterHumanDelete.missing).toEqual(["company/published-policy"]);
+  });
+
+  it("forbids an agent from directly reverting via id@version to a published revision in draft-only mode", async () => {
+    const { desk } = await openTestDesk({ agentWrites: "draft" });
+
+    await desk.changes.write("human:patryk", {
+      id: "company/terms",
+      type: "Policy",
+      title: "Terms",
+      body: "Published terms v1.",
+      status: "published",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/terms",
+      type: "Policy",
+      title: "Terms",
+      body: "Published terms v1.",
+      status: "archived",
+      expected_version: 1,
+    });
+
+    // Direct revert to published v1 by an agent -> FORBIDDEN
+    await expect(desk.changes.revert("agent:writer", "company/terms@1")).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    } satisfies Partial<LoredeskError>);
+
+    const unchanged = await desk.changes.read({ ids: ["company/terms"] });
+    expect(unchanged.concepts[0]).toMatchObject({
+      status: "archived",
+      version: 2,
+    });
+
+    // Human can revert via id@version back to published
+    const humanReverted = await desk.changes.revert("human:patryk", "company/terms@1");
+    expect(humanReverted.reverted).toEqual([{ id: "company/terms", version: 3, deleted: false }]);
+    const restored = await desk.changes.read({ ids: ["company/terms"] });
+    expect(restored.concepts[0]).toMatchObject({
+      status: "published",
+      version: 3,
+      body: "Published terms v1.",
+    });
+  });
+
   it("creates published tasks and projects for agents in draft-only mode (coordination records)", async () => {
     // Documents current behavior: tasks and projects are coordination records, not knowledge drafts.
     const { desk } = await openTestDesk({ agentWrites: "draft" });
@@ -155,6 +329,34 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
       author: "agent:writer",
     });
   });
+
+  it.each(["draft", "published"] as const)(
+    "preserves declared loredesk.status: draft during importBundle in agentWrites='%s' desks",
+    async (agentWrites) => {
+      const { desk } = await openTestDesk({ agentWrites });
+
+      const dir = await mkdtemp(join(tmpdir(), `loredesk-import-draft-${agentWrites}-`));
+      tempDirs.push(dir);
+      await mkdir(join(dir, "notes"), { recursive: true });
+      await writeFile(
+        join(dir, "notes", "wip.md"),
+        `---\ntype: Note\ntitle: Work In Progress\nloredesk:\n  status: draft\n---\n\nDeclared as draft in frontmatter.\n`,
+        "utf8",
+      );
+
+      const imported = await importBundle(desk.changes, "agent:writer", { dir });
+      expect(imported.created).toBe(1);
+      expect(imported.concepts).toEqual(["notes/wip"]);
+
+      const read = await desk.changes.read({ ids: ["notes/wip"] });
+      expect(read.concepts[0]).toMatchObject({
+        id: "notes/wip",
+        status: "draft",
+        author: "agent:writer",
+        body: "Declared as draft in frontmatter.\n",
+      });
+    },
+  );
 
   it("protects agent drafts from sleep ops (DRAFT_PROTECTED) while promote and dream journal create drafts", async () => {
     const { desk } = await openTestDesk({
@@ -371,15 +573,108 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
     expect(byId.get(ended.report_id as string)?.status).toBe("draft");
   });
 
-  it("known gap: sleep does not apply --agent-writes draft to already-published agent-authored concepts", async () => {
-    // Characterization test: records current behavior for a pending product decision, not
-    // necessarily the desired end state. SleepService commits directly through ChangeService.transact
-    // and does not consult agentWrites, so already-published agent-authored concepts (e.g. written
-    // before switching to --agent-writes draft) remain published after sleep rewrite/retag/merge,
-    // and can be archived; with protect="none" even human-authored published concepts stay published.
+  it("commits sleep retag and merge into human-authored published concepts as draft when protect='human' in draft-only mode", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
 
-    // Case 1: --agent-writes draft + --sleep-protect human (default)
-    {
+    const seed = createDesk({ storage, clock, agentWrites: "published" });
+    await seed.changes.write("human:patryk", {
+      id: "company/human-retag",
+      type: "Policy",
+      title: "Human Retag Policy",
+      tags: ["legacy"],
+      body: "Human policy body.",
+      status: "published",
+    });
+    await seed.changes.write("human:patryk", {
+      id: "company/human-merge-target",
+      type: "Policy",
+      title: "Human Merge Target",
+      body: "Canonical human policy.",
+      status: "published",
+    });
+    await seed.changes.write("agent:writer", {
+      id: "company/agent-merge-dup",
+      type: "Note",
+      title: "Agent Duplicate",
+      body: "Duplicate agent note.",
+    });
+    await seed.changes.close();
+
+    const draftDesk = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      sleep: { protect: "human" },
+    });
+    desks.push(draftDesk);
+    await draftDesk.actors.grantRole("agent:night", "sleeper");
+
+    const sleep = await draftDesk.sleep.begin("agent:night");
+    expect(sleep.limits.protect).toBe("human");
+
+    const applied = await draftDesk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "retag",
+          id: "company/human-retag",
+          tags: ["policy", "reviewed"],
+          why: "Normalize tags on human policy",
+        },
+        {
+          op: "merge",
+          from: "company/agent-merge-dup",
+          into: "company/human-merge-target",
+          body: "Canonical human policy with agent details.",
+          why: "Fold duplicate agent note into human policy",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(2);
+    expect(applied.rejected).toEqual([]);
+    expect(applied.drafted).toEqual([0, 1]);
+
+    const ended = await draftDesk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Drafted retag and merge targeting human-authored policies.",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(2);
+    expect(ended.conflicts).toEqual([]);
+
+    const post = await draftDesk.changes.read({
+      ids: [
+        "company/human-retag",
+        "company/human-merge-target",
+        "company/agent-merge-dup",
+        ended.report_id as string,
+      ],
+    });
+    const byId = new Map(post.concepts.map((c) => [c.id, c]));
+    expect(byId.get("company/human-retag")).toMatchObject({
+      status: "draft",
+      version: 2,
+      tags: ["policy", "reviewed"],
+    });
+    expect(byId.get("company/human-merge-target")).toMatchObject({
+      status: "draft",
+      version: 2,
+      body: "Canonical human policy with agent details.",
+    });
+    expect(byId.get("company/agent-merge-dup")).toMatchObject({
+      status: "draft",
+      version: 2,
+      body: "Duplicate agent note.",
+      extra: { loredesk: { merged_into: "company/human-merge-target" } },
+    });
+    expect(byId.get(ended.report_id as string)?.status).toBe("draft");
+  });
+
+  it.each(["human", "none"] as const)(
+    "applies --agent-writes draft to sleep ops on published concepts when protect='%s'",
+    async (protect) => {
       const clock = createFakeClock("2026-12-16T09:00:00.000Z");
       const storage = await openDatabase({ path: ":memory:", clock });
 
@@ -410,10 +705,41 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
         body: "Primary content.",
       });
       await seed.changes.write("agent:writer", {
+        id: "company/inbound-md",
+        type: "Note",
+        title: "Inbound Markdown Link",
+        body: "See [old](./agent-merge-src.md) for details.",
+      });
+      await seed.changes.write("agent:writer", {
+        id: "company/inbound-wiki",
+        type: "Note",
+        title: "Inbound Wikilink",
+        body: "See [[company/agent-merge-src]] for details.",
+      });
+      await seed.changes.write("agent:writer", {
         id: "company/agent-archive",
         type: "Note",
         title: "Agent Archive Target",
+        tags: ["keep-me"],
         body: "Obsolete agent note.",
+      });
+      await seed.changes.write("agent:writer", {
+        id: "company/linked-dst",
+        type: "Note",
+        title: "Linked Dest",
+        body: "Reference note.",
+      });
+      await seed.changes.write("agent:writer", {
+        id: "company/linked-src",
+        type: "Note",
+        title: "Linked Source",
+        body: "Links to [dest](./linked-dst.md).",
+      });
+      await seed.changes.write("human:patryk", {
+        id: "company/human-doc",
+        type: "Policy",
+        title: "Human Doc",
+        body: "Original human policy.",
       });
       await seed.changes.close();
 
@@ -421,15 +747,18 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
         storage,
         clock,
         agentWrites: "draft",
-        sleep: { protect: "human" },
+        sleep: { protect },
       });
       desks.push(draftDesk);
       await draftDesk.actors.grantRole("agent:night", "sleeper");
 
       const sleep = await draftDesk.sleep.begin("agent:night");
+      expect(sleep.limits.protect).toBe(protect);
+
       const applied = await draftDesk.sleep.apply("agent:night", {
         sleep_id: sleep.sleep_id,
         ops: [
+          // 0: rewrite published agent concept -> drafted
           {
             op: "rewrite",
             id: "company/agent-rewrite",
@@ -437,12 +766,14 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
             body: "Rewritten during sleep in draft-only mode.",
             why: "tighten prose",
           },
+          // 1: retag published agent concept -> drafted
           {
             op: "retag",
             id: "company/agent-retag",
             tags: ["updated"],
             why: "normalize tags",
           },
+          // 2: merge published agent concepts with inbound links -> drafted
           {
             op: "merge",
             from: "company/agent-merge-src",
@@ -450,24 +781,65 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
             body: "Consolidated primary content.",
             why: "deduplicate",
           },
+          // 3: archive published agent concept -> drafted (not archived)
           {
             op: "archive",
             id: "company/agent-archive",
             why: "retire obsolete note",
           },
+          // 4: link metadata -> unchanged (not drafted)
+          {
+            op: "link",
+            src: "company/linked-src",
+            dst: "company/linked-dst",
+            weight: 0.9,
+            kind: "depends_on",
+            why: "boost important link",
+          },
+          // 5: salience metadata -> unchanged (not drafted)
+          {
+            op: "salience",
+            id: "company/linked-dst",
+            value: 0.85,
+            why: "frequently referenced",
+          },
+          // 6: section description -> unchanged (not drafted)
+          {
+            op: "describe_section",
+            path: "company",
+            description: "Company knowledge base.",
+            why: "summarize section",
+          },
+          // 7: archive human-authored concept -> HUMAN_PROTECTED if protect="human", drafted if protect="none"
+          {
+            op: "archive",
+            id: "company/human-doc",
+            why: "check human protection interaction",
+          },
         ],
       });
-      expect(applied.staged).toBe(4);
-      expect(applied.rejected).toEqual([]);
-      expect(applied.drafted).toBeUndefined();
+
+      if (protect === "human") {
+        expect(applied.staged).toBe(7);
+        expect(applied.rejected.map((r) => [r.index, r.code])).toEqual([[7, "HUMAN_PROTECTED"]]);
+        expect(applied.drafted).toEqual([0, 1, 2, 3]);
+      } else {
+        expect(applied.staged).toBe(8);
+        expect(applied.rejected).toEqual([]);
+        expect(applied.drafted).toEqual([0, 1, 2, 3, 7]);
+      }
 
       const ended = await draftDesk.sleep.end("agent:night", {
         sleep_id: sleep.sleep_id,
         commit: true,
-        summary: "Consolidation on pre-existing published agent concepts (protect=human).",
+        summary: `Draft-only consolidation (protect=${protect}).`,
       });
       expect(ended.state).toBe("committed");
-      expect(ended.applied).toBe(4);
+      expect(ended.applied).toBe(protect === "human" ? 7 : 8);
+      expect(ended.conflicts).toEqual([]);
+      if (!ended.change_id || !ended.report_id) {
+        throw new Error("Expected committed change_id and report_id");
+      }
 
       const post = await draftDesk.changes.read({
         ids: [
@@ -475,127 +847,336 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
           "company/agent-retag",
           "company/agent-merge-src",
           "company/agent-merge-dst",
+          "company/inbound-md",
+          "company/inbound-wiki",
           "company/agent-archive",
+          "company/linked-src",
+          "company/linked-dst",
+          "company/human-doc",
+          ended.report_id,
         ],
       });
       const byId = new Map(post.concepts.map((c) => [c.id, c]));
 
       expect(byId.get("company/agent-rewrite")).toMatchObject({
-        status: "published",
+        status: "draft",
         version: 2,
         body: "Rewritten during sleep in draft-only mode.",
       });
       expect(byId.get("company/agent-retag")).toMatchObject({
-        status: "published",
+        status: "draft",
         version: 2,
         tags: ["updated"],
       });
       expect(byId.get("company/agent-merge-dst")).toMatchObject({
-        status: "published",
+        status: "draft",
         version: 2,
         body: "Consolidated primary content.",
       });
-      expect(byId.get("company/agent-merge-src")?.status).toBe("archived");
-      expect(byId.get("company/agent-archive")?.status).toBe("archived");
-    }
-
-    // Case 2: --agent-writes draft + --sleep-protect none
-    {
-      const clock = createFakeClock("2026-12-16T10:00:00.000Z");
-      const storage = await openDatabase({ path: ":memory:", clock });
-
-      const seed = createDesk({ storage, clock, agentWrites: "published" });
-      await seed.changes.write("agent:writer", {
-        id: "company/agent-doc",
-        type: "Note",
-        title: "Agent Doc",
-        body: "Original agent text.",
+      expect(byId.get("company/agent-merge-src")).toMatchObject({
+        status: "draft",
+        version: 2,
+        body: "Duplicate content.",
+        extra: { loredesk: { merged_into: "company/agent-merge-dst" } },
       });
-      await seed.changes.write("agent:writer", {
-        id: "company/agent-tags",
-        type: "Note",
-        title: "Agent Tags",
-        tags: ["v1"],
-        body: "Tagged note.",
+      expect(byId.get("company/inbound-md")).toMatchObject({
+        status: "draft",
+        version: 2,
+        body: "See [old](./agent-merge-dst.md) for details.",
       });
-      await seed.changes.write("human:patryk", {
-        id: "company/human-doc",
-        type: "Policy",
-        title: "Human Doc",
-        body: "Original human text.",
+      expect(byId.get("company/inbound-wiki")).toMatchObject({
+        status: "draft",
+        version: 2,
+        body: "See [[company/agent-merge-dst]] for details.",
       });
-      await seed.changes.close();
-
-      const draftDesk = createDesk({
-        storage,
-        clock,
-        agentWrites: "draft",
-        sleep: { protect: "none" },
+      expect(byId.get("company/agent-archive")).toMatchObject({
+        status: "draft",
+        version: 2,
+        tags: ["keep-me"],
+        body: "Obsolete agent note.",
       });
-      desks.push(draftDesk);
-      await draftDesk.actors.grantRole("agent:night", "sleeper");
 
-      const sleep = await draftDesk.sleep.begin("agent:night");
-      expect(sleep.limits.protect).toBe("none");
+      // Link, salience, and describe_section still apply normally without drafting targets
+      expect(byId.get("company/linked-src")).toMatchObject({ status: "published", version: 1 });
+      expect(byId.get("company/linked-dst")).toMatchObject({ status: "published", version: 1 });
+      expect(
+        await storage.get<{ weight: number; kind: string | null }>(
+          "SELECT weight, kind FROM links WHERE src = 'company/linked-src' AND dst = 'company/linked-dst'",
+        ),
+      ).toEqual({ weight: 0.9, kind: "depends_on" });
+      expect(
+        await storage.get<{ salience: number }>(
+          "SELECT salience FROM concept_stats WHERE concept_id = 'company/linked-dst'",
+        ),
+      ).toEqual({ salience: 0.85 });
+      expect(
+        await storage.get<{ description: string }>(
+          "SELECT description FROM sections WHERE path = 'company'",
+        ),
+      ).toEqual({ description: "Company knowledge base." });
 
-      const applied = await draftDesk.sleep.apply("agent:night", {
-        sleep_id: sleep.sleep_id,
-        ops: [
-          {
-            op: "rewrite",
-            id: "company/agent-doc",
-            expected_version: 1,
-            body: "Rewritten agent text under protect=none.",
-            why: "polish",
-          },
-          {
-            op: "retag",
-            id: "company/agent-tags",
-            tags: ["v2"],
-            why: "update tag",
-          },
-          {
-            op: "rewrite",
-            id: "company/human-doc",
-            expected_version: 1,
-            body: "Rewritten human text under protect=none.",
-            why: "polish human doc",
-          },
+      if (protect === "human") {
+        expect(byId.get("company/human-doc")).toMatchObject({ status: "published", version: 1 });
+      } else {
+        expect(byId.get("company/human-doc")).toMatchObject({
+          status: "draft",
+          version: 2,
+          body: "Original human policy.",
+        });
+      }
+
+      // Dream journal records the drafted ops including archive
+      const journal = byId.get(ended.report_id);
+      expect(journal?.status).toBe("draft");
+      expect(journal?.body).toContain("## Drafted for human review");
+      expect(journal?.body).toContain(
+        "- **archive** `company/agent-archive` *(staged as draft for human review)* — retire obsolete note",
+      );
+      expect(journal?.body).toContain(
+        "- **merge** `company/agent-merge-src` → `company/agent-merge-dst` *(staged as draft for human review)* — deduplicate",
+      );
+
+      // Single revert by a human restores all concepts, links, salience, and sections cleanly
+      await draftDesk.changes.revert("human:patryk", ended.change_id);
+
+      const restored = await draftDesk.changes.read({
+        ids: [
+          "company/agent-rewrite",
+          "company/agent-retag",
+          "company/agent-merge-src",
+          "company/agent-merge-dst",
+          "company/inbound-md",
+          "company/inbound-wiki",
+          "company/agent-archive",
+          "company/human-doc",
+          ended.report_id,
         ],
       });
-      expect(applied.staged).toBe(3);
-      expect(applied.rejected).toEqual([]);
-      expect(applied.drafted).toBeUndefined();
-
-      const ended = await draftDesk.sleep.end("agent:night", {
-        sleep_id: sleep.sleep_id,
-        commit: true,
-        summary: "Consolidation with protect=none in draft-only mode.",
-      });
-      expect(ended.state).toBe("committed");
-      expect(ended.applied).toBe(3);
-
-      const post = await draftDesk.changes.read({
-        ids: ["company/agent-doc", "company/agent-tags", "company/human-doc"],
-      });
-      const byId = new Map(post.concepts.map((c) => [c.id, c]));
-
-      expect(byId.get("company/agent-doc")).toMatchObject({
+      const restoredById = new Map(restored.concepts.map((c) => [c.id, c]));
+      expect(restoredById.get("company/agent-rewrite")).toMatchObject({
         status: "published",
-        version: 2,
-        body: "Rewritten agent text under protect=none.",
+        body: "Original agent body.",
       });
-      expect(byId.get("company/agent-tags")).toMatchObject({
+      expect(restoredById.get("company/agent-retag")).toMatchObject({
         status: "published",
-        version: 2,
-        tags: ["v2"],
+        tags: ["old"],
       });
-      expect(byId.get("company/human-doc")).toMatchObject({
+      expect(restoredById.get("company/agent-merge-dst")).toMatchObject({
         status: "published",
-        version: 2,
-        body: "Rewritten human text under protect=none.",
+        body: "Primary content.",
       });
-    }
+      expect(restoredById.get("company/agent-merge-src")).toMatchObject({
+        status: "published",
+        body: "Duplicate content.",
+        extra: {},
+      });
+      expect(restoredById.get("company/inbound-md")).toMatchObject({
+        status: "published",
+        body: "See [old](./agent-merge-src.md) for details.",
+      });
+      expect(restoredById.get("company/inbound-wiki")).toMatchObject({
+        status: "published",
+        body: "See [[company/agent-merge-src]] for details.",
+      });
+      expect(restoredById.get("company/agent-archive")).toMatchObject({
+        status: "published",
+        tags: ["keep-me"],
+        body: "Obsolete agent note.",
+      });
+      expect(restoredById.get("company/human-doc")).toMatchObject({
+        status: "published",
+        body: "Original human policy.",
+      });
+      expect(restoredById.has(ended.report_id)).toBe(false);
+      expect(
+        await storage.get<{ weight: number; kind: string | null }>(
+          "SELECT weight, kind FROM links WHERE src = 'company/linked-src' AND dst = 'company/linked-dst'",
+        ),
+      ).toEqual({ weight: 0.5, kind: null });
+      expect(
+        await storage.get<{ salience: number }>(
+          "SELECT salience FROM concept_stats WHERE concept_id = 'company/linked-dst'",
+        ),
+      ).toEqual({ salience: 0.5 });
+      expect(
+        await storage.get<{ description: string }>(
+          "SELECT description FROM sections WHERE path = 'company'",
+        ),
+      ).toBeUndefined();
+    },
+  );
+
+  it("applies --agent-writes draft to sleep even when the sleeper actor is human:*", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+
+    const seed = createDesk({ storage, clock, agentWrites: "published" });
+    await seed.changes.write("agent:writer", {
+      id: "company/note",
+      type: "Note",
+      title: "Note",
+      body: "Original note.",
+    });
+    await seed.changes.write("agent:writer", {
+      id: "company/retire",
+      type: "Note",
+      title: "Retire",
+      body: "Old note.",
+    });
+    await seed.changes.close();
+
+    const draftDesk = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      sleep: { protect: "none" },
+    });
+    desks.push(draftDesk);
+    await draftDesk.actors.grantRole("human:patryk", "sleeper");
+
+    const sleep = await draftDesk.sleep.begin("human:patryk");
+    const applied = await draftDesk.sleep.apply("human:patryk", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/note",
+          expected_version: 1,
+          body: "Rewritten by human sleeper.",
+          why: "clarify",
+        },
+        {
+          op: "archive",
+          id: "company/retire",
+          why: "obsolete",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(2);
+    expect(applied.drafted).toEqual([0, 1]);
+
+    const ended = await draftDesk.sleep.end("human:patryk", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Human sleeper run in draft-only mode.",
+    });
+    expect(ended.state).toBe("committed");
+
+    const post = await draftDesk.changes.read({ ids: ["company/note", "company/retire"] });
+    const byId = new Map(post.concepts.map((c) => [c.id, c]));
+    expect(byId.get("company/note")).toMatchObject({
+      status: "draft",
+      version: 2,
+      body: "Rewritten by human sleeper.",
+    });
+    expect(byId.get("company/retire")).toMatchObject({
+      status: "draft",
+      version: 2,
+      body: "Old note.",
+    });
+  });
+
+  it("keeps default agentWrites='published' sleep behaviour unchanged (published stays published, archive archives)", async () => {
+    const { desk } = await openTestDesk({ agentWrites: "published", sleep: { protect: "human" } });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.changes.write("agent:writer", {
+      id: "company/rewrite-me",
+      type: "Note",
+      body: "Original.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/retag-me",
+      type: "Note",
+      tags: ["a"],
+      body: "Retag me.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/merge-src",
+      type: "Note",
+      body: "Dup.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/merge-dst",
+      type: "Note",
+      body: "Primary.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/inbound",
+      type: "Note",
+      body: "Links to [src](./merge-src.md).",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "company/archive-me",
+      type: "Note",
+      body: "Archive me.",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const applied = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/rewrite-me",
+          expected_version: 1,
+          body: "Updated.",
+          why: "refresh",
+        },
+        {
+          op: "retag",
+          id: "company/retag-me",
+          tags: ["b"],
+          why: "clean tags",
+        },
+        {
+          op: "merge",
+          from: "company/merge-src",
+          into: "company/merge-dst",
+          body: "Merged.",
+          why: "dedup",
+        },
+        {
+          op: "archive",
+          id: "company/archive-me",
+          why: "stale",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(4);
+    expect(applied.rejected).toEqual([]);
+    expect(applied.drafted).toBeUndefined();
+
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Default published-mode sleep.",
+    });
+    expect(ended.state).toBe("committed");
+
+    const post = await desk.changes.read({
+      ids: [
+        "company/rewrite-me",
+        "company/retag-me",
+        "company/merge-src",
+        "company/merge-dst",
+        "company/inbound",
+        "company/archive-me",
+      ],
+    });
+    const byId = new Map(post.concepts.map((c) => [c.id, c]));
+    expect(byId.get("company/rewrite-me")).toMatchObject({ status: "published", body: "Updated." });
+    expect(byId.get("company/retag-me")).toMatchObject({ status: "published", tags: ["b"] });
+    expect(byId.get("company/merge-dst")).toMatchObject({ status: "published", body: "Merged." });
+    expect(byId.get("company/merge-src")).toMatchObject({
+      status: "archived",
+      extra: { loredesk: { merged_into: "company/merge-dst" } },
+    });
+    expect(byId.get("company/inbound")).toMatchObject({
+      status: "published",
+      body: "Links to [src](./merge-dst.md).",
+    });
+    expect(byId.get("company/archive-me")?.status).toBe("archived");
   });
 
   it("forbids an agent from reverting a committed sleep change that touched published concepts in draft-only mode", async () => {

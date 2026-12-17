@@ -1008,7 +1008,7 @@ export function formatOpJournalLine(staged: StagedSleepOp): string {
     case "salience":
       return `- **salience** \`${op.id}\` = ${op.value}${why}`;
     case "archive":
-      return `- **archive** \`${op.id}\`${why}`;
+      return `- **archive** \`${op.id}\`${draftNote}${why}`;
     case "retag":
       return `- **retag** \`${op.id}\` → [${op.tags.join(", ")}]${draftNote}${why}`;
     case "describe_section":

@@ -31,6 +31,7 @@ export {
   type CurrentConcept,
   contentAuthorOf,
   contentAuthorOfRevision,
+  DEFAULT_LINK_WEIGHT,
   DEFAULT_READ_STATS_FLUSH_MS,
   loadSectionDescriptions,
   normalizeSectionPath,
@@ -182,6 +183,27 @@ export {
   trigramCoverage,
 } from "./search/query.js";
 export {
+  areBaseScoresTied,
+  clamp01,
+  compareRanked,
+  DEFAULT_RANK_SALIENCE,
+  RANK_BOOST_MAX,
+  RANK_BOOST_MIN,
+  RANK_SCORE_TIE_EPSILON,
+  type RankBoostInput,
+  type RankedEntry,
+  RECENCY_HALF_LIFE_DAYS,
+  RECENCY_WEIGHT,
+  rankBoost,
+  recencyFactor,
+  SALIENCE_WEIGHT,
+  salienceFactor,
+  sortRanked,
+  USAGE_SATURATION_READS,
+  USAGE_WEIGHT,
+  usageFactor,
+} from "./search/ranking.js";
+export {
   DEFAULT_SEARCH_LIMIT,
   ftsTrigramRetriever,
   ftsWordRetriever,
@@ -192,6 +214,7 @@ export {
   type SearchFilters,
   type SearchHit,
   type SearchInput,
+  type SearchOptions,
   type SearchResult,
   SearchService,
 } from "./search/search-service.js";

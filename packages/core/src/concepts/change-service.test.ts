@@ -232,6 +232,41 @@ describe("links and backlinks", () => {
     expect(result.concepts.map((c) => c.id)).toEqual(["a"]);
     expect(result.missing).toEqual(["x"]);
   });
+
+  it("orders read(with_backlinks) by link weight desc, then src id asc", async () => {
+    await desk.changes.writeBatch(AGENT, [
+      { id: "company/target", type: "Policy", body: "Core policy." },
+      { id: "notes/a", type: "Note", body: "Low weight [target](../company/target.md)." },
+      { id: "notes/b", type: "Note", body: "Default weight [target](../company/target.md)." },
+      {
+        id: "notes/c",
+        type: "Note",
+        body: "High weight [first](../company/target.md) and [second](../company/target.md).",
+      },
+      { id: "notes/d", type: "Note", body: "Tied high weight [target](../company/target.md)." },
+    ]);
+
+    // Default weights (all 0.5) sort alphabetically by src id
+    let res = await desk.changes.read({ ids: ["company/target"], with_backlinks: true });
+    expect(res.concepts[0]?.backlinks).toEqual(["notes/a", "notes/b", "notes/c", "notes/d"]);
+
+    // Assign weights: c=0.9, d=0.9, b=0.5 (default), a=0.2
+    let weightChange: string | undefined;
+    await desk.changes.transact(AGENT, "sleep", "weight links", async (scope) => {
+      await scope.setLinkMetadata("notes/a", "company/target", 0.2, null);
+      await scope.setLinkMetadata("notes/c", "company/target", 0.9, "depends_on");
+      await scope.setLinkMetadata("notes/d", "company/target", 0.9, null);
+      weightChange = scope.change();
+    });
+
+    res = await desk.changes.read({ ids: ["company/target"], with_backlinks: true });
+    expect(res.concepts[0]?.backlinks).toEqual(["notes/c", "notes/d", "notes/b", "notes/a"]);
+
+    // Reverting the weight change restores alphabetical order
+    await desk.changes.revert("human:patryk", weightChange as string);
+    res = await desk.changes.read({ ids: ["company/target"], with_backlinks: true });
+    expect(res.concepts[0]?.backlinks).toEqual(["notes/a", "notes/b", "notes/c", "notes/d"]);
+  });
 });
 
 describe("full-text index", () => {
