@@ -163,6 +163,85 @@ describe("anonymous public-read redaction scanner", () => {
     expect(pages.pages.map((p) => p.id)).toEqual(["public/big"]);
   });
 
+  it("scans long %2f runs and repeated route prefixes in linear time", async () => {
+    const { desk } = await newDesk();
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "none");
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "public/", "read");
+    await write(desk, "secret/plan", "Secret plan.");
+    await write(desk, "2f/2f", "Hidden id starting with 2f.");
+    const generators: Record<string, (n: number) => string> = {
+      pct2f: (n) => "%2f".repeat(Math.floor(n / 3)),
+      pct2F: (n) => "%2F".repeat(Math.floor(n / 3)),
+      pct2fSpaced: (n) => ("%2f".repeat(30) + " secret%2Fplan ").repeat(Math.floor(n / 106)),
+      pct2fHidden2f: (n) => "%2f%2f".repeat(Math.floor(n / 6)),
+      pp: (n) => "p/".repeat(Math.floor(n / 2)),
+      concepts: (n) => "concepts/".repeat(Math.floor(n / 9)),
+      apiConcepts: (n) => "api/v1/concepts/".repeat(Math.floor(n / 16)),
+      dotSlash: (n) => "../".repeat(Math.floor(n / 3)),
+      pctConcepts: (n) => "%concepts/".repeat(Math.floor(n / 10)),
+    };
+    const time = async (id: string): Promise<number> => {
+      await desk.publicRead.read({ ids: [id] });
+      let best = Number.POSITIVE_INFINITY;
+      for (let r = 0; r < 3; r++) {
+        const t0 = performance.now();
+        await desk.publicRead.read({ ids: [id] });
+        best = Math.min(best, performance.now() - t0);
+      }
+      return best;
+    };
+    let k = 0;
+    for (const [name, gen] of Object.entries(generators)) {
+      const times: number[] = [];
+      for (const n of [20000, 80000]) {
+        const id = "public/scale-" + k++;
+        await write(
+          desk,
+          id,
+          "start secret/plan and [[/p/secret%2Fplan]]\n\n" +
+            gen(n) +
+            "\n\nend [x](concepts/secret/plan) 2f/2f\n",
+        );
+        const body = (await desk.publicRead.read({ ids: [id] })).concepts[0]?.body ?? "";
+        expect(body.startsWith("start [redacted] and "), name).toBe(true);
+        expect(body, name).not.toContain("secret%2Fplan");
+        expect(body, name).not.toContain("/p/secret");
+        expect(body, name).toMatch(/end x \[redacted\]/);
+        expect(body, name).not.toMatch(/(^|[\s(])2f\/2f/);
+        expect(body, name).toContain("[redacted]");
+        times.push(await time(id));
+      }
+      const small = times[0] as number;
+      const big = times[1] as number;
+      // Linear growth is ~4x for a 4x input; quadratic growth would be ~16x.
+      expect(
+        big,
+        name + ": 20k=" + small.toFixed(1) + "ms 80k=" + big.toFixed(1) + "ms",
+      ).toBeLessThan(Math.max(small * 8, 250));
+      expect(big, name).toBeLessThan(3000);
+    }
+  });
+
+  it("reads a visible document with 60 KB of %2f quickly for anonymous readers", async () => {
+    const { desk } = await newDesk();
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "none");
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "public/", "read");
+    await write(desk, "secret/plan", "Secret plan.");
+    let body = "";
+    while (body.length < 60 * 1024) body += "%2f".repeat(100);
+    body += "\n\nend secret/plan and [x](/p/secret%2Fplan)\n";
+    await write(desk, "public/pct", body);
+    const t0 = performance.now();
+    const text = (await desk.publicRead.read({ ids: ["public/pct"] })).concepts[0]?.body ?? "";
+    const elapsed = performance.now() - t0;
+    expect(text).not.toContain("secret/plan");
+    expect(text).not.toContain("secret%2Fplan");
+    expect(text.startsWith("%2f%2f")).toBe(true);
+    expect(elapsed).toBeLessThan(3000);
+    const page = await desk.publicRead.readPublicPage("public/pct");
+    expect(JSON.stringify(page)).not.toContain("secret/plan");
+  });
+
   it("rejects write access for the reserved agent:anonymous principal", async () => {
     const { desk } = await newDesk();
     await expect(desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "write")).rejects.toMatchObject({

@@ -244,26 +244,182 @@ function isPercentSlash(text: string, i: number): boolean {
   return text[i] === "%" && text[i + 1] === "2" && (text[i + 2] === "f" || text[i + 2] === "F");
 }
 
+const HASH_BASE_1 = 0x01000193;
+const HASH_BASE_2 = 0x5bd1e995;
+
 /**
- * Reads a concept-id-like path starting at `p`: lowercase id segments joined by `/` or `%2f`.
- * Returns the end index, or `p` when nothing was read. Linear.
+ * Per-text index that lets every candidate check run in O(1) after O(n) preprocessing:
+ * - `pathEnd[x]`: end of the concept-id-like path starting at `x` (id chars, `/`, `%2f`),
+ *   capped at the end of the token run containing `x`. Equals `x` if nothing can be read.
+ * - prefix hashes over the lowercased text with every `%2f` (case-insensitive) folded to `/`,
+ *   so the normalized id of any span is compared through its hash and length, and the
+ *   actual string is only built when a hidden id has the same hash and length.
  */
-function scanIdPath(text: string, p: number, end: number): number {
-  let i = p;
-  while (i < end) {
-    const c = text[i] as string;
-    if (ID_CHAR_RE.test(c) || c === "/") {
-      i++;
-    } else if (isPercentSlash(text, i) && i + 3 <= end) {
-      i += 3;
-    } else break;
-  }
-  return i;
+interface ScanIndex {
+  pathEnd: Int32Array;
+  unit: Uint8Array;
+  pos: Int32Array;
+  h1: Float64Array;
+  h2: Float64Array;
+  p1: Float64Array;
+  p2: Float64Array;
 }
 
-function normalizeIdPath(raw: string): string {
+function buildScanIndex(text: string): ScanIndex {
+  const n = text.length;
+  const pathEnd = new Int32Array(n + 1);
+  const unit = new Uint8Array(n + 1);
+  const pos = new Int32Array(n + 1);
+  const h1 = new Float64Array(n + 2);
+  const h2 = new Float64Array(n + 2);
+  const p1 = new Float64Array(n + 2);
+  const p2 = new Float64Array(n + 2);
+  unit.fill(1);
+  p1[0] = 1;
+  p2[0] = 1;
+  let m = 0;
+  let i = 0;
+  while (i < n) {
+    if (!TOKEN_CHAR_RE.test(text[i] as string)) {
+      pos[i] = m;
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && TOKEN_CHAR_RE.test(text[j] as string)) j++;
+    // pathEnd within this run, from the right.
+    pathEnd[j] = j;
+    for (let x = j - 1; x >= i; x--) {
+      const c = text[x] as string;
+      if (ID_CHAR_RE.test(c) || c === "/") {
+        pathEnd[x] = pathEnd[x + 1] as number;
+      } else if (isPercentSlash(text, x) && x + 3 <= j) {
+        pathEnd[x] = pathEnd[x + 3] as number;
+      } else {
+        pathEnd[x] = x;
+      }
+    }
+    // Normalized units.
+    let x = i;
+    while (x < j) {
+      pos[x] = m;
+      let code: number;
+      if (isPercentSlash(text, x) && x + 3 <= j) {
+        unit[x + 1] = 0;
+        unit[x + 2] = 0;
+        pos[x + 1] = m;
+        pos[x + 2] = m;
+        code = 47;
+        x += 3;
+      } else {
+        const c = text[x] as string;
+        code = c >= "A" && c <= "Z" ? c.charCodeAt(0) + 32 : c.charCodeAt(0);
+        x++;
+      }
+      h1[m + 1] = (Math.imul(h1[m] as number, HASH_BASE_1) + code) >>> 0;
+      h2[m + 1] = (Math.imul(h2[m] as number, HASH_BASE_2) + code) >>> 0;
+      p1[m + 1] = Math.imul(p1[m] as number, HASH_BASE_1) >>> 0;
+      p2[m + 1] = Math.imul(p2[m] as number, HASH_BASE_2) >>> 0;
+      m++;
+    }
+    pos[j] = m;
+    i = j;
+  }
+  pathEnd[n] = n;
+  pos[n] = m;
+  return { pathEnd, unit, pos, h1, h2, p1, p2 };
+}
+
+interface HiddenIndex {
+  byKey: Map<string, string[]>;
+  lengths: Set<number>;
+}
+
+function hashId(id: string): string {
+  let a = 0;
+  let b = 0;
+  for (let k = 0; k < id.length; k++) {
+    const code = id.charCodeAt(k);
+    a = (Math.imul(a, HASH_BASE_1) + code) >>> 0;
+    b = (Math.imul(b, HASH_BASE_2) + code) >>> 0;
+  }
+  return `${id.length}:${a}:${b}`;
+}
+
+function buildHiddenIndex(hidden: ReadonlySet<string>): HiddenIndex {
+  const byKey = new Map<string, string[]>();
+  const lengths = new Set<number>();
+  for (const id of hidden) {
+    const key = hashId(id);
+    const list = byKey.get(key);
+    if (list) list.push(id);
+    else byKey.set(key, [id]);
+    lengths.add(id.length);
+  }
+  return { byKey, lengths };
+}
+
+function rangeHash(ix: ScanIndex, a: number, b: number, base: 1 | 2): number {
+  const h = base === 1 ? ix.h1 : ix.h2;
+  const p = base === 1 ? ix.p1 : ix.p2;
+  return ((h[b] as number) - Math.imul(h[a] as number, p[b - a] as number)) >>> 0;
+}
+
+/**
+ * Checks whether the normalized id path text[a..b) is a hidden id, in O(1) unless a hidden id
+ * has the same length and both hashes. `lit` is a literal lowercase prefix (used when the
+ * candidate starts inside a `%2f` sequence, whose `%` lies before `a`).
+ */
+function isHiddenSpan(
+  text: string,
+  ix: ScanIndex,
+  hiddenIdx: HiddenIndex,
+  a: number,
+  b: number,
+  lit: string,
+): boolean {
+  let na: number;
+  let nb: number;
+  if (lit === "") {
+    na = ix.pos[a] as number;
+    nb = ix.pos[b] as number;
+  } else {
+    // `a` is the `2` of `%2f`; literal `2`, literal `f`, then units from a + 2.
+    na = -1;
+    nb = ix.pos[b] as number;
+  }
+  let len: number;
+  let k1: number;
+  let k2: number;
+  if (lit === "") {
+    len = nb - na;
+    k1 = rangeHash(ix, na, nb, 1);
+    k2 = rangeHash(ix, na, nb, 2);
+  } else {
+    const from = a + lit.length;
+    const ra = ix.pos[from] as number;
+    const restLen = from <= b ? nb - ra : 0;
+    len = lit.length + restLen;
+    k1 = 0;
+    k2 = 0;
+    for (let t = 0; t < lit.length; t++) {
+      const code = lit.charCodeAt(t);
+      k1 = (Math.imul(k1, HASH_BASE_1) + code) >>> 0;
+      k2 = (Math.imul(k2, HASH_BASE_2) + code) >>> 0;
+    }
+    if (restLen > 0) {
+      k1 = (Math.imul(k1, ix.p1[restLen] as number) + rangeHash(ix, ra, nb, 1)) >>> 0;
+      k2 = (Math.imul(k2, ix.p2[restLen] as number) + rangeHash(ix, ra, nb, 2)) >>> 0;
+    }
+  }
+  if (!hiddenIdx.lengths.has(len)) return false;
+  const list = hiddenIdx.byKey.get(`${len}:${k1}:${k2}`);
+  if (list === undefined) return false;
+  const raw = lit + text.slice(a + lit.length, b);
   const lower = raw.toLowerCase();
-  return lower.includes("%") ? lower.replace(/%2f/g, "/") : lower;
+  const id = lower.includes("%") ? lower.replace(/%2f/g, "/") : lower;
+  if (!id.includes("/")) return false;
+  return list.includes(id);
 }
 
 /**
@@ -275,7 +431,8 @@ function matchHiddenCandidate(
   text: string,
   s: number,
   runEnd: number,
-  hidden: ReadonlySet<string>,
+  ix: ScanIndex,
+  hiddenIdx: HiddenIndex,
 ): number {
   let p = s;
   let sawRelative = false;
@@ -295,7 +452,7 @@ function matchHiddenCandidate(
   if (rest.startsWith("concepts/")) starts.push(p + 9);
   if (rest.startsWith("p/")) starts.push(p + 2);
   for (const idStart of starts) {
-    const idEnd = scanIdPath(text, idStart, runEnd);
+    const idEnd = Math.min(ix.pathEnd[idStart] as number, runEnd);
     if (idEnd === idStart) continue;
     // Optional `.md` suffix.
     let matchEnd = idEnd;
@@ -308,9 +465,19 @@ function matchHiddenCandidate(
       matchEnd = idEnd + 3;
     }
     if (matchEnd < text.length && AFTER_BLOCK_RE.test(text[matchEnd] as string)) continue;
-    const id = normalizeIdPath(text.slice(idStart, idEnd));
-    if (!id.includes("/")) continue;
-    if (hidden.has(id)) return matchEnd;
+    // Candidate starting at the `2` of a `%2f`: the `%` is before it, so `2f` is literal.
+    // A candidate may start inside a `%2f` sequence (right after `%`, or right after a
+    // match); there the `%` lies before `idStart`, so the remaining `2`/`f` are literal.
+    let lit = "";
+    if (idStart > 0 && (ix.unit[idStart] as number) === 0) {
+      if (text[idStart] === "2") {
+        lit = idStart + 2 <= idEnd ? `2${(text[idStart + 1] as string).toLowerCase()}` : "2";
+      } else {
+        lit = (text[idStart] as string).toLowerCase();
+      }
+      if (lit.length > idEnd - idStart) lit = lit.slice(0, idEnd - idStart);
+    }
+    if (isHiddenSpan(text, ix, hiddenIdx, idStart, idEnd, lit)) return matchEnd;
   }
   return -1;
 }
@@ -320,6 +487,8 @@ function matchHiddenCandidate(
  */
 function redactHiddenIdTokens(text: string, hidden: ReadonlySet<string>): string {
   if (text === "" || hidden.size === 0) return text;
+  const ix = buildScanIndex(text);
+  const hiddenIdx = buildHiddenIndex(hidden);
   let out = "";
   let copied = 0;
   let i = 0;
@@ -332,19 +501,23 @@ function redactHiddenIdTokens(text: string, hidden: ReadonlySet<string>): string
     let j = i;
     while (j < n && TOKEN_CHAR_RE.test(text[j] as string)) j++;
     let s = i;
+    let afterMatch = false;
     while (s < j) {
-      const end = matchHiddenCandidate(text, s, j, hidden);
-      if (end !== -1) {
-        out += `${text.slice(copied, s)}${REDACTED}`;
-        copied = end;
-        s = end;
-        // Skip the rest of the run if the match ended inside it? Continue scanning after end.
-        if (s >= j) break;
-        continue;
+      // Candidate starts: the run start, any position right after `%`, and the position right
+      // after a match (kept for backward compatibility with the previous scanner).
+      const isStart = s === i || text[s - 1] === "%" || afterMatch;
+      afterMatch = false;
+      if (isStart) {
+        const end = matchHiddenCandidate(text, s, j, ix, hiddenIdx);
+        if (end !== -1) {
+          out += `${text.slice(copied, s)}${REDACTED}`;
+          copied = end;
+          s = end;
+          afterMatch = true;
+          continue;
+        }
       }
-      let k = s + 1;
-      while (k < j && text[k - 1] !== "%") k++;
-      s = k;
+      s++;
     }
     i = j;
   }
