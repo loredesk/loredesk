@@ -10,6 +10,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - One-click HTTPS MCP install links for Cursor (`cursor.com/en/install-mcp`) and VS Code / VS Code Insiders (`vscode.dev/redirect`), a Gemini CLI extension manifest (`gemini-extension.json`) at the repository root, and ready-made config snippets for Windsurf (Devin Desktop) and Zed, documented in `docs/install.md` and linked from the README.
 
+### Changed
+
+- CI: the `publish-mcp` workflow now waits (retrying every 30 s for up to 30 min) until the `server.json` version is visible on npm before publishing to the MCP Registry, and fails with a readable error on timeout.
+- Tests: the upgrade e2e test (`packages/cli/e2e/upgrade.e2e.test.ts`) checks that the published `loredesk@0.1.0` / `0.1.1` versions are reachable on npm before downloading them, and fails quickly with a readable `npm registry unreachable` error instead of hanging when the registry cannot be reached.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
