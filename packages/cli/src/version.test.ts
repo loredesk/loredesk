@@ -8,6 +8,7 @@ import { CLI_VERSION } from "./cli.js";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLI_PKG_PATH = resolve(HERE, "../package.json");
 const SERVER_JSON_PATH = resolve(HERE, "../../../server.json");
+const MCPB_MANIFEST_PATH = resolve(HERE, "../../../mcpb/manifest.json");
 
 describe("version consistency", () => {
   it("keeps CLI_VERSION, MCP_SERVER_VERSION, packages/cli/package.json, and server.json in sync", async () => {
@@ -21,5 +22,16 @@ describe("version consistency", () => {
     expect(serverJson.version).toBe(cliPkg.version);
     expect(serverJson.packages[0]?.version).toBe(cliPkg.version);
     expect(MCP_SERVER_VERSION).toBe(cliPkg.version);
+  });
+
+  it("keeps mcpb/manifest.json version and entry_point in sync", async () => {
+    const cliPkg = JSON.parse(await readFile(CLI_PKG_PATH, "utf8")) as { version: string };
+    const manifest = JSON.parse(await readFile(MCPB_MANIFEST_PATH, "utf8")) as {
+      version: string;
+      server: { entry_point: string };
+    };
+
+    expect(manifest.version).toBe(cliPkg.version);
+    expect(manifest.server.entry_point).toBe("server/mcpb-entry.mjs");
   });
 });
