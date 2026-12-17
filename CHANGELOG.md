@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- `loredesk connect <actor> --url <base>` now checks `<base>/api/v1/health` before opening the local database and refuses (exit `1`, without creating a stray `lore.db` or rotating/printing a token) when the desk at `--url` uses a different database, and verifies newly issued tokens against `<base>/api/v1/orient` to catch `public-read` mismatches where `/api/v1/health` hides `db` (without printing the token or granting `--role`). (#8)
+- `loredesk connect <actor> --url <base>` now probes `<base>/api/v1/health` (with `redirect: "manual"`, requiring a direct `200` `ok: true` response) before opening the local database, compares paths via resolved path, `realpath`, and `stat` `dev`/`ino`, and refuses (exit `1`, without creating a stray `lore.db` or rotating/printing a token) when the desk uses a different database. When a new token is issued, it verifies the token against `<base>/api/v1/orient` with `redirect: "manual"` (`2xx` = ok, `401` = mismatch, `3xx`/other errors = inconclusive so cross-origin redirects never cause false `401`s); on `401`, it rolls back the local actor/token write, deletes the SQLite files (`-wal`/`-shm`/`-journal`) only if this run created the DB file, does not grant `--role` or print the token, and exits `1`. When `connect --url` exits `0` without confirming a database match (unreachable, redirect/inconclusive, or hidden `db` with no new token issued), stdout stays unchanged and stderr prints a single unverified-database note (without any token). (#8)
 
 ## [0.2.0] - 2026-12-17
 

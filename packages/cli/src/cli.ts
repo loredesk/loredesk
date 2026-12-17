@@ -32,6 +32,7 @@ import {
   formatConnectText,
   formatDbMismatchError,
   formatRejectedTokenError,
+  formatUnverifiedDbNote,
   isSameDatabasePath,
   normalizeBaseUrl,
   resolveCustomDbPath,
@@ -573,7 +574,11 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
         // Pre-check which database the desk at --url actually uses before opening/creating
         // any local SQLite file or rotating an existing token in the wrong database.
-        const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS);
+        // Use manual redirects so 3xx responses stay inconclusive instead of producing false decisions.
+        const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
+          redirect: "manual",
+        });
+        let dbConfirmed = false;
         if (health?.db !== undefined) {
           const sameDb = await isSameDatabasePath(localDbPath, health.db);
           if (!sameDb) {
@@ -588,61 +593,106 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
               }),
             );
           }
+          dbConfirmed = true;
         }
 
-        await runWithDesk(config, async (desk) => {
-          const issued = await desk.actors.issueToken(normalizedActor, {
-            rotate: flags.rotate,
-            ...(flags.name !== undefined ? { name: flags.name } : {}),
-          });
+        const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
+        let rejectedByServer = false;
+        try {
+          await runWithDesk(config, async (desk) => {
+            const previousActor = await desk.storage.get<{
+              name: string;
+              token_hash: string | null;
+            }>("SELECT name, token_hash FROM actors WHERE id = ?", [normalizedActor]);
 
-          if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
-            const verification = await verifyConnectToken(
-              baseUrl,
-              issued.token,
-              CONNECT_PROBE_TIMEOUT_MS,
-            );
-            if (verification === "unauthorized") {
-              throw new Error(
-                formatRejectedTokenError({
-                  actor: issued.id,
-                  baseUrl,
-                  localDbPath,
-                  rotate: flags.rotate,
-                  ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-                }),
+            const issued = await desk.actors.issueToken(normalizedActor, {
+              rotate: flags.rotate,
+              ...(flags.name !== undefined ? { name: flags.name } : {}),
+            });
+
+            if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
+              const verification = await verifyConnectToken(
+                baseUrl,
+                issued.token,
+                CONNECT_PROBE_TIMEOUT_MS,
+              );
+              if (verification === "ok") {
+                dbConfirmed = true;
+              } else if (verification === "unauthorized") {
+                if (previousActor === undefined) {
+                  await desk.storage.run("DELETE FROM actors WHERE id = ?", [normalizedActor]);
+                } else {
+                  await desk.storage.run(
+                    "UPDATE actors SET name = ?, token_hash = ? WHERE id = ?",
+                    [previousActor.name, previousActor.token_hash, normalizedActor],
+                  );
+                }
+                rejectedByServer = true;
+                throw new Error(
+                  formatRejectedTokenError({
+                    actor: issued.id,
+                    baseUrl,
+                    localDbPath,
+                    rotate: flags.rotate,
+                    ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+                    removedDbFile: createdDbFile,
+                  }),
+                );
+              }
+            }
+
+            if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+              io.stderr(
+                `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
               );
             }
-          }
 
-          if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
-            io.stderr(
-              `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
-            );
-          }
+            if (roleToGrant !== undefined) {
+              await desk.actors.grantRole(issued.id, roleToGrant);
+              io.stderr(
+                `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
+              );
+            }
 
-          if (roleToGrant !== undefined) {
-            await desk.actors.grantRole(issued.id, roleToGrant);
-            io.stderr(
-              `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
-            );
-          }
-          const output = buildRemoteConnectOutput({
-            actor: issued.id,
-            url: baseUrl,
-            token: issued.token ?? null,
-            tokenIssued: issued.tokenIssued,
+            if (!dbConfirmed) {
+              io.stderr(
+                `${formatUnverifiedDbNote({
+                  baseUrl,
+                  localDbPath,
+                  tokenIssued: issued.tokenIssued,
+                })}\n`,
+              );
+            }
+
+            const output = buildRemoteConnectOutput({
+              actor: issued.id,
+              url: baseUrl,
+              token: issued.token ?? null,
+              tokenIssued: issued.tokenIssued,
+            });
+            if (flags.json) {
+              const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
+              io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
+              return;
+            }
+            if (roleToGrant !== undefined) {
+              io.stdout(`Granted role ${roleToGrant} to ${issued.id}\n\n`);
+            }
+            io.stdout(formatConnectText(output, { rotated: issued.rotated }));
           });
-          if (flags.json) {
-            const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
-            io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
-            return;
+        } catch (error) {
+          if (rejectedByServer && createdDbFile) {
+            for (const file of [
+              localDbPath,
+              `${localDbPath}-wal`,
+              `${localDbPath}-shm`,
+              `${localDbPath}-journal`,
+            ]) {
+              await rm(file, { force: true }).catch(() => {});
+            }
           }
-          if (roleToGrant !== undefined) {
-            io.stdout(`Granted role ${roleToGrant} to ${issued.id}\n\n`);
-          }
-          io.stdout(formatConnectText(output, { rotated: issued.rotated }));
-        });
+          throw error;
+        }
         return 0;
       }
 

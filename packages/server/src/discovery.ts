@@ -62,6 +62,11 @@ export async function removeServerDiscovery(dbPath: string, expectedUrl?: string
   }
 }
 
+export interface ProbeServerOptions {
+  /** Override fetch redirect handling (default follows redirects as standard `fetch`). */
+  redirect?: "follow" | "error" | "manual";
+}
+
 /**
  * Checks `/api/v1/health`, returning non-sensitive server info (`db`, `auth`)
  * and optionally verifying the server owns the expected database file.
@@ -70,6 +75,7 @@ export async function probeServerInfo(
   url: string,
   expectedDb?: string,
   timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
+  options?: ProbeServerOptions,
 ): Promise<ServerHealthInfo | undefined> {
   const base = url.replace(/\/+$/, "");
   const controller = new AbortController();
@@ -78,11 +84,16 @@ export async function probeServerInfo(
   try {
     const res = await fetch(`${base}/api/v1/health`, {
       method: "GET",
+      ...(options?.redirect !== undefined ? { redirect: options.redirect } : {}),
       signal: controller.signal,
     });
-    if (!res.ok) return undefined;
-    const data = (await res.json()) as { ok?: unknown; db?: unknown; auth?: unknown };
-    if (data.ok !== true) return undefined;
+    const okStatus = options?.redirect === "manual" ? res.status === 200 : res.ok;
+    if (!okStatus) {
+      await res.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const data = (await res.json()) as { ok?: unknown; db?: unknown; auth?: unknown } | null;
+    if (!data || typeof data !== "object" || data.ok !== true) return undefined;
     if (expectedDb !== undefined && expectedDb !== ":memory:") {
       if (typeof data.db !== "string" || resolve(data.db) !== resolve(expectedDb)) {
         return undefined;

@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 
 export const CONNECT_PROBE_TIMEOUT_MS = 1500;
@@ -48,8 +48,9 @@ function quoteShellArg(arg: string): string {
  * Compares the database path this CLI command would open against the path
  * reported by a running desk's `/api/v1/health`.
  * `:memory:` never matches any database path (two processes never share an in-memory DB).
- * When both paths exist on disk, resolves symlinks via `realpath` so symlinked paths do not
- * trigger false mismatches.
+ * When both paths exist on disk, resolves symlinks via `realpath` and checks `stat`
+ * (`dev` + `ino`) so symlinked files/parent directories and case-insensitive filesystems
+ * do not trigger false mismatches.
  */
 export async function isSameDatabasePath(
   localDbPath: string,
@@ -68,16 +69,30 @@ export async function isSameDatabasePath(
       realpath(resolvedLocal),
       realpath(resolvedServer),
     ]);
-    return realLocal === realServer;
+    if (realLocal === realServer) {
+      return true;
+    }
+  } catch {
+    // Fall through to stat check (or return false if either file does not exist).
+  }
+  try {
+    const [statLocal, statServer] = await Promise.all([
+      stat(resolvedLocal, { bigint: true }),
+      stat(resolvedServer, { bigint: true }),
+    ]);
+    return (
+      statLocal.ino !== 0n && statLocal.dev === statServer.dev && statLocal.ino === statServer.ino
+    );
   } catch {
     return false;
   }
 }
 
 /**
- * Verifies a newly issued Bearer token against `<baseUrl>/api/v1/orient`.
- * Returns `"unauthorized"` on HTTP 401 (token is not in the desk's database),
- * `"ok"` on any other HTTP response, or `"inconclusive"` on network/timeout errors.
+ * Verifies a newly issued Bearer token against `<baseUrl>/api/v1/orient` without following redirects
+ * (cross-origin redirects strip `Authorization` and would produce a false 401).
+ * Returns `"ok"` on HTTP 2xx, `"unauthorized"` on HTTP 401 (token is not in the desk's database),
+ * or `"inconclusive"` on 3xx, 403, 404, 5xx, network errors, or timeouts.
  */
 export async function verifyConnectToken(
   baseUrl: string,
@@ -94,13 +109,17 @@ export async function verifyConnectToken(
       headers: {
         authorization: `Bearer ${token}`,
       },
+      redirect: "manual",
       signal: controller.signal,
     });
     await res.body?.cancel().catch(() => {});
+    if (res.status >= 200 && res.status < 300) {
+      return "ok";
+    }
     if (res.status === 401) {
       return "unauthorized";
     }
-    return "ok";
+    return "inconclusive";
   } catch {
     return "inconclusive";
   } finally {
@@ -136,11 +155,26 @@ export function formatRejectedTokenError(options: {
   localDbPath: string;
   rotate?: boolean;
   role?: string;
+  removedDbFile?: boolean;
 }): string {
   const flags: string[] = ["--url", quoteShellArg(options.baseUrl), "--db", "<desk-db-path>"];
   if (options.rotate) flags.push("--rotate");
   if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
-  return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (a token may have been written to ${options.localDbPath}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
+  const rollbackNote = options.removedDbFile
+    ? `the local change was rolled back and the newly created database ${options.localDbPath} was removed`
+    : `the local change in ${options.localDbPath} was rolled back`;
+  return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (${rollbackNote}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
+}
+
+export function formatUnverifiedDbNote(options: {
+  baseUrl: string;
+  localDbPath: string;
+  tokenIssued: boolean;
+}): string {
+  if (options.tokenIssued) {
+    return `note: could not verify that ${options.baseUrl} uses the local database ${options.localDbPath}; the token was issued in ${options.localDbPath}. If the desk uses another database, requests with this token fail with 401. Run 'loredesk connect' on the desk host with the desk's --db.`;
+  }
+  return `note: could not verify that ${options.baseUrl} uses the local database ${options.localDbPath}; no new token was issued (checked ${options.localDbPath}). If the desk uses another database, requests with tokens from ${options.localDbPath} fail with 401. Run 'loredesk connect' on the desk host with the desk's --db.`;
 }
 
 /**
