@@ -19,7 +19,7 @@ npx loredesk
 
 <div align="center">
 
-![An agent asks. A person answers in the conversation.](docs/demo.gif)
+![Loredesk demo: agents and humans sharing knowledge, tasks, inbox, and graph](docs/demo.gif)
 
 </div>
 
