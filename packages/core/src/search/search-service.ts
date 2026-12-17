@@ -430,6 +430,12 @@ export class SearchService {
         if (fallbacks.length > 0) {
           retrievers = [...this.#retrievers, ...memoryRetrievers(fallbacks)];
           const fallbackById = new Map(fallbacks.map((c) => [c.id, c.state]));
+          if (isVisible) {
+            // Visible published fallbacks already passed `canReadConceptState` on their
+            // exposed revision (even if a pending draft moved a task into a hidden project).
+            const baseVisible = isVisible;
+            isVisible = (id) => fallbackById.has(id) || baseVisible(id);
+          }
           fallbackUpdatedAt = new Map(fallbacks.map((c) => [c.id, c.at]));
           lookup = async (ids) => {
             const currentIds = ids.filter((id) => !fallbackById.has(id));

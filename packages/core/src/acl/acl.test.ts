@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { hashActorToken } from "../actors.js";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
 import { isLoredeskError } from "../errors.js";
@@ -9,6 +10,7 @@ import { openSqliteStorage } from "../storage/sqlite.js";
 import type { Storage } from "../storage/types.js";
 import {
   type AclRule,
+  ANONYMOUS_ACL_ACTOR,
   canReadTask,
   canWriteTask,
   createAclView,
@@ -453,5 +455,89 @@ describe("AclService & migration 015_acl", () => {
     expect(denyVis.isHiddenLinkUrl("/concepts/tasks/t-qqqqqq", "pub/doc")).toBe(false);
     expect(denyVis.isHiddenLinkUrl("/concepts/secret/private", "pub/doc")).toBe(true);
     expect(denyVis.isHiddenLinkUrl("/api/v1/concepts/secret/ghost", "pub/doc")).toBe(true);
+  });
+
+  it("auto-creates reserved agent:anonymous on acl.set, refuses tokens/roles, hides from actor listings, and rejects token resolution", async () => {
+    const clock = createFakeClock("2026-12-17T11:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    expect(ANONYMOUS_ACL_ACTOR).toBe("agent:anonymous");
+    expect(await desk.actors.getActor(ANONYMOUS_ACL_ACTOR)).toBeUndefined();
+
+    // Setting an ACL rule on agent:anonymous auto-creates its actors row with token_hash = NULL
+    const rootRule = await desk.acl.set(ANONYMOUS_ACL_ACTOR, "", "none");
+    expect(rootRule).toEqual({ actor: ANONYMOUS_ACL_ACTOR, prefix: "", access: "none" });
+
+    const anonRow = await storage.get<{
+      id: string;
+      kind: string;
+      name: string;
+      token_hash: string | null;
+      created_at: string;
+    }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id = ?", [
+      ANONYMOUS_ACL_ACTOR,
+    ]);
+    expect(anonRow).toEqual({
+      id: "agent:anonymous",
+      kind: "agent",
+      name: "anonymous",
+      token_hash: null,
+      created_at: "2026-12-17T11:30:00.000Z",
+    });
+
+    // Adding a narrower rule works without failing on existing actor row
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "docs/", "read");
+
+    // Token issuance and role grants are rejected with INVALID_INPUT
+    await expect(
+      desk.actors.addActor(ANONYMOUS_ACL_ACTOR, { withToken: true }),
+    ).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message:
+        "'agent:anonymous' is reserved for anonymous public-read visitors and cannot have a token",
+    });
+    await expect(desk.actors.issueToken(ANONYMOUS_ACL_ACTOR)).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message:
+        "'agent:anonymous' is reserved for anonymous public-read visitors and cannot have a token",
+    });
+    await expect(desk.actors.rotateToken(ANONYMOUS_ACL_ACTOR)).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+    await expect(desk.actors.grantRole(ANONYMOUS_ACL_ACTOR, "sleeper")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+
+    // Defense in depth: even if a token_hash were manually written in SQLite, resolveToken refuses it
+    const forgedToken = "ld_forged_anonymous_token_1234567890";
+    await storage.run("UPDATE actors SET token_hash = ? WHERE id = ?", [
+      hashActorToken(forgedToken),
+      ANONYMOUS_ACL_ACTOR,
+    ]);
+    expect(await desk.actors.resolveToken(forgedToken)).toBeUndefined();
+    await storage.run("UPDATE actors SET token_hash = NULL WHERE id = ?", [ANONYMOUS_ACL_ACTOR]);
+
+    // Hidden from both authenticated and public-read actor listings, while ACL rules remain visible to humans
+    await desk.actors.addActor("human:owner", { name: "Owner" });
+    await desk.actors.addActor("agent:writer", { name: "Writer" });
+    expect((await desk.actors.listActors()).map((a) => a.id)).toEqual([
+      "agent:writer",
+      "human:owner",
+    ]);
+    expect((await desk.publicRead.listActors()).map((a) => a.id)).toEqual([
+      "agent:writer",
+      "human:owner",
+    ]);
+    expect(await desk.acl.list()).toEqual([
+      { actor: ANONYMOUS_ACL_ACTOR, prefix: "", access: "none" },
+      { actor: ANONYMOUS_ACL_ACTOR, prefix: "docs/", access: "read" },
+    ]);
+    expect(await desk.acl.listVisibleTo("human:owner")).toEqual([
+      { actor: ANONYMOUS_ACL_ACTOR, prefix: "", access: "none" },
+      { actor: ANONYMOUS_ACL_ACTOR, prefix: "docs/", access: "read" },
+    ]);
+    expect(await desk.acl.listVisibleTo("agent:writer")).toEqual([]);
   });
 });

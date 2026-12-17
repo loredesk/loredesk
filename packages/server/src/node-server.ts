@@ -3,8 +3,10 @@ import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import {
   type AgentWriteMode,
+  ANONYMOUS_ACL_ACTOR,
   type Clock,
   type Desk,
+  hasReadRestrictions,
   openDesk,
   type SleepConfig,
   type WebhookDnsLookup,
@@ -240,10 +242,17 @@ export async function startNodeServer(
   };
 
   const writeStderr = options.stderr ?? ((text: string) => process.stderr.write(text));
-  if (authMode === "public-read" && (await desk.acl.hasRestrictiveRules())) {
-    writeStderr(
-      "warning: --public-read is enabled on a desk with restrictive ACL rules (none/read). Anonymous visitors bypass ACL and can read all published concepts.\n",
-    );
+  if (authMode === "public-read") {
+    const anonAcl = await desk.acl.viewFor(ANONYMOUS_ACL_ACTOR);
+    if (hasReadRestrictions(anonAcl)) {
+      writeStderr(
+        `public-read: anonymous visitors are restricted by ACL rules of '${ANONYMOUS_ACL_ACTOR}'.\n`,
+      );
+    } else if (await desk.acl.hasRestrictiveRules()) {
+      writeStderr(
+        `warning: --public-read is enabled on a desk with restrictive ACL rules (none/read) and no read-restrictive ACL rules for '${ANONYMOUS_ACL_ACTOR}'. Anonymous visitors bypass ACL and can read all published concepts. Restrict them with 'loredesk acl set ${ANONYMOUS_ACL_ACTOR} <prefix> none'.\n`,
+      );
+    }
   }
 
   return { url, host, port: actualPort, dbPath, authMode, desk, app, webhookDispatcher, close };

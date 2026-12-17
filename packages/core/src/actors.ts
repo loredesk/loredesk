@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { ANONYMOUS_ACL_ACTOR } from "./acl/matcher.js";
 import type { Clock } from "./clock.js";
 import { LoredeskError } from "./errors.js";
 import { type ActorKind, parseActorId } from "./ids.js";
@@ -91,6 +92,13 @@ export class ActorService {
    */
   async addActor(id: string, options: AddActorOptions = {}): Promise<AddActorResult> {
     const ref = parseActorId(id);
+    if (ref.id === ANONYMOUS_ACL_ACTOR && options.withToken) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+        { actor: ref.id },
+      );
+    }
     const name = options.name ?? ref.slug;
     const now = this.#clock.now();
     const token = options.withToken ? generateActorToken() : undefined;
@@ -191,6 +199,13 @@ export class ActorService {
    */
   async issueToken(id: string, options: IssueTokenOptions = {}): Promise<IssueTokenResult> {
     const ref = parseActorId(id);
+    if (ref.id === ANONYMOUS_ACL_ACTOR) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+        { actor: ref.id },
+      );
+    }
     const now = this.#clock.now();
 
     return this.#storage.transaction(async (tx) => {
@@ -274,10 +289,11 @@ export class ActorService {
       "SELECT id FROM actors WHERE token_hash = ?",
       [hash],
     );
-    return row?.id;
+    if (!row || row.id === ANONYMOUS_ACL_ACTOR) return undefined;
+    return row.id;
   }
 
-  /** Lists all registered actors, ordered by id. */
+  /** Lists all registered actors, ordered by id (excluding the reserved anonymous ACL principal). */
   async listActors(): Promise<ActorRecord[]> {
     const rows = await this.#storage.all<{
       id: string;
@@ -285,7 +301,9 @@ export class ActorService {
       name: string;
       token_hash: string | null;
       created_at: string;
-    }>("SELECT id, kind, name, token_hash, created_at FROM actors ORDER BY id");
+    }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id <> ? ORDER BY id", [
+      ANONYMOUS_ACL_ACTOR,
+    ]);
     return rows.map((row) => ({
       id: row.id,
       kind: row.kind,
@@ -302,6 +320,13 @@ export class ActorService {
    */
   async grantRole(id: string, role: ActorRole): Promise<ActorRoleRecord> {
     const ref = parseActorId(id);
+    if (ref.id === ANONYMOUS_ACL_ACTOR) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot hold roles`,
+        { actor: ref.id, role },
+      );
+    }
     const validRole = assertActorRole(role);
     const now = this.#clock.now();
 

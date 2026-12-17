@@ -4,6 +4,7 @@ import { networkInterfaces } from "node:os";
 import { dirname, resolve } from "node:path";
 import {
   type ActorRole,
+  ANONYMOUS_ACL_ACTOR,
   exportBundle,
   hashActorToken,
   type ImportExistingStrategy,
@@ -666,6 +667,13 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         }
 
         const normalizedActor = parseActorId(actorId).id;
+        if (normalizedActor === ANONYMOUS_ACL_ACTOR) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+            { actor: normalizedActor },
+          );
+        }
         const baseUrl = normalizeBaseUrl(config.url);
         const parsedBaseUrl = new URL(baseUrl);
         const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);

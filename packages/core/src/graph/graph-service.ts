@@ -322,6 +322,8 @@ export class GraphService {
 
     const fallbackIds = new Set<string>();
     const edgeMap = new Map<string, RawEdge>();
+    const canReadCurrentNode = (id: string): boolean =>
+      fallbackIds.has(id) || (visibility ? visibility.canReadId(id) : true);
 
     if (excludeDrafts) {
       const fallbacks = await fallbackPublicConcepts(this.#storage);
@@ -332,9 +334,12 @@ export class GraphService {
             )
           : [];
       const statsById = new Map(statsRows.map((r) => [r.concept_id, r]));
-      for (const fb of fallbacks) {
-        if (!includeArchived && fb.state.status === "archived") continue;
-        if (acl && !canReadConceptState(acl, fb.id, fb.state)) continue;
+      const visibleFallbacks = fallbacks.filter((fb) => {
+        if (!includeArchived && fb.state.status === "archived") return false;
+        if (acl && !canReadConceptState(acl, fb.id, fb.state)) return false;
+        return true;
+      });
+      for (const fb of visibleFallbacks) {
         fallbackIds.add(fb.id);
         const node: RawNode = {
           id: fb.id,
@@ -346,10 +351,12 @@ export class GraphService {
         };
         if (fb.state.title !== undefined) node.title = fb.state.title;
         rawNodes.push(node);
+      }
+      for (const fb of visibleFallbacks) {
         if (isHiddenLink) {
           for (const link of extractLinksWithUrls(fb.state.body, fb.id)) {
             if (isHiddenLink(link.url, fb.id)) continue;
-            if (visibility && !visibility.canReadId(link.dst)) continue;
+            if (!canReadCurrentNode(link.dst)) continue;
             const edge: RawEdge = {
               source: fb.id,
               target: link.dst,
@@ -360,7 +367,7 @@ export class GraphService {
           }
         } else {
           for (const link of extractLinks(fb.state.body, fb.id)) {
-            if (visibility && !visibility.canReadId(link.dst)) continue;
+            if (!canReadCurrentNode(link.dst)) continue;
             const edge: RawEdge = {
               source: fb.id,
               target: link.dst,
@@ -386,8 +393,7 @@ export class GraphService {
 
     for (const row of linkRows) {
       if (fallbackIds.has(row.src)) continue;
-      if (visibility && (!visibility.canReadId(row.src) || !visibility.canReadId(row.dst)))
-        continue;
+      if (visibility && (!visibility.canReadId(row.src) || !canReadCurrentNode(row.dst))) continue;
       if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
       const edge: RawEdge = {
         source: row.src,

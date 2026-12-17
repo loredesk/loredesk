@@ -1,3 +1,4 @@
+import { type Clock, systemClock } from "../clock.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
@@ -5,6 +6,7 @@ import {
   type AclAccess,
   type AclRule,
   type AclView,
+  ANONYMOUS_ACL_ACTOR,
   createAclView,
   normalizeAclPrefix,
   validateAclAccess,
@@ -22,14 +24,18 @@ export interface AclUnsetResult {
  */
 export class AclService {
   readonly #storage: Storage;
+  readonly #clock: Clock;
 
-  constructor(options: { storage: Storage }) {
+  constructor(options: { storage: Storage; clock?: Clock }) {
     this.#storage = options.storage;
+    this.#clock = options.clock ?? systemClock;
   }
 
   /**
    * Creates or updates an ACL rule for `(actor, prefix)`.
-   * Throws `NOT_FOUND` if the actor is not registered in `actors`.
+   * Automatically registers the reserved anonymous principal (`agent:anonymous`,
+   * with `token_hash = NULL`) inside the same transaction if it does not yet exist.
+   * Throws `NOT_FOUND` for any other unregistered actor.
    */
   async set(actor: string, prefix: string, access: AclAccess): Promise<AclRule> {
     const ref = parseActorId(actor);
@@ -39,11 +45,18 @@ export class AclService {
     return this.#storage.transaction(async (tx) => {
       const existing = await tx.get<{ id: string }>("SELECT id FROM actors WHERE id = ?", [ref.id]);
       if (!existing) {
-        throw new LoredeskError(
-          "NOT_FOUND",
-          `Actor '${ref.id}' not found. Register it first with 'loredesk actor add ${ref.id}'.`,
-          { actor: ref.id },
-        );
+        if (ref.id === ANONYMOUS_ACL_ACTOR) {
+          await tx.run(
+            "INSERT INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?)",
+            [ref.id, ref.kind, ref.slug, this.#clock.now()],
+          );
+        } else {
+          throw new LoredeskError(
+            "NOT_FOUND",
+            `Actor '${ref.id}' not found. Register it first with 'loredesk actor add ${ref.id}'.`,
+            { actor: ref.id },
+          );
+        }
       }
       await tx.run(
         `INSERT INTO acl (actor, prefix, access)

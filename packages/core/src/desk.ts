@@ -66,7 +66,7 @@ export function createDesk(options: DeskOptions): Desk {
   const clock = options.clock ?? systemClock;
   const agentWrites: AgentWriteMode = options.agentWrites ?? "published";
   const actors = new ActorService({ storage: options.storage, clock });
-  const acl = new AclService({ storage: options.storage });
+  const acl = new AclService({ storage: options.storage, clock });
   const changes = new ChangeService({ storage: options.storage, clock, agentWrites });
   const search = new SearchService({ storage: options.storage, clock });
   const projects = new ProjectService({ changes });

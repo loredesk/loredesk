@@ -1,5 +1,6 @@
 import {
   type AclView,
+  ANONYMOUS_ACL_ACTOR,
   type Desk,
   LoredeskError,
   PUBLIC_READ_ONLY_MESSAGE,
@@ -91,7 +92,8 @@ export async function tryResolveBearerActor(
   if (auth === null || auth.trim() === "") return undefined;
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
   if (!match?.[1]) return undefined;
-  return desk.actors.resolveToken(match[1].trim());
+  const actor = await desk.actors.resolveToken(match[1].trim());
+  return actor === ANONYMOUS_ACL_ACTOR ? undefined : actor;
 }
 
 /**
@@ -120,7 +122,7 @@ export async function resolveHttpPrincipal(
       throw new LoredeskError("UNAUTHORIZED", "Authorization header must use Bearer token");
     }
     const actor = await desk.actors.resolveToken(match[1].trim());
-    if (!actor) {
+    if (!actor || actor === ANONYMOUS_ACL_ACTOR) {
       throw new LoredeskError("UNAUTHORIZED", "Invalid bearer token");
     }
     return { kind: "actor", actor, authenticated: true };
@@ -165,7 +167,8 @@ export async function resolveHttpActor(
 
 /**
  * Resolves the effective `AclView` for an HTTP principal per D1:
- * - `null` for anonymous callers (ACL does not apply to public-read anonymous visitors; D6).
+ * - `null` for anonymous callers (anonymous `public-read` requests go through `PublicReadService`,
+ *   which loads the reserved `agent:anonymous` ACL per request).
  * - `null` for unauthenticated local-mode principals (`X-Loredesk-Actor` / `human:local`).
  * - `null` when the authenticated actor has no ACL rows (fast path).
  * - Otherwise returns the authenticated actor's `AclView`.
