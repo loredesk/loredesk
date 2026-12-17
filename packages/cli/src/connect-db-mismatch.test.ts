@@ -38,6 +38,31 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     }
   });
 
+  async function startStubHttpServer(
+    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>,
+  ): Promise<string> {
+    const httpServer = createServer((req, res) => {
+      void Promise.resolve(handler(req, res)).catch((err) => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end(err instanceof Error ? err.message : String(err));
+        }
+      });
+    });
+    await new Promise<void>((resolveListen, rejectListen) => {
+      httpServer.once("error", rejectListen);
+      httpServer.listen(0, "127.0.0.1", () => resolveListen());
+    });
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          httpServer.close(() => resolveClose());
+        }),
+    );
+    const addr = httpServer.address() as AddressInfo;
+    return `http://127.0.0.1:${addr.port}`;
+  }
+
   it("refuses connect --url when token-mode server uses a different DB without creating local lore.db", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-desk-"));
     const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-elsewhere-"));
@@ -266,7 +291,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(existsSync(dbB)).toBe(false);
   });
 
-  it("rolls back public-read 401 mismatches (created DB removed; existing DB preserved with actor/token restored)", async () => {
+  it("rolls back public-read 401 mismatches (created DB preserved and noted; existing DB preserved with actor/token restored)", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-a-"));
     const dirBNew = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-bnew-"));
     const dirBExisting = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-bexist-"));
@@ -288,7 +313,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     });
     cleanups.push(() => server.close());
 
-    // 1. DB did NOT exist before: rejected with 401, no token printed, created DB + -wal/-shm deleted
+    // 1. DB did NOT exist before: rejected with 401, no token printed, DB file preserved and noted on stderr
     const mismatchNewDb = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--db", dbBNew, "--role", "sleeper", "--json"],
       { env: {} },
@@ -300,11 +325,18 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(mismatchNewDb.stderr).toContain("401");
     expect(mismatchNewDb.stderr).toContain("--db");
     expect(mismatchNewDb.stderr).toMatch(/rolled back/i);
+    expect(mismatchNewDb.stderr).toMatch(/created the local database/i);
+    expect(mismatchNewDb.stderr).not.toMatch(/was removed/i);
     expect(mismatchNewDb.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    expect(existsSync(dbBNew)).toBe(false);
-    expect(existsSync(`${dbBNew}-wal`)).toBe(false);
-    expect(existsSync(`${dbBNew}-shm`)).toBe(false);
-    expect(existsSync(`${dbBNew}-journal`)).toBe(false);
+    expect(existsSync(dbBNew)).toBe(true);
+
+    const newDbCheck = await openDesk({ path: dbBNew });
+    try {
+      expect(await newDbCheck.actors.getActor("agent:y")).toBeUndefined();
+      expect(await newDbCheck.actors.hasRole("agent:y", "sleeper")).toBe(false);
+    } finally {
+      await newDbCheck.close();
+    }
 
     // 2. DB DID exist before: prepare an existing actor without token and an existing actor with token
     let originalToken = "";
@@ -524,24 +556,6 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     });
     cleanups.push(() => realServer.close());
 
-    async function startStubHttpServer(
-      handler: (req: IncomingMessage, res: ServerResponse) => void,
-    ): Promise<string> {
-      const httpServer = createServer(handler);
-      await new Promise<void>((resolveListen, rejectListen) => {
-        httpServer.once("error", rejectListen);
-        httpServer.listen(0, "127.0.0.1", () => resolveListen());
-      });
-      cleanups.push(
-        () =>
-          new Promise<void>((resolveClose) => {
-            httpServer.close(() => resolveClose());
-          }),
-      );
-      const addr = httpServer.address() as AddressInfo;
-      return `http://127.0.0.1:${addr.port}`;
-    }
-
     // 1. /api/v1/health returns direct 200 {ok:true, auth:"token"} WITHOUT db,
     //    while /api/v1/orient redirects (301, 302, 307) to another port (realServer on SAME db).
     for (const statusCode of [301, 302, 307] as const) {
@@ -619,5 +633,308 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     const healthRedirParsed = JSON.parse(healthRedir.stdout) as ConnectOutput;
     expect(healthRedirParsed.tokenIssued).toBe(true);
     expect(healthRedirParsed.token).toMatch(/^ld_/);
+  });
+
+  it("preserves DB and concurrent writes when another writer runs during 401 verification", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-conc-writer-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.actors.addActor("agent:concurrent-other", {
+            name: "Other Writer",
+            withToken: false,
+          });
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:y", "--url", stubUrl, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).toContain(resolve(dbB));
+    expect(result.stderr).toMatch(/created the local database/i);
+    expect(result.stderr).not.toMatch(/was removed/i);
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    // DB file B must still exist and preserve the concurrent writer's actor; agent:y was rolled back
+    expect(existsSync(dbB)).toBe(true);
+    const deskCheck = await openDesk({ path: dbB });
+    try {
+      const other = await deskCheck.actors.getActor("agent:concurrent-other");
+      expect(other).toBeDefined();
+      expect(other?.name).toBe("Other Writer");
+      expect(await deskCheck.actors.getActor("agent:y")).toBeUndefined();
+    } finally {
+      await deskCheck.close();
+    }
+  });
+
+  it("leaves concurrently rotated token intact on 401 rollback (new and pre-existing actors)", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-conc-rotate-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    // Pre-create an existing actor with an original token for the --rotate case
+    const setupDesk = await openDesk({ path: dbB });
+    try {
+      await setupDesk.actors.issueToken("agent:existing-y", { name: "Existing Y" });
+    } finally {
+      await setupDesk.close();
+    }
+
+    const rotatedTokens = new Map<string, string>();
+    let targetActor = "agent:y";
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          const rotated = await concurrentDesk.actors.rotateToken(targetActor);
+          rotatedTokens.set(targetActor, rotated.token ?? "");
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    // Case 1: new actor created by this run, concurrently rotated during /orient
+    targetActor = "agent:y";
+    const resNew = await captureCli(
+      ["connect", "agent:y", "--url", stubUrl, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(resNew.code).toBe(1);
+    expect(resNew.stdout).toBe("");
+    expect(resNew.stderr).toContain("401");
+    expect(resNew.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    // Case 2: pre-existing actor with --rotate, concurrently rotated during /orient
+    targetActor = "agent:existing-y";
+    const resExisting = await captureCli(
+      ["connect", "agent:existing-y", "--url", stubUrl, "--rotate", "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(resExisting.code).toBe(1);
+    expect(resExisting.stdout).toBe("");
+    expect(resExisting.stderr).toContain("401");
+    expect(resExisting.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    const deskCheck = await openDesk({ path: dbB });
+    try {
+      const tokenNew = rotatedTokens.get("agent:y") ?? "";
+      expect(tokenNew).toMatch(/^ld_/);
+      expect(await deskCheck.actors.resolveToken(tokenNew)).toBe("agent:y");
+
+      const tokenExisting = rotatedTokens.get("agent:existing-y") ?? "";
+      expect(tokenExisting).toMatch(/^ld_/);
+      expect(await deskCheck.actors.resolveToken(tokenExisting)).toBe("agent:existing-y");
+    } finally {
+      await deskCheck.close();
+    }
+  });
+
+  it("preserves concurrently granted role on the same actor during 401 rollback", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-conc-role-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.actors.grantRole("agent:role-race", "sleeper");
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:role-race", "--url", stubUrl, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    const deskCheck = await openDesk({ path: dbB });
+    try {
+      const actor = await deskCheck.actors.getActor("agent:role-race");
+      expect(actor).toBeDefined();
+      expect(actor?.has_token).toBe(false);
+      expect(await deskCheck.actors.hasRole("agent:role-race", "sleeper")).toBe(true);
+    } finally {
+      await deskCheck.close();
+    }
+  });
+
+  it("clears token_hash instead of failing with FK error when a row references the new actor during 401 verification", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-fk-ref-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.storage.run(
+            "INSERT INTO scratch (actor, scope, task_id, key, value, updated_at) VALUES (?, 'agent', '', 'note', 'hello', '2026-01-01T00:00:00.000Z')",
+            ["agent:scratch-race"],
+          );
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:scratch-race", "--url", stubUrl, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).not.toMatch(/FOREIGN KEY/i);
+    expect(result.stderr).not.toMatch(/could not roll back/i);
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    const deskCheck = await openDesk({ path: dbB });
+    try {
+      const actor = await deskCheck.actors.getActor("agent:scratch-race");
+      expect(actor).toBeDefined();
+      expect(actor?.has_token).toBe(false);
+      const scratchRow = await deskCheck.storage.get<{ value: string }>(
+        "SELECT value FROM scratch WHERE actor = ? AND key = 'note'",
+        ["agent:scratch-race"],
+      );
+      expect(scratchRow?.value).toBe("hello");
+    } finally {
+      await deskCheck.close();
+    }
+  });
+
+  it("reports rollback errors separately on stderr without masking the 401 mismatch error", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-rb-err-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.storage.exec(
+            "CREATE TRIGGER fail_actor_delete BEFORE DELETE ON actors BEGIN SELECT RAISE(ABORT, 'simulated rollback failure'); END;",
+          );
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:rb-err", "--url", stubUrl, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      `note: could not roll back the token written to ${resolve(dbB)}`,
+    );
+    expect(result.stderr).toContain("simulated rollback failure");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).toContain(stubUrl);
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+  });
+
+  it("prints no unverified note when health confirms matching db even if /orient returns 302 redirect", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-confirmed-302-"));
+    cleanups.push(() => rm(dirA, { recursive: true, force: true }));
+    const dbA = join(dirA, "lore.db");
+
+    const stubUrl = await startStubHttpServer((req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "token", db: resolve(dbA) }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        res.writeHead(302, { location: "https://other.example.com/api/v1/orient" });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:confirmed-redir", "--url", stubUrl, "--db", dbA, "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const parsed = JSON.parse(result.stdout) as ConnectOutput;
+    expect(parsed.tokenIssued).toBe(true);
+    expect(parsed.token).toMatch(/^ld_/);
   });
 });

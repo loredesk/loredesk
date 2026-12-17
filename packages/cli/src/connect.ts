@@ -1,5 +1,6 @@
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { Storage } from "@loredesk/core";
 
 export const CONNECT_PROBE_TIMEOUT_MS = 1500;
 
@@ -149,20 +150,116 @@ export function formatDbMismatchError(options: {
   return `Database mismatch: the desk at ${options.baseUrl} uses ${options.serverDbPath}, but this command would open ${options.localDbPath}. Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host instead.`;
 }
 
+/**
+ * All schema columns that reference `actors(id)` (FK, including ON DELETE CASCADE)
+ * or record an actor id without an FK constraint. Checked before deleting an actor
+ * row created by a failed `connect --url` run so rollback never fails with an FK error
+ * or cascades away concurrently granted roles.
+ */
+const ACTOR_REFERENCE_CHECKS: readonly { table: string; column: string }[] = [
+  { table: "concepts", column: "author" },
+  { table: "concept_revisions", column: "content_author" },
+  { table: "changes", column: "actor" },
+  { table: "tags", column: "created_by" },
+  { table: "projects", column: "owner" },
+  { table: "tasks", column: "assignee" },
+  { table: "tasks", column: "created_by" },
+  { table: "tasks", column: "lease_owner" },
+  { table: "events", column: "actor" },
+  { table: "events", column: "lease_owner" },
+  { table: "scratch", column: "actor" },
+  { table: "scratch_promotions", column: "actor" },
+  { table: "sleeps", column: "actor" },
+  { table: "actor_roles", column: "actor" },
+  { table: "webhooks", column: "created_by" },
+  { table: "acl", column: "actor" },
+];
+
+/**
+ * Conditionally rolls back a token write performed by `connect --url` after HTTP 401
+ * verification failure, inside a single `BEGIN IMMEDIATE` transaction.
+ *
+ * - Compares the actor's current `token_hash` against `issuedTokenHash`; if another
+ *   process already rotated or replaced it, leaves the row untouched.
+ * - If the actor existed before this run, restores only `token_hash` (never touching
+ *   `name`, roles, or other columns).
+ * - If this run created the actor row, deletes it only when nothing references it;
+ *   otherwise keeps the row and clears `token_hash` to `NULL`.
+ */
+export async function rollbackConnectToken(
+  storage: Storage,
+  options: {
+    actorId: string;
+    issuedTokenHash: string;
+    previousActor: { token_hash: string | null } | undefined;
+  },
+): Promise<void> {
+  const { actorId, issuedTokenHash, previousActor } = options;
+
+  await storage.transaction(async (tx) => {
+    const current = await tx.get<{ token_hash: string | null }>(
+      "SELECT token_hash FROM actors WHERE id = ?",
+      [actorId],
+    );
+    if (!current || current.token_hash !== issuedTokenHash) {
+      return;
+    }
+
+    if (previousActor !== undefined) {
+      await tx.run("UPDATE actors SET token_hash = ? WHERE id = ? AND token_hash = ?", [
+        previousActor.token_hash,
+        actorId,
+        issuedTokenHash,
+      ]);
+      return;
+    }
+
+    let referenced = false;
+    for (const { table, column } of ACTOR_REFERENCE_CHECKS) {
+      const ref = await tx.get<{ hit: number }>(
+        `SELECT 1 AS hit FROM ${table} WHERE ${column} = ? LIMIT 1`,
+        [actorId],
+      );
+      if (ref !== undefined) {
+        referenced = true;
+        break;
+      }
+    }
+
+    if (referenced) {
+      await tx.run("UPDATE actors SET token_hash = NULL WHERE id = ? AND token_hash = ?", [
+        actorId,
+        issuedTokenHash,
+      ]);
+    } else {
+      await tx.run("DELETE FROM actors WHERE id = ? AND token_hash = ?", [
+        actorId,
+        issuedTokenHash,
+      ]);
+    }
+  });
+}
+
 export function formatRejectedTokenError(options: {
   actor: string;
   baseUrl: string;
   localDbPath: string;
   rotate?: boolean;
   role?: string;
-  removedDbFile?: boolean;
+  createdDbFile?: boolean;
+  rolledBack?: boolean;
 }): string {
   const flags: string[] = ["--url", quoteShellArg(options.baseUrl), "--db", "<desk-db-path>"];
   if (options.rotate) flags.push("--rotate");
   if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
-  const rollbackNote = options.removedDbFile
-    ? `the local change was rolled back and the newly created database ${options.localDbPath} was removed`
-    : `the local change in ${options.localDbPath} was rolled back`;
+  const rolledBack = options.rolledBack ?? true;
+  const rollbackNote = rolledBack
+    ? options.createdDbFile
+      ? `the local change was rolled back; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
+      : `the local change in ${options.localDbPath} was rolled back`
+    : options.createdDbFile
+      ? `the local rollback failed; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
+      : `the local rollback in ${options.localDbPath} failed`;
   return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (${rollbackNote}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
 }
 
