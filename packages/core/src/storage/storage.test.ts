@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
@@ -10,7 +11,7 @@ import { createDesk } from "../desk.js";
 import { loadBundledMigrations, migrate } from "./migrate.js";
 import { openDatabase } from "./open.js";
 import { openSqliteStorage } from "./sqlite.js";
-import type { Storage } from "./types.js";
+import type { SqlValue, Storage } from "./types.js";
 
 const opened: Storage[] = [];
 afterEach(async () => {
@@ -908,5 +909,158 @@ describe("migrations", () => {
     expect(await desk.acl.list("agent:shopper")).toEqual([
       { actor: "agent:shopper", prefix: "finance/", access: "read" },
     ]);
+  });
+
+  it("applies each migration once when 4 connections run migrate() concurrently on the same file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-migrate-concurrent-"));
+    const storages: Storage[] = [];
+    try {
+      const path = join(dir, "lore.db");
+      const all = await loadBundledMigrations();
+      const now = createFakeClock("2026-12-17T10:00:00.000Z").now;
+
+      // node:sqlite runs BEGIN IMMEDIATE synchronously, so two connections entering a write
+      // transaction concurrently on one JS thread would block the event loop and starve the lock
+      // holder's COMMIT. Serialising only transaction() across the 4 real file connections
+      // mirrors SQLite's cross-process write lock while still interleaving the outer SELECT and
+      // per-migration transactions across all 4 connections.
+      let writeGate: Promise<unknown> = Promise.resolve();
+      const withWriteGate = (raw: Storage): Storage => ({
+        ...raw,
+        transaction: <T>(fn: (tx: Storage) => Promise<T>): Promise<T> => {
+          const next = writeGate.then(
+            () => raw.transaction(fn),
+            () => raw.transaction(fn),
+          );
+          writeGate = next.catch(() => undefined);
+          return next;
+        },
+      });
+
+      const gated: Storage[] = [];
+      for (let i = 0; i < 4; i++) {
+        const raw = openSqliteStorage({ path });
+        storages.push(raw);
+        gated.push(withWriteGate(raw));
+      }
+      const results = await Promise.all(gated.map((s) => migrate(s, all, now)));
+
+      const allApplied = results.flat();
+      expect(new Set(allApplied).size).toBe(allApplied.length);
+      expect([...allApplied].sort()).toEqual(all.map((m) => m.id));
+
+      const recorded = await storages[0]?.all<{ id: string }>(
+        "SELECT id FROM schema_migrations ORDER BY id ASC",
+      );
+      expect(recorded?.map((r) => r.id)).toEqual(all.map((m) => m.id));
+    } finally {
+      for (const s of storages) await s.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips migrations applied by another connection after reading a stale schema_migrations snapshot", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-migrate-stale-"));
+    const storages: Storage[] = [];
+    try {
+      const path = join(dir, "lore.db");
+      const all = await loadBundledMigrations();
+      const now = createFakeClock("2026-12-17T10:00:00.000Z").now;
+
+      // Seed DB at v0.1 state (001..006) first.
+      const seed = openSqliteStorage({ path });
+      storages.push(seed);
+      await migrate(
+        seed,
+        all.filter((m) => m.id < "007"),
+        now,
+      );
+      await seed.close();
+      storages.pop();
+
+      const connA = openSqliteStorage({ path });
+      const connB = openSqliteStorage({ path });
+      const connC = openSqliteStorage({ path });
+      storages.push(connA, connB, connC);
+
+      // Force a stale snapshot on connA: right after connA reads schema_migrations,
+      // connB finishes migrating to head before connA enters its per-migration loop.
+      let bApplied: string[] = [];
+      let intercepted = false;
+      const staleA: Storage = {
+        ...connA,
+        all: async <T>(sql: string, params?: readonly SqlValue[]) => {
+          const rows = await connA.all<T>(sql, params);
+          if (!intercepted && sql.includes("schema_migrations")) {
+            intercepted = true;
+            bApplied = await migrate(connB, all, now);
+          }
+          return rows;
+        },
+      };
+
+      const aApplied = await migrate(staleA, all, now);
+      const cApplied = await migrate(connC, all, now);
+
+      const expectedPending = all.filter((m) => m.id >= "007").map((m) => m.id);
+      expect(intercepted).toBe(true);
+      expect(bApplied).toEqual(expectedPending);
+      expect(aApplied).toEqual([]);
+      expect(cApplied).toEqual([]);
+
+      const recorded = await connA.all<{ id: string }>(
+        "SELECT id FROM schema_migrations ORDER BY id ASC",
+      );
+      expect(recorded.map((r) => r.id)).toEqual(all.map((m) => m.id));
+    } finally {
+      for (const s of storages) await s.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("openDatabase throws a readable lock error when another connection holds BEGIN IMMEDIATE", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-open-locked-"));
+    let blocker: DatabaseSync | undefined;
+    let openedDb: Storage | undefined;
+    try {
+      const path = join(dir, "locked.db");
+      blocker = new DatabaseSync(path);
+      blocker.exec("PRAGMA journal_mode = WAL");
+      blocker.exec("BEGIN IMMEDIATE");
+
+      let caught: unknown;
+      try {
+        openedDb = await openDatabase({ path, busyTimeoutMs: 100 });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const err = caught as Error;
+      expect(err.message).toBe(
+        `Database ${path} is locked by another process (waited 100 ms). Stop other Loredesk processes or tools using this file (for example an older Loredesk server still running) and try again.`,
+      );
+      expect(err.cause).toBeInstanceOf(Error);
+
+      blocker.exec("ROLLBACK");
+      blocker.close();
+      blocker = undefined;
+
+      openedDb = await openDatabase({ path, busyTimeoutMs: 100 });
+      const rows = await openedDb.all<{ id: string }>(
+        "SELECT id FROM schema_migrations ORDER BY id ASC",
+      );
+      expect(rows.map((r) => r.id)).toEqual((await loadBundledMigrations()).map((m) => m.id));
+    } finally {
+      if (openedDb) await openedDb.close();
+      if (blocker) {
+        try {
+          if (blocker.isTransaction) blocker.exec("ROLLBACK");
+        } finally {
+          blocker.close();
+        }
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

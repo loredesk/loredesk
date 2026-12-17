@@ -1,9 +1,23 @@
 import { DatabaseSync } from "node:sqlite";
 import type { RunResult, SqlValue, Storage } from "./types.js";
 
+export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+
 export interface SqliteStorageOptions {
   /** File path or ":memory:". */
   path?: string;
+  /** SQLite busy_timeout in milliseconds (default 5000). */
+  busyTimeoutMs?: number;
+}
+
+export function normalizeBusyTimeoutMs(busyTimeoutMs: number | undefined): number {
+  if (busyTimeoutMs === undefined) return DEFAULT_BUSY_TIMEOUT_MS;
+  if (!Number.isFinite(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new RangeError(
+      `busyTimeoutMs must be a non-negative finite number, got ${String(busyTimeoutMs)}`,
+    );
+  }
+  return Math.trunc(busyTimeoutMs);
 }
 
 /**
@@ -12,10 +26,16 @@ export interface SqliteStorageOptions {
  */
 export function openSqliteStorage(options: SqliteStorageOptions = {}): Storage {
   const path = options.path ?? ":memory:";
+  const busyTimeoutMs = normalizeBusyTimeoutMs(options.busyTimeoutMs);
   const db = new DatabaseSync(path);
-  db.exec("PRAGMA foreign_keys = ON");
-  db.exec("PRAGMA busy_timeout = 5000");
-  if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    if (path !== ":memory:") db.exec("PRAGMA journal_mode = WAL");
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 
   let tail: Promise<unknown> = Promise.resolve();
   let closed = false;

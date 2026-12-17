@@ -63,6 +63,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - npm package bin path normalized (`"dist/bin.js"`), removing the "bin script name was invalid" warning on publish/pack.
 - Web UI: counters on the Projects and Tasks pages show an unknown marker instead of 0 when the list could not be loaded (e.g. after HTTP 429).
 - `server.json`: the `--as` argument description presents `agent:assistant` as an example value the user can change.
+- Concurrent processes opening the same database for the first time (fresh desk or first start after upgrading) no longer fail with `table ... already exists` / `duplicate column name` (migrations re-check `schema_migrations` inside their `BEGIN IMMEDIATE` transaction), and a database held by another process past the busy timeout now fails with a readable `is locked by another process` error.
 
 ## [0.1.1] - 2026-12-17
 

@@ -30,6 +30,8 @@ export async function loadBundledMigrations(): Promise<Migration[]> {
 
 /**
  * Applies migrations that are not recorded yet, each in its own transaction.
+ * Re-checks schema_migrations inside each transaction so concurrent processes
+ * opening the same database apply each migration once.
  * Re-running is a no-op. Returns the ids applied by this call.
  */
 export async function migrate(
@@ -45,7 +47,12 @@ export async function migrate(
   const applied: string[] = [];
   for (const migration of [...migrations].sort((a, b) => a.id.localeCompare(b.id))) {
     if (done.has(migration.id)) continue;
-    await storage.transaction(async (tx) => {
+    const ran = await storage.transaction(async (tx) => {
+      const existing = await tx.get<{ id: string }>(
+        "SELECT id FROM schema_migrations WHERE id = ?",
+        [migration.id],
+      );
+      if (existing) return false;
       await tx.exec(migration.sql);
       if (migration.afterSql) {
         await migration.afterSql(tx);
@@ -54,8 +61,9 @@ export async function migrate(
         migration.id,
         now(),
       ]);
+      return true;
     });
-    applied.push(migration.id);
+    if (ran) applied.push(migration.id);
   }
   return applied;
 }
