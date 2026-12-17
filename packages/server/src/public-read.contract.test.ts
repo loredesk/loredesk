@@ -4103,4 +4103,92 @@ describe("public-read auth mode contract tests", () => {
     ) as { concepts: { id: string; backlinks?: string[] }[] };
     expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/beta", "guides/mid", "guides/alpha"]);
   });
+
+  it("uses the pre-draft published link weight from change_meta when a fallback source's link weight changes while draft", async () => {
+    const clock = createFakeClock("2026-10-01T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
+    await desk.changes.writeBatch("agent:writer", [
+      {
+        id: "company/target",
+        type: "Policy",
+        title: "Target",
+        body: "Target hub.",
+      },
+      {
+        id: "guides/source-a",
+        type: "Guide",
+        title: "Source A",
+        body: "Published A links to [Target](../company/target.md).",
+      },
+      {
+        id: "guides/source-c",
+        type: "Guide",
+        title: "Source C",
+        body: "Published C links to [Target](../company/target.md).",
+      },
+    ]);
+
+    // While both are published: set source-a -> target weight to w1 = 0.9, source-c -> target to 0.6.
+    await desk.changes.transact("agent:writer", "sleep", "set published weights", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.9, null);
+      await scope.setLinkMetadata("guides/source-c", "company/target", 0.6, null);
+    });
+
+    // Source A becomes a draft (still linking to target).
+    clock.set("2026-11-01T09:00:00.000Z");
+    await desk.changes.write("agent:writer", {
+      id: "guides/source-a",
+      type: "Guide",
+      title: "Source A Draft",
+      status: "draft",
+      body: "Draft A still links to [Target](../company/target.md).",
+      expected_version: 1,
+    });
+
+    // While Source A is a draft, link weight is changed via setLinkMetadata (updates links, link_meta,
+    // and records change_meta with before_weight = 0.9, after_weight = 0.1) — and even a second time (0.1 -> 0.05).
+    clock.set("2026-11-02T09:00:00.000Z");
+    await desk.changes.transact("agent:writer", "sleep", "draft weight change 1", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.1, null);
+    });
+    clock.set("2026-11-03T09:00:00.000Z");
+    await desk.changes.transact("agent:writer", "sleep", "draft weight change 2", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.05, null);
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous backlinks for company/target MUST use source-a's published weight w1 (0.9),
+    // NOT its draft-modified link_meta weight (0.05), so source-a stays ahead of source-c (0.6).
+    const readRes = await fetch(`${server.url}/api/v1/concepts/company/target?with_backlinks=true`);
+    expect(readRes.status).toBe(200);
+    const readJson = (await readRes.json()) as { backlinks?: string[] };
+    expect(readJson.backlinks).toEqual(["guides/source-a", "guides/source-c"]);
+
+    // Verify anonymous MCP matches REST
+    const anonClient = new Client({ name: "anon-backlink-meta-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/target"], with_backlinks: true },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; backlinks?: string[] }[] };
+    expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/source-a", "guides/source-c"]);
+  });
 });

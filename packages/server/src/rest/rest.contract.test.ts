@@ -1783,7 +1783,7 @@ describe("REST API contract tests", () => {
       status: "draft",
       title: "Retry Guide",
       body: "Back off exponentially starting at 1s.",
-      author: "agent:night",
+      author: "agent:worker",
       version: 1,
     });
   });

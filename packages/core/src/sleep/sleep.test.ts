@@ -2343,8 +2343,8 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     }
     expect(committed.report_id).toBe("sleep/2026-12-16");
 
-    // Promoted concepts exist as drafts, versioned (v1), attributed to sleeper as change/concept actor,
-    // with concept_revisions.content_author = scratch owner ("agent:researcher").
+    // Promoted concepts exist as drafts, versioned (v1), attributed to sleeper as change actor,
+    // with concept_revisions.content_author = scratch owner ("agent:researcher"), which read returns as author.
     const readBack = await desk.changes.read({
       ids: ["guides/backoff-rule", "guides/webhook-timeouts", committed.report_id],
     });
@@ -2358,7 +2358,7 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
       title: "Backoff Rule",
       tags: ["reliability"],
       status: "draft",
-      author: "agent:night",
+      author: "agent:researcher",
       version: 1,
       body: longBody, // full untruncated scratch value
     });
@@ -2367,7 +2367,7 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
       type: "Concept",
       title: "Webhook Timeouts",
       status: "draft",
-      author: "agent:night",
+      author: "agent:researcher",
       version: 1,
       body: "Always configure a 5-second connect timeout for outbound webhooks.",
     });
@@ -3275,5 +3275,131 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
       "ambig-note",
     ]);
     expect((await loadLiveScratchPromotions(storage)).size).toBe(0);
+  });
+
+  it("shows the scratch owner as author when reading a promoted draft (current and as_of), while reverts keep the reverter as author", async () => {
+    const { desk, storage } = await openScratchDesk({
+      startIso: "2026-12-16T10:00:00.000Z",
+      readsScratch: true,
+    });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.scratch.scratch("agent:research", {
+      op: "set",
+      key: "retry-backoff",
+      value: "Use exponential backoff with full jitter on 429s.",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const cand = sleep.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+
+    const applied = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: cand.ref,
+          id: "guides/retry-backoff",
+          title: "Retry Backoff",
+          why: "Durable API guidance from agent:research",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(1);
+
+    const committed = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Promoted retry-backoff from scratch.",
+    });
+    expect(committed.state).toBe("committed");
+    if (!committed.change_id) throw new Error("Expected committed change_id");
+
+    // Current read, as_of read, and concept_list show the scratch owner as author
+    const current = (await desk.changes.read({ ids: ["guides/retry-backoff"] })).concepts[0];
+    expect(current?.author).toBe("agent:research");
+    const asOf = (
+      await desk.changes.read({ ids: ["guides/retry-backoff"], as_of: committed.change_id })
+    ).concepts[0];
+    expect(asOf?.author).toBe("agent:research");
+    const listed = await desk.changes.listConcepts({ status: "draft" });
+    expect(listed.find((c) => c.id === "guides/retry-backoff")?.author).toBe("agent:research");
+
+    // Meanwhile, reverting a concept change keeps the reverter as author (current and as_of)
+    const revRev = await storage.get<{ content_author: string | null }>(
+      "SELECT content_author FROM concept_revisions WHERE concept_id = 'guides/retry-backoff' AND version = 1",
+    );
+    expect(revRev?.content_author).toBe("agent:research");
+
+    await desk.changes.write("agent:writer", {
+      id: "kb/revert-check",
+      type: "Note",
+      body: "v1 by agent:writer",
+      status: "published",
+    });
+    const w2 = await desk.changes.write("agent:writer", {
+      id: "kb/revert-check",
+      type: "Note",
+      body: "v2 by agent:writer",
+      status: "published",
+      expected_version: 1,
+    });
+    const reverted = await desk.changes.revert("human:patryk", w2.change);
+    if (!reverted.change) throw new Error("Expected revert change id");
+
+    const afterRevert = (await desk.changes.read({ ids: ["kb/revert-check"] })).concepts[0];
+    expect(afterRevert?.author).toBe("human:patryk");
+    const afterRevertAsOf = (
+      await desk.changes.read({ ids: ["kb/revert-check"], as_of: reverted.change })
+    ).concepts[0];
+    expect(afterRevertAsOf?.author).toBe("human:patryk");
+  });
+
+  it("allocates -2 and -3 dream journal suffixes on the same day even after earlier journals are reverted", async () => {
+    const { desk } = await openScratchDesk({ startIso: "2026-12-16T08:00:00.000Z" });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.changes.write("agent:writer", {
+      id: "kb/doc",
+      type: "Note",
+      body: "Initial note.",
+    });
+
+    // Sleep 1 -> sleep/2026-12-16
+    const s1 = await desk.sleep.begin("agent:night");
+    const e1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "First sleep",
+    });
+    expect(e1.report_id).toBe("sleep/2026-12-16");
+    if (!e1.change_id) throw new Error("Expected e1.change_id");
+
+    // Revert sleep 1 -> tombstones sleep/2026-12-16, which remains in concept_revisions
+    await desk.changes.revert("human:patryk", e1.change_id);
+    expect((await desk.changes.read({ ids: ["sleep/2026-12-16"] })).missing).toEqual([
+      "sleep/2026-12-16",
+    ]);
+
+    // Sleep 2 on the same day -> must NOT reuse sleep/2026-12-16; gets sleep/2026-12-16-2
+    const s2 = await desk.sleep.begin("agent:night");
+    const e2 = await desk.sleep.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: true,
+      summary: "Second sleep after revert",
+    });
+    expect(e2.report_id).toBe("sleep/2026-12-16-2");
+    if (!e2.change_id) throw new Error("Expected e2.change_id");
+
+    // Revert sleep 2 as well -> next same-day sleep gets sleep/2026-12-16-3
+    await desk.changes.revert("human:patryk", e2.change_id);
+    const s3 = await desk.sleep.begin("agent:night");
+    const e3 = await desk.sleep.end("agent:night", {
+      sleep_id: s3.sleep_id,
+      commit: true,
+      summary: "Third sleep after second revert",
+    });
+    expect(e3.report_id).toBe("sleep/2026-12-16-3");
   });
 });

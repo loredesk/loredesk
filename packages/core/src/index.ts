@@ -188,7 +188,6 @@ export {
 export {
   areBaseScoresTied,
   clamp01,
-  compareRanked,
   DEFAULT_RANK_SALIENCE,
   RANK_BOOST_MAX,
   RANK_BOOST_MIN,

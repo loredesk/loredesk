@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ActorService } from "../actors.js";
 import { Scheduler } from "../scheduler/index.js";
 import { createTestDesk, type TestDesk } from "../testing.js";
-import { InboxService } from "./inbox-service.js";
+import { InboxService, summarizeEvent } from "./inbox-service.js";
 import { TaskService } from "./task-service.js";
 
 const AGENT = "agent:sales";
@@ -350,7 +350,9 @@ describe("orient", () => {
       concept_id: "",
       actor: "system",
     });
-    expect(sleeperInbox.events[0]?.summary).toContain("Sleep is due (after: 1 change");
+    expect(sleeperInbox.events[0]?.summary).toBe(
+      "Sleep is due (after: 1 change since the desk was created, with no sleep yet)",
+    );
 
     // Cursor advances cleanly so repeated inbox calls do not repeat sleep.due
     const secondPoll = await inbox.inbox("agent:night", { since: sleeperInbox.next_cursor });
@@ -363,5 +365,51 @@ describe("orient", () => {
     // After revoking sleeper role, the actor no longer sees sleep.due
     await actors.revokeRole("agent:night", "sleeper");
     expect((await inbox.inbox("agent:night")).events).toEqual([]);
+  });
+
+  it("formats sleep.due summaries naturally with and without a previous sleep", () => {
+    expect(
+      summarizeEvent({
+        kind: "sleep.due",
+        actor: null,
+        title: null,
+        payload: JSON.stringify({ reason: "after", changes_since: 3, last_sleep_at: null }),
+      }),
+    ).toBe("Sleep is due (after: 3 changes since the desk was created, with no sleep yet)");
+
+    expect(
+      summarizeEvent({
+        kind: "sleep.due",
+        actor: null,
+        title: null,
+        payload: JSON.stringify({
+          reason: "after",
+          changes_since: 3,
+          last_sleep_at: "2026-12-16T00:00:00.000Z",
+        }),
+      }),
+    ).toBe("Sleep is due (after: 3 changes since the last sleep at 2026-12-16T00:00:00.000Z)");
+
+    expect(
+      summarizeEvent({
+        kind: "sleep.due",
+        actor: null,
+        title: null,
+        payload: JSON.stringify({ reason: "every", changes_since: 0, last_sleep_at: null }),
+      }),
+    ).toBe("Sleep is due (every: 0 changes since the desk was created, with no sleep yet)");
+
+    expect(
+      summarizeEvent({
+        kind: "sleep.due",
+        actor: null,
+        title: null,
+        payload: JSON.stringify({
+          reason: "every",
+          changes_since: 2,
+          last_sleep_at: "2026-12-16T06:00:00.000Z",
+        }),
+      }),
+    ).toBe("Sleep is due (every: 2 changes since the last sleep at 2026-12-16T06:00:00.000Z)");
   });
 });
