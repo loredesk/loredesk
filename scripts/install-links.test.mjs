@@ -183,6 +183,22 @@ describe("install links", () => {
     ]);
   });
 
+  it("ignores sentence punctuation after a valid install link", () => {
+    const cursor = cursorWebInstallLink();
+    const vscode = vscodeRedirectLink("vscode");
+    const content = [
+      `Install it from ${cursor}.`,
+      `Use ${cursor}, or ${vscode}; see also ${vscode}: done!`,
+      `Really? ${cursor}?`,
+    ].join("\n");
+    expect(findUnexpectedInstallLinks("docs/install.md", content)).toEqual([]);
+
+    const stale = "https://cursor.com/en/install-mcp?name=loredesk&config=c3RhbGU%3D";
+    expect(findUnexpectedInstallLinks("README.md", `Old link: ${stale}.`)).toEqual([
+      { file: "README.md", url: stale },
+    ]);
+  });
+
   it("reports stale extra install links from checkInstallLinks", () => {
     const tmp = mkdtempSync(join(tmpdir(), "loredesk-install-links-"));
     try {

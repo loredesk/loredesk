@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Tests: the upgrade e2e test (`packages/cli/e2e/upgrade.e2e.test.ts`) checks that the published `loredesk@0.1.0` / `0.1.1` versions are reachable on npm before downloading them, and fails quickly with a readable `npm registry unreachable` error instead of hanging when the registry cannot be reached.
 - Tests: the upgrade e2e test now uses `--fetch-retries=1` with bounded process timeouts (45 s preflight, 50 s pack) and makes `preflightedVersions` required in `fetchPublishedTarball` (#97).
 - Claude Desktop `.mcpb` bundle: added `linux` to `compatibility.platforms`, switched the bundled icon to the 512×512 `mcpb/icon.png`, expanded leading `~`, `$HOME`, `${HOME}`, and `%USERPROFILE%` in `LOREDESK_DB`, passed `--as=` / `--db=` unambiguously, and added friendly errors for leading-`-` paths and non-directory parent paths (#99).
+- Tooling: `findUnexpectedInstallLinks` in `scripts/install-links.mjs` no longer treats sentence punctuation (`.`, `,`, `;`, `:`, `!`, `?`) right after a bare install link as part of the link, so a valid link at the end of a sentence is not reported as unexpected (#95).
 
 ## [0.2.0] - 2026-12-17
 
