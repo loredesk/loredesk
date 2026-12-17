@@ -65,7 +65,7 @@ export function createDesk(options: DeskOptions): Desk {
   const agentWrites: AgentWriteMode = options.agentWrites ?? "published";
   const actors = new ActorService({ storage: options.storage, clock });
   const changes = new ChangeService({ storage: options.storage, clock, agentWrites });
-  const search = new SearchService({ storage: options.storage });
+  const search = new SearchService({ storage: options.storage, clock });
   const projects = new ProjectService({ changes });
   const tasks = new TaskService(
     options.random === undefined ? { changes } : { changes, random: options.random },
@@ -80,6 +80,7 @@ export function createDesk(options: DeskOptions): Desk {
     storage: options.storage,
     clock,
     changes,
+    agentWrites,
     flushReadStats: () => changes.flushReadStats(),
     ...(options.sleep?.maxOps !== undefined ? { maxOps: options.sleep.maxOps } : {}),
     ...(options.sleep?.protect !== undefined ? { protect: options.sleep.protect } : {}),

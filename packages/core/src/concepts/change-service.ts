@@ -133,7 +133,7 @@ export interface ChangeScope {
 }
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
-const DEFAULT_LINK_WEIGHT = 0.5;
+export const DEFAULT_LINK_WEIGHT = 0.5;
 const DEFAULT_CONCEPT_SALIENCE = 0.5;
 export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
 const READ_STATS_BATCH_SIZE = 200;
@@ -588,7 +588,8 @@ export class ChangeService {
   /** Deletes a concept as a tombstone revision; revert brings it back. */
   async delete(actor: string, input: DeleteInput): Promise<DeleteResult> {
     validateConceptId(input.id);
-    parseActorId(actor);
+    const actorRef = parseActorId(actor);
+    const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     return this.#storage.transaction(async (tx) => {
       const current = await getRow(tx, input.id);
       if (!current)
@@ -599,6 +600,13 @@ export class ChangeService {
           "VERSION_CONFLICT",
           `${input.id} is at version ${current.version}, not ${input.expected_version}`,
           { id: input.id, current_version: current.version },
+        );
+      }
+      if (draftOnly && current.status === "published") {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Agents may not delete a published concept in draft-only mode",
+          { id: input.id, status: current.status },
         );
       }
       const change = await openChange(tx, this.#clock, actor, "write", input.log ?? null, null);
@@ -1279,6 +1287,13 @@ async function planWrite(
       status,
     });
   }
+  if (draftOnly && status === "archived" && previous?.status === "published") {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      "Agents may not archive a published concept in draft-only mode",
+      { id: input.id, status },
+    );
+  }
   // ASSUMPTION: on update, omitted optional fields keep their current values
   // (patch semantics); type and body are always given. New concepts are published
   // unless agentWrites is 'draft' and the caller is an agent.
@@ -1432,8 +1447,12 @@ export async function readConcepts(
     if (state.task) concept.task = await currentTaskFields(db, id, state.task, now);
     if (input.with_backlinks) {
       const back = await db.all<{ src: string }>(
-        "SELECT DISTINCT src FROM links WHERE dst = ? ORDER BY src",
-        [id],
+        `SELECT src
+         FROM links
+         WHERE dst = ?
+         GROUP BY src
+         ORDER BY MAX(COALESCE(weight, ?)) DESC, src ASC`,
+        [id, DEFAULT_LINK_WEIGHT],
       );
       concept.backlinks = back.map((b) => b.src);
     }

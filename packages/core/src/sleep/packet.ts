@@ -350,11 +350,15 @@ function parseDefaultVersionRevertTarget(
  * - A tombstone (`snapshot IS NULL`) terminates any prior incarnation; the next non-revert
  *   live revision starts a brand-new incarnation rooted at its own version.
  * - Live non-revert edits keep the active incarnation root.
- * - Live `revert` revisions follow the restored revision's incarnation root: `c-<n>` reverts
- *   deterministically resolve `(MIN(version) in reverted change) - 1`; `<id>@<v>` reverts
- *   verify the default `"revert <id>@<v>"` target or fall back to unambiguous state equality
- *   for custom `--log` messages (so revert-of-revert restores the promoted incarnation while
- *   an unrelated human recreation after a sleep revert starts a new incarnation).
+ * - Live `revert` revisions follow the restored revision's incarnation root when unambiguous:
+ *   `c-<n>` reverts deterministically resolve `(MIN(version) in reverted change) - 1`;
+ *   `<id>@<v>` reverts verify the default `"revert <id>@<v>"` target or fall back to a unique
+ *   state-identical earlier incarnation for custom `--log` messages (so revert-of-revert
+ *   restores the promoted incarnation while an unrelated human recreation after a sleep revert
+ *   starts a new incarnation). When a revert target is ambiguous (state-identical earlier live
+ *   revisions belong to multiple incarnations) or cannot be resolved at all (missing target),
+ *   the revert starts a distinct new root at its own version instead of inheriting the prior
+ *   incarnation, so the promotion is treated as not live and the scratch note is not hidden.
  */
 async function resolveConceptIncarnationOrigin(
   storage: Storage,
@@ -414,7 +418,9 @@ async function resolveConceptIncarnationOrigin(
           }
         }
       }
-      currentRoot = resolvedRoot ?? currentRoot ?? rev.version;
+      // Ambiguous or unresolvable revert targets start a distinct new root at `rev.version`
+      // rather than inheriting the pre-revert incarnation so notes are never hidden on ambiguity.
+      currentRoot = resolvedRoot ?? rev.version;
     } else {
       currentRoot = currentRoot ?? rev.version;
     }
@@ -439,6 +445,69 @@ async function resolveConceptIncarnationOrigin(
 }
 
 /**
+ * Returns the set of canonical scratch note keys (`scratchNoteKey`) that currently have a
+ * live promotion across any sleep: a `scratch_promotions` row whose `concept_id` is still live
+ * in `concepts` and whose current live incarnation originated from that promotion revision
+ * (`change_id`, and `concept_version` when recorded).
+ */
+export async function loadLiveScratchPromotions(storage: Storage): Promise<Set<string>> {
+  const promotedRows = await storage.all<PromotionRow>(
+    `SELECT sp.actor, sp.scope, sp.task_id, sp.key, sp.value_hash,
+            sp.concept_id, sp.change_id, sp.concept_version
+     FROM scratch_promotions sp
+     JOIN concepts c ON c.id = sp.concept_id`,
+  );
+
+  const livePromotions = new Set<string>();
+  if (promotedRows.length === 0) return livePromotions;
+
+  const revRows = await storage.all<IncarnationRevisionRow>(
+    `SELECT r.concept_id, r.version, r.change_id,
+            CASE WHEN r.snapshot IS NULL THEN 1 ELSE 0 END AS is_tombstone,
+            ch.kind, ch.reverts, ch.message
+     FROM concept_revisions r
+     JOIN changes ch ON ch.id = r.change_id
+     WHERE r.concept_id IN (
+       SELECT DISTINCT sp.concept_id
+       FROM scratch_promotions sp
+       JOIN concepts c ON c.id = sp.concept_id
+     )
+     ORDER BY r.concept_id ASC, r.version ASC`,
+  );
+
+  const revsByConcept = new Map<string, IncarnationRevisionRow[]>();
+  for (const rev of revRows) {
+    let list = revsByConcept.get(rev.concept_id);
+    if (!list) {
+      list = [];
+      revsByConcept.set(rev.concept_id, list);
+    }
+    list.push(rev);
+  }
+
+  const originByConcept = new Map<string, IncarnationOrigin>();
+  for (const [conceptId, revs] of revsByConcept) {
+    const origin = await resolveConceptIncarnationOrigin(storage, conceptId, revs);
+    if (origin !== undefined) {
+      originByConcept.set(conceptId, origin);
+    }
+  }
+
+  for (const row of promotedRows) {
+    const origin = originByConcept.get(row.concept_id);
+    if (
+      origin !== undefined &&
+      origin.change_id === row.change_id &&
+      (row.concept_version === null || origin.version === row.concept_version)
+    ) {
+      livePromotions.add(scratchNoteKey(row));
+    }
+  }
+
+  return livePromotions;
+}
+
+/**
  * Computes deterministic scratchpad promotion candidates from non-expired `agent:*` scratch
  * entries, excluding entries whose promoted concept is still live in the same incarnation
  * started by that promotion (including revert-of-revert restorations) with an unchanged value hash.
@@ -455,58 +524,7 @@ export async function loadScratchCandidates(
   const scratchRows = await listAgentScratchForSleep(storage, now);
   if (scratchRows.length === 0) return [];
 
-  const promotedRows = await storage.all<PromotionRow>(
-    `SELECT sp.actor, sp.scope, sp.task_id, sp.key, sp.value_hash,
-            sp.concept_id, sp.change_id, sp.concept_version
-     FROM scratch_promotions sp
-     JOIN concepts c ON c.id = sp.concept_id`,
-  );
-
-  const livePromotions = new Set<string>();
-  if (promotedRows.length > 0) {
-    const revRows = await storage.all<IncarnationRevisionRow>(
-      `SELECT r.concept_id, r.version, r.change_id,
-              CASE WHEN r.snapshot IS NULL THEN 1 ELSE 0 END AS is_tombstone,
-              ch.kind, ch.reverts, ch.message
-       FROM concept_revisions r
-       JOIN changes ch ON ch.id = r.change_id
-       WHERE r.concept_id IN (
-         SELECT DISTINCT sp.concept_id
-         FROM scratch_promotions sp
-         JOIN concepts c ON c.id = sp.concept_id
-       )
-       ORDER BY r.concept_id ASC, r.version ASC`,
-    );
-
-    const revsByConcept = new Map<string, IncarnationRevisionRow[]>();
-    for (const rev of revRows) {
-      let list = revsByConcept.get(rev.concept_id);
-      if (!list) {
-        list = [];
-        revsByConcept.set(rev.concept_id, list);
-      }
-      list.push(rev);
-    }
-
-    const originByConcept = new Map<string, IncarnationOrigin>();
-    for (const [conceptId, revs] of revsByConcept) {
-      const origin = await resolveConceptIncarnationOrigin(storage, conceptId, revs);
-      if (origin !== undefined) {
-        originByConcept.set(conceptId, origin);
-      }
-    }
-
-    for (const row of promotedRows) {
-      const origin = originByConcept.get(row.concept_id);
-      if (
-        origin !== undefined &&
-        origin.change_id === row.change_id &&
-        (row.concept_version === null || origin.version === row.concept_version)
-      ) {
-        livePromotions.add(scratchNoteKey(row));
-      }
-    }
-  }
+  const livePromotions = await loadLiveScratchPromotions(storage);
 
   const candidates: ScratchCandidate[] = [];
   for (const row of scratchRows) {

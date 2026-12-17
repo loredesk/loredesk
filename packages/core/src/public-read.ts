@@ -10,7 +10,12 @@ import {
   resolveAsOf,
 } from "./concepts/asof.js";
 import type { ChangeKind, ChangeService, ConceptRow } from "./concepts/change-service.js";
-import { conceptFromState, frontmatterChanges, loadState } from "./concepts/change-service.js";
+import {
+  conceptFromState,
+  DEFAULT_LINK_WEIGHT,
+  frontmatterChanges,
+  loadState,
+} from "./concepts/change-service.js";
 import { decodeMeta, loadRevisionState } from "./concepts/revisions.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "./concepts/structured.js";
 import type {
@@ -1242,28 +1247,62 @@ export class PublicReadService {
 
     const computeBacklinks = async (targetId: string): Promise<string[]> => {
       const currentDraftCtx = await getCurrentDraftCtx();
-      const rows = await db.all<{ src: string; body: string }>(
-        `SELECT DISTINCT l.src, c.body
+      const rows = await db.all<{ src: string; body: string; weight: number }>(
+        `SELECT l.src, c.body, MAX(COALESCE(l.weight, ?)) AS weight
          FROM links l
          JOIN concepts c ON c.id = l.src
          WHERE l.dst = ? AND c.status <> 'draft'
-         ORDER BY l.src`,
-        [targetId],
+         GROUP BY l.src, c.body
+         ORDER BY weight DESC, l.src ASC`,
+        [DEFAULT_LINK_WEIGHT, targetId],
       );
       const targetLooksLikeDraftRoute = resolvesToDraft(`/${targetId}`, targetId, currentDraftCtx);
-      const set = new Set<string>();
+      const weightBySrc = new Map<string, number>();
       for (const r of rows) {
         if (targetLooksLikeDraftRoute) {
           const publicDsts = extractPublicLinks(r.body, r.src, currentDraftCtx).map((l) => l.dst);
           if (!publicDsts.includes(targetId)) continue;
         }
-        set.add(r.src);
-      }
-      for (const src of (await getFallbackBacklinks()).get(targetId) ?? []) {
-        set.add(src);
+        weightBySrc.set(r.src, r.weight);
       }
       const hiddenCurrent = await getHiddenCurrentDraftIds();
-      return [...set].filter((src) => !ctx.draftOnlyIds.has(src) && !hiddenCurrent.has(src)).sort();
+      const fallbackSrcs: string[] = [];
+      for (const src of (await getFallbackBacklinks()).get(targetId) ?? []) {
+        if (ctx.draftOnlyIds.has(src) || hiddenCurrent.has(src) || weightBySrc.has(src)) continue;
+        fallbackSrcs.push(src);
+      }
+      if (fallbackSrcs.length > 0) {
+        const placeholders = fallbackSrcs.map(() => "?").join(", ");
+        const [liveWeights, metaWeights] = await Promise.all([
+          db.all<{ src: string; weight: number }>(
+            `SELECT src, MAX(COALESCE(weight, ?)) AS weight
+             FROM links
+             WHERE dst = ? AND src IN (${placeholders})
+             GROUP BY src`,
+            [DEFAULT_LINK_WEIGHT, targetId, ...fallbackSrcs],
+          ),
+          db.all<{ src: string; weight: number }>(
+            `SELECT src, weight
+             FROM link_meta
+             WHERE dst = ? AND src IN (${placeholders})`,
+            [targetId, ...fallbackSrcs],
+          ),
+        ]);
+        const liveBySrc = new Map(liveWeights.map((r) => [r.src, r.weight]));
+        const metaBySrc = new Map(metaWeights.map((r) => [r.src, r.weight]));
+        for (const src of fallbackSrcs) {
+          // Prefer the published revision's preserved link_meta weight over live draft links.
+          weightBySrc.set(src, metaBySrc.get(src) ?? liveBySrc.get(src) ?? DEFAULT_LINK_WEIGHT);
+        }
+      }
+      return [...weightBySrc.keys()]
+        .filter((src) => !ctx.draftOnlyIds.has(src) && !hiddenCurrent.has(src))
+        .sort((a, b) => {
+          const wa = weightBySrc.get(a) ?? DEFAULT_LINK_WEIGHT;
+          const wb = weightBySrc.get(b) ?? DEFAULT_LINK_WEIGHT;
+          if (wb !== wa) return wb - wa;
+          return a.localeCompare(b);
+        });
     };
 
     for (const id of ids) {
