@@ -7,7 +7,6 @@ export {
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookDispatcherStartOptions,
-  type WebhookFetch,
   type WebhookTickResult,
 } from "./dispatcher.js";
 export {
@@ -18,4 +17,5 @@ export {
   type WebhookTransport,
   type WebhookTransportRequest,
   type WebhookTransportResponse,
+  wasWebhookErrorAfterConnect,
 } from "./transport.js";

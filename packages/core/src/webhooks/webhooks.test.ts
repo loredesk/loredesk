@@ -146,6 +146,24 @@ describe("webhook SSRF guard", () => {
     expect(classifyIpAddress("ff02::1")).toBe("multicast");
     expect(classifyIpAddress("240.0.0.1")).toBe("reserved");
     expect(classifyIpAddress("255.255.255.255")).toBe("reserved");
+
+    // 6to4 (2002::/16) decoded by embedded IPv4 in g1, g2
+    expect(classifyIpAddress("2002:7f00:0001::")).toBe("loopback"); // 127.0.0.1
+    expect(classifyIpAddress("2002:a9fe:a9fe::")).toBe("link_local"); // 169.254.169.254
+    expect(classifyIpAddress("2002:0a00:0001::")).toBe("private"); // 10.0.0.1
+    expect(classifyIpAddress("2002:c0a8:0101::")).toBe("private"); // 192.168.1.1
+    expect(classifyIpAddress("2002:6440:0001::")).toBe("cgnat"); // 100.64.0.1
+    expect(classifyIpAddress("2002:0000:0000::")).toBe("unspecified"); // 0.0.0.0
+    expect(classifyIpAddress("2002:c000:0201::")).toBe("public"); // 192.0.2.1
+    expect(classifyIpAddress("2002:5db8:d822::")).toBe("public"); // 93.184.216.34
+
+    // Teredo (2001:0000::/32) decoded by client IPv4 in g6, g7 XOR 0xffffffff
+    expect(classifyIpAddress("2001:0:4136:e378:8000:63bf:80ff:fffe")).toBe("loopback"); // ~127.0.0.1
+    expect(classifyIpAddress("2001:0::80ff:fffe")).toBe("loopback"); // ~127.0.0.1
+    expect(classifyIpAddress("2001:0:4136:e378:8000:63bf:f5ff:fffe")).toBe("private"); // ~10.0.0.1
+    expect(classifyIpAddress("2001:0:4136:e378:8000:63bf:5601:5601")).toBe("link_local"); // ~169.254.169.254
+    expect(classifyIpAddress("2001:0:4136:e378:8000:63bf:a247:27dd")).toBe("public"); // ~93.184.216.34
+    expect(classifyIpAddress("2001:0:4136:e378:8000:63bf:3fff:fdfe")).toBe("public"); // ~192.0.2.1
   });
 
   it("rejects non-http(s) protocols, credentials, localhost, and blocked literal IPs by default", async () => {
@@ -189,6 +207,12 @@ describe("webhook SSRF guard", () => {
       "http://[::ffff:169.254.169.254]/hook",
       "http://[::ffff:192.168.0.1]/hook",
       "http://[64:ff9b::169.254.169.254]/hook",
+      "http://[2002:7f00:1::]/hook",
+      "http://[2002:a9fe:a9fe::]/hook",
+      "http://[2002:0a00:0001::]/hook",
+      "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/hook",
+      "http://[2001:0:4136:e378:8000:63bf:f5ff:fffe]/hook",
+      "http://[2001:0:4136:e378:8000:63bf:5601:5601]/hook",
     ];
 
     for (const url of blockedUrls) {
@@ -254,6 +278,20 @@ describe("webhook SSRF guard", () => {
       lookup: PUBLIC_LOOKUP,
     });
     expect(okIpv6.addresses[0]?.address).toBe("2606:2800:220:1:248:1893:25c8:1946");
+
+    // Public 6to4 and Teredo literals are allowed
+    await expect(
+      assertSafeWebhookUrl("http://[2002:c000:0201::]/hook", { lookup: PUBLIC_LOOKUP }),
+    ).resolves.toBeDefined();
+    await expect(
+      assertSafeWebhookUrl("http://[2001:0:4136:e378:8000:63bf:a247:27dd]/hook", {
+        lookup: PUBLIC_LOOKUP,
+      }),
+    ).resolves.toBeDefined();
+
+    // Link-local 6to4/Teredo remain blocked even with allowPrivate=true
+    expect(isBlockedWebhookIp("2002:a9fe:a9fe::", true)).toBe(true);
+    expect(isBlockedWebhookIp("2001:0:4136:e378:8000:63bf:5601:5601", true)).toBe(true);
 
     // Loopback & private permitted only when allowPrivate is true
     for (const url of [
@@ -590,5 +628,131 @@ describe("WebhookService core behavior & migration 014", () => {
       { address: "93.184.216.34", family: 4 },
       { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
     ]);
+  });
+
+  it("enforces custom secret minimum length (16) and rejects 6to4/Teredo blocked URLs at registration", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: PUBLIC_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    // Secrets shorter than 16 chars, whitespace-only, or > 512 chars are rejected
+    for (const badSecret of ["", "short", "a".repeat(15), " ".repeat(20), "x".repeat(513)]) {
+      await expect(
+        desk.webhooks.register("human:owner", {
+          url: "https://hooks.example.com/events",
+          secret: badSecret,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    }
+
+    // 16-char and 512-char secrets succeed
+    const minSecret = "a".repeat(16);
+    const createdMin = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/events",
+      secret: minSecret,
+    });
+    expect(createdMin.secret).toBe(minSecret);
+
+    const maxSecret = "b".repeat(512);
+    const createdMax = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/events",
+      secret: maxSecret,
+    });
+    expect(createdMax.secret).toBe(maxSecret);
+
+    // Blocked 6to4 and Teredo URL literals are rejected at registration
+    await expect(
+      desk.webhooks.register("human:owner", { url: "http://[2002:7f00:1::]/hook" }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    await expect(
+      desk.webhooks.register("human:owner", {
+        url: "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/hook",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+  });
+
+  it("treats enable() on an already-enabled webhook as a strict no-op for delivery state", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: {
+        lookup: PUBLIC_LOOKUP,
+        backoffMs: [30_000],
+        maxAttempts: 2,
+        maxConsecutiveFailures: 3,
+      },
+    });
+    cleanups.push(() => desk.close());
+
+    const created = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/events",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "notes/e1",
+      type: "Note",
+      body: "Event 1 (exhausts to bump consecutive_failures to 1)",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/e2",
+      type: "Note",
+      body: "Event 2 (stays pending in backoff)",
+    });
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(2);
+
+    // Exhaust event 1 (2 attempts -> failed, consecutive_failures = 1, still enabled)
+    let claimed = await desk.webhooks.claimDueDeliveries();
+    const attempt1 = claimed[0];
+    if (!attempt1) throw new Error("Expected claimed delivery for event 1 attempt 1");
+    await desk.webhooks.recordDeliveryFailure(attempt1.deliveryId, created.id, "HTTP 500");
+    clock.advance(30_000);
+    claimed = await desk.webhooks.claimDueDeliveries();
+    const attempt2 = claimed[0];
+    if (!attempt2) throw new Error("Expected claimed delivery for event 1 attempt 2");
+    const exhausted = await desk.webhooks.recordDeliveryFailure(
+      attempt2.deliveryId,
+      created.id,
+      "HTTP 500",
+    );
+    expect(exhausted.status).toBe("failed");
+    expect(exhausted.webhookDisabled).toBe(false);
+
+    // Fail event 2 once -> pending in backoff (attempts = 1, next_attempt_at = now + 30s)
+    claimed = await desk.webhooks.claimDueDeliveries();
+    const ev2Attempt1 = claimed[0];
+    if (!ev2Attempt1) throw new Error("Expected claimed delivery for event 2 attempt 1");
+    const retryRes = await desk.webhooks.recordDeliveryFailure(
+      ev2Attempt1.deliveryId,
+      created.id,
+      "HTTP 503",
+    );
+    expect(retryRes.status).toBe("pending");
+    expect(retryRes.attempts).toBe(1);
+    const expectedNextAttemptAt = retryRes.nextAttemptAt;
+    expect(expectedNextAttemptAt).toBeDefined();
+
+    // Advance slightly (still before backoff expires) and call enable() on already-enabled webhook
+    clock.advance(5_000);
+    const summary = await desk.webhooks.enable("human:owner", created.id);
+    expect(summary.disabled).toBe(false);
+    expect(summary.consecutive_failures).toBe(1);
+    expect(summary.last_error).toBe("HTTP 503");
+
+    const deliveries = await desk.webhooks.listDeliveries(created.id);
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries[0]).toMatchObject({ status: "failed", attempts: 2 });
+    expect(deliveries[1]).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      next_attempt_at: expectedNextAttemptAt,
+      last_error: "HTTP 503",
+    });
   });
 });

@@ -16,7 +16,6 @@ import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
 import {
   parseWebhookAllowPrivateEnv,
   WebhookDispatcher,
-  type WebhookFetch,
   type WebhookTransport,
 } from "./webhooks/index.js";
 
@@ -27,8 +26,6 @@ export interface StartNodeServerWebhookOptions {
   lookup?: WebhookDnsLookup;
   /** Injectable IP-pinned HTTP(S) transport for webhook delivery. */
   transport?: WebhookTransport;
-  /** Injectable fetch implementation for webhook delivery (used when `transport` is omitted). */
-  fetch?: WebhookFetch;
   /** Background webhook dispatcher tick interval in ms (default 1_000). */
   tickIntervalMs?: number;
   /** Per-request HTTP delivery timeout in ms (default 10_000). */
@@ -148,7 +145,6 @@ export async function startNodeServer(
     allowPrivate: effectiveAllowPrivate,
     ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
     ...(options.webhooks?.transport !== undefined ? { transport: options.webhooks.transport } : {}),
-    ...(options.webhooks?.fetch !== undefined ? { fetch: options.webhooks.fetch } : {}),
     ...(options.webhooks?.tickIntervalMs !== undefined
       ? { tickIntervalMs: options.webhooks.tickIntervalMs }
       : {}),

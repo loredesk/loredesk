@@ -36,6 +36,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Current-state `read(with_backlinks)` (including anonymous `public-read`, which continues to exclude drafts and prefers `link_meta` over live draft links for published fallback revisions) now orders backlinks by link weight descending (default `0.5`) then source `id` ascending, and `task_claim` orders expanded `context` concepts (still capped at 10) by outgoing link weight descending then body link order.
 - Documented and regression-tested how `--agent-writes draft` applies to v0.2 paths (sleep, scratch promotion, tasks/projects, desk-host import); recorded that sleep ops on already-published concepts are not constrained by draft-only mode.
 - Draft-only mode (`--agent-writes draft`) now makes sleep save changes to published concepts as drafts regardless of `--sleep-protect`; `archive` and `merge` sources become drafts instead of archived; `merge` inbound link rewrites become drafts.
+- Outbound webhook dispatcher now uses the IP-pinned transport exclusively (removed unpinned `fetch` option), falls back in order across vetted resolved addresses on pre-connect errors (e.g. `::1` → `127.0.0.1`) within a single bounded request timeout, and delivers per webhook independently under a global concurrency cap so a slow or hanging receiver never blocks healthy webhooks.
+- Caller-supplied webhook signing secrets must be at least 16 characters (16–512 characters; `400 INVALID_INPUT` otherwise), and `loredesk --help` now documents `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1`.
 
 ### Fixed
 
@@ -47,6 +49,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Migration `013_scratch_promotion_version.sql` records `scratch_promotions.concept_version` (backfilled from `concept_revisions`) so reverting a sleep promotion and later creating a new concept under the same id no longer hides the scratch candidate, while live promoted concepts (including edits and revert-of-revert restorations) still keep unchanged notes hidden.
 - Promoting a scratch note that already has a live promotion from any prior sleep (even under a new concept id) is now rejected with `VERSION_CONFLICT` at `sleep_apply` time and skipped in `conflicts` at `sleep_end` commit time, while still allowing re-promotion after the note's value changes or the promoted concept is reverted/tombstoned.
 - Ambiguous `<id>@<v>` reverts with custom `--log` messages (where state-identical earlier live revisions belong to multiple incarnations) and unresolvable/missing revert targets now start a distinct incarnation root instead of inheriting the prior incarnation, treating the promotion as not live so the scratch note is not hidden.
+- Webhook SSRF IPv6 classification now decodes 6to4 (`2002::/16`) and Teredo (`2001:0000::/32`) embedded IPv4 addresses so loopback, private, and link-local/metadata targets encoded in those ranges are rejected.
+- `PATCH /api/v1/webhooks/{id}` with `{ "enabled": true }` on an already-enabled webhook is now a strict no-op for delivery state (preserving `attempts`, retry backoff `next_attempt_at`, and `consecutive_failures`).
 
 ## [0.1.2] - Unreleased
 

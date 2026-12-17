@@ -428,12 +428,17 @@ describe("loredesk CLI", () => {
     expect(reqTokenRes.stderr).toContain("requires an actor token");
   });
 
-  it("includes connect and --require-token in CLI help", () => {
+  it("includes connect and --require-token in CLI help", async () => {
     const help = formatHelp();
     expect(help).toContain("loredesk connect <actor>");
     expect(help).toContain("--require-token");
     expect(help).toContain("LOREDESK_REQUIRE_TOKEN");
+    expect(help).toContain("LOREDESK_WEBHOOK_ALLOW_PRIVATE");
     expect(help).toContain("--rotate");
+
+    const cliHelp = await captureCli(["--help"], { env: {} });
+    expect(cliHelp.code).toBe(0);
+    expect(cliHelp.stdout).toContain("LOREDESK_WEBHOOK_ALLOW_PRIVATE");
   });
 
   it("loredesk connect prints local stdio snippets without issuing a token and includes custom --db", async () => {

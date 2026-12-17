@@ -6,6 +6,10 @@ export const WEBHOOK_KINDS = ["*", ...EVENT_KINDS] as const;
 export type WebhookKind = (typeof WEBHOOK_KINDS)[number];
 export const WebhookKindSchema = z.enum(WEBHOOK_KINDS);
 
+/** Minimum and maximum length for caller-supplied webhook HMAC signing secrets. */
+export const WEBHOOK_SECRET_MIN_LENGTH = 16;
+export const WEBHOOK_SECRET_MAX_LENGTH = 512;
+
 /** POST /api/v1/webhooks request body. */
 export const WebhookCreateInputSchema = z
   .object({
@@ -18,10 +22,12 @@ export const WebhookCreateInputSchema = z
       .describe("Event kinds to subscribe to, or ['*'] for all events (default ['*'])"),
     secret: z
       .string()
-      .min(1)
-      .max(512)
+      .min(WEBHOOK_SECRET_MIN_LENGTH)
+      .max(WEBHOOK_SECRET_MAX_LENGTH)
       .optional()
-      .describe("HMAC-SHA256 signing secret (generated with crypto random bytes if omitted)"),
+      .describe(
+        "HMAC-SHA256 signing secret (16-512 characters; generated with crypto random bytes if omitted)",
+      ),
   })
   .strict();
 
