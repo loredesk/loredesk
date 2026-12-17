@@ -11,7 +11,7 @@ export const OG_IMAGE_WIDTH = 512;
 export const OG_IMAGE_HEIGHT = 512;
 export const LOREDESK_REPO_URL = "https://github.com/loredesk/loredesk";
 export const PUBLIC_PAGE_CSP =
-  "default-src 'none'; img-src 'self' https: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  "default-src 'none'; img-src 'self' http: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 export interface PublicPageEntry {
   id: string;

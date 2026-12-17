@@ -20,6 +20,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `loredesk connect <actor> --url <base>`: capture the actor's prior state (`existedBefore`, `previousTokenHash`) inside `ActorService.issueToken`'s transaction instead of reading it in a separate query beforehand, and when `--rotate` rollback fails after HTTP `401`, note in the error that the previous token was already replaced and no longer works and the new token was rejected so the actor currently has no working token until `connect` is re-run on the desk host.
 - CLI `--db` / `LOREDESK_DB` handling: reject bare leading-`-` values (`--db -x`, `--db=-x`, `LOREDESK_DB=-x`; paths like `./-x` or values containing a directory separator remain allowed) and missing or non-directory parent paths with friendly one-line stderr errors (exit `1`, without creating files; `loredesk init` still creates missing parent directories while rejecting file ancestors, and `:memory:`, `--help`, and `--version` stay unaffected).
 - Claude Desktop `.mcpb` launcher (`mcpb/server/mcpb-entry.mjs`): map bare home values (`~`, `$HOME`, `${HOME}`, `%USERPROFILE%`, with or without a trailing slash) to `~/.loredesk/lore.db`, walk up to name the actual blocking file ancestor when creating nested parent directories fails, and reject an existing directory as `LOREDESK_DB` with a friendly one-line error.
+- Public pages Markdown renderer: drop relative link hrefs containing literal or percent-encoded (including double-encoded) backslashes so they render as plain text instead of browser-normalized protocol-relative URLs (#102).
+- Public pages CSP (`PUBLIC_PAGE_CSP`): set `img-src` to `'self' http: https:` (removing unused `data:` and allowing `http:`) to match the Markdown image renderer (#102).
+- CLI `--db` / `LOREDESK_DB` leading-`-` error hint: recommend `./-x` or a path containing a directory separator instead of the rejected `--db=<path>` form (#103).
+- `loredesk connect <actor> --url <base>`: key the HTTP `401` rollback-failure `"previous token no longer works"` warning on whether a prior token was actually replaced (`issued.rotated`) rather than the `--rotate` flag (#103).
 
 ### Changed
 
@@ -30,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Claude Desktop `.mcpb` bundle: added `linux` to `compatibility.platforms`, switched the bundled icon to the 512×512 `mcpb/icon.png`, expanded leading `~`, `$HOME`, `${HOME}`, and `%USERPROFILE%` in `LOREDESK_DB`, passed `--as=` / `--db=` unambiguously, and added friendly errors for leading-`-` paths and non-directory parent paths (#99).
 - Tooling: `findUnexpectedInstallLinks` in `scripts/install-links.mjs` no longer treats sentence punctuation (`.`, `,`, `;`, `:`, `!`, `?`) right after a bare install link as part of the link, so a valid link at the end of a sentence is not reported as unexpected (#95).
 - CI: the `publish-mcp` wait step now condenses `npm view` stderr to the npm error code and first error message line (falling back to the first non-empty line or `(empty stderr)`) instead of inlining full stderr and stack traces.
+- CI: the `publish-mcp` wait step now skips `npm error`/`npm ERR!` `syscall` and `errno` lines when picking the condensed error message, falling back sensibly when only `syscall`/`errno` lines are present (#103).
 
 ## [0.2.0] - 2026-12-17
 
