@@ -96,7 +96,15 @@ function structuralDiff(
   return { missingFiles, extraFiles, fileDiffs };
 }
 
-const TEMPLATES = ["business", "dev", "personal"] as const;
+const TEMPLATES = [
+  "business",
+  "dev",
+  "maintainer",
+  "personal",
+  "research",
+  "sales",
+  "support",
+] as const;
 
 describe("loredesk init & templates", () => {
   const cleanups: (() => Promise<void>)[] = [];
@@ -113,11 +121,14 @@ describe("loredesk init & templates", () => {
     return dir;
   }
 
-  it("discovers all three starter templates and documents init/--template in help", () => {
+  it("discovers all starter templates and documents init/--template in help", () => {
     expect(listAvailableTemplates()).toEqual([...TEMPLATES]);
     const help = formatHelp();
     expect(help).toContain("loredesk init [--template <name>]");
     expect(help).toContain("--template <name>");
+    for (const name of TEMPLATES) {
+      expect(help).toContain(name);
+    }
   });
 
   for (const name of TEMPLATES) {
@@ -366,6 +377,226 @@ describe("loredesk init & templates", () => {
     }
   });
 
+  it("verifies support template sections, ask-a-human refund escalation, and dependency queue", async () => {
+    const dir = await makeTempDir("loredesk-support-");
+    const dbPath = join(dir, "support.db");
+    const res = await captureCli(["init", "--template", "support", "--db", dbPath], { env: {} });
+    expect(res.code).toBe(0);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const orient = await desk.inbox.orient("human:lead");
+      const folders = orient.sections.map((s) => s.path);
+      for (const expected of [
+        "customers",
+        "playbooks",
+        "policies",
+        "product",
+        "projects",
+        "replies",
+        "tasks",
+      ]) {
+        expect(folders).toContain(expected);
+      }
+
+      const read = await desk.changes.read({
+        ids: [
+          "projects/support-queue",
+          "tasks/t-s00001",
+          "tasks/t-s00002",
+          "tasks/t-s00003",
+          "tasks/t-s00004",
+          "tasks/t-s00005",
+        ],
+      });
+      expect(read.missing).toEqual([]);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+
+      expect(byId.get("projects/support-queue")?.project?.kinds).toEqual(["queue", "ticket"]);
+      expect(byId.get("tasks/t-s00001")?.task?.children?.total).toBe(4);
+      expect(byId.get("tasks/t-s00004")?.task?.ready).toBe(true);
+      expect(byId.get("tasks/t-s00005")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-s00005")?.task?.depends_on).toEqual(["tasks/t-s00004"]);
+
+      // Completing human:lead's goodwill refund decision unblocks agent:support
+      expect(orient.my_open_tasks.map((t) => t.id)).toContain("tasks/t-s00003");
+      const claimed = await desk.tasks.taskClaim("human:lead", { id: "tasks/t-s00003" });
+      expect(claimed.task.task?.blocks).toBe("tasks/t-s00002");
+
+      const updated = await desk.tasks.taskUpdate("human:lead", {
+        id: "tasks/t-s00003",
+        state: "done",
+        result: "Approved — issue goodwill refund for Northstar Bakery.",
+      });
+      expect(updated.state).toBe("done");
+      expect(updated.unblocked_parent).toBe("tasks/t-s00002");
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("verifies sales template sections, pipeline->deal->step hierarchy, and depends_on chain", async () => {
+    const dir = await makeTempDir("loredesk-sales-");
+    const dbPath = join(dir, "sales.db");
+    const res = await captureCli(["init", "--template", "sales", "--db", dbPath], { env: {} });
+    expect(res.code).toBe(0);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const orient = await desk.inbox.orient("human:owner");
+      const folders = orient.sections.map((s) => s.path);
+      for (const expected of ["accounts", "icp", "pipeline", "playbooks", "projects", "tasks"]) {
+        expect(folders).toContain(expected);
+      }
+
+      const read = await desk.changes.read({
+        ids: [
+          "projects/q2-outbound-pipeline",
+          "tasks/t-a00001",
+          "tasks/t-a00002",
+          "tasks/t-a00003",
+          "tasks/t-a00004",
+          "tasks/t-a00005",
+        ],
+      });
+      expect(read.missing).toEqual([]);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+
+      expect(byId.get("projects/q2-outbound-pipeline")?.project?.kinds).toEqual([
+        "pipeline",
+        "deal",
+        "step",
+      ]);
+      expect(byId.get("tasks/t-a00001")?.task?.kind).toBe("pipeline");
+      expect(byId.get("tasks/t-a00002")?.task?.kind).toBe("deal");
+      expect(byId.get("tasks/t-a00002")?.task?.parent).toBe("tasks/t-a00001");
+      expect(byId.get("tasks/t-a00002")?.task?.children?.total).toBe(3);
+      expect(byId.get("tasks/t-a00003")?.task?.ready).toBe(true);
+      expect(byId.get("tasks/t-a00004")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-a00004")?.task?.depends_on).toEqual(["tasks/t-a00003"]);
+      expect(byId.get("tasks/t-a00005")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-a00005")?.task?.depends_on).toEqual(["tasks/t-a00004"]);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("verifies research template sections, sources, project->question->task hierarchy, and depends_on chain", async () => {
+    const dir = await makeTempDir("loredesk-research-");
+    const dbPath = join(dir, "research.db");
+    const res = await captureCli(["init", "--template", "research", "--db", dbPath], { env: {} });
+    expect(res.code).toBe(0);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const orient = await desk.inbox.orient("human:researcher");
+      const folders = orient.sections.map((s) => s.path);
+      for (const expected of [
+        "findings",
+        "method",
+        "notes",
+        "projects",
+        "questions",
+        "sources",
+        "tasks",
+      ]) {
+        expect(folders).toContain(expected);
+      }
+
+      const read = await desk.changes.read({
+        ids: [
+          "projects/urban-cooling-review",
+          "sources/chen-2023-canopy-cooling",
+          "tasks/t-r00001",
+          "tasks/t-r00002",
+          "tasks/t-r00003",
+          "tasks/t-r00004",
+          "tasks/t-r00005",
+        ],
+      });
+      expect(read.missing).toEqual([]);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+
+      expect(byId.get("projects/urban-cooling-review")?.project?.kinds).toEqual([
+        "project",
+        "question",
+        "task",
+      ]);
+      expect(byId.get("sources/chen-2023-canopy-cooling")?.resource).toBe(
+        "https://doi.org/10.5555/example-urban-climate-2023-014",
+      );
+      expect(byId.get("tasks/t-r00001")?.task?.kind).toBe("project");
+      expect(byId.get("tasks/t-r00002")?.task?.kind).toBe("question");
+      expect(byId.get("tasks/t-r00002")?.task?.parent).toBe("tasks/t-r00001");
+      expect(byId.get("tasks/t-r00003")?.task?.ready).toBe(true);
+      expect(byId.get("tasks/t-r00004")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-r00004")?.task?.depends_on).toEqual(["tasks/t-r00003"]);
+      expect(byId.get("tasks/t-r00005")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-r00005")?.task?.depends_on).toEqual(["tasks/t-r00004"]);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("verifies maintainer template sections, milestone->issue->task hierarchy, GitHub refs, and depends_on chain", async () => {
+    const dir = await makeTempDir("loredesk-maintainer-");
+    const dbPath = join(dir, "maintainer.db");
+    const res = await captureCli(["init", "--template", "maintainer", "--db", dbPath], {
+      env: {},
+    });
+    expect(res.code).toBe(0);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const orient = await desk.inbox.orient("human:maintainer");
+      const folders = orient.sections.map((s) => s.path);
+      for (const expected of [
+        "contributing",
+        "governance",
+        "projects",
+        "releases",
+        "tasks",
+        "triage",
+      ]) {
+        expect(folders).toContain(expected);
+      }
+
+      const read = await desk.changes.read({
+        ids: [
+          "projects/kestrel-v1-4",
+          "tasks/t-m00001",
+          "tasks/t-m00002",
+          "tasks/t-m00003",
+          "tasks/t-m00004",
+          "tasks/t-m00005",
+          "tasks/t-m00006",
+        ],
+      });
+      expect(read.missing).toEqual([]);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+
+      expect(byId.get("projects/kestrel-v1-4")?.project?.kinds).toEqual([
+        "milestone",
+        "issue",
+        "task",
+      ]);
+      expect(byId.get("tasks/t-m00001")?.task?.kind).toBe("milestone");
+      expect(byId.get("tasks/t-m00002")?.task?.kind).toBe("issue");
+      expect(byId.get("tasks/t-m00002")?.task?.parent).toBe("tasks/t-m00001");
+      expect(byId.get("tasks/t-m00003")?.task?.parent).toBe("tasks/t-m00002");
+      expect(byId.get("tasks/t-m00003")?.task?.ready).toBe(true);
+      expect(byId.get("tasks/t-m00004")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-m00004")?.task?.depends_on).toEqual(["tasks/t-m00003"]);
+      expect(byId.get("tasks/t-m00004")?.task?.refs).toEqual([
+        { type: "pr", url: "https://github.com/example/kestrel-cli/pull/121", name: "#121" },
+      ]);
+      expect(byId.get("tasks/t-m00006")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-m00006")?.task?.depends_on).toEqual(["tasks/t-m00004"]);
+    } finally {
+      await desk.close();
+    }
+  });
+
   it("creates an empty desk when init is run without --template", async () => {
     const dir = await makeTempDir("loredesk-empty-");
     const dbPath = join(dir, "empty.db");
@@ -411,7 +642,9 @@ describe("loredesk init & templates", () => {
 
     const res = await captureCli(["init", "--template", "foo", "--db", dbPath], { env: {} });
     expect(res.code).toBe(1);
-    expect(res.stderr).toContain("Unknown template 'foo' (available: business, dev, personal)");
+    expect(res.stderr).toContain(
+      "Unknown template 'foo' (available: business, dev, maintainer, personal, research, sales, support)",
+    );
     expect(existsSync(dbPath)).toBe(false);
   });
 

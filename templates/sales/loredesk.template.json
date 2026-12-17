@@ -1,0 +1,21 @@
+{
+  "name": "sales",
+  "title": "Sales Pipeline Desk",
+  "description": "Sales pipeline knowledge base with ideal customer profile, qualification criteria, stage exit rules, discovery call guide, objection handling, follow-up cadence, and prospect deal steps.",
+  "project_kinds": ["pipeline", "deal", "step"],
+  "sample_tasks": [
+    { "id": "tasks/t-a00001", "title": "Q2 Mid-Market Pipeline" },
+    { "id": "tasks/t-a00002", "title": "Redwood Analytics Evaluation" },
+    { "id": "tasks/t-a00003", "title": "Score Redwood Analytics against qualification criteria" },
+    { "id": "tasks/t-a00004", "title": "Draft discovery recap and security brief for Redwood" },
+    { "id": "tasks/t-a00005", "title": "Schedule technical walkthrough and send day-3 follow-up" }
+  ],
+  "suggested_actors": [
+    { "id": "human:owner", "name": "Sales Lead" },
+    { "id": "agent:sdr", "name": "SDR Agent" },
+    { "id": "agent:closer", "name": "Closer Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}
