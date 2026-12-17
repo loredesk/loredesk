@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "loredesk": {
+      "command": "npx",
+      "args": ["-y", "loredesk", "mcp", "--as", "agent:assistant"]
+    }
+  }
+}
