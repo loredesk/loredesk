@@ -211,6 +211,13 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 
 `draft` → `published` → `archived`. Agents can be configured to write drafts only (`--agent-writes draft`); humans (or their agent acting as a `human:*` actor) find drafts with `concept_list` and publish them via the `write` tool with `status: "published"`, the web UI, or REST. In draft-only mode, `agent:*` actors cannot publish via `write` and cannot bypass the policy by restoring a `published` revision via `revert` (`FORBIDDEN`). Draft-only is a policy on the actor identity, not an authentication boundary: in `local` mode any process on the machine can pick a `human:*` actor, so use `token` mode when the gate must hold against untrusted agents (a token issued for `agent:*` cannot act as `human:*`). Search returns published concepts by default.
 
+**Draft-only coverage of v0.2 paths:**
+
+- **Covered (`write`, `revert`):** `agent:*` writes without a `status` default to `draft`, any `agent:*` write resulting in `status: "published"` (including editing an existing published concept without `status: "draft"`) fails with `FORBIDDEN`, and `agent:*` reverts that would restore a `published` revision fail with `FORBIDDEN` (reverting drafts stays allowed; `human:*` actors are unaffected). As stated above, in `local` mode draft-only is not an authentication boundary — use `token` mode when the gate must hold against untrusted agents.
+- **Tasks and projects:** `task_create` and `project_create` by `agent:*` actors create `published` concepts regardless of `--agent-writes`, because tasks and projects are coordination records rather than knowledge drafts.
+- **Desk-host import (`loredesk import` / `loredesk init`):** imports write each file's declared status (defaulting to `published`) as-is regardless of the actor or `--agent-writes`, as desk-host operations.
+- **Sleep mode:** drafts are read-only during sleep (`DRAFT_PROTECTED` on `rewrite`, `retag`, `salience`, `link`, `merge`, and `archive`), so agent drafts written in draft-only mode are untouched by later sleeps; `promote` and the `SleepReport` dream journal always create `draft` concepts; and human protection (`--sleep-protect human`, default) commits content ops on human-authored concepts as `draft`. **Known limitation (decision pending):** `--agent-writes draft` is not applied to sleep ops on concepts that are already `published` — a sleep can `rewrite`, `retag`, or `merge` such concepts and they stay `published` (including human-authored published concepts when `--sleep-protect none` is set), and can `archive` them. An `agent:*` actor trying to `revert` that sleep change in draft-only mode still gets `FORBIDDEN` because reverting would restore `published` revisions.
+
 ### Task lifecycle
 
 ```
