@@ -1,6 +1,6 @@
 # Loredesk examples
 
-Ready-to-use client configurations and a minimal polling agent runtime for Loredesk.
+Ready-to-use client configurations and a minimal polling agent runtime for Loredesk. For one-click install links and full client setup instructions, see [`docs/install.md`](../docs/install.md).
 
 ## Connection modes
 
@@ -25,6 +25,18 @@ npx loredesk connect agent:assistant --url https://desk.example.com
 
 - Local stdio: copy [`codex/config.toml`](codex/config.toml) into `~/.codex/config.toml`.
 - Network token mode: copy [`codex/config.remote.toml`](codex/config.remote.toml) into `~/.codex/config.toml`, replace the URL with your desk URL, and export `LOREDESK_TOKEN`.
+
+## Gemini CLI
+
+- Extension install: run `gemini extensions install https://github.com/loredesk/loredesk`, which uses the repository-root manifest [`gemini-extension.json`](../gemini-extension.json).
+
+## Windsurf / Devin Desktop
+
+- Local stdio: copy [`windsurf/mcp_config.json`](windsurf/mcp_config.json) into `~/.config/devin/mcp_config.json` (macOS/Linux), `%APPDATA%\devin\mcp_config.json` (Windows), project `.devin/mcp_config.json`, or legacy `~/.codeium/windsurf/mcp_config.json`.
+
+## Zed
+
+- Local stdio: merge [`zed/settings.json`](zed/settings.json) into your Zed `settings.json`.
 
 ## Polling runtime
 

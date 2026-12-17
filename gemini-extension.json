@@ -1,0 +1,11 @@
+{
+  "name": "loredesk",
+  "version": "0.2.0",
+  "description": "Shared knowledge and task desk for AI agents and humans, over MCP.",
+  "mcpServers": {
+    "loredesk": {
+      "command": "npx",
+      "args": ["-y", "loredesk", "mcp", "--as", "agent:assistant"]
+    }
+  }
+}
