@@ -269,6 +269,7 @@ Loredesk does the bookkeeping, your agent does the thinking:
 | `hot` | most read / most cited by tasks since the last sleep |
 | `stale` | frequently read but not updated for a long time |
 | `cold` | low salience, unread for a long time |
+| `scratch_candidates` | *(opt-in via `--sleep-reads-scratch`)* non-expired `agent:*` (`agent` or `task` scope) scratch entries not yet promoted to a live concept with the same value hash; omitted completely when disabled |
 
 The agent can also `search` and `read` freely during sleep, e.g. to spot contradictions that only a model can see.
 
@@ -283,13 +284,15 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 | `archive` | archive a concept (never delete) |
 | `retag` | replace tags |
 | `describe_section` | set the description of a folder, shown in `orient` and `index.md` |
+| `promote` | *(opt-in via `--sleep-reads-scratch`)* create a new `draft` concept from a scratch candidate (never overwrites an existing concept; leaves the scratch entry untouched) |
 
-**4. Commit.** `sleep_end` commits in **one transaction as one change**, so a bad night is undone with a single `revert` (restoring concept bodies, archived concepts, link weights/kinds, salience, and section descriptions). Any staged op whose target concept changed meanwhile is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal); the remaining ops commit together in that same single change. It also writes a `SleepReport` concept under `sleep/<date>` (adding `-2`, `-3`, … if taken) with status `draft`, the *dream journal*: what was merged, relinked, drafted, skipped, and archived, and why. Humans read it with their morning coffee and may publish it if desired.
+**4. Commit.** `sleep_end` commits in **one transaction as one change**, so a bad night is undone with a single `revert` (restoring concept bodies, archived concepts, link weights/kinds, salience, and section descriptions, and tombstoning promoted drafts so their scratch candidates may reappear). Any staged op whose target concept (or scratch candidate) changed meanwhile is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal); the remaining ops commit together in that same single change. It also writes a `SleepReport` concept under `sleep/<date>` (adding `-2`, `-3`, … if taken) with status `draft`, the *dream journal*: what was merged, relinked, promoted (draft id + source actor/key, not the full scratch value), drafted, skipped, and archived, and why. Humans read it with their morning coffee and may publish it if desired.
 
 **Guardrails (enforced by the database, not by prompts):**
 
 - Never deletes, only archives (`merged_into` is stored in `loredesk:` metadata on the archived concept). Everything is revertible (note: tombstone deletion continues to cascade `concept_stats`, which does not affect sleep because sleep never deletes).
-- Draft protection: drafts are read-only during sleep (someone's work in progress). Any op that modifies a draft or touches a link whose source or target is a draft (`rewrite`, `retag`, `merge` `from` or `into`, `archive`, `salience`, or `link` with a draft `src` or `dst`) is rejected with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed. Draft protection always applies even when `--sleep-protect none` is set.
+- Draft protection: drafts are read-only during sleep (someone's work in progress). Any op that modifies a draft or touches a link whose source or target is a draft (`rewrite`, `retag`, `merge` `from` or `into`, `archive`, `salience`, or `link` with a draft `src` or `dst`) is rejected with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed. `promote` only creates **new** `draft` concepts (never modifying or publishing an existing concept), so draft read-only protection is unchanged; once created, a promoted draft is read-only (`DRAFT_PROTECTED`) for all later sleeps until a human publishes or edits it. Draft protection always applies even when `--sleep-protect none` is set.
+- Scratchpad privacy (`--sleep-reads-scratch`, default off): without the flag, sleep never queries `scratch`, `scratch_candidates` is absent from the packet, and `promote` ops are rejected with `SCRATCH_NOT_ENABLED`. Even when enabled, only `agent:*` scratch (`agent` and `task` scope) is ever read; `human:*` scratch is never exposed, scratch entries are never modified or deleted, and promoted concepts are always created as `draft` with `content_author` set to the scratch owner.
 - Human protection (`--sleep-protect human`, default; `--sleep-protect none` disables only human protection while keeping draft protection): content ops (`rewrite`, `retag`, `merge` target body) on concepts whose content author is a `human:*` actor are written as `draft` revisions for a human to publish via `write`; `archive` and `merge` `from` on human-authored concepts are rejected (`HUMAN_PROTECTED`); `link` and `salience` are allowed. Human protection follows the **content author** across reverts: reverting a change keeps the reverter as the audit change/revision actor, while preserving the original content author of the restored revision so repeated sleep+revert cycles never lock agent-authored content (and agent reverts never strip human protection).
 - Op limits per sleep (`--sleep-max-ops`, default `200`, recorded on each `sleeps` row when the sleep begins); the sleep lease expires and auto-aborts (`sleep.aborted`, `SLEEP_NOT_RUNNING`) if the agent dies mid-way — both lazily on the next sleep call and actively on every scheduler tick.
 - Normal writes during sleep are allowed. If a staged op touches a concept that changed meanwhile, that op is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal), and the rest commits together in that same single change.
@@ -302,7 +305,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `012_+` migrations.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status; `012_sleep_scratch` adds `sleeps.reads_scratch` and `scratch_promotions` for opt-in scratchpad promotion). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `013_+` migrations.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -435,10 +438,11 @@ CREATE TABLE sleeps (
   ops          TEXT NOT NULL DEFAULT '[]',      -- staged ops, applied on sleep_end
   change_id    INTEGER REFERENCES changes(id),  -- set on commit
   report_id    TEXT REFERENCES concepts(id),    -- sleep/<date> dream journal
-  max_ops      INTEGER NOT NULL DEFAULT 200,    -- staged op cap recorded at sleep_begin
-  protect      TEXT NOT NULL DEFAULT 'human' CHECK (protect IN ('human','none')),
-  started_at   TEXT NOT NULL,
-  ended_at     TEXT
+  max_ops       INTEGER NOT NULL DEFAULT 200,   -- staged op cap recorded at sleep_begin
+  protect       TEXT NOT NULL DEFAULT 'human' CHECK (protect IN ('human','none')),
+  reads_scratch INTEGER NOT NULL DEFAULT 0 CHECK (reads_scratch IN (0, 1)),
+  started_at    TEXT NOT NULL,
+  ended_at      TEXT
 );
 CREATE INDEX sleeps_state_id ON sleeps(state, id);
 
@@ -560,6 +564,22 @@ CREATE TABLE scratch (
 );
 CREATE INDEX scratch_expires ON scratch(expires_at) WHERE expires_at IS NOT NULL;
 
+-- Markers for opt-in scratchpad promotions during sleep (prevents re-proposing unchanged
+-- scratch while the promoted concept remains live; never exposed to anonymous public-read)
+CREATE TABLE scratch_promotions (
+  id          INTEGER PRIMARY KEY,
+  change_id   INTEGER NOT NULL REFERENCES changes(id),
+  actor       TEXT NOT NULL,
+  scope       TEXT NOT NULL CHECK (scope IN ('agent','task')),
+  task_id     TEXT NOT NULL DEFAULT '',
+  key         TEXT NOT NULL,
+  value_hash  TEXT NOT NULL,
+  concept_id  TEXT NOT NULL,
+  promoted_at TEXT NOT NULL
+);
+CREATE INDEX scratch_promotions_lookup ON scratch_promotions(actor, scope, task_id, key, value_hash);
+CREATE INDEX scratch_promotions_concept ON scratch_promotions(concept_id);
+
 CREATE TABLE webhooks (
   id          TEXT PRIMARY KEY,
   url         TEXT NOT NULL,
@@ -628,7 +648,7 @@ Twenty-one tools for every agent, three more for the sleeper. Every desk decisio
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `NOT_FOUND`, `INVALID_INPUT`, `VERSION_CONFLICT`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `INVALID_INPUT`, `VERSION_CONFLICT`.
 
 ### `orient`
 
@@ -844,7 +864,7 @@ You get events for: tasks assigned to you, tasks you hold by a live lease (inclu
 
 ### `scratch`
 
-Private short-term memory. Not OKF, not versioned, invisible to other agents (the sleeper may read it only if you enable `--sleep-reads-scratch`).
+Private short-term memory. Not OKF, not versioned, invisible to other agents. By default the sleeper never reads scratch either; only when the desk host enables `--sleep-reads-scratch` (`LOREDESK_SLEEP_READS_SCRATCH=1`) does `sleep_begin` include non-expired `agent:*` (`agent` and `task` scope) entries as `scratch_candidates` for opt-in `promote` into new `draft` concepts. `human:*` scratch is never included, and promotion never modifies or deletes the underlying scratch entry.
 
 - `agent` scope (default): notes for yourself, expire after 7 days unless you set `ttl`.
 - `task` scope (pass `task`): working state that comes back in `task_claim` and remains after the task is marked `done` or `cancelled`, for as long as the task exists (no TTL). Save it before you block on a human, get it back when you resume.
@@ -1002,19 +1022,22 @@ In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio prox
     orphans: CandidateRef[];
     broken_links: { src: string; dst: string; src_draft: boolean }[];
     hot: CandidateRef[]; stale: CandidateRef[]; cold: CandidateRef[];
+    scratch_candidates?: ScratchCandidate[]; // present only when reads_scratch = 1
   };
   limits: { max_ops: number; protect: "human" | "none" } }
 
 type CandidateRef = { id: string; type: string; title?: string; draft: boolean; salience: number;
                       reads_since_sleep: number; updated_at: string }
+type ScratchCandidate = { ref: string; actor: string; scope: "agent" | "task"; task_id?: string;
+                          key: string; value: string; value_chars: number; updated_at: string }
 ```
 
 Semantics:
 
 - Runs in one storage transaction (after flushing any buffered read counters). Does not open a `changes` row, does not reset `concept_stats.reads_since_sleep` (resets happen on commit), and emits `sleep.aborted` only when lazily aborting a previously expired sleep.
 - **Lease expiry & concurrency:** lazily marks any `running` sleep whose `lease_until <= now` as `aborted` (`ended_at = now`) and emits `sleep.aborted` (the background scheduler also performs this exact cleanup actively on every tick). If any `running` sleep remains (by any actor), fails with `SLEEP_RUNNING` (`409`).
-- **Change window:** `since_change` is the `head_change` of the last `committed` sleep, or `0` (`c-0`) if none; `head_change` is the current `MAX(changes.id)`. Fails with `NOTHING_TO_DO` (`409`) if there is no change with `id` in `(since_change, head_change]` whose `kind <> 'sleep'`.
-- **Limits:** configured via `--sleep-max-ops` (default `200`) and `--sleep-protect human|none` (default `"human"`) and recorded on the `sleeps` row when the sleep begins (enforced consistently for the duration of that cycle). Beginning a sleep also consumes any pending `sleep.due` marker.
+- **Change window & `NOTHING_TO_DO`:** `since_change` is the `head_change` of the last `committed` sleep, or `0` (`c-0`) if none; `head_change` is the current `MAX(changes.id)`. When `reads_scratch = 0` (default), fails with `NOTHING_TO_DO` (`409`) if there is no change with `id` in `(since_change, head_change]` whose `kind <> 'sleep'` (and never reads `scratch`). When `reads_scratch = 1`, pending unpromoted non-expired `agent:*` scratch candidates also count as work so a sleep can promote them even without new concept changes.
+- **Limits & per-sleep config:** configured via `--sleep-max-ops` (default `200`), `--sleep-protect human|none` (default `"human"`), and `--sleep-reads-scratch` (default off) and recorded on the `sleeps` row (`max_ops`, `protect`, `reads_scratch`) when the sleep begins so the cycle's behaviour is fixed for its duration. Beginning a sleep also consumes any pending `sleep.due` marker.
 - **Draft visibility in the packet:** draft concepts stay in the dream packet so the sleeper can see them, and every packet entry carries an explicit draft flag (`CandidateRef.draft`, `near_duplicates[].a_draft` / `b_draft`, `broken_links[].src_draft`). Drafts are read-only during sleep (someone's work in progress); the sleep may at most mention them in the dream journal.
 - **Path-prefix ACL (planned):** once path-prefix access control lands, `sleep_begin` must filter all packet sections to concepts the calling sleeper actor is permitted to read so restricted prefixes are never leaked through the dream packet.
 - **Deterministic dream packet** (no LLM calls; identical DB state and `now` produce a byte-identical packet; archived concepts are excluded everywhere; missing `concept_stats` rows default to `salience = 0.5`, `reads = 0`, `reads_since_sleep = 0`, `cited_by_tasks = 0`; every list is truncated to `max_candidates`):
@@ -1025,6 +1048,7 @@ Semantics:
   - `hot`: non-archived concepts with `reads_since_sleep + cited_by_tasks > 0`, ordered by `(reads_since_sleep + cited_by_tasks)` desc then `id` asc.
   - `stale`: non-archived concepts with `reads >= 3` and `updated_at` older than `30` days before `now`, ordered by `reads` desc, `updated_at` asc, `id` asc.
   - `cold`: non-archived concepts with `salience < 0.3`, `(last_read_at IS NULL OR older than 30 days)`, and `updated_at` older than `30` days before `now`, ordered by `salience` asc then `id` asc.
+  - `scratch_candidates` *(present only when `reads_scratch = 1`; key omitted completely and `scratch` never queried when `reads_scratch = 0`)*: non-expired `agent:*` scratch entries (`scope` `'agent'` or `'task'`; never `human:*` scratch), ordered deterministically by `updated_at` desc then `actor, scope, task_id, key` asc, capped at `min(max_candidates, 25)` (`SCRATCH_CANDIDATE_LIMIT = 25`), excluding entries already recorded in `scratch_promotions` whose `concept_id` still exists as a live (non-tombstoned) concept and whose `value_hash` is unchanged. Each entry includes an opaque deterministic `ref` encoding `(actor, scope, task_id, key)` plus the SHA-256 hash of the stored value, `value` truncated to `1000` characters (`SCRATCH_CANDIDATE_MAX_VALUE_CHARS = 1000`), and `value_chars` (full formatted character length).
 
 Errors: `SLEEP_RUNNING` (`409`), `NOT_SLEEPER` (`403`), `NOTHING_TO_DO` (`409`), `INVALID_ARGUMENT` / `INVALID_INPUT` (`400`).
 
@@ -1045,6 +1069,8 @@ Validates and stages operations in `sleeps.ops`. Nothing becomes visible in conc
     | { op: "archive"; id: string; why: string }
     | { op: "retag"; id: string; tags: string[]; why?: string }
     | { op: "describe_section"; path: string; description: string; why?: string }
+    | { op: "promote"; scratch_ref: string; id: string; title?: string; type?: string;
+        description?: string; tags?: string[]; body?: string; why: string }
   )[] }
 // output
 { staged: number;
@@ -1058,7 +1084,8 @@ Semantics:
 - **Ownership & lease:** only the sleep's own actor (who must still hold the `sleeper` role: `NOT_SLEEPER` `403` otherwise; another sleeper's sleep returns `FORBIDDEN` `403`). Unknown `sleep_id` returns `NOT_FOUND` (`404`). A sleep whose state is not `running` returns `SLEEP_NOT_RUNNING` (`409`). If the lease expired (`lease_until <= now`), the sleep is marked `aborted`, `sleep.aborted` is emitted, and the call fails with `SLEEP_NOT_RUNNING` (`409`).
 - **Op limit:** across the whole sleep cycle, staged ops are capped at `max_ops` (default `200`). Ops beyond the limit are rejected per-op with code `OP_LIMIT` (rejected ops do not consume the budget).
 - **Per-op validation:** invalid ops are reported in `rejected` rather than throwing: unknown concept or non-existent `(src, dst)` link (`NOT_FOUND`), invalid arguments (`INVALID_INPUT`), or `rewrite` `expected_version` mismatch at staging (`VERSION_CONFLICT`). Each staged op records the target concept version(s) seen at staging for commit-time conflict detection.
-- **Draft protection:** drafts are read-only during sleep (someone's work in progress) and draft protection always stays active even when `protect: "none"`. Every op targeting a draft (`rewrite`, `retag`, `archive`, `salience`, `merge` where `from` or `into` is a draft, and `link` where `src` or `dst` is a draft) is rejected per-op with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed.
+- **Draft protection:** drafts are read-only during sleep (someone's work in progress) and draft protection always stays active even when `protect: "none"`. Every op targeting a draft (`rewrite`, `retag`, `archive`, `salience`, `merge` where `from` or `into` is a draft, and `link` where `src` or `dst` is a draft) is rejected per-op with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed. `promote` only creates **new** `draft` concepts and never targets or modifies any existing draft or published concept, so draft read-only protection is unchanged; a promoted draft is then read-only (`DRAFT_PROTECTED`) for all later sleeps until a human publishes or edits it.
+- **Scratchpad promotion (`promote`):** requires `reads_scratch = 1` on the running sleep row, otherwise rejected per-op with `SCRATCH_NOT_ENABLED` (without touching `scratch` or consuming `max_ops`). `scratch_ref` must decode to an `agent:*` scratch entry (`INVALID_INPUT` if malformed or non-agent) that currently exists and is non-expired (`NOT_FOUND` otherwise) with an unchanged value hash (`VERSION_CONFLICT` otherwise). `id` must be a valid concept id (`INVALID_INPUT` otherwise) that does not already exist as any live concept (draft, published, or archived) and is not already targeted by another staged `promote` op in the same sleep (`VERSION_CONFLICT`). Counts against `max_ops` (`OP_LIMIT`). `body` is optional and defaults at commit to the full formatted scratch value (the sleeper may edit/condense it; core never calls an LLM).
 - **Human protection (`protect: "human"`):** for concepts whose effective content author (`concept_revisions.content_author`, following revert chains while keeping the reverter as the audit actor) is a `human:*` actor, content ops (`rewrite`, `retag`, and `merge` into a human-authored target) are staged as draft revisions (committed with `status: "draft"` for a human to publish via `write`) and their 0-based indexes are returned in `drafted`; `archive` of a human-authored concept and `merge` `from` a human-authored concept are rejected per-op with `HUMAN_PROTECTED`. `link` and `salience` are allowed.
 
 Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_NOT_RUNNING` (`409`), `INVALID_ID` / `INVALID_INPUT` (`400`).
@@ -1086,9 +1113,10 @@ Semantics:
   - **`archive`:** sets `status = "archived"` (never deletes).
   - **`retag`:** replaces `tags` (writes `draft` if human-protected).
   - **`describe_section`:** updates `sections` via `ChangeService` and records prior description in `change_meta`.
-  - **Dream journal:** writes a `SleepReport` concept at `sleep/<YYYY-MM-DD>` (appending `-2`, `-3`, … if taken) with `status: "draft"` (so it stays hidden from anonymous `public-read` callers until a human publishes it) containing `summary`, applied operations with their `why`, drafted operations, and skipped conflicts. Committed even when all staged ops conflicted.
+  - **`promote`:** re-checks that `id` is still free (no live concept) and that the scratch entry is still non-expired with the same value hash (otherwise skips and lists `{ op_index, id }` in `conflicts`). Creates the new concept with `status = "draft"` (default `type = "Concept"`, default `body` = full formatted scratch value) via `ChangeService` in the same `kind = 'sleep'` change (attributed to the sleeper as change actor, with `concept_revisions.content_author` set to the scratch owner), records the marker in `scratch_promotions`, and leaves the `scratch` entry untouched. Emits no new anonymous-visible events.
+  - **Dream journal:** writes a `SleepReport` concept at `sleep/<YYYY-MM-DD>` (appending `-2`, `-3`, … if taken) with `status: "draft"` (so it stays hidden from anonymous `public-read` callers until a human publishes it) containing `summary`, applied operations with their `why`, promoted drafts (`id` + source actor/key, not the full scratch value), drafted operations, and skipped conflicts. Committed even when all staged ops conflicted.
   - Updates `sleeps` (`state = 'committed'`, `change_id`, `report_id`, `ended_at`), resets `concept_stats.reads_since_sleep = 0` for all concepts, and emits `sleep.committed` (`{ sleep_id, change, report_id, applied, conflicts }`).
-  - **Atomic revert:** calling `revert` on the sleep's `change_id` (`c-<n>`) restores all modified/archived concepts, tombstones the dream journal, and restores exact pre-sleep link weights/kinds, salience scores, and section descriptions from `change_meta` in one transaction.
+  - **Atomic revert:** calling `revert` on the sleep's `change_id` (`c-<n>`) restores all modified/archived concepts, tombstones promoted drafts and the dream journal (allowing reverted scratch candidates to reappear in later sleeps because their marker target is no longer live), and restores exact pre-sleep link weights/kinds, salience scores, and section descriptions from `change_meta` in one transaction.
 
 Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_NOT_RUNNING` (`409`), `INVALID_ID` / `INVALID_INPUT` (`400`).
 
@@ -1227,9 +1255,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--sleep-after <n>` | `LOREDESK_SLEEP_AFTER` | off | Emit `sleep.due` when at least `N` non-sleep changes have occurred since the last committed sleep |
 | `--sleep-max-ops <n>` | `LOREDESK_SLEEP_MAX_OPS` | `200` | Maximum staged ops per sleep cycle (recorded on the `sleeps` row at `sleep_begin`) |
 | `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
-| `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | *(planned v0.2)* Allow the sleeper to read agent and task scratchpads as promotion candidates; off by default |
-
-Planned v0.2 sleep flag: `--sleep-reads-scratch`.
+| `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | Opt-in: allow the sleeper to read non-expired `agent:*` (`agent` and `task` scope) scratchpads as `scratch_candidates` and stage `promote` ops creating new `draft` concepts; off by default, recorded on each `sleeps` row and persisted for `loredesk sleep --status` |
 
 ---
 

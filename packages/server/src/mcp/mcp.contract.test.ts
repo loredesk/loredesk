@@ -1571,4 +1571,106 @@ describe("MCP contract tests", () => {
     }
     expect(await running.desk.actors.hasRole("agent:regular", "sleeper")).toBe(false);
   });
+
+  it("supports scratchpad promotion over MCP (default off -> SCRATCH_NOT_ENABLED; embedded stdio with readsScratch=true -> scratch_candidates + promote)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-mcp-scratch-promote-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    // Seed sleeper role and agent scratch on disk
+    const setupDesk = await openDesk({ path: dbPath });
+    await setupDesk.actors.grantRole("agent:night", "sleeper");
+    await setupDesk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "deploy-checklist",
+      value: "Always run smoke tests after migration.",
+    });
+    await setupDesk.scratch.scratch("human:patryk", {
+      op: "set",
+      key: "human-private",
+      value: "Never expose to sleeper.",
+    });
+    await setupDesk.close();
+
+    // 1. Default embedded stdio (readsScratch off): NOTHING_TO_DO when only scratch exists
+    const [clientOffTransport, serverOffTransport] = InMemoryTransport.createLinkedPair();
+    const offHandle = await startStdioMcp({
+      actor: "agent:night",
+      dbPath,
+      transport: serverOffTransport,
+    });
+    cleanups.push(() => offHandle.close());
+    const offClient = new Client({ name: "sleeper-off", version: "0.1.0" });
+    await offClient.connect(clientOffTransport);
+    cleanups.push(() => offClient.close());
+
+    const offBeginErr = await callErr(offClient, "sleep_begin", {});
+    expect(offBeginErr.error.code).toBe("NOTHING_TO_DO");
+
+    await offClient.close();
+    await offHandle.close();
+
+    // 2. Embedded stdio with sleep: { readsScratch: true }
+    const [clientOnTransport, serverOnTransport] = InMemoryTransport.createLinkedPair();
+    const onHandle = await startStdioMcp({
+      actor: "agent:night",
+      dbPath,
+      sleep: { readsScratch: true },
+      transport: serverOnTransport,
+    });
+    cleanups.push(() => onHandle.close());
+    const onClient = new Client({ name: "sleeper-on", version: "0.1.0" });
+    await onClient.connect(clientOnTransport);
+    cleanups.push(() => onClient.close());
+
+    const rawBegun = (await onClient.callTool({
+      name: "sleep_begin",
+      arguments: {},
+    })) as ToolCallResult;
+    expect(rawBegun.isError).not.toBe(true);
+    const begun = SleepBeginOutputSchema.parse(parseToolJson(rawBegun));
+    expect(begun.packet.scratch_candidates).toHaveLength(1);
+    const cand = begun.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+    expect(cand.actor).toBe("agent:worker");
+    expect(cand.key).toBe("deploy-checklist");
+
+    const rawApplied = (await onClient.callTool({
+      name: "sleep_apply",
+      arguments: {
+        sleep_id: begun.sleep_id,
+        ops: [
+          {
+            op: "promote",
+            scratch_ref: cand.ref,
+            id: "ops/deploy-checklist",
+            title: "Deploy Checklist",
+            why: "Shared ops note from agent scratch",
+          },
+        ],
+      },
+    })) as ToolCallResult;
+    expect(rawApplied.isError).not.toBe(true);
+    const applied = SleepApplyOutputSchema.parse(parseToolJson(rawApplied));
+    expect(applied).toEqual({ staged: 1, rejected: [], ops_left: 199 });
+
+    const rawEnded = (await onClient.callTool({
+      name: "sleep_end",
+      arguments: {
+        sleep_id: begun.sleep_id,
+        commit: true,
+        summary: "Promoted deploy checklist draft.",
+      },
+    })) as ToolCallResult;
+    expect(rawEnded.isError).not.toBe(true);
+    const ended = SleepEndOutputSchema.parse(parseToolJson(rawEnded));
+    expect(ended).toMatchObject({ state: "committed", applied: 1, conflicts: [] });
+
+    const readOut = await callOk(onClient, "read", { ids: ["ops/deploy-checklist"] });
+    expect(readOut.concepts[0]).toMatchObject({
+      id: "ops/deploy-checklist",
+      status: "draft",
+      body: "Always run smoke tests after migration.",
+    });
+  });
 });

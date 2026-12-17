@@ -589,6 +589,17 @@ export const BrokenLinkCandidateSchema = z.object({
   src_draft: z.boolean(),
 });
 
+export const ScratchCandidateSchema = z.object({
+  ref: z.string(),
+  actor: z.string(),
+  scope: z.enum(["agent", "task"]),
+  task_id: z.string().optional(),
+  key: z.string(),
+  value: z.string(),
+  value_chars: z.number().int().nonnegative(),
+  updated_at: z.string(),
+});
+
 export const DreamPacketSchema = z.object({
   changed: z.array(CandidateRefSchema),
   near_duplicates: z.array(NearDuplicateCandidateSchema),
@@ -597,6 +608,7 @@ export const DreamPacketSchema = z.object({
   hot: z.array(CandidateRefSchema),
   stale: z.array(CandidateRefSchema),
   cold: z.array(CandidateRefSchema),
+  scratch_candidates: z.array(ScratchCandidateSchema).optional(),
 });
 
 export const SleepLimitsSchema = z.object({
@@ -686,6 +698,21 @@ export const SleepDescribeSectionOpSchema = z.object({
   why: z.string().optional().describe("Short explanation recorded in the dream journal"),
 });
 
+export const SleepPromoteOpSchema = z.object({
+  op: z.literal("promote"),
+  scratch_ref: z.string().describe("Opaque scratch candidate ref from sleep_begin"),
+  id: z.string().describe("New target concept id (must not already exist as a live concept)"),
+  title: z.string().optional().describe("Optional title for the new draft concept"),
+  type: z.string().optional().describe("Optional OKF concept type (default 'Concept')"),
+  description: z.string().optional().describe("Optional short description"),
+  tags: z.array(z.string()).optional().describe("Optional tags"),
+  body: z
+    .string()
+    .optional()
+    .describe("Optional Markdown body (defaults to the scratch entry value)"),
+  why: z.string().describe("Short explanation recorded in the dream journal"),
+});
+
 export const SleepOpSchema = z.discriminatedUnion("op", [
   SleepRewriteOpSchema,
   SleepMergeOpSchema,
@@ -694,6 +721,7 @@ export const SleepOpSchema = z.discriminatedUnion("op", [
   SleepArchiveOpSchema,
   SleepRetagOpSchema,
   SleepDescribeSectionOpSchema,
+  SleepPromoteOpSchema,
 ]);
 
 export const SleepApplyInputSchema = z.object({
@@ -1011,7 +1039,7 @@ export const SLEEPER_TOOL_CONTRACTS = {
   sleep_apply: {
     name: "sleep_apply",
     description:
-      "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+      "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     input: SleepApplyInputSchema,
     output: SleepApplyOutputSchema,
   },

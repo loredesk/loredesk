@@ -23,6 +23,8 @@ export interface SleepConfig extends SleepTriggerConfig {
   maxOps?: number;
   /** Protection mode: 'human' (default) or 'none' (draft protection always stays). */
   protect?: SleepProtectMode;
+  /** Opt-in: allow sleep to read agent/task scratchpads for draft promotion (default false). */
+  readsScratch?: boolean;
 }
 
 export interface PersistedSleepConfig {
@@ -31,6 +33,7 @@ export interface PersistedSleepConfig {
   after: number | null;
   max_ops: number;
   protect: SleepProtectMode;
+  reads_scratch?: boolean;
   updated_at: string;
 }
 

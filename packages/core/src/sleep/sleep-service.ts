@@ -3,6 +3,7 @@ import { type ChangeScope, ChangeService } from "../concepts/change-service.js";
 import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { formatChangeId, parseActorId } from "../ids.js";
+import { DEFAULT_CONCEPT_TYPE } from "../okf/types.js";
 import {
   type PersistedSleepConfig,
   SLEEP_SETTING_ANCHOR_AT,
@@ -12,6 +13,12 @@ import {
   validateSleepMaxOps,
   validateSleepProtect,
 } from "../scheduler/config.js";
+import {
+  decodeScratchRef,
+  formatScratchValueText,
+  getAgentScratchEntryForSleep,
+  hashScratchValue,
+} from "../scratch/scratch-service.js";
 import type { Storage } from "../storage/types.js";
 import {
   renderDreamJournalBody,
@@ -27,16 +34,21 @@ import {
   DEFAULT_MAX_CANDIDATES,
   DEFAULT_SLEEP_MAX_OPS,
   type DreamPacket,
+  loadScratchCandidates,
   MAX_MAX_CANDIDATES,
   MIN_MAX_CANDIDATES,
+  SCRATCH_CANDIDATE_LIMIT,
+  type ScratchCandidate,
 } from "./packet.js";
 
 export const DEFAULT_SLEEP_LEASE_SECONDS = 1800;
 export const MIN_SLEEP_LEASE_SECONDS = 60;
 export const MAX_SLEEP_LEASE_SECONDS = 86400;
 
-/** Default human-edit protection mode (configurable via CLI flag in a later PR). */
+/** Default human-edit protection mode (configurable via --sleep-protect). */
 export const DEFAULT_SLEEP_PROTECT = "human" as const;
+/** Default opt-in scratchpad promotion mode (off by default for privacy). */
+export const DEFAULT_SLEEP_READS_SCRATCH = false;
 
 export type SleepProtectMode = "human" | "none";
 export type SleepState = "running" | "committed" | "aborted";
@@ -98,6 +110,7 @@ export interface SleepRunSummary {
   change_id?: string;
   report_id?: string;
   limits: SleepLimits;
+  reads_scratch: boolean;
 }
 
 export interface SleepStatus {
@@ -112,6 +125,7 @@ export interface SleepStatus {
     after: number | null;
     max_ops: number;
     protect: SleepProtectMode;
+    reads_scratch: boolean;
     updated_at: string | null;
   };
   next_due: {
@@ -132,6 +146,8 @@ export interface SleepServiceOptions {
   maxOps?: number;
   /** Human-edit protection mode (default "human"). */
   protect?: SleepProtectMode;
+  /** Opt-in: allow sleep to read agent/task scratchpads for draft promotion (default false). */
+  readsScratch?: boolean;
   /**
    * Optional hook invoked inside the commit transaction immediately after each
    * staged op is applied (used by atomicity/rollback tests to inject mid-commit faults).
@@ -149,6 +165,7 @@ interface SleepRow {
   ops: string;
   max_ops: number;
   protect: SleepProtectMode;
+  reads_scratch: number;
 }
 
 interface SleepStatusRow extends SleepRow {
@@ -256,7 +273,7 @@ async function assertSleeperRole(tx: Storage, actorId: string): Promise<void> {
 
 async function loadOwnedSleep(tx: Storage, actorId: string, sleepId: number): Promise<SleepRow> {
   const row = await tx.get<SleepRow>(
-    "SELECT id, actor, state, since_change, head_change, lease_until, ops, max_ops, protect FROM sleeps WHERE id = ?",
+    "SELECT id, actor, state, since_change, head_change, lease_until, ops, max_ops, protect, reads_scratch FROM sleeps WHERE id = ?",
     [sleepId],
   );
   if (!row) {
@@ -317,6 +334,7 @@ function toSleepRunSummary(row: SleepStatusRow): SleepRunSummary {
       max_ops: row.max_ops,
       protect: row.protect,
     },
+    reads_scratch: row.reads_scratch === 1,
   };
   if (row.ended_at !== null) summary.ended_at = row.ended_at;
   if (row.change_id !== null) summary.change_id = formatChangeId(row.change_id);
@@ -334,6 +352,7 @@ export class SleepService {
   readonly #flushReadStats: (() => Promise<void>) | undefined;
   readonly #maxOps: number;
   readonly #protect: SleepProtectMode;
+  readonly #readsScratch: boolean;
   readonly #onOpApplied: ((index: number, op: SleepOp) => void | Promise<void>) | undefined;
 
   constructor(options: SleepServiceOptions) {
@@ -344,6 +363,7 @@ export class SleepService {
       options.maxOps !== undefined ? validateSleepMaxOps(options.maxOps) : DEFAULT_SLEEP_MAX_OPS;
     this.#protect =
       options.protect !== undefined ? validateSleepProtect(options.protect) : DEFAULT_SLEEP_PROTECT;
+    this.#readsScratch = options.readsScratch ?? DEFAULT_SLEEP_READS_SCRATCH;
     this.#onOpApplied = options.onOpApplied;
   }
 
@@ -395,7 +415,15 @@ export class SleepService {
         "SELECT id FROM changes WHERE id > ? AND id <= ? AND kind <> 'sleep' LIMIT 1",
         [sinceChange, headChange],
       );
-      if (!workRow) {
+      let scratchCandidates: ScratchCandidate[] | undefined;
+      if (this.#readsScratch) {
+        scratchCandidates = await loadScratchCandidates(
+          tx,
+          now,
+          Math.min(maxCandidates, SCRATCH_CANDIDATE_LIMIT),
+        );
+      }
+      if (!workRow && (!scratchCandidates || scratchCandidates.length === 0)) {
         throw new LoredeskError(
           "NOTHING_TO_DO",
           `No non-sleep changes since ${formatChangeId(sinceChange)}`,
@@ -409,12 +437,20 @@ export class SleepService {
         head_change: headChange,
         now,
         max_candidates: maxCandidates,
+        reads_scratch: this.#readsScratch,
+        ...(scratchCandidates !== undefined
+          ? { precomputed_scratch_candidates: scratchCandidates }
+          : {}),
       });
 
       const leaseUntil = new Date(Date.parse(now) + leaseSeconds * 1000).toISOString();
-      const inserted = await tx.run(
-        `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, ops, max_ops, protect, started_at)
-         VALUES (?, 'running', ?, ?, ?, ?, '[]', ?, ?, ?)`,
+      const inserted = await tx.get<{ id: number }>(
+        `INSERT INTO sleeps (
+           actor, state, since_change, head_change, lease_until, packet, ops,
+           max_ops, protect, reads_scratch, started_at
+         )
+         VALUES (?, 'running', ?, ?, ?, ?, '[]', ?, ?, ?, ?)
+         RETURNING id`,
         [
           ref.id,
           sinceChange,
@@ -423,14 +459,18 @@ export class SleepService {
           JSON.stringify(packet),
           this.#maxOps,
           this.#protect,
+          this.#readsScratch ? 1 : 0,
           now,
         ],
       );
+      if (!inserted) {
+        throw new Error("Failed to insert sleep row");
+      }
       // Consumes any pending `sleep.due` marker so a later cycle can notify again.
       await tx.run("DELETE FROM desk_settings WHERE key = ?", [SLEEP_SETTING_DUE_PENDING]);
 
       return {
-        sleep_id: inserted.lastInsertRowid,
+        sleep_id: inserted.id,
         since_change: formatChangeId(sinceChange),
         packet,
         limits: {
@@ -479,6 +519,11 @@ export class SleepService {
         const existingStaged = parseStagedOps(sleepRow.ops);
         const sleepMaxOps = sleepRow.max_ops;
         const sleepProtect = sleepRow.protect;
+        const sleepReadsScratch = sleepRow.reads_scratch === 1;
+        const stagedPromoteIds = new Set<string>();
+        for (const item of existingStaged) {
+          if (item.op.op === "promote") stagedPromoteIds.add(item.op.id);
+        }
         const newlyStaged: StagedSleepOp[] = [];
         const rejected: SleepRejectedOp[] = [];
         const drafted: number[] = [];
@@ -503,7 +548,11 @@ export class SleepService {
             continue;
           }
 
-          const check = await validateSleepOpForStaging(tx, op, sleepProtect);
+          const check = await validateSleepOpForStaging(tx, op, sleepProtect, {
+            readsScratch: sleepReadsScratch,
+            now: scope.now,
+            stagedPromoteIds,
+          });
           if (!check.ok) {
             rejected.push({
               index: i,
@@ -514,6 +563,9 @@ export class SleepService {
           }
 
           newlyStaged.push(check.staged);
+          if (check.staged.op.op === "promote") {
+            stagedPromoteIds.add(check.staged.op.id);
+          }
           if (check.staged.drafted) {
             drafted.push(i);
           }
@@ -639,6 +691,7 @@ export class SleepService {
 
         const applied: StagedSleepOp[] = [];
         const draftedApplied: StagedSleepOp[] = [];
+        const promotedApplied: StagedSleepOp[] = [];
         const conflicts: SleepConflict[] = [];
         const journalConflicts: { op_index: number; id: string; staged: StagedSleepOp }[] = [];
 
@@ -835,6 +888,65 @@ export class SleepService {
               applied.push(staged);
               break;
             }
+
+            case "promote": {
+              if (sleepRow.reads_scratch !== 1) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
+              const meta = staged.promote ?? decodeScratchRef(op.scratch_ref);
+              if (!meta) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
+              const existingConcept = await tx.get<{ id: string }>(
+                "SELECT id FROM concepts WHERE id = ?",
+                [op.id],
+              );
+              if (existingConcept) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
+              const scratchEntry = await getAgentScratchEntryForSleep(tx, meta, scope.now);
+              if (!scratchEntry || hashScratchValue(scratchEntry.value) !== meta.value_hash) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
+
+              const next: ConceptState = {
+                type: op.type ?? DEFAULT_CONCEPT_TYPE,
+                tags: op.tags !== undefined ? [...op.tags] : [],
+                extra: {},
+                status: "draft",
+                body: op.body !== undefined ? op.body : formatScratchValueText(scratchEntry.value),
+              };
+              if (op.title !== undefined) next.title = op.title;
+              if (op.description !== undefined) next.description = op.description;
+
+              await scope.put(op.id, next, { contentAuthor: meta.actor });
+              const promoteChangeId = scope.changeId();
+              if (promoteChangeId === undefined) {
+                throw new Error("Promote op did not open a change");
+              }
+              await tx.run(
+                `INSERT INTO scratch_promotions (
+                   change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  promoteChangeId,
+                  meta.actor,
+                  meta.scope,
+                  meta.task_id,
+                  meta.key,
+                  meta.value_hash,
+                  op.id,
+                  scope.now,
+                ],
+              );
+              applied.push(staged);
+              promotedApplied.push(staged);
+              break;
+            }
           }
           await this.#onOpApplied?.(i, op);
         }
@@ -846,6 +958,7 @@ export class SleepService {
           summary: input.summary,
           applied,
           drafted: draftedApplied,
+          promoted: promotedApplied,
           conflicts: journalConflicts,
         });
         await scope.put(report.id, {
@@ -912,13 +1025,13 @@ export class SleepService {
         await Promise.all([
           db.all<SleepStatusRow>(
             `SELECT id, actor, state, since_change, head_change, lease_until, ops,
-                    change_id, report_id, max_ops, protect, started_at, ended_at
+                    change_id, report_id, max_ops, protect, reads_scratch, started_at, ended_at
              FROM sleeps ORDER BY id DESC LIMIT ?`,
             [safeLimit],
           ),
           db.get<SleepStatusRow>(
             `SELECT id, actor, state, since_change, head_change, lease_until, ops,
-                    change_id, report_id, max_ops, protect, started_at, ended_at
+                    change_id, report_id, max_ops, protect, reads_scratch, started_at, ended_at
              FROM sleeps WHERE state = 'running' ORDER BY id DESC LIMIT 1`,
           ),
           db.get<{ head_change: number; started_at: string; ended_at: string | null }>(
@@ -980,6 +1093,7 @@ export class SleepService {
         after: persistedConfig?.after ?? null,
         max_ops: persistedConfig?.max_ops ?? this.#maxOps,
         protect: persistedConfig?.protect ?? this.#protect,
+        reads_scratch: persistedConfig?.reads_scratch ?? this.#readsScratch,
         updated_at: persistedConfig?.updated_at ?? null,
       };
 

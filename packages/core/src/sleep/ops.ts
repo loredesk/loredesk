@@ -5,6 +5,12 @@ import { contentAuthorOf, normalizeSectionPath } from "../concepts/change-servic
 import type { ConceptStatus } from "../frontmatter.js";
 import { isValidConceptId } from "../ids.js";
 import { resolveLinkTarget, WIKI_LINK_RE } from "../links.js";
+import {
+  type DecodedScratchRef,
+  decodeScratchRef,
+  getAgentScratchEntryForSleep,
+  hashScratchValue,
+} from "../scratch/scratch-service.js";
 import type { Storage } from "../storage/types.js";
 import type { SleepProtectMode } from "./sleep-service.js";
 
@@ -64,6 +70,18 @@ export interface SleepDescribeSectionOp {
   why?: string;
 }
 
+export interface SleepPromoteOp {
+  op: "promote";
+  scratch_ref: string;
+  id: string;
+  title?: string;
+  type?: string;
+  description?: string;
+  tags?: string[];
+  body?: string;
+  why: string;
+}
+
 export type SleepOp =
   | SleepRewriteOp
   | SleepMergeOp
@@ -71,12 +89,14 @@ export type SleepOp =
   | SleepSalienceOp
   | SleepArchiveOp
   | SleepRetagOp
-  | SleepDescribeSectionOp;
+  | SleepDescribeSectionOp
+  | SleepPromoteOp;
 
 export type SleepOpRejectionCode =
   | "OP_LIMIT"
   | "DRAFT_PROTECTED"
   | "HUMAN_PROTECTED"
+  | "SCRATCH_NOT_ENABLED"
   | "NOT_FOUND"
   | "INVALID_INPUT"
   | "VERSION_CONFLICT";
@@ -92,11 +112,24 @@ export interface SleepConflict {
   id: string;
 }
 
+/** Decoded scratch source metadata persisted alongside a staged `promote` op. */
+export type StagedPromoteMeta = DecodedScratchRef;
+
 /** Staged op persisted in `sleeps.ops` with staging-time target versions and human-draft flag. */
 export interface StagedSleepOp {
   op: SleepOp;
   expected_versions: Record<string, number>;
   drafted: boolean;
+  promote?: StagedPromoteMeta;
+}
+
+export interface StageValidationOptions {
+  /** Whether the running sleep has `reads_scratch = 1` (default false). */
+  readsScratch?: boolean;
+  /** Current ISO 8601 UTC timestamp for scratch expiry validation. */
+  now?: string;
+  /** Concept ids already targeted by staged `promote` ops in this sleep cycle. */
+  stagedPromoteIds?: ReadonlySet<string>;
 }
 
 interface ConceptMetaRow {
@@ -140,6 +173,7 @@ export async function validateSleepOpForStaging(
   tx: Storage,
   op: SleepOp,
   protect: SleepProtectMode,
+  options: StageValidationOptions = {},
 ): Promise<StageValidationResult> {
   if (!op || typeof op !== "object" || typeof op.op !== "string") {
     return { ok: false, code: "INVALID_INPUT", message: "Operation must be an object with 'op'" };
@@ -568,6 +602,116 @@ export async function validateSleepOpForStaging(
       };
     }
 
+    case "promote": {
+      if (options.readsScratch !== true) {
+        return {
+          ok: false,
+          code: "SCRATCH_NOT_ENABLED",
+          message: "Scratchpad promotion is disabled for this sleep (enable --sleep-reads-scratch)",
+        };
+      }
+      if (!isNonEmptyString(op.scratch_ref)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "promote requires a non-empty 'scratch_ref'",
+        };
+      }
+      const decoded = decodeScratchRef(op.scratch_ref);
+      if (!decoded) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "Invalid scratch_ref",
+        };
+      }
+      if (!isValidConceptId(op.id)) {
+        return { ok: false, code: "INVALID_INPUT", message: `Invalid concept id '${op.id}'` };
+      }
+      if (!isNonEmptyString(op.why)) {
+        return { ok: false, code: "INVALID_INPUT", message: "promote requires a non-empty 'why'" };
+      }
+      if (op.type !== undefined && !isNonEmptyString(op.type)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "promote 'type' must be a non-empty string when provided",
+        };
+      }
+      if (op.title !== undefined && typeof op.title !== "string") {
+        return { ok: false, code: "INVALID_INPUT", message: "promote 'title' must be a string" };
+      }
+      if (op.description !== undefined && typeof op.description !== "string") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "promote 'description' must be a string",
+        };
+      }
+      if (op.tags !== undefined && !isStringArray(op.tags)) {
+        return { ok: false, code: "INVALID_INPUT", message: "promote 'tags' must be strings" };
+      }
+      if (op.body !== undefined && typeof op.body !== "string") {
+        return { ok: false, code: "INVALID_INPUT", message: "promote 'body' must be a string" };
+      }
+
+      // Never allow promote to overwrite or target any existing live concept (draft, published, or archived).
+      const existing = await loadConceptMeta(tx, op.id);
+      if (existing) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `Concept '${op.id}' already exists; promote can only create new draft concepts`,
+        };
+      }
+      if (options.stagedPromoteIds?.has(op.id)) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `Concept '${op.id}' is already targeted by another staged promote op in this sleep`,
+        };
+      }
+
+      const now = options.now ?? new Date(0).toISOString();
+      const scratchEntry = await getAgentScratchEntryForSleep(tx, decoded, now);
+      if (!scratchEntry) {
+        return {
+          ok: false,
+          code: "NOT_FOUND",
+          message: `Scratch entry '${decoded.actor}/${decoded.key}' does not exist or has expired`,
+        };
+      }
+      if (hashScratchValue(scratchEntry.value) !== decoded.value_hash) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `Scratch entry '${decoded.actor}/${decoded.key}' changed since sleep_begin`,
+        };
+      }
+
+      const cleanOp: SleepPromoteOp = {
+        op: "promote",
+        scratch_ref: op.scratch_ref,
+        id: op.id,
+        why: op.why.trim(),
+      };
+      if (op.title !== undefined) cleanOp.title = op.title;
+      if (op.type !== undefined) cleanOp.type = op.type.trim();
+      if (op.description !== undefined) cleanOp.description = op.description;
+      if (op.tags !== undefined) cleanOp.tags = [...op.tags];
+      if (op.body !== undefined) cleanOp.body = op.body;
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: {},
+          drafted: false,
+          promote: decoded,
+        },
+      };
+    }
+
     default: {
       const unknownOp = op as { op?: unknown };
       return {
@@ -813,6 +957,13 @@ export function rewriteMarkdownLinks(
   return out;
 }
 
+function formatPromoteSource(meta: StagedPromoteMeta | undefined): string {
+  if (!meta) return "scratch";
+  return meta.scope === "task" && meta.task_id !== ""
+    ? `${meta.actor} (${meta.task_id}) / ${meta.key}`
+    : `${meta.actor} / ${meta.key}`;
+}
+
 /** Formats one sleep op as a single readable Markdown bullet for the dream journal. */
 export function formatOpJournalLine(staged: StagedSleepOp): string {
   const { op, drafted } = staged;
@@ -836,6 +987,8 @@ export function formatOpJournalLine(staged: StagedSleepOp): string {
       return `- **retag** \`${op.id}\` → [${op.tags.join(", ")}]${draftNote}${why}`;
     case "describe_section":
       return `- **describe_section** \`${op.path}/\`${why}`;
+    case "promote":
+      return `- **promote** \`${op.id}\` *(draft from \`${formatPromoteSource(staged.promote)}\`)*${why}`;
   }
 }
 
@@ -843,6 +996,7 @@ export interface DreamJournalInput {
   summary: string;
   applied: readonly StagedSleepOp[];
   drafted: readonly StagedSleepOp[];
+  promoted?: readonly StagedSleepOp[];
   conflicts: readonly { op_index: number; id: string; staged: StagedSleepOp }[];
 }
 
@@ -862,6 +1016,15 @@ export function renderDreamJournalBody(input: DreamJournalInput): string {
   } else {
     for (const item of input.applied) {
       lines.push(formatOpJournalLine(item));
+    }
+  }
+
+  if (input.promoted && input.promoted.length > 0) {
+    lines.push("", "## Promoted drafts", "");
+    for (const item of input.promoted) {
+      if (item.op.op !== "promote") continue;
+      const why = item.op.why ? ` — ${item.op.why}` : "";
+      lines.push(`- \`${item.op.id}\` (from \`${formatPromoteSource(item.promote)}\`)${why}`);
     }
   }
 

@@ -251,4 +251,54 @@ describe("@loredesk/client", () => {
     expect(childDiff.id).toBe("b/diff");
     expect(childDiff.patch).toContain("child diff v2");
   });
+
+  it("supports typed scratch_candidates and promote ops via LoredeskClient", async () => {
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      sleep: { readsScratch: true },
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    await server.desk.actors.grantRole("agent:sleeper", "sleeper");
+    const worker = createClient({ baseUrl: server.url, actor: "agent:worker" });
+    const sleeper = worker.as("agent:sleeper");
+
+    await worker.scratch({ op: "set", key: "retry-tip", value: "Always cap retries at 5." });
+
+    const begun = await sleeper.sleepBegin();
+    expect(begun.packet.scratch_candidates).toHaveLength(1);
+    const cand = begun.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+
+    const applied = await sleeper.sleepApply({
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: cand.ref,
+          id: "guides/retries",
+          title: "Retries",
+          why: "Promote worker note",
+        },
+      ],
+    });
+    expect(applied).toEqual({ staged: 1, rejected: [], ops_left: 199 });
+
+    const ended = await sleeper.sleepEnd({
+      sleep_id: begun.sleep_id,
+      commit: true,
+      summary: "Promoted retries guide",
+    });
+    expect(ended).toMatchObject({ state: "committed", applied: 1, conflicts: [] });
+
+    const draft = await sleeper.readConcept("guides/retries");
+    expect(draft).toMatchObject({
+      id: "guides/retries",
+      status: "draft",
+      title: "Retries",
+      body: "Always cap retries at 5.",
+    });
+  });
 });

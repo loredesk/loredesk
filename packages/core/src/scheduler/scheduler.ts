@@ -3,6 +3,7 @@ import { ChangeService } from "../concepts/change-service.js";
 import { DEFAULT_SLEEP_MAX_OPS } from "../sleep/packet.js";
 import {
   DEFAULT_SLEEP_PROTECT,
+  DEFAULT_SLEEP_READS_SCRATCH,
   expireExpiredSleepsInScope,
   type SleepLimits,
 } from "../sleep/sleep-service.js";
@@ -29,6 +30,8 @@ export interface SchedulerOptions {
   sleep?: SleepTriggerConfig;
   /** Sleep limits persisted alongside trigger settings for `loredesk sleep --status`. */
   sleepLimits?: Partial<SleepLimits>;
+  /** Opt-in scratchpad promotion setting persisted alongside sleep triggers (default false). */
+  sleepReadsScratch?: boolean;
   /** Default interval between ticks when `start()` is called (default 30_000 ms). */
   tickIntervalMs?: number;
   /** Optional error hook for background interval ticks (defaults to silent on closed storage). */
@@ -120,6 +123,7 @@ export class Scheduler {
   readonly #everyMs: number | undefined;
   readonly #afterChanges: number | undefined;
   readonly #limits: SleepLimits;
+  readonly #readsScratch: boolean;
   readonly #defaultTickIntervalMs: number;
   readonly #defaultOnError: ((error: unknown) => void) | undefined;
 
@@ -149,6 +153,7 @@ export class Scheduler {
           ? validateSleepProtect(options.sleepLimits.protect)
           : DEFAULT_SLEEP_PROTECT,
     };
+    this.#readsScratch = options.sleepReadsScratch ?? DEFAULT_SLEEP_READS_SCRATCH;
     this.#defaultTickIntervalMs = Math.max(
       1,
       Math.trunc(options.tickIntervalMs ?? DEFAULT_SCHEDULER_TICK_MS),
@@ -162,12 +167,14 @@ export class Scheduler {
     everyMs: number | undefined;
     after: number | undefined;
     limits: SleepLimits;
+    readsScratch: boolean;
   } {
     return {
       every: this.#everyRaw,
       everyMs: this.#everyMs,
       after: this.#afterChanges,
       limits: { ...this.#limits },
+      readsScratch: this.#readsScratch,
     };
   }
 
@@ -184,6 +191,7 @@ export class Scheduler {
       after: this.#afterChanges ?? null,
       max_ops: this.#limits.max_ops,
       protect: this.#limits.protect,
+      reads_scratch: this.#readsScratch,
       updated_at: now,
     };
     await this.#storage.transaction(async (tx) => {

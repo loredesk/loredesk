@@ -90,6 +90,7 @@ export function formatHelp(): string {
     "  --sleep-after <n>             Emit sleep.due after N non-sleep changes (LOREDESK_SLEEP_AFTER, default off)",
     "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
+    "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
     "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
@@ -257,7 +258,7 @@ function formatSleepStatusText(status: SleepStatus): string {
   if (status.running) {
     const r = status.running;
     lines.push(
-      `Running: yes (#${r.id} by ${r.actor}, started ${r.started_at}, lease until ${r.lease_until}, ops ${r.ops_count}/${r.limits.max_ops})`,
+      `Running: yes (#${r.id} by ${r.actor}, started ${r.started_at}, lease until ${r.lease_until}, ops ${r.ops_count}/${r.limits.max_ops}, reads_scratch=${r.reads_scratch ? "on" : "off"})`,
     );
   } else {
     lines.push("Running: no");
@@ -270,7 +271,7 @@ function formatSleepStatusText(status: SleepStatus): string {
     triggerParts.length > 0 ? triggerParts.join(", ") : "none (triggers off by default)";
   const persistedNote = status.triggers.persisted ? "" : " [no server run persisted yet]";
   lines.push(
-    `Triggers: ${triggerSummary} (max_ops=${status.triggers.max_ops}, protect=${status.triggers.protect})${persistedNote}`,
+    `Triggers: ${triggerSummary} (max_ops=${status.triggers.max_ops}, protect=${status.triggers.protect}, reads_scratch=${status.triggers.reads_scratch ? "on" : "off"})${persistedNote}`,
   );
   lines.push(`Changes since last sleep: ${status.changes_since_last_sleep}`);
 
@@ -301,8 +302,9 @@ function formatSleepStatusText(status: SleepStatus): string {
       const ended = s.ended_at ? ` ended=${s.ended_at}` : "";
       const journal = s.report_id ? ` journal=${s.report_id}` : "";
       const change = s.change_id ? ` change=${s.change_id}` : "";
+      const scratchFlag = s.reads_scratch ? " reads_scratch=on" : "";
       lines.push(
-        `  #${s.id}  [${s.state}]  ${s.actor}  started=${s.started_at}${ended}  ops=${s.ops_count}  head=${s.head_change}${change}${journal}`,
+        `  #${s.id}  [${s.state}]  ${s.actor}  started=${s.started_at}${ended}  ops=${s.ops_count}  head=${s.head_change}${change}${journal}${scratchFlag}`,
       );
     }
   }

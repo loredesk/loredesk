@@ -16,6 +16,7 @@ import { DEFAULT_PUBLIC_RATE_LIMIT } from "@loredesk/server";
 export interface CliSleepConfig extends SleepConfig {
   maxOps: number;
   protect: SleepProtectMode;
+  readsScratch: boolean;
 }
 
 export interface CliConfig {
@@ -160,6 +161,7 @@ export function parseCliArgs(
       "sleep-after": { type: "string" },
       "sleep-max-ops": { type: "string" },
       "sleep-protect": { type: "string" },
+      "sleep-reads-scratch": { type: "boolean", default: false },
       status: { type: "boolean", default: false },
       rotate: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
@@ -193,10 +195,14 @@ export function parseCliArgs(
       validateSleepMaxOps,
     ) ?? DEFAULT_SLEEP_MAX_OPS;
   const sleepProtect = parseSleepProtectFlag(values["sleep-protect"] ?? env.LOREDESK_SLEEP_PROTECT);
+  const sleepReadsScratch =
+    values["sleep-reads-scratch"] ||
+    parseBooleanEnv("LOREDESK_SLEEP_READS_SCRATCH", env.LOREDESK_SLEEP_READS_SCRATCH);
 
   const sleepConfig: CliSleepConfig = {
     maxOps: sleepMaxOps,
     protect: sleepProtect,
+    readsScratch: sleepReadsScratch,
   };
   if (sleepEvery !== undefined) sleepConfig.every = sleepEvery;
   if (sleepAfter !== undefined) sleepConfig.after = sleepAfter;

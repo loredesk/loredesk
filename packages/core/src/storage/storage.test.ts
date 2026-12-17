@@ -115,6 +115,8 @@ describe("migrations", () => {
       "link_meta",
       "sleeps",
       "actor_roles",
+      "desk_settings",
+      "scratch_promotions",
     ]) {
       expect(tables).toContain(t);
     }
@@ -461,7 +463,11 @@ describe("migrations", () => {
        VALUES ('agent:night', 'committed', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
     );
 
-    const applied = await migrate(s, all, now);
+    const applied = await migrate(
+      s,
+      all.filter((m) => m.id < "012"),
+      now,
+    );
     expect(applied).toEqual(["010_content_author", "011_scheduler"]);
 
     const rev = await s.get<{ content_author: string | null }>(
@@ -481,5 +487,58 @@ describe("migrations", () => {
     expect(
       await s.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = 'sleep.config'"),
     ).toEqual({ value: "{}" });
+  });
+
+  it("012_sleep_scratch migrates cleanly from 011, defaults reads_scratch to 0, and creates scratch_promotions", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock("2026-12-16T09:00:00.000Z").now;
+
+    await migrate(
+      s,
+      all.filter((m) => m.id < "012"),
+      now,
+    );
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:night",
+      "agent",
+      "night",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES ('2026-12-01T00:00:00.000Z', 'agent:night', 'sleep', 'prior')",
+    );
+    await s.run(
+      `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, started_at)
+       VALUES ('agent:night', 'committed', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
+    );
+
+    const applied = await migrate(s, all, now);
+    expect(applied).toEqual(["012_sleep_scratch"]);
+
+    const sleep = await s.get<{ reads_scratch: number }>(
+      "SELECT reads_scratch FROM sleeps WHERE id = 1",
+    );
+    expect(sleep).toEqual({ reads_scratch: 0 });
+
+    // CHECK constraints reject out-of-range reads_scratch and invalid scope
+    await expect(s.run("UPDATE sleeps SET reads_scratch = 2 WHERE id = 1")).rejects.toThrow();
+    await expect(
+      s.run(
+        `INSERT INTO scratch_promotions (change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at)
+         VALUES (1, 'agent:worker', 'invalid', '', 'k', 'h', 'kb/draft', ?)`,
+        [now()],
+      ),
+    ).rejects.toThrow();
+
+    await s.run(
+      `INSERT INTO scratch_promotions (change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at)
+       VALUES (1, 'agent:worker', 'agent', '', 'retry', 'abc', 'kb/retry-draft', ?)`,
+      [now()],
+    );
+    const promo = await s.get<{ actor: string; scope: string; concept_id: string }>(
+      "SELECT actor, scope, concept_id FROM scratch_promotions WHERE concept_id = 'kb/retry-draft'",
+    );
+    expect(promo).toEqual({ actor: "agent:worker", scope: "agent", concept_id: "kb/retry-draft" });
   });
 });

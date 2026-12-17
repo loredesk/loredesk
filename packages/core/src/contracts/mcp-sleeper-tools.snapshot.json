@@ -23,7 +23,7 @@
   },
   {
     "name": "sleep_apply",
-    "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+    "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -233,6 +233,52 @@
                   }
                 },
                 "required": ["op", "path", "description"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "promote"
+                  },
+                  "scratch_ref": {
+                    "type": "string",
+                    "description": "Opaque scratch candidate ref from sleep_begin"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "New target concept id (must not already exist as a live concept)"
+                  },
+                  "title": {
+                    "description": "Optional title for the new draft concept",
+                    "type": "string"
+                  },
+                  "type": {
+                    "description": "Optional OKF concept type (default 'Concept')",
+                    "type": "string"
+                  },
+                  "description": {
+                    "description": "Optional short description",
+                    "type": "string"
+                  },
+                  "tags": {
+                    "description": "Optional tags",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "body": {
+                    "description": "Optional Markdown body (defaults to the scratch entry value)",
+                    "type": "string"
+                  },
+                  "why": {
+                    "type": "string",
+                    "description": "Short explanation recorded in the dream journal"
+                  }
+                },
+                "required": ["op", "scratch_ref", "id", "why"],
                 "additionalProperties": false
               }
             ]

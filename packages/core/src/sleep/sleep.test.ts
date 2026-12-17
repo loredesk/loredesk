@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
+import { contentAuthorOf } from "../concepts/change-service.js";
 import { createDesk, type Desk } from "../desk.js";
 import type { LoredeskError } from "../errors.js";
 import { renderBundle } from "../okf/export.js";
 import { importFiles } from "../okf/import.js";
+import { encodeScratchRef, hashScratchValue } from "../scratch/scratch-service.js";
 import { openDatabase } from "../storage/open.js";
+import type { Storage } from "../storage/types.js";
 import { rewriteMarkdownLinks } from "./ops.js";
 import {
   COLD_AGE_DAYS,
@@ -13,6 +16,8 @@ import {
   computeNearDuplicateSimilarity,
   DEFAULT_SLEEP_MAX_OPS,
   NEAR_DUPLICATE_THRESHOLD,
+  SCRATCH_CANDIDATE_LIMIT,
+  SCRATCH_CANDIDATE_MAX_VALUE_CHARS,
   STALE_AGE_DAYS,
   STALE_MIN_READS,
 } from "./packet.js";
@@ -1997,5 +2002,647 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
       summary: "Aborting after failure",
     });
     expect(aborted).toEqual({ state: "aborted", applied: 0, conflicts: [] });
+  });
+});
+
+describe("scratchpad promotion (--sleep-reads-scratch)", () => {
+  const desks: Desk[] = [];
+
+  afterEach(async () => {
+    while (desks.length > 0) {
+      await desks.pop()?.close();
+    }
+  });
+
+  async function openScratchDesk(
+    options: {
+      startIso?: string;
+      readsScratch?: boolean;
+      maxOps?: number;
+      protect?: "human" | "none";
+    } = {},
+  ) {
+    const clock = createFakeClock(options.startIso ?? "2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const sleepConfig: { readsScratch?: boolean; maxOps?: number; protect?: "human" | "none" } = {};
+    if (options.readsScratch !== undefined) sleepConfig.readsScratch = options.readsScratch;
+    if (options.maxOps !== undefined) sleepConfig.maxOps = options.maxOps;
+    if (options.protect !== undefined) sleepConfig.protect = options.protect;
+    const desk = createDesk({
+      storage,
+      clock,
+      sleep: sleepConfig,
+    });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:night", "sleeper");
+    return { desk, storage, clock };
+  }
+
+  it("enforces privacy by default: never queries scratch, omits scratch_candidates, keeps NOTHING_TO_DO, and rejects promote with SCRATCH_NOT_ENABLED", async () => {
+    const { desk, storage, clock } = await openScratchDesk({ readsScratch: false });
+
+    // Agent writes private scratch (no concepts written yet)
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "private-memo",
+      value: "Secret working notes",
+    });
+
+    // Sleeper still cannot read another agent's scratch via the scratch tool
+    await expect(
+      desk.scratch.scratch("agent:night", { op: "get", key: "private-memo" }),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    // Spy on every SQL statement executed during sleep_begin and sleep_apply
+    const executedSql: string[] = [];
+    const wrapStorage = (inner: Storage): Storage => ({
+      run: (sql, params) => {
+        executedSql.push(sql);
+        return inner.run(sql, params);
+      },
+      all: <T>(sql: string, params?: readonly (string | number | null | Uint8Array)[]) => {
+        executedSql.push(sql);
+        return inner.all<T>(sql, params);
+      },
+      get: <T>(sql: string, params?: readonly (string | number | null | Uint8Array)[]) => {
+        executedSql.push(sql);
+        return inner.get<T>(sql, params);
+      },
+      exec: (sql) => {
+        executedSql.push(sql);
+        return inner.exec(sql);
+      },
+      transaction: <T>(fn: (tx: Storage) => Promise<T>) =>
+        inner.transaction((tx) => fn(wrapStorage(tx))),
+      close: () => inner.close(),
+    });
+    const spyingSleep = new SleepService({
+      storage: wrapStorage(storage),
+      clock,
+      readsScratch: false,
+    });
+
+    // Without the flag, pending scratch alone still returns NOTHING_TO_DO without touching scratch
+    await expect(spyingSleep.begin("agent:night")).rejects.toMatchObject({
+      code: "NOTHING_TO_DO",
+    });
+    expect(executedSql.some((sql) => /\bscratch\b|\bscratch_promotions\b/i.test(sql))).toBe(false);
+
+    // Add a regular concept so sleep_begin succeeds
+    await desk.changes.write("agent:worker", {
+      id: "kb/normal",
+      type: "Note",
+      body: "Normal concept.",
+    });
+
+    executedSql.length = 0;
+    const begun = await spyingSleep.begin("agent:night");
+    expect("scratch_candidates" in begun.packet).toBe(false);
+    expect(begun.packet.scratch_candidates).toBeUndefined();
+    expect(executedSql.some((sql) => /\bscratch\b|\bscratch_promotions\b/i.test(sql))).toBe(false);
+
+    // Staging promote returns SCRATCH_NOT_ENABLED without reading scratch or consuming ops_left
+    const forgedRef = encodeScratchRef({
+      actor: "agent:worker",
+      scope: "agent",
+      task_id: "",
+      key: "private-memo",
+      value_hash: hashScratchValue(JSON.stringify("Secret working notes")),
+    });
+    executedSql.length = 0;
+    const applied = await spyingSleep.apply("agent:night", {
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: forgedRef,
+          id: "kb/promoted",
+          why: "attempt without flag",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(0);
+    expect(applied.ops_left).toBe(DEFAULT_SLEEP_MAX_OPS);
+    expect(applied.rejected).toEqual([
+      {
+        index: 0,
+        code: "SCRATCH_NOT_ENABLED",
+        message: expect.stringMatching(/disabled|--sleep-reads-scratch/i),
+      },
+    ]);
+    expect(executedSql.some((sql) => /\bscratch\b|\bscratch_promotions\b/i.test(sql))).toBe(false);
+  });
+
+  it("includes only non-expired agent/task scratch (never human:*), orders deterministically, truncates values, respects limits, and counts as work for NOTHING_TO_DO", async () => {
+    const { desk, clock } = await openScratchDesk({ readsScratch: true });
+
+    // Only human scratch exists -> still NOTHING_TO_DO
+    await desk.scratch.scratch("human:patryk", {
+      op: "set",
+      key: "personal-secret",
+      value: "Human private note",
+    });
+    await expect(desk.sleep.begin("agent:night")).rejects.toMatchObject({
+      code: "NOTHING_TO_DO",
+    });
+
+    // Expired agent scratch -> still NOTHING_TO_DO
+    await desk.scratch.scratch("agent:worker-a", {
+      op: "set",
+      key: "short-lived",
+      value: "Will expire",
+      ttl: "1h",
+    });
+    clock.advance(2 * 60 * 60 * 1000); // +2h -> expired
+    await expect(desk.sleep.begin("agent:night")).rejects.toMatchObject({
+      code: "NOTHING_TO_DO",
+    });
+
+    // Create a task so we can test task-scoped scratch too
+    const task = await desk.tasks.taskCreate("agent:worker-a", {
+      title: "Investigate retry loop",
+      body: "Check backoff behaviour.",
+    });
+
+    // Commit a sleep so there are zero non-sleep changes after it
+    const warmup = await desk.sleep.begin("agent:night");
+    await desk.sleep.end("agent:night", {
+      sleep_id: warmup.sleep_id,
+      commit: true,
+      summary: "Warmup sleep",
+    });
+
+    // Now add only scratch entries (zero new concept changes!)
+    // At T1: agent:worker-b agent scope + agent:worker-a agent scope (same updated_at -> tie-break by actor)
+    const longValue = "x".repeat(SCRATCH_CANDIDATE_MAX_VALUE_CHARS + 250);
+    await desk.scratch.scratch("agent:worker-b", {
+      op: "set",
+      key: "z-note",
+      value: longValue,
+    });
+    await desk.scratch.scratch("agent:worker-a", {
+      op: "set",
+      key: "a-note",
+      value: { retries: 3, backoff: "2s" },
+    });
+    // Also human scratch at newer time (must never appear)
+    clock.advance(60_000);
+    await desk.scratch.scratch("human:patryk", {
+      op: "set",
+      key: "human-fresh",
+      value: "Must never appear in packet",
+    });
+    // Newer task-scoped scratch for agent:worker-a
+    await desk.scratch.scratch("agent:worker-a", {
+      op: "set",
+      task: task.id,
+      key: "task-finding",
+      value: "Root cause: missing jitter.",
+    });
+
+    // With readsScratch=true, pending scratch alone counts as work!
+    const s1 = await desk.sleep.begin("agent:night");
+    const candidates = s1.packet.scratch_candidates;
+    expect(candidates).toBeDefined();
+    expect(candidates).toHaveLength(3);
+
+    // Order: updated_at DESC, then actor, scope, task_id, key
+    expect(candidates?.[0]).toMatchObject({
+      actor: "agent:worker-a",
+      scope: "task",
+      task_id: task.id,
+      key: "task-finding",
+      value: "Root cause: missing jitter.",
+      value_chars: "Root cause: missing jitter.".length,
+    });
+    expect(candidates?.[1]).toMatchObject({
+      actor: "agent:worker-a",
+      scope: "agent",
+      key: "a-note",
+      value: JSON.stringify({ retries: 3, backoff: "2s" }, null, 2),
+    });
+    expect("task_id" in (candidates?.[1] ?? {})).toBe(false);
+    expect(candidates?.[2]).toMatchObject({
+      actor: "agent:worker-b",
+      scope: "agent",
+      key: "z-note",
+      value: "x".repeat(SCRATCH_CANDIDATE_MAX_VALUE_CHARS),
+      value_chars: SCRATCH_CANDIDATE_MAX_VALUE_CHARS + 250,
+    });
+    expect(candidates?.some((c) => c.actor.startsWith("human:"))).toBe(false);
+
+    // Abort and verify determinism + max_candidates & SCRATCH_CANDIDATE_LIMIT capping
+    await desk.sleep.end("agent:night", { sleep_id: s1.sleep_id, commit: false, summary: "abort" });
+    const s2 = await desk.sleep.begin("agent:night", { max_candidates: 2 });
+    expect(s2.packet.scratch_candidates).toEqual(candidates?.slice(0, 2));
+    await desk.sleep.end("agent:night", { sleep_id: s2.sleep_id, commit: false, summary: "abort" });
+
+    // Create > SCRATCH_CANDIDATE_LIMIT entries and verify SCRATCH_CANDIDATE_LIMIT caps even with max_candidates=200
+    for (let i = 0; i < SCRATCH_CANDIDATE_LIMIT + 5; i++) {
+      await desk.scratch.scratch("agent:bulk", {
+        op: "set",
+        key: `bulk-${String(i).padStart(2, "0")}`,
+        value: `Bulk note ${i}`,
+      });
+    }
+    const s3 = await desk.sleep.begin("agent:night", { max_candidates: 200 });
+    expect(s3.packet.scratch_candidates).toHaveLength(SCRATCH_CANDIDATE_LIMIT);
+    await desk.sleep.end("agent:night", { sleep_id: s3.sleep_id, commit: false, summary: "abort" });
+  });
+
+  it("promotes scratch into a draft concept attributed to sleeper with scratch owner content_author, keeps scratch intact, blocks re-proposal via marker, and restores candidate on single revert", async () => {
+    const { desk, storage } = await openScratchDesk({ readsScratch: true });
+
+    const longBody = `Full untruncated scratch content: ${"A".repeat(SCRATCH_CANDIDATE_MAX_VALUE_CHARS + 100)}`;
+    await desk.scratch.scratch("agent:researcher", {
+      op: "set",
+      key: "backoff-rule",
+      value: longBody,
+    });
+    const task = await desk.tasks.taskCreate("agent:researcher", {
+      title: "Fix flaky webhook",
+      body: "Debug timeout.",
+    });
+    await desk.scratch.scratch("agent:researcher", {
+      op: "set",
+      task: task.id,
+      key: "timeout-note",
+      value: "Use 5s connect timeout.",
+    });
+
+    const sleep1 = await desk.sleep.begin("agent:night");
+    const cands = sleep1.packet.scratch_candidates ?? [];
+    expect(cands).toHaveLength(2);
+    const agentCand = cands.find((c) => c.key === "backoff-rule");
+    const taskCand = cands.find((c) => c.key === "timeout-note");
+    if (!agentCand || !taskCand) throw new Error("Expected agent and task scratch candidates");
+
+    // Verify reads_scratch=1 is recorded on the sleeps row and fixed for the sleep's duration
+    const sleepRow = await storage.get<{ reads_scratch: number }>(
+      "SELECT reads_scratch FROM sleeps WHERE id = ?",
+      [sleep1.sleep_id],
+    );
+    expect(sleepRow).toEqual({ reads_scratch: 1 });
+
+    // Even a SleepService instance configured with readsScratch=false honours the running sleep's reads_scratch=1
+    const toggledSleep = new SleepService({
+      storage,
+      clock: desk.clock,
+      changes: desk.changes,
+      readsScratch: false,
+    });
+
+    const applied = await toggledSleep.apply("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      ops: [
+        // 0: default body (full untruncated scratch value)
+        {
+          op: "promote",
+          scratch_ref: agentCand.ref,
+          id: "guides/backoff-rule",
+          title: "Backoff Rule",
+          type: "Guide",
+          tags: ["reliability"],
+          why: "Durable team convention from agent notes",
+        },
+        // 1: edited body from task scratch
+        {
+          op: "promote",
+          scratch_ref: taskCand.ref,
+          id: "guides/webhook-timeouts",
+          title: "Webhook Timeouts",
+          body: "Always configure a 5-second connect timeout for outbound webhooks.",
+          why: "Distilled from task investigation",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(2);
+    expect(applied.rejected).toEqual([]);
+    expect(applied.drafted).toBeUndefined();
+    expect(applied.ops_left).toBe(DEFAULT_SLEEP_MAX_OPS - 2);
+
+    // Nothing written to concepts yet
+    expect((await desk.changes.read({ ids: ["guides/backoff-rule"] })).missing).toEqual([
+      "guides/backoff-rule",
+    ]);
+
+    const committed = await toggledSleep.end("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      commit: true,
+      summary: "Promoted two agent scratch notes into drafts.",
+    });
+    expect(committed.state).toBe("committed");
+    expect(committed.applied).toBe(2);
+    expect(committed.conflicts).toEqual([]);
+    if (!committed.change_id || !committed.report_id) {
+      throw new Error("Expected committed change_id and report_id");
+    }
+    expect(committed.report_id).toBe("sleep/2026-12-16");
+
+    // Promoted concepts exist as drafts, versioned (v1), attributed to sleeper as change/concept actor,
+    // with concept_revisions.content_author = scratch owner ("agent:researcher").
+    const readBack = await desk.changes.read({
+      ids: ["guides/backoff-rule", "guides/webhook-timeouts", committed.report_id],
+    });
+    const backoff = readBack.concepts.find((c) => c.id === "guides/backoff-rule");
+    const webhook = readBack.concepts.find((c) => c.id === "guides/webhook-timeouts");
+    const journal = readBack.concepts.find((c) => c.id === committed.report_id);
+
+    expect(backoff).toMatchObject({
+      id: "guides/backoff-rule",
+      type: "Guide",
+      title: "Backoff Rule",
+      tags: ["reliability"],
+      status: "draft",
+      author: "agent:night",
+      version: 1,
+      body: longBody, // full untruncated scratch value
+    });
+    expect(webhook).toMatchObject({
+      id: "guides/webhook-timeouts",
+      type: "Concept",
+      title: "Webhook Timeouts",
+      status: "draft",
+      author: "agent:night",
+      version: 1,
+      body: "Always configure a 5-second connect timeout for outbound webhooks.",
+    });
+    expect(await contentAuthorOf(storage, "guides/backoff-rule")).toBe("agent:researcher");
+    expect(await contentAuthorOf(storage, "guides/webhook-timeouts")).toBe("agent:researcher");
+
+    // Both promoted concepts and dream journal share the single kind='sleep' change
+    const backoffHist = await desk.changes.history("guides/backoff-rule");
+    expect(backoffHist[0]).toMatchObject({
+      change: committed.change_id,
+      actor: "agent:night",
+      kind: "sleep",
+    });
+
+    // Dream journal lists promoted drafts (id + source actor/key) WITHOUT the full scratch value
+    expect(journal?.body).toContain("## Promoted drafts");
+    expect(journal?.body).toContain("guides/backoff-rule");
+    expect(journal?.body).toContain("agent:researcher / backoff-rule");
+    expect(journal?.body).toContain("guides/webhook-timeouts");
+    expect(journal?.body).toContain(`agent:researcher (${task.id}) / timeout-note`);
+    expect(journal?.body).not.toContain("A".repeat(100));
+
+    // Scratch entries remain untouched and private to their owner
+    const origScratch = await desk.scratch.scratch("agent:researcher", {
+      op: "get",
+      key: "backoff-rule",
+    });
+    expect(origScratch.value).toBe(longBody);
+
+    // Promotion markers prevent re-proposing unchanged entries (so next sleep has NOTHING_TO_DO)
+    await expect(desk.sleep.begin("agent:night")).rejects.toMatchObject({
+      code: "NOTHING_TO_DO",
+    });
+
+    // If a new concept change happens, promoted drafts are still read-only (DRAFT_PROTECTED) in later sleeps
+    await desk.changes.write("agent:worker", {
+      id: "kb/other",
+      type: "Note",
+      body: "Other note",
+    });
+    const sleep2 = await desk.sleep.begin("agent:night");
+    expect(sleep2.packet.scratch_candidates).toEqual([]);
+    const blocked = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "guides/backoff-rule",
+          expected_version: 1,
+          body: "Should fail",
+          why: "try editing promoted draft",
+        },
+      ],
+    });
+    expect(blocked.rejected).toEqual([
+      { index: 0, code: "DRAFT_PROTECTED", message: expect.any(String) },
+    ]);
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+
+    // Updating the scratch value changes its hash -> candidate reappears!
+    await desk.scratch.scratch("agent:researcher", {
+      op: "set",
+      key: "backoff-rule",
+      value: "Updated backoff guidance v2",
+    });
+    const sleep3 = await desk.sleep.begin("agent:night");
+    expect(sleep3.packet.scratch_candidates?.map((c) => c.key)).toEqual(["backoff-rule"]);
+    expect(sleep3.packet.scratch_candidates?.[0]?.ref).not.toBe(agentCand.ref);
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep3.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+
+    // Single revert of the sleep change tombstones the promoted drafts & dream journal;
+    // because the marker targets are no longer live, task-scoped candidate reappears too!
+    const reverted = await desk.changes.revert("human:patryk", committed.change_id);
+    expect(reverted.reverted.map((r) => r.id)).toEqual(
+      expect.arrayContaining([
+        "guides/backoff-rule",
+        "guides/webhook-timeouts",
+        "sleep/2026-12-16",
+      ]),
+    );
+    expect(
+      (await desk.changes.read({ ids: ["guides/backoff-rule", "guides/webhook-timeouts"] }))
+        .missing,
+    ).toEqual(["guides/backoff-rule", "guides/webhook-timeouts"]);
+
+    const sleep4 = await desk.sleep.begin("agent:night");
+    expect(sleep4.packet.scratch_candidates?.map((c) => c.key).sort()).toEqual([
+      "backoff-rule",
+      "timeout-note",
+    ]);
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep4.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+  });
+
+  it("rejects promote on existing live concepts (draft, published, archived), invalid refs/ids, OP_LIMIT, and skips commit-time conflicts", async () => {
+    const { desk, clock } = await openScratchDesk({ readsScratch: true, maxOps: 3 });
+
+    await desk.changes.write("agent:writer", {
+      id: "kb/existing-published",
+      type: "Note",
+      body: "Published",
+      status: "published",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/existing-draft",
+      type: "Note",
+      body: "Draft",
+      status: "draft",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/existing-archived",
+      type: "Note",
+      body: "Archived",
+      status: "archived",
+    });
+
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k1", value: "Val 1" });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k2", value: "Val 2" });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k3", value: "Val 3" });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "expiring",
+      value: "Soon gone",
+      ttl: "5m",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+    const byKey = new Map((sleep.packet.scratch_candidates ?? []).map((c) => [c.key, c]));
+    const ref1 = byKey.get("k1")?.ref;
+    const ref2 = byKey.get("k2")?.ref;
+    const ref3 = byKey.get("k3")?.ref;
+    const refExp = byKey.get("expiring")?.ref;
+    if (!ref1 || !ref2 || !ref3 || !refExp) throw new Error("Expected scratch refs");
+
+    // Modify k3 BEFORE staging -> staging detects hash mismatch (VERSION_CONFLICT)
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k3", value: "Val 3 changed" });
+    // Advance past expiring's 5m TTL -> staging detects NOT_FOUND
+    clock.advance(6 * 60 * 1000);
+
+    const forgedHumanRef = `scr_v1_${Buffer.from(
+      JSON.stringify(["human:patryk", "agent", "", "k", hashScratchValue('"x"')]),
+      "utf8",
+    ).toString("base64url")}`;
+
+    const badBatch = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        { op: "promote", scratch_ref: ref1, id: "kb/existing-published", why: "overwrite pub" },
+        { op: "promote", scratch_ref: ref1, id: "kb/existing-draft", why: "overwrite draft" },
+        { op: "promote", scratch_ref: ref1, id: "kb/existing-archived", why: "overwrite arch" },
+        { op: "promote", scratch_ref: ref1, id: "INVALID ID!", why: "bad id" },
+        { op: "promote", scratch_ref: "not-a-ref", id: "kb/new-1", why: "bad ref" },
+        { op: "promote", scratch_ref: forgedHumanRef, id: "kb/new-2", why: "human ref" },
+        { op: "promote", scratch_ref: refExp, id: "kb/new-3", why: "expired" },
+        { op: "promote", scratch_ref: ref3, id: "kb/new-4", why: "stale hash" },
+      ],
+    });
+    expect(badBatch.staged).toBe(0);
+    expect(badBatch.ops_left).toBe(3);
+    expect(badBatch.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "VERSION_CONFLICT"],
+      [1, "VERSION_CONFLICT"],
+      [2, "VERSION_CONFLICT"],
+      [3, "INVALID_INPUT"],
+      [4, "INVALID_INPUT"],
+      [5, "INVALID_INPUT"],
+      [6, "NOT_FOUND"],
+      [7, "VERSION_CONFLICT"],
+    ]);
+
+    // Stage 3 valid ops (and test duplicate target id + OP_LIMIT)
+    const goodBatch = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        { op: "promote", scratch_ref: ref1, id: "kb/promoted-1", why: "will change before commit" },
+        { op: "promote", scratch_ref: ref1, id: "kb/promoted-1", why: "dup target id" },
+        { op: "promote", scratch_ref: ref2, id: "kb/promoted-2", why: "id taken before commit" },
+        { op: "promote", scratch_ref: ref2, id: "kb/promoted-3", why: "will succeed" },
+        { op: "promote", scratch_ref: ref2, id: "kb/promoted-4", why: "over OP_LIMIT" },
+      ],
+    });
+    expect(goodBatch.staged).toBe(3);
+    expect(goodBatch.ops_left).toBe(0);
+    expect(goodBatch.rejected.map((r) => [r.index, r.code])).toEqual([
+      [1, "VERSION_CONFLICT"],
+      [4, "OP_LIMIT"],
+    ]);
+
+    // Before commit:
+    // - k1 changes value -> op 0 conflicts at commit
+    // - kb/promoted-2 is created externally -> op 1 conflicts at commit
+    // - op 2 (kb/promoted-3) still succeeds!
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k1", value: "Val 1 edited" });
+    await desk.changes.write("agent:writer", {
+      id: "kb/promoted-2",
+      type: "Note",
+      body: "Created concurrently.",
+    });
+
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Partial commit with scratch conflicts",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(1);
+    expect(ended.conflicts).toEqual([
+      { op_index: 0, id: "kb/promoted-1" },
+      { op_index: 1, id: "kb/promoted-2" },
+    ]);
+
+    const readAfter = await desk.changes.read({
+      ids: ["kb/promoted-1", "kb/promoted-2", "kb/promoted-3"],
+    });
+    expect(readAfter.missing).toEqual(["kb/promoted-1"]);
+    expect(readAfter.concepts.find((c) => c.id === "kb/promoted-2")?.body).toBe(
+      "Created concurrently.",
+    );
+    expect(readAfter.concepts.find((c) => c.id === "kb/promoted-3")).toMatchObject({
+      status: "draft",
+      body: "Val 2",
+    });
+  });
+
+  it("rolls back promoted drafts and scratch_promotions markers atomically if commit fails midway", async () => {
+    const { desk, storage, clock } = await openScratchDesk({ readsScratch: true });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k1", value: "Note 1" });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k2", value: "Note 2" });
+
+    const flaky = new SleepService({
+      storage,
+      clock,
+      changes: desk.changes,
+      readsScratch: true,
+      onOpApplied: (index) => {
+        if (index === 0) throw new Error("Simulated promote commit fault");
+      },
+    });
+    const sleep = await flaky.begin("agent:night");
+    const cands = sleep.packet.scratch_candidates ?? [];
+    const cand0 = cands[0];
+    const cand1 = cands[1];
+    if (!cand0 || !cand1) throw new Error("Expected two scratch candidates");
+    await flaky.apply("agent:night", {
+      sleep_id: sleep.sleep_id,
+      ops: [
+        { op: "promote", scratch_ref: cand0.ref, id: "kb/rb-1", why: "first" },
+        { op: "promote", scratch_ref: cand1.ref, id: "kb/rb-2", why: "second" },
+      ],
+    });
+
+    await expect(
+      flaky.end("agent:night", { sleep_id: sleep.sleep_id, commit: true, summary: "fail" }),
+    ).rejects.toThrow("Simulated promote commit fault");
+
+    expect((await desk.changes.read({ ids: ["kb/rb-1", "kb/rb-2"] })).missing).toEqual([
+      "kb/rb-1",
+      "kb/rb-2",
+    ]);
+    expect(
+      await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM scratch_promotions"),
+    ).toEqual({ n: 0 });
+    expect(
+      await storage.get<{ state: string }>("SELECT state FROM sleeps WHERE id = ?", [
+        sleep.sleep_id,
+      ]),
+    ).toEqual({
+      state: "running",
+    });
   });
 });

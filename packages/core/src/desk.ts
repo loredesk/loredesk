@@ -74,6 +74,9 @@ export function createDesk(options: DeskOptions): Desk {
     flushReadStats: () => changes.flushReadStats(),
     ...(options.sleep?.maxOps !== undefined ? { maxOps: options.sleep.maxOps } : {}),
     ...(options.sleep?.protect !== undefined ? { protect: options.sleep.protect } : {}),
+    ...(options.sleep?.readsScratch !== undefined
+      ? { readsScratch: options.sleep.readsScratch }
+      : {}),
   });
   const sleepTriggers: { every?: string; after?: number } = {};
   if (options.sleep?.every !== undefined) sleepTriggers.every = options.sleep.every;
@@ -87,6 +90,9 @@ export function createDesk(options: DeskOptions): Desk {
     changes,
     sleep: sleepTriggers,
     sleepLimits,
+    ...(options.sleep?.readsScratch !== undefined
+      ? { sleepReadsScratch: options.sleep.readsScratch }
+      : {}),
     ...(options.schedulerTickMs !== undefined ? { tickIntervalMs: options.schedulerTickMs } : {}),
   });
   const graph = new GraphService({ storage: options.storage });

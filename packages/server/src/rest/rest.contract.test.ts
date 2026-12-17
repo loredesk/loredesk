@@ -1654,4 +1654,126 @@ describe("REST API contract tests", () => {
     }
     expect(await desk.actors.hasRole("agent:evil", "sleeper")).toBe(false);
   });
+
+  it("supports opt-in scratchpad promotion over REST (default off -> SCRATCH_NOT_ENABLED; readsScratch=true -> scratch_candidates + promote)", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+
+    // 1. Default desk (readsScratch off)
+    const deskOff = createDesk({ storage: await openDatabase({ path: ":memory:", clock }), clock });
+    cleanups.push(() => deskOff.close());
+    await deskOff.actors.grantRole("agent:night", "sleeper");
+    await deskOff.changes.write("agent:worker", { id: "kb/a", type: "Note", body: "A" });
+    await deskOff.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "memo",
+      value: "Private note",
+    });
+    const appOff = createApp({ desk: deskOff });
+
+    const offBeginRes = await req(appOff, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: {},
+    });
+    expect(offBeginRes.status).toBe(201);
+    const offBegun = SleepBeginOutputSchema.parse(await offBeginRes.json());
+    expect("scratch_candidates" in offBegun.packet).toBe(false);
+
+    const offApplyRes = await req(appOff, "PATCH", `/api/v1/sleeps/${offBegun.sleep_id}`, {
+      actor: "agent:night",
+      body: {
+        ops: [
+          {
+            op: "promote",
+            scratch_ref: "scr_v1_fake",
+            id: "kb/promoted",
+            why: "should be rejected",
+          },
+        ],
+      },
+    });
+    expect(offApplyRes.status).toBe(200);
+    const offApplied = SleepApplyOutputSchema.parse(await offApplyRes.json());
+    expect(offApplied.staged).toBe(0);
+    expect(offApplied.rejected).toEqual([
+      { index: 0, code: "SCRATCH_NOT_ENABLED", message: expect.any(String) },
+    ]);
+
+    // 2. Opt-in desk (readsScratch: true)
+    const deskOn = createDesk({
+      storage: await openDatabase({ path: ":memory:", clock }),
+      clock,
+      sleep: { readsScratch: true },
+    });
+    cleanups.push(() => deskOn.close());
+    await deskOn.actors.grantRole("agent:night", "sleeper");
+    await deskOn.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "retry-guide",
+      value: "Back off exponentially starting at 1s.",
+    });
+    const appOn = createApp({ desk: deskOn });
+
+    const onBeginRes = await req(appOn, "POST", "/api/v1/sleeps", {
+      actor: "agent:night",
+      body: {},
+    });
+    expect(onBeginRes.status).toBe(201);
+    const onBegun = SleepBeginOutputSchema.parse(await onBeginRes.json());
+    expect(onBegun.packet.scratch_candidates).toHaveLength(1);
+    const cand = onBegun.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+    expect(cand).toMatchObject({
+      actor: "agent:worker",
+      scope: "agent",
+      key: "retry-guide",
+      value: "Back off exponentially starting at 1s.",
+    });
+
+    const onApplyRes = await req(appOn, "PATCH", `/api/v1/sleeps/${onBegun.sleep_id}`, {
+      actor: "agent:night",
+      body: {
+        ops: [
+          {
+            op: "promote",
+            scratch_ref: cand.ref,
+            id: "guides/retry",
+            title: "Retry Guide",
+            tags: ["ops"],
+            why: "Promote durable worker note",
+          },
+        ],
+      },
+    });
+    expect(onApplyRes.status).toBe(200);
+    expect(SleepApplyOutputSchema.parse(await onApplyRes.json())).toEqual({
+      staged: 1,
+      rejected: [],
+      ops_left: 199,
+    });
+
+    const onEndRes = await req(appOn, "PATCH", `/api/v1/sleeps/${onBegun.sleep_id}`, {
+      actor: "agent:night",
+      body: { end: { commit: true, summary: "Promoted retry guide" } },
+    });
+    expect(onEndRes.status).toBe(200);
+    const onEnded = SleepEndOutputSchema.parse(await onEndRes.json());
+    expect(onEnded).toMatchObject({
+      state: "committed",
+      applied: 1,
+      conflicts: [],
+    });
+
+    const conceptRes = await req(appOn, "GET", "/api/v1/concepts/guides/retry", {
+      actor: "agent:night",
+    });
+    expect(conceptRes.status).toBe(200);
+    expect(await conceptRes.json()).toMatchObject({
+      id: "guides/retry",
+      status: "draft",
+      title: "Retry Guide",
+      body: "Back off exponentially starting at 1s.",
+      author: "agent:night",
+      version: 1,
+    });
+  });
 });

@@ -3653,4 +3653,192 @@ describe("public-read auth mode contract tests", () => {
     expect(mcpText).not.toContain("internal/secret-draft");
     expect(mcpText).not.toContain("sleep/2026-12-16");
   });
+
+  it("hides promoted scratch drafts and scratch_promotions from anonymous public-read across search, read, changes, orient, events, and MCP", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock, sleep: { readsScratch: true } });
+    cleanups.push(() => desk.close());
+
+    await seedPublicDesk(desk);
+    await desk.actors.addActor("agent:night", { name: "Night Sleeper", withToken: true });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    const SECRET_PROMOTED_TOKEN = "PROMOTED_SCRATCH_SECRET_9911";
+    const SECRET_ONLY_PROMOTE_TOKEN = "PROMOTE_ONLY_SCRATCH_SECRET_8822";
+
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "secret-finding-1",
+      value: `Private note containing ${SECRET_PROMOTED_TOKEN}`,
+    });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "secret-finding-2",
+      value: `Second note containing ${SECRET_ONLY_PROMOTE_TOKEN}`,
+    });
+
+    // Sleep 1: mixed sleep — rewrites a published concept AND promotes secret-finding-1 into a draft
+    const s1 = await desk.sleep.begin("agent:night");
+    const cand1 = s1.packet.scratch_candidates?.find((c) => c.key === "secret-finding-1");
+    if (!cand1) throw new Error("Expected cand1");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/pricing",
+          expected_version: 1,
+          body: "Standard discount cap is 10% (confirmed).",
+          why: "polish pricing",
+        },
+        {
+          op: "promote",
+          scratch_ref: cand1.ref,
+          id: "internal/promoted-finding-1",
+          title: "Promoted Finding One",
+          why: "promote worker note",
+        },
+      ],
+    });
+    const end1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Refined pricing and promoted internal/promoted-finding-1",
+    });
+    expect(end1.state).toBe("committed");
+
+    // Sleep 2: promote-only sleep — ONLY creates a promoted draft + draft journal (no published concepts)
+    const s2 = await desk.sleep.begin("agent:night");
+    const cand2 = s2.packet.scratch_candidates?.find((c) => c.key === "secret-finding-2");
+    if (!cand2) throw new Error("Expected cand2");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s2.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: cand2.ref,
+          id: "internal/promoted-finding-2",
+          title: "Promoted Finding Two",
+          why: "promote second worker note",
+        },
+      ],
+    });
+    const end2 = await desk.sleep.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: true,
+      summary: "Promoted internal/promoted-finding-2 only",
+    });
+    expect(end2.state).toBe("committed");
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Anonymous sleep endpoints stay 403 PUBLIC_READ_ONLY
+    for (const [method, path, body] of [
+      ["POST", "/api/v1/sleeps", {}],
+      ["PATCH", `/api/v1/sleeps/${s1.sleep_id}`, { ops: [] }],
+    ] as const) {
+      const res = await fetch(`${server.url}${path}`, {
+        method,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    // 2. Promoted drafts return 404 on anonymous read
+    for (const id of ["internal/promoted-finding-1", "internal/promoted-finding-2"]) {
+      const res = await fetch(`${server.url}/api/v1/concepts/${id}`);
+      expect(res.status).toBe(404);
+    }
+
+    // 3. Promoted drafts and scratch markers never appear in anonymous search, concepts, changes, orient, events, or graph
+    const leakedMarkers = [
+      "internal/promoted-finding-1",
+      "internal/promoted-finding-2",
+      "Promoted Finding One",
+      "Promoted Finding Two",
+      SECRET_PROMOTED_TOKEN,
+      SECRET_ONLY_PROMOTE_TOKEN,
+      "secret-finding-1",
+      "secret-finding-2",
+      "sleep/2026-12-16",
+    ];
+    for (const path of [
+      `/api/v1/search?q=${SECRET_PROMOTED_TOKEN}&include_drafts=true`,
+      `/api/v1/search?q=Promoted&include_drafts=true`,
+      "/api/v1/concepts",
+      "/api/v1/concepts?status=draft",
+      "/api/v1/changes",
+      "/api/v1/changes?kind=sleep",
+      "/api/v1/orient",
+      "/api/v1/events",
+      "/api/v1/graph",
+    ]) {
+      const res = await fetch(`${server.url}${path}`);
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      for (const marker of leakedMarkers) {
+        expect(text, `${path} leaked ${marker}`).not.toContain(marker);
+      }
+    }
+
+    // Mixed sleep change (end1) appears in anonymous changes with redacted message; promote-only change (end2) is hidden entirely
+    const sleepChanges = (await (
+      await fetch(`${server.url}/api/v1/changes?kind=sleep`)
+    ).json()) as { changes: { id: string; kind: string; message?: string }[] };
+    expect(sleepChanges.changes.some((c) => c.id === end1.change_id)).toBe(true);
+    expect(sleepChanges.changes.some((c) => c.id === end2.change_id)).toBe(false);
+
+    // 4. Anonymous MCP tools also hide promoted drafts and block sleeper tools
+    const anonClient = new Client({ name: "anon-promote-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    for (const tool of ["sleep_begin", "sleep_apply", "sleep_end"]) {
+      const res = (await anonClient.callTool({
+        name: tool,
+        arguments:
+          tool === "sleep_begin" ? {} : { sleep_id: 1, ops: [], commit: false, summary: "" },
+      })) as ToolCallResult;
+      expect(res.isError).toBe(true);
+      expect(ErrorEnvelopeSchema.parse(parseToolJson(res)).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    // MCP read treats promoted drafts as missing (never returns concepts)
+    const mcpRead = (await anonClient.callTool({
+      name: "read",
+      arguments: { ids: ["internal/promoted-finding-1", "internal/promoted-finding-2"] },
+    })) as ToolCallResult;
+    expect(mcpRead.isError).not.toBe(true);
+    expect(parseToolJson(mcpRead)).toEqual({
+      concepts: [],
+      missing: ["internal/promoted-finding-1", "internal/promoted-finding-2"],
+    });
+
+    for (const [name, args] of [
+      ["search", { query: SECRET_PROMOTED_TOKEN, include_drafts: true }],
+      ["concept_list", { status: "draft" }],
+      ["changes", {}],
+      ["orient", {}],
+      ["events", {}],
+    ] as const) {
+      const res = (await anonClient.callTool({ name, arguments: { ...args } })) as ToolCallResult;
+      expect(res.isError).not.toBe(true);
+      const text = JSON.stringify(parseToolJson(res));
+      for (const marker of leakedMarkers) {
+        expect(text, `MCP ${name} leaked ${marker}`).not.toContain(marker);
+      }
+    }
+  });
 });

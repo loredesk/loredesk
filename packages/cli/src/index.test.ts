@@ -66,6 +66,7 @@ describe("loredesk CLI", () => {
       sleep: {
         maxOps: 200,
         protect: "human",
+        readsScratch: false,
       },
     });
 
@@ -903,18 +904,27 @@ describe("loredesk CLI", () => {
     await expect(readFile(dbPath)).rejects.toThrow();
   });
 
-  it("parses --sleep-every, --sleep-after, --sleep-max-ops, --sleep-protect with env vars and rejects invalid values", () => {
+  it("parses --sleep-every, --sleep-after, --sleep-max-ops, --sleep-protect, --sleep-reads-scratch with env vars and rejects invalid values", () => {
+    const defaults = parseCliArgs(["serve"], {});
+    expect(defaults.config.sleep).toEqual({
+      maxOps: 200,
+      protect: "human",
+      readsScratch: false,
+    });
+
     const fromEnv = parseCliArgs(["serve"], {
       LOREDESK_SLEEP_EVERY: "24h",
       LOREDESK_SLEEP_AFTER: "150",
       LOREDESK_SLEEP_MAX_OPS: "50",
       LOREDESK_SLEEP_PROTECT: "none",
+      LOREDESK_SLEEP_READS_SCRATCH: "1",
     });
     expect(fromEnv.config.sleep).toEqual({
       every: "24h",
       after: 150,
       maxOps: 50,
       protect: "none",
+      readsScratch: true,
     });
 
     const overridden = parseCliArgs(
@@ -928,12 +938,14 @@ describe("loredesk CLI", () => {
         "100",
         "--sleep-protect",
         "human",
+        "--sleep-reads-scratch",
       ],
       {
         LOREDESK_SLEEP_EVERY: "24h",
         LOREDESK_SLEEP_AFTER: "150",
         LOREDESK_SLEEP_MAX_OPS: "50",
         LOREDESK_SLEEP_PROTECT: "none",
+        LOREDESK_SLEEP_READS_SCRATCH: "0",
       },
     );
     expect(overridden.config.sleep).toEqual({
@@ -941,6 +953,7 @@ describe("loredesk CLI", () => {
       after: 25,
       maxOps: 100,
       protect: "human",
+      readsScratch: true,
     });
 
     for (const badArgv of [
@@ -956,6 +969,9 @@ describe("loredesk CLI", () => {
     ]) {
       expect(() => parseCliArgs(badArgv, {})).toThrow();
     }
+    expect(() => parseCliArgs(["serve"], { LOREDESK_SLEEP_READS_SCRATCH: "maybe" })).toThrow(
+      /LOREDESK_SLEEP_READS_SCRATCH/,
+    );
 
     const help = formatHelp();
     expect(help).toContain("loredesk sleep --status");
@@ -963,6 +979,7 @@ describe("loredesk CLI", () => {
     expect(help).toContain("--sleep-after");
     expect(help).toContain("--sleep-max-ops");
     expect(help).toContain("--sleep-protect");
+    expect(help).toContain("--sleep-reads-scratch");
   });
 
   it("runs loredesk sleep --status on local DB (text and JSON) and refuses --url without touching any DB", async () => {
@@ -992,7 +1009,7 @@ describe("loredesk CLI", () => {
       port: 0,
       uiDir: false,
       writeDiscovery: false,
-      sleep: { every: "24h", after: 5, maxOps: 80, protect: "none" },
+      sleep: { every: "24h", after: 5, maxOps: 80, protect: "none", readsScratch: true },
     });
     await server.desk.actors.grantRole("agent:night", "sleeper");
     await server.desk.changes.write("agent:writer", {
@@ -1037,6 +1054,7 @@ describe("loredesk CLI", () => {
         head_change: string;
         report_id?: string;
         limits: { max_ops: number; protect: string };
+        reads_scratch: boolean;
       }[];
       changes_since_last_sleep: number;
       triggers: {
@@ -1045,6 +1063,7 @@ describe("loredesk CLI", () => {
         after: number | null;
         max_ops: number;
         protect: string;
+        reads_scratch: boolean;
       };
       next_due: { due_now: boolean; at: string | null; changes_remaining: number | null };
     };
@@ -1056,6 +1075,7 @@ describe("loredesk CLI", () => {
       after: 5,
       max_ops: 80,
       protect: "none",
+      reads_scratch: true,
     });
     expect(parsed.next_due.changes_remaining).toBe(3);
     expect(parsed.next_due.at).not.toBeNull();
@@ -1067,12 +1087,14 @@ describe("loredesk CLI", () => {
       ops_count: 1,
       report_id: ended.report_id,
       limits: { max_ops: 80, protect: "none" },
+      reads_scratch: true,
     });
 
     const textStatus = await captureCli(["sleep", "--status", "--db", dbPath], { env: {} });
     expect(textStatus.code).toBe(0);
     expect(textStatus.stdout).toContain("Running: no");
     expect(textStatus.stdout).toContain("every 24h, after 5 changes");
+    expect(textStatus.stdout).toContain("reads_scratch=on");
     expect(textStatus.stdout).toContain("in 3 change(s)");
     expect(textStatus.stdout).toContain("agent:night");
     expect(textStatus.stdout).toContain("ops=1");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Clock } from "../clock.js";
 import { ensureActor } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
@@ -177,6 +178,146 @@ async function queryUsage(
     max_bytes: maxBytes,
     max_keys: maxKeys,
   };
+}
+
+const SCRATCH_REF_PREFIX = "scr_v1_";
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+export interface DecodedScratchRef {
+  actor: string;
+  scope: ScratchScope;
+  task_id: string;
+  key: string;
+  value_hash: string;
+}
+
+export interface AgentScratchRow {
+  actor: string;
+  scope: ScratchScope;
+  task_id: string;
+  key: string;
+  value: string;
+  updated_at: string;
+}
+
+/** Computes a deterministic SHA-256 hex digest of a raw JSON-serialised scratch value. */
+export function hashScratchValue(serializedValue: string): string {
+  return createHash("sha256").update(serializedValue, "utf8").digest("hex");
+}
+
+/**
+ * Formats a raw JSON-serialised scratch value as readable text/Markdown for sleep
+ * candidate previews and default promoted draft bodies. Plain strings are unwrapped;
+ * objects and arrays are pretty-printed JSON.
+ */
+export function formatScratchValueText(serializedValue: string): string {
+  try {
+    const parsed = JSON.parse(serializedValue) as unknown;
+    if (typeof parsed === "string") return parsed;
+    if (parsed !== null && typeof parsed === "object") {
+      return JSON.stringify(parsed, null, 2);
+    }
+    return String(parsed);
+  } catch {
+    return serializedValue;
+  }
+}
+
+/**
+ * Encodes a deterministic opaque reference identifying `(actor, scope, task_id, key)`
+ * together with `value_hash` so any subsequent edit to the scratch value is detectable.
+ */
+export function encodeScratchRef(parts: DecodedScratchRef): string {
+  const payload = JSON.stringify([
+    parts.actor,
+    parts.scope,
+    parts.task_id,
+    parts.key,
+    parts.value_hash,
+  ]);
+  return `${SCRATCH_REF_PREFIX}${Buffer.from(payload, "utf8").toString("base64url")}`;
+}
+
+/**
+ * Decodes an opaque scratch reference produced by `encodeScratchRef`.
+ * Returns `undefined` when malformed or when the actor is not an `agent:*` actor.
+ */
+export function decodeScratchRef(ref: string): DecodedScratchRef | undefined {
+  if (typeof ref !== "string" || !ref.startsWith(SCRATCH_REF_PREFIX)) return undefined;
+  const encoded = ref.slice(SCRATCH_REF_PREFIX.length);
+  if (encoded.length === 0) return undefined;
+  try {
+    const raw = Buffer.from(encoded, "base64url").toString("utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== 5) return undefined;
+    const [actor, scope, taskId, key, valueHash] = parsed as unknown[];
+    if (typeof actor !== "string" || !actor.startsWith("agent:")) return undefined;
+    if (scope !== "agent" && scope !== "task") return undefined;
+    if (typeof taskId !== "string") return undefined;
+    if (scope === "agent" && taskId !== "") return undefined;
+    if (scope === "task" && taskId === "") return undefined;
+    if (typeof key !== "string" || key.length === 0 || key.length > MAX_SCRATCH_KEY_LENGTH) {
+      return undefined;
+    }
+    if (typeof valueHash !== "string" || !SHA256_HEX_RE.test(valueHash)) return undefined;
+    try {
+      const actorRef = parseActorId(actor);
+      if (actorRef.kind !== "agent") return undefined;
+    } catch {
+      return undefined;
+    }
+    return {
+      actor,
+      scope,
+      task_id: taskId,
+      key,
+      value_hash: valueHash,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Opt-in sleep read of non-expired `agent:*` scratch rows in deterministic order.
+ * Only called by sleep mode when `reads_scratch = 1`; never includes `human:*` scratch.
+ */
+export async function listAgentScratchForSleep(
+  db: Storage,
+  now: string,
+): Promise<AgentScratchRow[]> {
+  return db.all<AgentScratchRow>(
+    `SELECT actor, scope, task_id, key, value, updated_at
+     FROM scratch
+     WHERE actor LIKE 'agent:%'
+       AND scope IN ('agent', 'task')
+       AND (expires_at IS NULL OR expires_at > ?)
+     ORDER BY updated_at DESC, actor ASC, scope ASC, task_id ASC, key ASC`,
+    [now],
+  );
+}
+
+/**
+ * Opt-in sleep lookup of one non-expired `agent:*` scratch entry.
+ * Returns `undefined` when missing, expired, or not owned by an `agent:*` actor.
+ */
+export async function getAgentScratchEntryForSleep(
+  db: Storage,
+  ref: Pick<DecodedScratchRef, "actor" | "scope" | "task_id" | "key">,
+  now: string,
+): Promise<{ value: string; updated_at: string } | undefined> {
+  if (!ref.actor.startsWith("agent:")) return undefined;
+  return db.get<{ value: string; updated_at: string }>(
+    `SELECT value, updated_at
+     FROM scratch
+     WHERE actor = ?
+       AND scope = ?
+       AND task_id = ?
+       AND key = ?
+       AND actor LIKE 'agent:%'
+       AND (expires_at IS NULL OR expires_at > ?)`,
+    [ref.actor, ref.scope, ref.task_id, ref.key, now],
+  );
 }
 
 /** Reads an actor's non-expired task-scoped scratch as a key/value map (for task_claim). */

@@ -1,5 +1,12 @@
 import { LoredeskError } from "../errors.js";
 import { DEFAULT_SALIENCE } from "../graph/graph-service.js";
+import {
+  encodeScratchRef,
+  formatScratchValueText,
+  hashScratchValue,
+  listAgentScratchForSleep,
+  type ScratchScope,
+} from "../scratch/scratch-service.js";
 import { normalizeText, parseQuery, trigramsOf, wordMatchExpression } from "../search/query.js";
 import type { Storage } from "../storage/types.js";
 
@@ -33,8 +40,13 @@ export const COLD_MAX_SALIENCE = 0.3;
 /** Age in days without reads and without updates before a low-salience concept is cold. */
 export const COLD_AGE_DAYS = 30;
 
-/** Default per-sleep op limit (configurable via CLI flag in a later PR). */
+/** Default per-sleep op limit (configurable via --sleep-max-ops). */
 export const DEFAULT_SLEEP_MAX_OPS = 200;
+
+/** Maximum scratch promotion candidates included in a dream packet when --sleep-reads-scratch is on. */
+export const SCRATCH_CANDIDATE_LIMIT = 25;
+/** Maximum characters of formatted scratch value returned in each dream packet candidate preview. */
+export const SCRATCH_CANDIDATE_MAX_VALUE_CHARS = 1000;
 
 const MS_PER_DAY = 86_400_000;
 
@@ -62,6 +74,17 @@ export interface BrokenLinkCandidate {
   src_draft: boolean;
 }
 
+export interface ScratchCandidate {
+  ref: string;
+  actor: string;
+  scope: ScratchScope;
+  task_id?: string;
+  key: string;
+  value: string;
+  value_chars: number;
+  updated_at: string;
+}
+
 export interface DreamPacket {
   changed: CandidateRef[];
   near_duplicates: NearDuplicateCandidate[];
@@ -70,6 +93,8 @@ export interface DreamPacket {
   hot: CandidateRef[];
   stale: CandidateRef[];
   cold: CandidateRef[];
+  /** Present only when the sleep has `reads_scratch = 1`. */
+  scratch_candidates?: ScratchCandidate[];
 }
 
 export interface ComputeDreamPacketInput {
@@ -80,6 +105,10 @@ export interface ComputeDreamPacketInput {
   now: string;
   /** Per-section candidate limit (default 25, range 1..200). */
   max_candidates?: number;
+  /** When true, include opt-in agent/task scratch candidates (default false). */
+  reads_scratch?: boolean;
+  /** Optional precomputed scratch candidates (avoids duplicate reads in SleepService.begin). */
+  precomputed_scratch_candidates?: ScratchCandidate[];
 }
 
 interface CandidateRow {
@@ -275,6 +304,75 @@ function validateMaxCandidates(value: number | undefined): number {
 }
 
 /**
+ * Computes deterministic scratchpad promotion candidates from non-expired `agent:*` scratch
+ * entries, excluding entries already promoted to a still-live concept with an unchanged value hash.
+ * Only called when `reads_scratch` is enabled.
+ */
+export async function loadScratchCandidates(
+  storage: Storage,
+  now: string,
+  limit = SCRATCH_CANDIDATE_LIMIT,
+): Promise<ScratchCandidate[]> {
+  const effectiveLimit = Math.max(0, Math.min(limit, SCRATCH_CANDIDATE_LIMIT));
+  if (effectiveLimit === 0) return [];
+
+  const [scratchRows, promotedRows] = await Promise.all([
+    listAgentScratchForSleep(storage, now),
+    storage.all<{
+      actor: string;
+      scope: string;
+      task_id: string;
+      key: string;
+      value_hash: string;
+    }>(
+      `SELECT sp.actor, sp.scope, sp.task_id, sp.key, sp.value_hash
+       FROM scratch_promotions sp
+       JOIN concepts c ON c.id = sp.concept_id`,
+    ),
+  ]);
+
+  const livePromotions = new Set<string>();
+  for (const row of promotedRows) {
+    livePromotions.add(`${row.actor}\0${row.scope}\0${row.task_id}\0${row.key}\0${row.value_hash}`);
+  }
+
+  const candidates: ScratchCandidate[] = [];
+  for (const row of scratchRows) {
+    const valueHash = hashScratchValue(row.value);
+    const markerKey = `${row.actor}\0${row.scope}\0${row.task_id}\0${row.key}\0${valueHash}`;
+    if (livePromotions.has(markerKey)) continue;
+
+    const fullText = formatScratchValueText(row.value);
+    const truncated =
+      fullText.length > SCRATCH_CANDIDATE_MAX_VALUE_CHARS
+        ? fullText.slice(0, SCRATCH_CANDIDATE_MAX_VALUE_CHARS)
+        : fullText;
+    const candidate: ScratchCandidate = {
+      ref: encodeScratchRef({
+        actor: row.actor,
+        scope: row.scope,
+        task_id: row.task_id,
+        key: row.key,
+        value_hash: valueHash,
+      }),
+      actor: row.actor,
+      scope: row.scope,
+      key: row.key,
+      value: truncated,
+      value_chars: fullText.length,
+      updated_at: row.updated_at,
+    };
+    if (row.scope === "task" && row.task_id !== "") {
+      candidate.task_id = row.task_id;
+    }
+    candidates.push(candidate);
+    if (candidates.length >= effectiveLimit) break;
+  }
+
+  return candidates;
+}
+
+/**
  * Computes the deterministic dream packet for changes in `(since_change, head_change]`.
  * Purely SQL + TypeScript (no LLM calls). Identical DB state and `now` always produce
  * a byte-identical packet.
@@ -465,7 +563,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
     ],
   );
 
-  return {
+  const packet: DreamPacket = {
     changed: changedRows.map(toCandidateRef),
     near_duplicates: nearDuplicates,
     orphans: orphanRows.map(toCandidateRef),
@@ -478,4 +576,12 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
     stale: staleRows.map(toCandidateRef),
     cold: coldRows.map(toCandidateRef),
   };
+
+  if (input.reads_scratch === true) {
+    packet.scratch_candidates =
+      input.precomputed_scratch_candidates ??
+      (await loadScratchCandidates(storage, now, Math.min(maxCandidates, SCRATCH_CANDIDATE_LIMIT)));
+  }
+
+  return packet;
 }

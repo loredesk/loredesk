@@ -129,6 +129,17 @@ describe("MCP tool contracts", () => {
           hot: [],
           stale: [],
           cold: [],
+          scratch_candidates: [
+            {
+              ref: "scr_v1_test",
+              actor: "agent:worker",
+              scope: "agent",
+              key: "retry-notes",
+              value: "Always use exponential backoff",
+              value_chars: 30,
+              updated_at: "2026-12-16T09:00:00.000Z",
+            },
+          ],
         },
         limits: { max_ops: 200, protect: "human" },
       }),
@@ -145,9 +156,18 @@ describe("MCP tool contracts", () => {
           { op: "archive", id: "company/old", why: "obsolete" },
           { op: "retag", id: "company/a", tags: ["core"] },
           { op: "describe_section", path: "company", description: "Company docs" },
+          {
+            op: "promote",
+            scratch_ref: "scr_v1_test",
+            id: "notes/retry-policy",
+            title: "Retry Policy",
+            type: "Guide",
+            tags: ["ops"],
+            why: "Promote recurring note",
+          },
         ],
       }).ops,
-    ).toHaveLength(7);
+    ).toHaveLength(8);
     expect(
       SleepApplyOutputSchema.parse({
         staged: 2,
