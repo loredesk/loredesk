@@ -1,3 +1,4 @@
+import { type AclVisibility, canReadTask } from "../acl/index.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
@@ -205,9 +206,69 @@ export async function currentTaskFields(
   id: string,
   task: TaskState,
   now: string,
+  visibility?: AclVisibility,
 ): Promise<TaskFields> {
   const row = await loadTaskRow(db, id);
-  const fields: TaskFields = { ...task, ready: row ? row.ready === 1 : true };
+  if (!visibility) {
+    const fields: TaskFields = { ...task, ready: row ? row.ready === 1 : true };
+    if (row && row.state === "claimed") {
+      if (leaseLive(row, now) && row.lease_owner !== null && row.lease_until !== null) {
+        fields.lease_owner = row.lease_owner;
+        fields.lease_until = row.lease_until;
+      } else {
+        fields.state = "open"; // expiry check on every read path
+      }
+    }
+    const childRows = await db.all<Pick<TaskRow, "state" | "lease_until">>(
+      "SELECT state, lease_until FROM tasks WHERE parent_id = ?",
+      [id],
+    );
+    const rollup = computeTaskRollup(
+      childRows.map((c) => (c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state)),
+    );
+    if (rollup) fields.children = rollup;
+    return fields;
+  }
+
+  const dependsOn = task.depends_on.filter((dep) => visibility.canReadId(dep));
+  let ready = true;
+  if (dependsOn.length > 0) {
+    const placeholders = dependsOn.map(() => "?").join(", ");
+    const depRows = await db.all<{ concept_id: string; state: TaskStateName }>(
+      `SELECT concept_id, state FROM tasks WHERE concept_id IN (${placeholders})`,
+      dependsOn,
+    );
+    const stateById = new Map(depRows.map((r) => [r.concept_id, r.state]));
+    ready = dependsOn.every((dep) => {
+      const state = stateById.get(dep);
+      return state === undefined || isFinished(state);
+    });
+  }
+
+  const fields: TaskFields = {
+    kind: task.kind,
+    state: task.state,
+    created_by: task.created_by,
+    depends_on: dependsOn,
+    priority: task.priority,
+    refs: visibility.filterTaskRefs(task.refs, id),
+    ready,
+  };
+  if (task.assignee !== undefined) fields.assignee = task.assignee;
+  if (task.project !== undefined && visibility.canReadId(task.project)) {
+    fields.project = task.project;
+  }
+  if (task.parent !== undefined && visibility.canReadId(task.parent)) {
+    fields.parent = task.parent;
+  }
+  if (task.blocks !== undefined && visibility.canReadId(task.blocks)) {
+    fields.blocks = task.blocks;
+  }
+  if (task.due !== undefined) fields.due = task.due;
+  if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
+  if (task.recur !== undefined) fields.recur = task.recur;
+  if (task.result !== undefined) fields.result = task.result;
+
   if (row && row.state === "claimed") {
     if (leaseLive(row, now) && row.lease_owner !== null && row.lease_until !== null) {
       fields.lease_owner = row.lease_owner;
@@ -216,13 +277,13 @@ export async function currentTaskFields(
       fields.state = "open"; // expiry check on every read path
     }
   }
-  const childRows = await db.all<Pick<TaskRow, "state" | "lease_until">>(
-    "SELECT state, lease_until FROM tasks WHERE parent_id = ?",
-    [id],
-  );
-  const rollup = computeTaskRollup(
-    childRows.map((c) => (c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state)),
-  );
+  const childRows = await db.all<
+    Pick<TaskRow, "concept_id" | "project_id" | "state" | "lease_until">
+  >("SELECT concept_id, project_id, state, lease_until FROM tasks WHERE parent_id = ?", [id]);
+  const visibleChildStates = childRows
+    .filter((c) => canReadTask(visibility.acl, c.concept_id, c.project_id))
+    .map((c) => (c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state));
+  const rollup = computeTaskRollup(visibleChildStates);
   if (rollup) fields.children = rollup;
   return fields;
 }

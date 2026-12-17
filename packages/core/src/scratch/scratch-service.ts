@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { type AclView, canReadTask, hasReadRestrictions } from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import { ensureActor } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
@@ -377,10 +378,15 @@ export class ScratchService {
   }
 
   /** Performs get, set, list or delete on the caller's own scratchpad. */
-  async scratch(actor: string, input: ScratchInput): Promise<ScratchResult> {
+  async scratch(
+    actor: string,
+    input: ScratchInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<ScratchResult> {
     parseActorId(actor);
     const scope: ScratchScope = input.task !== undefined ? "task" : "agent";
     const taskId = input.task ?? "";
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
 
     // Purge expired rows for this actor before opening the transaction so the
     // cleanup still persists when get/delete throws NOT_FOUND or set hits SCRATCH_QUOTA.
@@ -396,9 +402,32 @@ export class ScratchService {
         [actor, now],
       );
 
+      // In task scope under ACL, a hidden task behaves identically to a nonexistent task.
+      let taskHidden = false;
+      if (scope === "task" && acl !== null) {
+        if (!acl.canRead(taskId)) {
+          taskHidden = true;
+        } else {
+          const taskRow = await tx.get<{ project_id: string | null }>(
+            "SELECT project_id FROM tasks WHERE concept_id = ?",
+            [taskId],
+          );
+          if (taskRow !== undefined && !canReadTask(acl, taskId, taskRow.project_id)) {
+            taskHidden = true;
+          }
+        }
+      }
+
       switch (input.op) {
         case "get": {
           const key = validateScratchKey(input.key);
+          if (taskHidden) {
+            throw new LoredeskError("NOT_FOUND", `Scratch key '${key}' not found`, {
+              key,
+              scope,
+              ...(input.task !== undefined ? { task: input.task } : {}),
+            });
+          }
           const row = await tx.get<{ key: string; value: string; expires_at: string | null }>(
             `SELECT key, value, expires_at FROM scratch
              WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,
@@ -430,6 +459,9 @@ export class ScratchService {
                 task: taskId,
                 ttl: input.ttl,
               });
+            }
+            if (taskHidden) {
+              throw new LoredeskError("NOT_FOUND", `Task ${taskId} does not exist`, { id: taskId });
             }
             const exists = await tx.get<{ ok: number }>(
               "SELECT 1 AS ok FROM tasks WHERE concept_id = ?",
@@ -510,6 +542,10 @@ export class ScratchService {
         case "list": {
           // ASSUMPTION: list on a deleted/unknown task returns an empty key list
           // (or any remaining keys so an actor can always inspect and free quota).
+          if (taskHidden) {
+            const usage = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
+            return { keys: [], usage };
+          }
           const rows = await tx.all<{
             key: string;
             updated_at: string;
@@ -531,6 +567,13 @@ export class ScratchService {
 
         case "delete": {
           const key = validateScratchKey(input.key);
+          if (taskHidden) {
+            throw new LoredeskError("NOT_FOUND", `Scratch key '${key}' not found`, {
+              key,
+              scope,
+              ...(input.task !== undefined ? { task: input.task } : {}),
+            });
+          }
           const res = await tx.run(
             `DELETE FROM scratch
              WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,

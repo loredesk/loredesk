@@ -1,3 +1,9 @@
+import {
+  type AclView,
+  canReadConceptState,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+} from "../acl/index.js";
 import { type Clock, systemClock } from "../clock.js";
 import {
   conceptsAt,
@@ -69,6 +75,8 @@ export interface RetrievalRequest {
   terms: string[];
   filters: SearchFilters;
   limit: number;
+  /** Optional ACL visibility filter applied before top-k truncation. */
+  isVisible?: (id: string) => boolean;
 }
 
 /**
@@ -137,19 +145,36 @@ function docText(doc: {
 export function ftsWordRetriever(storage: Storage): Retriever {
   return {
     name: "fts-word",
-    async retrieve({ terms, filters, limit }) {
+    async retrieve({ terms, filters, limit, isVisible }) {
       const match = wordMatchExpression(terms);
       if (match === undefined) return [];
       const where = filterSql(filters);
+      if (!isVisible) {
+        const rows = await storage.all<{ id: string }>(
+          `SELECT c.id FROM concepts_fts f
+           JOIN concept_search cs ON cs.rid = f.rowid
+           JOIN concepts c ON c.id = cs.concept_id
+           WHERE concepts_fts MATCH ? AND ${where.sql}
+           ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+          [match, ...where.params, limit],
+        );
+        return rows.map((r) => r.id);
+      }
       const rows = await storage.all<{ id: string }>(
         `SELECT c.id FROM concepts_fts f
          JOIN concept_search cs ON cs.rid = f.rowid
          JOIN concepts c ON c.id = cs.concept_id
          WHERE concepts_fts MATCH ? AND ${where.sql}
-         ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id LIMIT ?`,
-        [match, ...where.params, limit],
+         ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id`,
+        [match, ...where.params],
       );
-      return rows.map((r) => r.id);
+      const out: string[] = [];
+      for (const row of rows) {
+        if (!isVisible(row.id)) continue;
+        out.push(row.id);
+        if (out.length >= limit) break;
+      }
+      return out;
     },
   };
 }
@@ -158,26 +183,50 @@ export function ftsWordRetriever(storage: Storage): Retriever {
 export function ftsTrigramRetriever(storage: Storage): Retriever {
   return {
     name: "fts-trigram",
-    async retrieve({ terms, filters, limit }) {
+    async retrieve({ terms, filters, limit, isVisible }) {
       const long = terms.filter((t) => [...t].length >= 3);
       const match = trigramMatchExpression(long);
       if (match === undefined) return [];
       const where = filterSql(filters);
+      if (!isVisible) {
+        const rows = await storage.all<Doc>(
+          `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f
+           JOIN concept_search cs ON cs.rid = f.rowid
+           JOIN concepts c ON c.id = cs.concept_id
+           WHERE concepts_fts_tri MATCH ? AND ${where.sql}
+           ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+          [match, ...where.params, limit * 2],
+        );
+        return rows
+          .filter((row) => {
+            const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
+            return trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE;
+          })
+          .slice(0, limit)
+          .map((r) => r.id);
+      }
       const rows = await storage.all<Doc>(
         `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f
          JOIN concept_search cs ON cs.rid = f.rowid
          JOIN concepts c ON c.id = cs.concept_id
          WHERE concepts_fts_tri MATCH ? AND ${where.sql}
-         ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id LIMIT ?`,
-        [match, ...where.params, limit * 2],
+         ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id`,
+        [match, ...where.params],
       );
-      return rows
-        .filter((row) => {
-          const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
-          return trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE;
-        })
-        .slice(0, limit)
-        .map((r) => r.id);
+      const out: string[] = [];
+      let visibleScanned = 0;
+      const scanCap = limit * 2;
+      for (const row of rows) {
+        if (!isVisible(row.id)) continue;
+        visibleScanned++;
+        const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
+        if (trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE) {
+          out.push(row.id);
+          if (out.length >= limit) break;
+        }
+        if (visibleScanned >= scanCap) break;
+      }
+      return out;
     },
   };
 }
@@ -272,6 +321,8 @@ export interface SearchOptions {
    * Always ignored for `as_of` searches, which use neutral ordering (`boost = 1.0`).
    */
   applyRankingBoost?: boolean;
+  /** Optional ACL view; when present with read restrictions, hidden concepts are excluded before top-k. */
+  acl?: AclView | null;
 }
 
 interface RankingSignalRow {
@@ -331,6 +382,7 @@ export class SearchService {
     const excludeDrafts = options.excludeDrafts ?? false;
     const sanitizeDoc = options.sanitizeDoc;
     const applyRankingBoost = options.applyRankingBoost ?? true;
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     const terms = parseQuery(input.query);
     if (terms.length === 0) return { hits: [] };
     const limit = Math.min(
@@ -352,39 +404,52 @@ export class SearchService {
     let retrievers = this.#retrievers;
     let lookup: (ids: string[]) => Promise<Map<string, SearchDocSnapshot>>;
     let fallbackUpdatedAt: Map<string, string> | undefined;
+    let isVisible: ((id: string) => boolean) | undefined;
     if (input.as_of !== undefined) {
       const changeId = await resolveAsOf(this.#storage, input.as_of);
-      const past = excludeDrafts
+      const rawPast = excludeDrafts
         ? await publicConceptsAt(this.#storage, changeId)
         : await conceptsAt(this.#storage, changeId);
+      const past = acl ? rawPast.filter((c) => canReadConceptState(acl, c.id, c.state)) : rawPast;
       retrievers = memoryRetrievers(past);
       const byId = new Map(past.map((c) => [c.id, c.state]));
       lookup = async () => byId;
-    } else if (excludeDrafts) {
-      const fallbacks = (await fallbackPublicConcepts(this.#storage)).filter(
-        (c) => c.state.status === "published",
-      );
-      if (fallbacks.length > 0) {
-        retrievers = [...this.#retrievers, ...memoryRetrievers(fallbacks)];
-        const fallbackById = new Map(fallbacks.map((c) => [c.id, c.state]));
-        fallbackUpdatedAt = new Map(fallbacks.map((c) => [c.id, c.at]));
-        lookup = async (ids) => {
-          const currentIds = ids.filter((id) => !fallbackById.has(id));
-          const map = await this.#currentDocs(currentIds);
-          for (const id of ids) {
-            const fb = fallbackById.get(id);
-            if (fb) map.set(id, fb);
-          }
-          return map;
-        };
+    } else {
+      if (acl) {
+        const visibility = await loadCurrentAclVisibility(this.#storage, acl);
+        isVisible = visibility.canReadId;
+        request.isVisible = isVisible;
+      }
+      if (excludeDrafts) {
+        const rawFallbacks = (await fallbackPublicConcepts(this.#storage)).filter(
+          (c) => c.state.status === "published",
+        );
+        const fallbacks = acl
+          ? rawFallbacks.filter((c) => canReadConceptState(acl, c.id, c.state))
+          : rawFallbacks;
+        if (fallbacks.length > 0) {
+          retrievers = [...this.#retrievers, ...memoryRetrievers(fallbacks)];
+          const fallbackById = new Map(fallbacks.map((c) => [c.id, c.state]));
+          fallbackUpdatedAt = new Map(fallbacks.map((c) => [c.id, c.at]));
+          lookup = async (ids) => {
+            const currentIds = ids.filter((id) => !fallbackById.has(id));
+            const map = await this.#currentDocs(currentIds);
+            for (const id of ids) {
+              const fb = fallbackById.get(id);
+              if (fb) map.set(id, fb);
+            }
+            return map;
+          };
+        } else {
+          lookup = (ids) => this.#currentDocs(ids);
+        }
       } else {
         lookup = (ids) => this.#currentDocs(ids);
       }
-    } else {
-      lookup = (ids) => this.#currentDocs(ids);
     }
 
-    const lists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
+    const rawLists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
+    const lists = isVisible ? rawLists.map((list) => list.filter((id) => isVisible(id))) : rawLists;
     const fusedMap = reciprocalRankFusion(lists);
     let rankedEntries: RankedEntry[];
     // Historical `as_of` searches use neutral boost (1.0) because `concept_stats` are not versioned.

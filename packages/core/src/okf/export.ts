@@ -1,6 +1,15 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "yaml";
+import {
+  type AclView,
+  type AclVisibility,
+  canReadConceptState,
+  createEventAclContext,
+  createHistoricalAclVisibility,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+} from "../acl/index.js";
 import { systemClock } from "../clock.js";
 import { conceptsAt, readAuthorOfRevision, resolveAsOf } from "../concepts/asof.js";
 import {
@@ -134,9 +143,9 @@ function formatEventSummary(row: LogEventRow): string {
       return `status ${from} → ${to}${change}`;
     }
     case "change.reverted": {
-      const target = String(payload.target ?? "");
+      const target = typeof payload.target === "string" ? payload.target : "";
       const change = typeof payload.change === "string" ? ` (${payload.change})` : "";
-      return `reverted ${target}${change}`;
+      return target ? `reverted ${target}${change}` : `reverted${change}`;
     }
     case "project.created": {
       const title = cleanSingleLine(String(payload.title ?? row.title ?? row.concept_id ?? ""));
@@ -193,6 +202,8 @@ async function loadEvents(
   storage: Storage,
   asOfChangeId: number | undefined,
   hiddenDraftIds: ReadonlySet<string>,
+  acl: AclView | null,
+  currentVisibility?: AclVisibility,
 ): Promise<LogEventRow[]> {
   let rows: LogEventRow[];
   if (asOfChangeId === undefined) {
@@ -237,8 +248,22 @@ async function loadEvents(
       .sort((a, b) => b.at.localeCompare(a.at) || b.seq - a.seq);
   }
 
-  if (hiddenDraftIds.size === 0) return rows;
-  return rows.filter((row) => row.concept_id === null || !hiddenDraftIds.has(row.concept_id));
+  const afterDrafts =
+    hiddenDraftIds.size === 0
+      ? rows
+      : rows.filter((row) => row.concept_id === null || !hiddenDraftIds.has(row.concept_id));
+
+  if (acl === null) return afterDrafts;
+
+  const eventCtx = await createEventAclContext(storage, acl, currentVisibility);
+  const visibleRows: LogEventRow[] = [];
+  for (const row of afterDrafts) {
+    const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+    const cleanPayload = await eventCtx.sanitizeEventPayload(row.kind, row.concept_id, rawPayload);
+    if (cleanPayload === undefined) continue;
+    visibleRows.push({ ...row, payload: JSON.stringify(cleanPayload) });
+  }
+  return visibleRows;
 }
 
 /**
@@ -251,19 +276,27 @@ export async function renderBundle(
 ): Promise<RenderedBundle> {
   const includeDrafts = options.includeDrafts ?? false;
   const now = (options.clock ?? systemClock).now();
+  const acl = hasReadRestrictions(options.acl) ? options.acl : null;
 
   let asOfChangeId: number | undefined;
   const concepts: Concept[] = [];
   const hiddenDraftIds = new Set<string>();
+  let currentVisibility: AclVisibility | undefined;
 
   if (options.asOf !== undefined) {
     asOfChangeId = await resolveAsOf(storage, options.asOf);
     const historical = asOfChangeId === 0 ? [] : await conceptsAt(storage, asOfChangeId);
+    const histVisibility = acl ? createHistoricalAclVisibility(acl, historical) : undefined;
     for (const item of historical) {
+      if (acl && !canReadConceptState(acl, item.id, item.state)) {
+        continue;
+      }
       if (!includeDrafts && item.state.status === "draft") {
         hiddenDraftIds.add(item.id);
         continue;
       }
+      // ASSUMPTION: under ACL, exported concept body text is preserved as stored;
+      // hidden concepts and structured references to them are omitted.
       const concept = conceptFromState(
         item.id,
         item.state,
@@ -272,19 +305,56 @@ export async function renderBundle(
       );
       if (item.state.task !== undefined) {
         // Leases are operational and not exported in OKF frontmatter.
-        concept.task = { ...item.state.task, ready: true };
+        if (!histVisibility) {
+          concept.task = { ...item.state.task, ready: true };
+        } else {
+          const task = item.state.task;
+          const filteredTask: Concept["task"] = {
+            kind: task.kind,
+            state: task.state,
+            created_by: task.created_by,
+            depends_on: task.depends_on.filter((dep) => histVisibility.canReadId(dep)),
+            priority: task.priority,
+            refs: histVisibility.filterTaskRefs(task.refs, item.id),
+            ready: true,
+          };
+          if (task.assignee !== undefined) filteredTask.assignee = task.assignee;
+          if (task.project !== undefined && histVisibility.canReadId(task.project)) {
+            filteredTask.project = task.project;
+          }
+          if (task.parent !== undefined && histVisibility.canReadId(task.parent)) {
+            filteredTask.parent = task.parent;
+          }
+          if (task.blocks !== undefined && histVisibility.canReadId(task.blocks)) {
+            filteredTask.blocks = task.blocks;
+          }
+          if (task.due !== undefined) filteredTask.due = task.due;
+          if (task.remind_at !== undefined) filteredTask.remind_at = task.remind_at;
+          if (task.recur !== undefined) filteredTask.recur = task.recur;
+          if (task.result !== undefined) filteredTask.result = task.result;
+          concept.task = filteredTask;
+        }
       }
       concepts.push(concept);
     }
   } else {
+    currentVisibility = acl ? await loadCurrentAclVisibility(storage, acl) : undefined;
     const rows = await storage.all<ConceptRow>("SELECT * FROM concepts ORDER BY id");
     for (const row of rows) {
+      if (currentVisibility && !currentVisibility.canReadId(row.id)) {
+        continue;
+      }
       if (!includeDrafts && row.status === "draft") {
         hiddenDraftIds.add(row.id);
         continue;
       }
       const state = await loadState(storage, row);
+      if (acl && !canReadConceptState(acl, row.id, state)) {
+        continue;
+      }
       const author = await readAuthorOfRevision(storage, row.id, row.version, row.author);
+      // ASSUMPTION: under ACL, exported concept body text is preserved as stored;
+      // hidden concepts and structured references to them are omitted.
       const concept = conceptFromState(
         row.id,
         state,
@@ -292,7 +362,7 @@ export async function renderBundle(
         [],
       );
       if (state.task !== undefined) {
-        concept.task = await currentTaskFields(storage, row.id, state.task, now);
+        concept.task = await currentTaskFields(storage, row.id, state.task, now, currentVisibility);
       }
       concepts.push(concept);
     }
@@ -305,7 +375,7 @@ export async function renderBundle(
     files.set(`${concept.id}.md`, serializeConceptFile(conceptToDocument(concept)));
   }
 
-  const events = await loadEvents(storage, asOfChangeId, hiddenDraftIds);
+  const events = await loadEvents(storage, asOfChangeId, hiddenDraftIds, acl, currentVisibility);
   const sectionDescriptions =
     options.sectionDescriptions ?? (await loadSectionDescriptions(storage));
   files.set("index.md", renderIndex(concepts, { ...options, sectionDescriptions }));

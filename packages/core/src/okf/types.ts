@@ -1,3 +1,4 @@
+import type { AclView } from "../acl/index.js";
 import type { ConceptStatus } from "../frontmatter.js";
 
 export const DEFAULT_CONCEPT_TYPE = "Concept";
@@ -76,6 +77,8 @@ export interface RenderBundleOptions {
   description?: string;
   /** Clock used for current lease-expiry checks when exporting tasks. Default: systemClock. */
   clock?: { now(): string };
+  /** Optional ACL view; when present with read restrictions, hidden concepts and events are omitted. */
+  acl?: AclView | null;
 }
 
 export interface RenderedBundle {

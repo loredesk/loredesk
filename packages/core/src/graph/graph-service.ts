@@ -1,3 +1,9 @@
+import {
+  type AclView,
+  canReadConceptState,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+} from "../acl/index.js";
 import { fallbackPublicConcepts, resolveAsOf } from "../concepts/asof.js";
 import { decodeMeta, loadRevisionState } from "../concepts/revisions.js";
 import { LoredeskError } from "../errors.js";
@@ -107,10 +113,12 @@ export class GraphService {
     options: {
       excludeDrafts?: boolean;
       isHiddenLink?: (url: string, fromId: string) => boolean;
+      acl?: AclView | null;
     } = {},
   ): Promise<GraphResult> {
     const excludeDrafts = options.excludeDrafts ?? false;
     const isHiddenLink = options.isHiddenLink;
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     const includeArchived = query.include_archived ?? false;
     const limit = Math.min(
       Math.max(Math.trunc(query.limit ?? DEFAULT_GRAPH_LIMIT), 1),
@@ -123,8 +131,8 @@ export class GraphService {
 
     const { rawNodes, rawEdges, resolvedAsOf } =
       query.as_of !== undefined
-        ? await this.#loadAsOf(query.as_of, includeArchived, excludeDrafts, isHiddenLink)
-        : await this.#loadCurrent(includeArchived, excludeDrafts, isHiddenLink);
+        ? await this.#loadAsOf(query.as_of, includeArchived, excludeDrafts, isHiddenLink, acl)
+        : await this.#loadCurrent(includeArchived, excludeDrafts, isHiddenLink, acl);
 
     const nodeById = new Map<string, RawNode>();
     const folderSet = new Set<string>();
@@ -271,11 +279,13 @@ export class GraphService {
     includeArchived: boolean,
     excludeDrafts: boolean,
     isHiddenLink?: (url: string, fromId: string) => boolean,
+    acl: AclView | null = null,
   ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
     resolvedAsOf?: string;
   }> {
+    const visibility = acl ? await loadCurrentAclVisibility(this.#storage, acl) : undefined;
     const clauses: string[] = [];
     if (!includeArchived) clauses.push("c.status <> 'archived'");
     if (excludeDrafts) clauses.push("c.status <> 'draft'");
@@ -295,7 +305,9 @@ export class GraphService {
        ORDER BY c.id`,
     );
 
-    const rawNodes: RawNode[] = conceptRows.map((row) => {
+    const rawNodes: RawNode[] = [];
+    for (const row of conceptRows) {
+      if (visibility && !visibility.canReadId(row.id)) continue;
       const node: RawNode = {
         id: row.id,
         type: row.type,
@@ -305,8 +317,8 @@ export class GraphService {
         reads: row.reads ?? 0,
       };
       if (row.title !== null) node.title = row.title;
-      return node;
-    });
+      rawNodes.push(node);
+    }
 
     const fallbackIds = new Set<string>();
     const edgeMap = new Map<string, RawEdge>();
@@ -322,6 +334,7 @@ export class GraphService {
       const statsById = new Map(statsRows.map((r) => [r.concept_id, r]));
       for (const fb of fallbacks) {
         if (!includeArchived && fb.state.status === "archived") continue;
+        if (acl && !canReadConceptState(acl, fb.id, fb.state)) continue;
         fallbackIds.add(fb.id);
         const node: RawNode = {
           id: fb.id,
@@ -336,6 +349,7 @@ export class GraphService {
         if (isHiddenLink) {
           for (const link of extractLinksWithUrls(fb.state.body, fb.id)) {
             if (isHiddenLink(link.url, fb.id)) continue;
+            if (visibility && !visibility.canReadId(link.dst)) continue;
             const edge: RawEdge = {
               source: fb.id,
               target: link.dst,
@@ -346,6 +360,7 @@ export class GraphService {
           }
         } else {
           for (const link of extractLinks(fb.state.body, fb.id)) {
+            if (visibility && !visibility.canReadId(link.dst)) continue;
             const edge: RawEdge = {
               source: fb.id,
               target: link.dst,
@@ -371,6 +386,8 @@ export class GraphService {
 
     for (const row of linkRows) {
       if (fallbackIds.has(row.src)) continue;
+      if (visibility && (!visibility.canReadId(row.src) || !visibility.canReadId(row.dst)))
+        continue;
       if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;
       const edge: RawEdge = {
         source: row.src,
@@ -390,6 +407,7 @@ export class GraphService {
     includeArchived: boolean,
     excludeDrafts: boolean,
     isHiddenLink?: (url: string, fromId: string) => boolean,
+    acl: AclView | null = null,
   ): Promise<{
     rawNodes: RawNode[];
     rawEdges: RawEdge[];
@@ -438,6 +456,7 @@ export class GraphService {
       const meta = decodeMeta(row.snapshot);
       if (excludeDrafts && meta.status === "draft") continue;
       if (!includeArchived && meta.status === "archived") continue;
+      if (acl && !canReadConceptState(acl, row.concept_id, meta)) continue;
       const node: RawNode = {
         id: row.concept_id,
         type: meta.type,

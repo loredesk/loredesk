@@ -1,4 +1,10 @@
 import {
+  type AclView,
+  canReadTask,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+} from "../acl/index.js";
+import {
   type ChangeScope,
   type ChangeService,
   DEFAULT_LINK_WEIGHT,
@@ -263,9 +269,14 @@ export class TaskService {
     });
   }
 
-  async taskClaim(actor: string, input: TaskClaimInput = {}): Promise<TaskClaimResult> {
+  async taskClaim(
+    actor: string,
+    input: TaskClaimInput = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskClaimResult> {
     parseActorId(actor);
     await this.expireLeases();
+    const readOptions = options.acl ? { acl: options.acl } : undefined;
     return this.#changes.transact(actor, "task", "claim task", async (scope) => {
       const seconds = clampLease(input.lease_seconds);
       let id = input.id;
@@ -305,7 +316,7 @@ export class TaskService {
         title: loaded.current.row.title,
         lease_until: lease.until,
       });
-      const [concept] = (await scope.read({ ids: [id] })).concepts;
+      const [concept] = (await scope.read({ ids: [id] }, readOptions)).concepts;
       if (!concept?.task) throw new Error(`Task ${id} vanished during claim`);
       // Linked concepts ordered by link weight desc, then existing body link order;
       // broken links and self-links are skipped.
@@ -328,7 +339,7 @@ export class TaskService {
           return (orderByDst.get(a) ?? 0) - (orderByDst.get(b) ?? 0);
         });
       }
-      const context = (await scope.read({ ids: orderedLinked })).concepts.slice(
+      const context = (await scope.read({ ids: orderedLinked }, readOptions)).concepts.slice(
         0,
         MAX_CLAIM_CONTEXT,
       );
@@ -617,9 +628,23 @@ export class TaskService {
   }
 
   /** Lists tasks with optional filters, finalising any expired leases first. */
-  async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+  async listTasks(
+    query: ListTasksQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskListItem[]> {
     await expireExpiredLeases(this.#changes);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#changes.readOnly(async (db, now) => {
+      const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
+      if (
+        visibility &&
+        ((query.project !== undefined && !visibility.canReadId(query.project)) ||
+          (query.parent !== undefined && !visibility.canReadId(query.parent)) ||
+          (query.blocks !== undefined && !visibility.canReadId(query.blocks)))
+      ) {
+        return [];
+      }
+
       const clauses: string[] = [];
       const params: SqlValue[] = [];
       if (query.project !== undefined) {
@@ -661,6 +686,7 @@ export class TaskService {
       );
 
       const effectiveRows = rows
+        .filter((row) => !acl || canReadTask(acl, row.concept_id, row.project_id))
         .map((row) => {
           const live = leaseLive(row, now);
           const effectiveState: TaskStateName =
@@ -680,25 +706,42 @@ export class TaskService {
         ids,
       );
       const depsByTask = new Map<string, string[]>();
+      const allVisibleDepIds = new Set<string>();
       for (const d of depRows) {
+        if (visibility && !visibility.canReadId(d.depends_on)) continue;
         let list = depsByTask.get(d.task_id);
         if (!list) {
           list = [];
           depsByTask.set(d.task_id, list);
         }
         list.push(d.depends_on);
+        allVisibleDepIds.add(d.depends_on);
+      }
+
+      let depStateById: Map<string, TaskStateName> | undefined;
+      if (visibility && allVisibleDepIds.size > 0) {
+        const depIds = [...allVisibleDepIds];
+        const depPlaceholders = depIds.map(() => "?").join(", ");
+        const depStateRows = await db.all<{ concept_id: string; state: TaskStateName }>(
+          `SELECT concept_id, state FROM tasks WHERE concept_id IN (${depPlaceholders})`,
+          depIds,
+        );
+        depStateById = new Map(depStateRows.map((r) => [r.concept_id, r.state]));
       }
 
       const childRows = await db.all<{
+        concept_id: string;
+        project_id: string | null;
         parent_id: string;
         state: TaskStateName;
         lease_until: string | null;
       }>(
-        `SELECT parent_id, state, lease_until FROM tasks WHERE parent_id IN (${placeholders})`,
+        `SELECT concept_id, project_id, parent_id, state, lease_until FROM tasks WHERE parent_id IN (${placeholders})`,
         ids,
       );
       const childStatesByParent = new Map<string, TaskStateName[]>();
       for (const c of childRows) {
+        if (acl && !canReadTask(acl, c.concept_id, c.project_id)) continue;
         let list = childStatesByParent.get(c.parent_id);
         if (!list) {
           list = [];
@@ -708,22 +751,37 @@ export class TaskService {
       }
 
       return effectiveRows.map(({ row, live, effectiveState }) => {
+        const dependsOn = depsByTask.get(row.concept_id) ?? [];
+        const ready = visibility
+          ? dependsOn.every((dep) => {
+              const state = depStateById?.get(dep);
+              return state === undefined || isFinished(state);
+            })
+          : row.ready === 1;
+        // ASSUMPTION: under ACL, task body text written by others is returned as stored;
+        // structured fields (depends_on, parent, blocks, project, children) never reveal hidden ids.
         const item: TaskListItem = {
           id: row.concept_id,
           body: row.body,
           state: effectiveState,
           kind: row.kind,
           created_by: row.created_by,
-          depends_on: depsByTask.get(row.concept_id) ?? [],
+          depends_on: dependsOn,
           priority: row.priority,
-          ready: row.ready === 1,
+          ready,
           updated_at: row.updated_at,
         };
         if (row.title !== null) item.title = row.title;
         if (row.assignee !== null) item.assignee = row.assignee;
-        if (row.project_id !== null) item.project = row.project_id;
-        if (row.parent_id !== null) item.parent = row.parent_id;
-        if (row.blocks !== null) item.blocks = row.blocks;
+        if (row.project_id !== null && (!visibility || visibility.canReadId(row.project_id))) {
+          item.project = row.project_id;
+        }
+        if (row.parent_id !== null && (!visibility || visibility.canReadId(row.parent_id))) {
+          item.parent = row.parent_id;
+        }
+        if (row.blocks !== null && (!visibility || visibility.canReadId(row.blocks))) {
+          item.blocks = row.blocks;
+        }
         if (row.due_at !== null) item.due = row.due_at;
         if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
         if (live && row.lease_until !== null) item.lease_until = row.lease_until;

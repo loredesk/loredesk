@@ -110,8 +110,6 @@ export async function callTool(
   rawArgs: unknown,
   options: CallToolOptions = {},
 ): Promise<unknown> {
-  // Plumbed through from HTTP/stdio auth per D1; consumed by read/write enforcement in subsequent steps.
-  void options.authenticated;
   const args = rawArgs ?? {};
 
   if (isSleeperToolName(name)) {
@@ -138,18 +136,20 @@ export async function callTool(
     throw new LoredeskError("NOT_FOUND", `Unknown tool: ${name}`, { tool: name });
   }
 
+  const acl = options.authenticated ? await desk.acl.viewFor(actor) : null;
+
   switch (name) {
     case "orient": {
       TOOL_CONTRACTS.orient.input.parse(args);
-      return desk.inbox.orient(actor);
+      return desk.inbox.orient(actor, { acl });
     }
     case "search": {
       const input = TOOL_CONTRACTS.search.input.parse(args);
-      return desk.search.search(stripUndefined(input));
+      return desk.search.search(stripUndefined(input), { acl });
     }
     case "read": {
       const input = TOOL_CONTRACTS.read.input.parse(args);
-      return desk.changes.read(stripUndefined(input));
+      return desk.changes.read(stripUndefined(input), { acl });
     }
     case "write": {
       const input = TOOL_CONTRACTS.write.input.parse(args);
@@ -163,12 +163,12 @@ export async function callTool(
     }
     case "concept_list": {
       const input = TOOL_CONTRACTS.concept_list.input.parse(args);
-      const concepts = await desk.changes.listConcepts(stripUndefined(input));
+      const concepts = await desk.changes.listConcepts(stripUndefined(input), { acl });
       return { concepts };
     }
     case "project_list": {
       TOOL_CONTRACTS.project_list.input.parse(args);
-      const projects = await desk.projects.listProjects();
+      const projects = await desk.projects.listProjects({ acl });
       return { projects };
     }
     case "project_create": {
@@ -177,7 +177,7 @@ export async function callTool(
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
-      const tasks = await desk.tasks.listTasks(stripUndefined(input));
+      const tasks = await desk.tasks.listTasks(stripUndefined(input), { acl });
       return { tasks };
     }
     case "task_create": {
@@ -190,7 +190,7 @@ export async function callTool(
     }
     case "task_claim": {
       const input = TOOL_CONTRACTS.task_claim.input.parse(args);
-      return desk.tasks.taskClaim(actor, stripUndefined(input));
+      return desk.tasks.taskClaim(actor, stripUndefined(input), { acl });
     }
     case "task_update": {
       assertNoDueInTaskUpdate(args);
@@ -203,24 +203,24 @@ export async function callTool(
     }
     case "inbox": {
       const input = TOOL_CONTRACTS.inbox.input.parse(args);
-      return desk.inbox.inbox(actor, stripUndefined(input));
+      return desk.inbox.inbox(actor, stripUndefined(input), { acl });
     }
     case "scratch": {
       const input = TOOL_CONTRACTS.scratch.input.parse(args);
-      return desk.scratch.scratch(actor, stripUndefined(input));
+      return desk.scratch.scratch(actor, stripUndefined(input), { acl });
     }
     case "history": {
       const input = TOOL_CONTRACTS.history.input.parse(args);
-      const revisions = await desk.changes.history(input.id);
+      const revisions = await desk.changes.history(input.id, { acl });
       return { id: input.id, revisions };
     }
     case "diff": {
       const input = TOOL_CONTRACTS.diff.input.parse(args);
-      return desk.changes.diff(input.id, input.from, input.to);
+      return desk.changes.diff(input.id, input.from, input.to, { acl });
     }
     case "changes": {
       const input = TOOL_CONTRACTS.changes.input.parse(args);
-      return desk.changes.listChangesPage(stripUndefined(input));
+      return desk.changes.listChangesPage(stripUndefined(input), { acl });
     }
     case "revert": {
       const input = TOOL_CONTRACTS.revert.input.parse(args);
@@ -233,16 +233,16 @@ export async function callTool(
     }
     case "events": {
       const input = TOOL_CONTRACTS.events.input.parse(args);
-      const events = await desk.changes.listEvents(stripUndefined(input));
+      const events = await desk.changes.listEvents(stripUndefined(input), { acl });
       return { events };
     }
     case "actors": {
       TOOL_CONTRACTS.actors.input.parse(args);
-      const [actors, acl] = await Promise.all([
+      const [actors, aclRules] = await Promise.all([
         desk.actors.listActors(),
         desk.acl.listVisibleTo(actor),
       ]);
-      return { actors, acl };
+      return { actors, acl: aclRules };
     }
     case "export": {
       const input = TOOL_CONTRACTS.export.input.parse(args);
@@ -252,6 +252,7 @@ export async function callTool(
           clock: desk.clock,
           asOf: input.as_of,
           includeDrafts: input.include_drafts,
+          acl,
         }),
       );
       const archive = createTarGz(rendered.files, desk.clock.now());

@@ -1,4 +1,15 @@
 import { createTwoFilesPatch } from "diff";
+import {
+  type AclView,
+  type AclVisibility,
+  canReadConceptState,
+  classifyChangesForAcl,
+  createEventAclContext,
+  createHistoricalAclVisibility,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+  summarizeVisibleConcepts,
+} from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import type {
   ChangeSummary,
@@ -11,7 +22,7 @@ import type {
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId, parseChangeId, validateConceptId } from "../ids.js";
-import { type ExtractedLink, extractLinks } from "../links.js";
+import { type ExtractedLink, extractLinks, extractLinksWithUrls } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
@@ -132,7 +143,7 @@ export interface ChangeScope {
    */
   setSalience(conceptId: string, salience: number): Promise<boolean>;
   event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
-  read(input: ReadInput): Promise<ReadResult>;
+  read(input: ReadInput, options?: { acl?: AclView | null }): Promise<ReadResult>;
   /** The formatted change id (`c-<n>`) opened so far, if any. */
   change(): string | undefined;
   /** The numeric change id opened so far, if any. */
@@ -623,13 +634,19 @@ export class ChangeService {
   }
 
   /** Reads concepts by id, now or as_of a change, tag or date. */
-  async read(input: ReadInput): Promise<ReadResult> {
+  async read(input: ReadInput, options: { acl?: AclView | null } = {}): Promise<ReadResult> {
     if (input.as_of === undefined) {
       await expireExpiredLeases(this);
     }
-    return readConcepts(this.#storage, input, this.#clock.now(), (ids, at) => {
-      this.#enqueueReadStats(ids, at);
-    });
+    return readConcepts(
+      this.#storage,
+      input,
+      this.#clock.now(),
+      (ids, at) => {
+        this.#enqueueReadStats(ids, at);
+      },
+      options.acl,
+    );
   }
 
   /**
@@ -726,10 +743,16 @@ export class ChangeService {
         },
         event: (eventKind, conceptId, payload) =>
           appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
-        read: (input) =>
-          readConcepts(tx, input, now, (ids, at) => {
-            this.#enqueueReadStats(ids, at);
-          }),
+        read: (input, readOptions) =>
+          readConcepts(
+            tx,
+            input,
+            now,
+            (ids, at) => {
+              this.#enqueueReadStats(ids, at);
+            },
+            readOptions?.acl,
+          ),
         change: () => (change ? formatChangeId(change.id) : undefined),
         changeId: () => change?.id,
       };
@@ -741,8 +764,7 @@ export class ChangeService {
     });
   }
 
-  /** Revisions of one concept, newest first. */
-  async history(id: string): Promise<HistoryEntry[]> {
+  async #loadVisibleHistoryRows(id: string, acl: AclView) {
     const rows = await this.#storage.all<{
       version: number;
       change_id: number;
@@ -754,11 +776,76 @@ export class ChangeService {
     }>(
       `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, c.kind, c.message
        FROM concept_revisions r JOIN changes c ON c.id = r.change_id
-       WHERE r.concept_id = ? ORDER BY r.version DESC`,
+       WHERE r.concept_id = ? ORDER BY r.version ASC`,
       [id],
     );
-    if (rows.length === 0) throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
-    return rows.map((row) => {
+    const visible: typeof rows = [];
+    let currentlyVisible = false;
+    for (const row of rows) {
+      if (row.snapshot !== null) {
+        const meta = decodeMeta(row.snapshot);
+        if (!canReadConceptState(acl, id, meta)) {
+          currentlyVisible = false;
+          continue;
+        }
+        currentlyVisible = true;
+        visible.push(row);
+      } else if (currentlyVisible) {
+        currentlyVisible = false;
+        visible.push(row);
+      }
+    }
+    return visible;
+  }
+
+  /** Revisions of one concept, newest first. */
+  async history(id: string, options: { acl?: AclView | null } = {}): Promise<HistoryEntry[]> {
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    if (acl === null) {
+      const rows = await this.#storage.all<{
+        version: number;
+        change_id: number;
+        snapshot: string | null;
+        at: string;
+        actor: string | null;
+        kind: string;
+        message: string | null;
+      }>(
+        `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, c.kind, c.message
+         FROM concept_revisions r JOIN changes c ON c.id = r.change_id
+         WHERE r.concept_id = ? ORDER BY r.version DESC`,
+        [id],
+      );
+      if (rows.length === 0) throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+      return rows.map((row) => {
+        const entry: HistoryEntry = {
+          version: row.version,
+          change: formatChangeId(row.change_id),
+          at: row.at,
+          kind: row.kind,
+          deleted: row.snapshot === null,
+        };
+        if (row.actor !== null) entry.actor = row.actor;
+        if (row.message !== null) entry.message = row.message;
+        if (row.snapshot !== null) {
+          const meta = decodeMeta(row.snapshot);
+          entry.status = meta.status;
+          if (meta.title !== undefined) entry.title = meta.title;
+        }
+        return entry;
+      });
+    }
+
+    if (!acl.canRead(id)) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    }
+    const visibleAsc = await this.#loadVisibleHistoryRows(id, acl);
+    if (visibleAsc.length === 0) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    }
+    const changeIds = [...new Set(visibleAsc.map((r) => r.change_id))];
+    const classified = await classifyChangesForAcl(this.#storage, changeIds, acl);
+    return visibleAsc.reverse().map((row) => {
       const entry: HistoryEntry = {
         version: row.version,
         change: formatChangeId(row.change_id),
@@ -767,7 +854,9 @@ export class ChangeService {
         deleted: row.snapshot === null,
       };
       if (row.actor !== null) entry.actor = row.actor;
-      if (row.message !== null) entry.message = row.message;
+      if (row.message !== null && !classified.get(row.change_id)?.hasHidden) {
+        entry.message = row.message;
+      }
       if (row.snapshot !== null) {
         const meta = decodeMeta(row.snapshot);
         entry.status = meta.status;
@@ -778,7 +867,27 @@ export class ChangeService {
   }
 
   /** Frontmatter changes and a unified body diff between two versions. */
-  async diff(id: string, from: number, to: number): Promise<DiffResult> {
+  async diff(
+    id: string,
+    from: number,
+    to: number,
+    options: { acl?: AclView | null } = {},
+  ): Promise<DiffResult> {
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    if (acl !== null) {
+      if (!acl.canRead(id)) {
+        throw new LoredeskError("NOT_FOUND", `${id} has no version ${from}`, { id, from, to });
+      }
+      const visibleAsc = await this.#loadVisibleHistoryRows(id, acl);
+      const visibleVersions = new Set(visibleAsc.map((r) => r.version));
+      if (!visibleVersions.has(from) || !visibleVersions.has(to)) {
+        throw new LoredeskError(
+          "NOT_FOUND",
+          `${id} has no version ${!visibleVersions.has(from) ? from : to}`,
+          { id, from, to },
+        );
+      }
+    }
     const [a, b] = await Promise.all([
       loadRevisionState(this.#storage, id, from),
       loadRevisionState(this.#storage, id, to),
@@ -1076,17 +1185,19 @@ export class ChangeService {
    */
   async listChangesPage(
     query: ListChangesQuery = {},
+    options: { acl?: AclView | null } = {},
   ): Promise<{ changes: ChangeSummary[]; next_cursor?: string }> {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
+    const baseClauses: string[] = [];
+    const baseParams: (string | number)[] = [];
     if (query.actor !== undefined) {
-      clauses.push("actor = ?");
-      params.push(query.actor);
+      baseClauses.push("actor = ?");
+      baseParams.push(query.actor);
     }
     if (query.kind !== undefined) {
-      clauses.push("kind = ?");
-      params.push(query.kind);
+      baseClauses.push("kind = ?");
+      baseParams.push(query.kind);
     }
+    let beforeId: number | undefined;
     if (query.before !== undefined) {
       const trimmed = query.before.trim();
       const parsed =
@@ -1099,37 +1210,115 @@ export class ChangeService {
           { before: query.before },
         );
       }
-      clauses.push("id < ?");
-      params.push(parsed);
+      beforeId = parsed;
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
-    // Fetch one extra row to know whether an older page exists without a second COUNT query.
-    params.push(limit + 1);
-    const rows = await this.#storage.all<{
-      id: number;
-      at: string;
-      actor: string | null;
-      kind: ChangeKind;
-      message: string | null;
-      reverts: number | null;
-    }>(
-      `SELECT id, at, actor, kind, message, reverts FROM changes ${where} ORDER BY id DESC LIMIT ?`,
-      params,
-    );
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const changes = pageRows.map((row) => {
-      const summary: ChangeSummary = {
-        id: formatChangeId(row.id),
-        at: row.at,
-        kind: row.kind,
-      };
-      if (row.actor !== null) summary.actor = row.actor;
-      if (row.message !== null) summary.message = row.message;
-      if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
-      return summary;
-    });
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+
+    if (acl === null) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (beforeId !== undefined) {
+        clauses.push("id < ?");
+        params.push(beforeId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      // Fetch one extra row to know whether an older page exists without a second COUNT query.
+      params.push(limit + 1);
+      const rows = await this.#storage.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        kind: ChangeKind;
+        message: string | null;
+        reverts: number | null;
+      }>(
+        `SELECT id, at, actor, kind, message, reverts FROM changes ${where} ORDER BY id DESC LIMIT ?`,
+        params,
+      );
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const changes = pageRows.map((row) => {
+        const summary: ChangeSummary = {
+          id: formatChangeId(row.id),
+          at: row.at,
+          kind: row.kind,
+        };
+        if (row.actor !== null) summary.actor = row.actor;
+        if (row.message !== null) summary.message = row.message;
+        if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
+        return summary;
+      });
+      const last = changes[changes.length - 1];
+      if (hasMore && last !== undefined) {
+        return { changes, next_cursor: last.id };
+      }
+      return { changes };
+    }
+
+    const eventCtx = await createEventAclContext(this.#storage, acl);
+    const batchSize = Math.max(limit * 2, 50);
+    let cursorId = beforeId;
+    const collected: ChangeSummary[] = [];
+
+    while (collected.length <= limit) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (cursorId !== undefined) {
+        clauses.push("id < ?");
+        params.push(cursorId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(batchSize);
+      const batch = await this.#storage.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        kind: ChangeKind;
+        message: string | null;
+        reverts: number | null;
+      }>(
+        `SELECT id, at, actor, kind, message, reverts FROM changes ${where} ORDER BY id DESC LIMIT ?`,
+        params,
+      );
+      if (batch.length === 0) break;
+
+      const classified = await classifyChangesForAcl(
+        this.#storage,
+        batch.map((r) => r.id),
+        acl,
+        eventCtx,
+      );
+      for (const row of batch) {
+        const info = classified.get(row.id);
+        if (!info?.visible) continue;
+        const summary: ChangeSummary = {
+          id: formatChangeId(row.id),
+          at: row.at,
+          kind: row.kind,
+        };
+        if (row.actor !== null) summary.actor = row.actor;
+        if (info.hasHidden) {
+          const mixedSummary = summarizeVisibleConcepts(info.visibleConcepts);
+          if (mixedSummary !== "") summary.message = mixedSummary;
+        } else if (row.message !== null) {
+          summary.message = row.message;
+        }
+        if (row.reverts !== null && (await eventCtx.isChangeVisible(row.reverts))) {
+          summary.reverts = formatChangeId(row.reverts);
+        }
+        collected.push(summary);
+        if (collected.length > limit) break;
+      }
+
+      if (batch.length < batchSize) break;
+      const lastInBatch = batch[batch.length - 1];
+      if (!lastInBatch) break;
+      cursorId = lastInBatch.id;
+    }
+
+    const hasMore = collected.length > limit;
+    const changes = hasMore ? collected.slice(0, limit) : collected;
     const last = changes[changes.length - 1];
     if (hasMore && last !== undefined) {
       return { changes, next_cursor: last.id };
@@ -1138,8 +1327,11 @@ export class ChangeService {
   }
 
   /** Lists recorded changes, newest first, optionally filtered by actor, kind, or `before` cursor. */
-  async listChanges(query: ListChangesQuery = {}): Promise<ChangeSummary[]> {
-    const page = await this.listChangesPage(query);
+  async listChanges(
+    query: ListChangesQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<ChangeSummary[]> {
+    const page = await this.listChangesPage(query, options);
     return page.changes;
   }
 
@@ -1149,7 +1341,10 @@ export class ChangeService {
   }
 
   /** Lists concepts with optional folder, type, and status filters. */
-  async listConcepts(query: ListConceptsQuery = {}): Promise<ConceptListItem[]> {
+  async listConcepts(
+    query: ListConceptsQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<ConceptListItem[]> {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (query.status !== undefined) {
@@ -1171,7 +1366,50 @@ export class ChangeService {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
-    params.push(limit);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+
+    if (acl === null) {
+      params.push(limit);
+      const rows = await this.#storage.all<{
+        id: string;
+        type: string;
+        title: string | null;
+        description: string | null;
+        tags: string;
+        status: ConceptStatus;
+        author: string | null;
+        version: number;
+        updated_at: string;
+      }>(
+        `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+                CASE
+                  WHEN ch.kind = 'revert' THEN ch.actor
+                  ELSE COALESCE(r.content_author, ch.actor, c.author)
+                END AS author,
+                c.version, c.updated_at
+         FROM concepts c
+         LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+         LEFT JOIN changes ch ON ch.id = r.change_id
+         ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
+        params,
+      );
+      return rows.map((row) => {
+        const item: ConceptListItem = {
+          id: row.id,
+          type: row.type,
+          tags: JSON.parse(row.tags) as string[],
+          status: row.status,
+          version: row.version,
+          updated_at: row.updated_at,
+        };
+        if (row.title !== null) item.title = row.title;
+        if (row.description !== null) item.description = row.description;
+        if (row.author !== null) item.author = row.author;
+        return item;
+      });
+    }
+
+    const visibility = await loadCurrentAclVisibility(this.#storage, acl);
     const rows = await this.#storage.all<{
       id: string;
       type: string;
@@ -1192,10 +1430,11 @@ export class ChangeService {
        FROM concepts c
        LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
        LEFT JOIN changes ch ON ch.id = r.change_id
-       ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
+       ${where} ORDER BY c.updated_at DESC, c.id ASC`,
       params,
     );
-    return rows.map((row) => {
+    const visibleRows = rows.filter((row) => visibility.canReadId(row.id)).slice(0, limit);
+    return visibleRows.map((row) => {
       const item: ConceptListItem = {
         id: row.id,
         type: row.type,
@@ -1212,42 +1451,108 @@ export class ChangeService {
   }
 
   /** Lists recorded events (e.g. task comments and activity), newest first. */
-  async listEvents(query: ListEventsQuery = {}): Promise<EventItem[]> {
-    const clauses: string[] = [];
-    const params: (string | number)[] = [];
+  async listEvents(
+    query: ListEventsQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<EventItem[]> {
+    const baseClauses: string[] = [];
+    const baseParams: (string | number)[] = [];
     if (query.concept_id !== undefined) {
-      clauses.push("concept_id = ?");
-      params.push(query.concept_id);
+      baseClauses.push("concept_id = ?");
+      baseParams.push(query.concept_id);
     }
     if (query.kind !== undefined) {
-      clauses.push("kind = ?");
-      params.push(query.kind);
+      baseClauses.push("kind = ?");
+      baseParams.push(query.kind);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
-    params.push(limit);
-    const rows = await this.#storage.all<{
-      seq: number;
-      at: string;
-      actor: string | null;
-      kind: string;
-      concept_id: string | null;
-      payload: string;
-    }>(
-      `SELECT seq, at, actor, kind, concept_id, payload FROM events ${where} ORDER BY seq DESC LIMIT ?`,
-      params,
-    );
-    return rows.map((row) => {
-      const item: EventItem = {
-        seq: row.seq,
-        at: row.at,
-        kind: row.kind,
-        payload: JSON.parse(row.payload) as Record<string, unknown>,
-      };
-      if (row.actor !== null) item.actor = row.actor;
-      if (row.concept_id !== null) item.concept_id = row.concept_id;
-      return item;
-    });
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+
+    if (acl === null) {
+      const where = baseClauses.length > 0 ? `WHERE ${baseClauses.join(" AND ")}` : "";
+      const params = [...baseParams, limit];
+      const rows = await this.#storage.all<{
+        seq: number;
+        at: string;
+        actor: string | null;
+        kind: string;
+        concept_id: string | null;
+        payload: string;
+      }>(
+        `SELECT seq, at, actor, kind, concept_id, payload FROM events ${where} ORDER BY seq DESC LIMIT ?`,
+        params,
+      );
+      return rows.map((row) => {
+        const item: EventItem = {
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          payload: JSON.parse(row.payload) as Record<string, unknown>,
+        };
+        if (row.actor !== null) item.actor = row.actor;
+        if (row.concept_id !== null) item.concept_id = row.concept_id;
+        return item;
+      });
+    }
+
+    const eventCtx = await createEventAclContext(this.#storage, acl);
+    if (query.concept_id !== undefined && !(await eventCtx.canReadConcept(query.concept_id))) {
+      return [];
+    }
+
+    const batchSize = Math.max(limit * 2, 50);
+    let cursorSeq: number | undefined;
+    const out: EventItem[] = [];
+
+    while (out.length < limit) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (cursorSeq !== undefined) {
+        clauses.push("seq < ?");
+        params.push(cursorSeq);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(batchSize);
+      const batch = await this.#storage.all<{
+        seq: number;
+        at: string;
+        actor: string | null;
+        kind: string;
+        concept_id: string | null;
+        payload: string;
+      }>(
+        `SELECT seq, at, actor, kind, concept_id, payload FROM events ${where} ORDER BY seq DESC LIMIT ?`,
+        params,
+      );
+      if (batch.length === 0) break;
+
+      for (const row of batch) {
+        const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+        const cleanPayload = await eventCtx.sanitizeEventPayload(
+          row.kind,
+          row.concept_id,
+          rawPayload,
+        );
+        if (cleanPayload === undefined) continue;
+        const item: EventItem = {
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          payload: cleanPayload,
+        };
+        if (row.actor !== null) item.actor = row.actor;
+        if (row.concept_id !== null) item.concept_id = row.concept_id;
+        out.push(item);
+        if (out.length >= limit) break;
+      }
+
+      if (batch.length < batchSize) break;
+      const lastInBatch = batch[batch.length - 1];
+      if (!lastInBatch) break;
+      cursorSeq = lastInBatch.seq;
+    }
+
+    return out;
   }
 
   /** Internal helper to set or clear a folder description in `sections` within a transaction. */
@@ -1378,15 +1683,46 @@ async function historicalTaskFields(
   task: NonNullable<ConceptState["task"]>,
   changeId: number,
   allConcepts: readonly HistoricalConcept[],
+  visibility?: AclVisibility,
 ): Promise<TaskFields> {
+  const deps = visibility
+    ? task.depends_on.filter((dep) => visibility.canReadId(dep))
+    : task.depends_on;
   let ready = true;
-  for (const dep of task.depends_on) {
+  for (const dep of deps) {
     const past = await conceptAt(db, dep, changeId);
     const state = past?.state.task?.state;
     if (state !== undefined && !isFinished(state)) ready = false;
   }
   // ASSUMPTION: leases are operational and not versioned, so as_of reads show none.
-  const fields: TaskFields = { ...task, ready };
+  let fields: TaskFields;
+  if (!visibility) {
+    fields = { ...task, ready };
+  } else {
+    fields = {
+      kind: task.kind,
+      state: task.state,
+      created_by: task.created_by,
+      depends_on: deps,
+      priority: task.priority,
+      refs: visibility.filterTaskRefs(task.refs, id),
+      ready,
+    };
+    if (task.assignee !== undefined) fields.assignee = task.assignee;
+    if (task.project !== undefined && visibility.canReadId(task.project)) {
+      fields.project = task.project;
+    }
+    if (task.parent !== undefined && visibility.canReadId(task.parent)) {
+      fields.parent = task.parent;
+    }
+    if (task.blocks !== undefined && visibility.canReadId(task.blocks)) {
+      fields.blocks = task.blocks;
+    }
+    if (task.due !== undefined) fields.due = task.due;
+    if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
+    if (task.recur !== undefined) fields.recur = task.recur;
+    if (task.result !== undefined) fields.result = task.result;
+  }
   const childStates: TaskStateName[] = [];
   for (const c of allConcepts) {
     if (c.state.task?.parent === id) childStates.push(c.state.task.state);
@@ -1402,23 +1738,43 @@ export async function readConcepts(
   input: ReadInput,
   now: string,
   onRead?: (ids: readonly string[], now: string) => void | Promise<void>,
+  aclInput?: AclView | null,
 ): Promise<ReadResult> {
+  const acl = hasReadRestrictions(aclInput) ? aclInput : null;
   const ids = uniqueInOrder(input.ids);
   const concepts: Concept[] = [];
   const missing: string[] = [];
   if (input.as_of !== undefined) {
     // Historical as_of reads do not increment concept_stats read counters.
     const changeId = await resolveAsOf(db, input.as_of);
-    let snapshot: HistoricalConcept[] | undefined;
-    const allAt = async () => {
-      snapshot ??= await conceptsAt(db, changeId);
-      return snapshot;
+    let rawSnapshot: HistoricalConcept[] | undefined;
+    let visibleSnapshot: HistoricalConcept[] | undefined;
+    let historicalVisibility: AclVisibility | undefined;
+    const allRawAt = async () => {
+      rawSnapshot ??= await conceptsAt(db, changeId);
+      return rawSnapshot;
+    };
+    const allVisibleAt = async () => {
+      if (visibleSnapshot === undefined) {
+        const raw = await allRawAt();
+        visibleSnapshot = acl ? raw.filter((c) => canReadConceptState(acl, c.id, c.state)) : raw;
+      }
+      return visibleSnapshot;
+    };
+    const getHistoricalVisibility = async (): Promise<AclVisibility | undefined> => {
+      if (!acl) return undefined;
+      historicalVisibility ??= createHistoricalAclVisibility(acl, await allRawAt());
+      return historicalVisibility;
     };
     let backlinks: Map<string, Set<string>> | undefined;
     if (input.with_backlinks) {
       backlinks = new Map();
-      for (const c of await allAt()) {
-        for (const link of extractLinks(c.state.body, c.id)) {
+      const vis = await getHistoricalVisibility();
+      for (const c of await allVisibleAt()) {
+        for (const link of extractLinksWithUrls(c.state.body, c.id)) {
+          if (vis && (!vis.canReadId(link.dst) || vis.isHiddenLinkUrl(link.url, c.id))) {
+            continue;
+          }
           let set = backlinks.get(link.dst);
           if (!set) {
             set = new Set();
@@ -1429,16 +1785,38 @@ export async function readConcepts(
       }
     }
     for (const id of ids) {
-      const found = await conceptAt(db, id, changeId);
-      if (!found) {
+      if (acl && !acl.canRead(id)) {
         missing.push(id);
         continue;
       }
+      const found = await conceptAt(db, id, changeId);
+      if (!found || (acl && !canReadConceptState(acl, id, found.state))) {
+        missing.push(id);
+        continue;
+      }
+      let outLinks: string[];
+      if (!acl) {
+        outLinks = uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst));
+      } else {
+        const rawBodyLinks = extractLinksWithUrls(found.state.body, id);
+        if (rawBodyLinks.length === 0) {
+          outLinks = [];
+        } else {
+          const vis = await getHistoricalVisibility();
+          outLinks = uniqueInOrder(
+            rawBodyLinks
+              .filter((l) => !vis || (vis.canReadId(l.dst) && !vis.isHiddenLinkUrl(l.url, id)))
+              .map((l) => l.dst),
+          );
+        }
+      }
+      // ASSUMPTION: under ACL, concept body text written by others is returned as stored;
+      // structured fields (links, backlinks, task refs/relations) never reveal hidden ids.
       const concept = conceptFromState(
         id,
         found.state,
         { author: found.author, version: found.version, updated_at: found.at },
-        uniqueInOrder(extractLinks(found.state.body, id).map((l) => l.dst)),
+        outLinks,
       );
       if (found.state.task) {
         concept.task = await historicalTaskFields(
@@ -1446,7 +1824,8 @@ export async function readConcepts(
           id,
           found.state.task,
           changeId,
-          await allAt(),
+          await allVisibleAt(),
+          await getHistoricalVisibility(),
         );
       }
       if (backlinks) concept.backlinks = [...(backlinks.get(id) ?? [])].sort();
@@ -1454,25 +1833,58 @@ export async function readConcepts(
     }
     return { concepts, missing };
   }
+
+  const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
   for (const id of ids) {
+    if (visibility && !visibility.canReadId(id)) {
+      missing.push(id);
+      continue;
+    }
     const row = await getRow(db, id);
     if (!row) {
       missing.push(id);
       continue;
     }
     const state = await loadState(db, row);
+    if (acl && !canReadConceptState(acl, id, state)) {
+      missing.push(id);
+      continue;
+    }
     const links = await db.all<{ dst: string }>(
       "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
       [id],
     );
+    let outLinks: string[];
+    if (!visibility) {
+      outLinks = uniqueInOrder(links.map((l) => l.dst));
+    } else {
+      const bodyLinks = extractLinksWithUrls(state.body, id);
+      const bodyAllDsts = new Set(bodyLinks.map((l) => l.dst));
+      const bodyVisibleDsts = new Set(
+        bodyLinks
+          .filter((l) => visibility.canReadId(l.dst) && !visibility.isHiddenLinkUrl(l.url, id))
+          .map((l) => l.dst),
+      );
+      outLinks = uniqueInOrder(
+        links
+          .map((l) => l.dst)
+          .filter((dst) =>
+            bodyAllDsts.has(dst)
+              ? bodyVisibleDsts.has(dst)
+              : visibility.canReadId(dst) && !visibility.isHiddenLinkUrl(`/${dst}`, id),
+          ),
+      );
+    }
     const author = await readAuthorOfRevision(db, id, row.version, row.author);
+    // ASSUMPTION: under ACL, concept body text written by others is returned as stored;
+    // structured fields (links, backlinks, task refs/relations) never reveal hidden ids.
     const concept = conceptFromState(
       id,
       state,
       { author, version: row.version, updated_at: row.updated_at },
-      uniqueInOrder(links.map((l) => l.dst)),
+      outLinks,
     );
-    if (state.task) concept.task = await currentTaskFields(db, id, state.task, now);
+    if (state.task) concept.task = await currentTaskFields(db, id, state.task, now, visibility);
     if (input.with_backlinks) {
       const back = await db.all<{ src: string }>(
         `SELECT src
@@ -1482,7 +1894,9 @@ export async function readConcepts(
          ORDER BY MAX(COALESCE(weight, ?)) DESC, src ASC`,
         [id, DEFAULT_LINK_WEIGHT],
       );
-      concept.backlinks = back.map((b) => b.src);
+      concept.backlinks = visibility
+        ? back.map((b) => b.src).filter((src) => visibility.canReadId(src))
+        : back.map((b) => b.src);
     }
     concepts.push(concept);
   }

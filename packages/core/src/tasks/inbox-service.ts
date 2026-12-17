@@ -1,9 +1,20 @@
+import {
+  type AclView,
+  canReadTask,
+  classifyChangesForAcl,
+  createEventAclContext,
+  type EventAclContext,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+  summarizeVisibleConcepts,
+} from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
 import { formatChangeId, parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "./lifecycle.js";
+import { isFinished } from "./state.js";
 import type { TaskStateName } from "./types.js";
 
 export const DEFAULT_INBOX_LIMIT = 50;
@@ -89,9 +100,13 @@ export function summarizeEvent(
     case "task.released":
       return `${who} released "${title}"`;
     case "task.blocked":
-      return `"${title}" is blocked, waiting for ${String(payload.by)}`;
+      return typeof payload.by === "string"
+        ? `"${title}" is blocked, waiting for ${payload.by}`
+        : `"${title}" is blocked`;
     case "task.unblocked":
-      return `"${title}" is open again: ${String(payload.by)} is finished`;
+      return typeof payload.by === "string"
+        ? `"${title}" is open again: ${payload.by} is finished`
+        : `"${title}" is open again`;
     case "task.commented":
       return `${who} commented on "${title}": ${quote(payload.comment)}`;
     case "task.ready":
@@ -113,7 +128,9 @@ export function summarizeEvent(
           : typeof payload.remind_at === "string"
             ? ` (remind_at ${payload.remind_at})`
             : "";
-      return `"${title}" recurred from ${String(payload.previous ?? "previous task")}${when}`;
+      return typeof payload.previous === "string"
+        ? `"${title}" recurred from ${payload.previous}${when}`
+        : `"${title}" recurred${when}`;
     }
     case "lease.expired":
       return `The lease of ${String(payload.owner)} on "${title}" expired`;
@@ -130,6 +147,42 @@ export function summarizeEvent(
     }
     default:
       return `${row.kind} on "${title}"`;
+  }
+}
+
+async function findVisibleEventsHead(tx: Storage, eventCtx: EventAclContext): Promise<number> {
+  const batchSize = 50;
+  let cursorSeq: number | undefined;
+  while (true) {
+    const rows =
+      cursorSeq === undefined
+        ? await tx.all<{
+            seq: number;
+            kind: string;
+            concept_id: string | null;
+            payload: string;
+          }>("SELECT seq, kind, concept_id, payload FROM events ORDER BY seq DESC LIMIT ?", [
+            batchSize,
+          ])
+        : await tx.all<{
+            seq: number;
+            kind: string;
+            concept_id: string | null;
+            payload: string;
+          }>(
+            "SELECT seq, kind, concept_id, payload FROM events WHERE seq < ? ORDER BY seq DESC LIMIT ?",
+            [cursorSeq, batchSize],
+          );
+    if (rows.length === 0) return 0;
+    for (const row of rows) {
+      const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+      const sanitized = await eventCtx.sanitizeEventPayload(row.kind, row.concept_id, rawPayload);
+      if (sanitized !== undefined) return row.seq;
+    }
+    if (rows.length < batchSize) return 0;
+    const last = rows[rows.length - 1];
+    if (!last) return 0;
+    cursorSeq = last.seq;
   }
 }
 
@@ -154,7 +207,11 @@ export class InboxService {
    * they created, tasks they blocked on (they created a task that blocks it),
    * comments on any of these, and expiry of their own leases.
    */
-  async inbox(actor: string, input: InboxInput = {}): Promise<InboxResult> {
+  async inbox(
+    actor: string,
+    input: InboxInput = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<InboxResult> {
     parseActorId(actor);
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
@@ -163,63 +220,173 @@ export class InboxService {
       Math.max(Math.trunc(input.limit ?? DEFAULT_INBOX_LIMIT), 1),
       MAX_INBOX_LIMIT,
     );
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#storage.transaction(async (tx) => {
-      const head =
-        (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
       const isSleeper =
         (await tx.get<{ role: string }>(
           "SELECT role FROM actor_roles WHERE actor = ? AND role = 'sleeper'",
           [actor],
         )) !== undefined;
-      // ASSUMPTION: relevance is judged against the current tasks table plus the
-      // event-time lease holder (e.lease_owner), your own actions are not echoed
-      // back (except `task.recurred`, which notifies the new occurrence's assignee/creator
-      // even when they completed the previous occurrence), and events with no task
-      // (concept.written…) are left out — except `sleep.due`, which is delivered to
-      // actors holding the `sleeper` role.
+
+      if (acl === null) {
+        const head =
+          (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
+        // ASSUMPTION: relevance is judged against the current tasks table plus the
+        // event-time lease holder (e.lease_owner), your own actions are not echoed
+        // back (except `task.recurred`, which notifies the new occurrence's assignee/creator
+        // even when they completed the previous occurrence), and events with no task
+        // (concept.written…) are left out — except `sleep.due`, which is delivered to
+        // actors holding the `sleeper` role.
+        const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
+        const rows = await tx.all<EventRow>(
+          `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
+           FROM events e
+           LEFT JOIN tasks t ON t.concept_id = e.concept_id
+           LEFT JOIN concepts c ON c.id = e.concept_id
+           WHERE e.seq > ? AND e.seq <= ?
+             AND (
+               (
+                 t.concept_id IS NOT NULL
+                 AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
+                 AND (e.actor IS NULL OR e.actor <> ? OR e.kind = 'task.recurred')
+                 AND (t.assignee = ? OR t.created_by = ?
+                      OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
+                      OR e.lease_owner = ?
+                      OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
+                      OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
+               )
+               ${sleeperClause}
+             )
+           ORDER BY e.seq LIMIT ?`,
+          [since, head, actor, actor, actor, actor, now, actor, actor, actor, limit],
+        );
+        const events = rows.map((row) => ({
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          concept_id: row.concept_id ?? "",
+          actor: row.actor ?? "system",
+          summary: summarizeEvent(row),
+        }));
+        const last = rows.at(-1);
+        // A full page stops at its last event; otherwise everything up to head was scanned.
+        const next_cursor = rows.length === limit && last ? last.seq : Math.max(head, since);
+        return { events, next_cursor };
+      }
+
+      const eventCtx = await createEventAclContext(tx, acl);
+      const visibleHead = await findVisibleEventsHead(tx, eventCtx);
+      const myBlockers = await tx.all<{
+        concept_id: string;
+        project_id: string | null;
+        blocks: string;
+      }>(
+        "SELECT concept_id, project_id, blocks FROM tasks WHERE created_by = ? AND blocks IS NOT NULL",
+        [actor],
+      );
+      const blockedByMyVisibleTask = new Set<string>();
+      for (const b of myBlockers) {
+        if (canReadTask(acl, b.concept_id, b.project_id)) {
+          blockedByMyVisibleTask.add(b.blocks);
+        }
+      }
+
       const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
-      const rows = await tx.all<EventRow>(
-        `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
+      const candidateRows = await tx.all<
+        EventRow & {
+          task_id: string | null;
+          project_id: string | null;
+          assignee: string | null;
+          created_by: string | null;
+          task_state: TaskStateName | null;
+          task_lease_owner: string | null;
+          task_lease_until: string | null;
+          event_lease_owner: string | null;
+        }
+      >(
+        `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title,
+                t.concept_id AS task_id, t.project_id, t.assignee, t.created_by,
+                t.state AS task_state, t.lease_owner AS task_lease_owner,
+                t.lease_until AS task_lease_until, e.lease_owner AS event_lease_owner
          FROM events e
          LEFT JOIN tasks t ON t.concept_id = e.concept_id
          LEFT JOIN concepts c ON c.id = e.concept_id
          WHERE e.seq > ? AND e.seq <= ?
            AND (
-             (
-               t.concept_id IS NOT NULL
-               AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
-               AND (e.actor IS NULL OR e.actor <> ? OR e.kind = 'task.recurred')
-               AND (t.assignee = ? OR t.created_by = ?
-                    OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
-                    OR e.lease_owner = ?
-                    OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
-                    OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
-             )
+             (t.concept_id IS NOT NULL AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired'))
              ${sleeperClause}
            )
-         ORDER BY e.seq LIMIT ?`,
-        [since, head, actor, actor, actor, actor, now, actor, actor, actor, limit],
+         ORDER BY e.seq ASC`,
+        [since, visibleHead],
       );
-      const events = rows.map((row) => ({
-        seq: row.seq,
-        at: row.at,
-        kind: row.kind,
-        concept_id: row.concept_id ?? "",
-        actor: row.actor ?? "system",
-        summary: summarizeEvent(row),
-      }));
-      const last = rows.at(-1);
-      // A full page stops at its last event; otherwise everything up to head was scanned.
-      const next_cursor = rows.length === limit && last ? last.seq : Math.max(head, since);
+
+      const events: InboxEvent[] = [];
+      for (const row of candidateRows) {
+        if (events.length >= limit) break;
+        const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+        if (row.kind === "sleep.due") {
+          if (!isSleeper) continue;
+          events.push({
+            seq: row.seq,
+            at: row.at,
+            kind: row.kind,
+            concept_id: row.concept_id ?? "",
+            actor: row.actor ?? "system",
+            summary: summarizeEvent(row),
+          });
+          continue;
+        }
+        if (row.task_id === null || row.concept_id === null) continue;
+        if (!canReadTask(acl, row.concept_id, row.project_id)) continue;
+        if (row.actor !== null && row.actor === actor && row.kind !== "task.recurred") continue;
+        const liveLease =
+          row.task_state === "claimed" &&
+          row.task_lease_owner === actor &&
+          row.task_lease_until !== null &&
+          row.task_lease_until > now;
+        const relevant =
+          row.assignee === actor ||
+          row.created_by === actor ||
+          liveLease ||
+          row.event_lease_owner === actor ||
+          blockedByMyVisibleTask.has(row.concept_id) ||
+          (row.kind === "lease.expired" && rawPayload.owner === actor);
+        if (!relevant) continue;
+
+        const cleanPayload = await eventCtx.sanitizeEventPayload(
+          row.kind,
+          row.concept_id,
+          rawPayload,
+        );
+        if (cleanPayload === undefined) continue;
+        events.push({
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          concept_id: row.concept_id,
+          actor: row.actor ?? "system",
+          summary: summarizeEvent({
+            kind: row.kind,
+            actor: row.actor,
+            payload: JSON.stringify(cleanPayload),
+            title: row.title,
+          }),
+        });
+      }
+
+      const last = events.at(-1);
+      const next_cursor = events.length === limit && last ? last.seq : Math.max(visibleHead, since);
       return { events, next_cursor };
     });
   }
 
-  async orient(actor: string): Promise<OrientResult> {
+  async orient(actor: string, options: { acl?: AclView | null } = {}): Promise<OrientResult> {
     parseActorId(actor);
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#storage.transaction(async (tx) => {
+      const visibility = acl ? await loadCurrentAclVisibility(tx, acl) : undefined;
       // Every folder prefix (top-level and nested) containing non-archived concepts,
       // with subtree concept counts (excluding archived) and stored section descriptions.
       const conceptRows = await tx.all<{ id: string }>(
@@ -227,6 +394,7 @@ export class InboxService {
       );
       const sectionCounts = new Map<string, number>();
       for (const { id } of conceptRows) {
+        if (visibility && !visibility.canReadId(id)) continue;
         let idx = id.indexOf("/");
         while (idx !== -1) {
           const prefix = id.slice(0, idx);
@@ -270,18 +438,49 @@ export class InboxService {
          ORDER BY t.priority, t.due_at IS NULL, t.due_at, c.created_at, t.concept_id`,
         [actor, actor],
       );
-      const my_open_tasks: TaskSummary[] = [];
+      const filteredMine: { row: (typeof tasks)[number]; live: boolean }[] = [];
       for (const t of tasks) {
+        if (acl && !canReadTask(acl, t.concept_id, t.project_id)) continue;
         const live = leaseLive(t, now);
         // assigned to me and open (an expired claim counts as open), or claimed by me
         const mine = live ? t.lease_owner === actor : t.assignee === actor;
         if (!mine) continue;
+        filteredMine.push({ row: t, live });
+      }
+
+      let visibleReadyByTask: Map<string, boolean> | undefined;
+      if (visibility && filteredMine.length > 0) {
+        const taskIds = filteredMine.map((item) => item.row.concept_id);
+        const placeholders = taskIds.map(() => "?").join(", ");
+        const depRows = await tx.all<{
+          task_id: string;
+          depends_on: string;
+          dep_state: TaskStateName;
+        }>(
+          `SELECT td.task_id, td.depends_on, dt.state AS dep_state
+           FROM task_deps td
+           JOIN tasks dt ON dt.concept_id = td.depends_on
+           WHERE td.task_id IN (${placeholders})`,
+          taskIds,
+        );
+        visibleReadyByTask = new Map<string, boolean>();
+        for (const id of taskIds) visibleReadyByTask.set(id, true);
+        for (const dep of depRows) {
+          if (!visibility.canReadId(dep.depends_on)) continue;
+          if (!isFinished(dep.dep_state)) visibleReadyByTask.set(dep.task_id, false);
+        }
+      }
+
+      const my_open_tasks: TaskSummary[] = [];
+      for (const { row: t, live } of filteredMine) {
         const summary: TaskSummary = {
           id: t.concept_id,
           state: live ? "claimed" : "open",
           kind: t.kind,
           priority: t.priority,
-          ready: t.ready === 1,
+          ready: visibleReadyByTask
+            ? (visibleReadyByTask.get(t.concept_id) ?? true)
+            : t.ready === 1,
         };
         if (t.title !== null) summary.title = t.title;
         if (t.project_id !== null) summary.project = t.project_id;
@@ -289,34 +488,92 @@ export class InboxService {
         if (live && t.lease_until !== null) summary.lease_until = t.lease_until;
         my_open_tasks.push(summary);
       }
-      const head =
-        (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
-      const changes = await tx.all<{
-        id: number;
-        at: string;
-        actor: string | null;
-        message: string | null;
-      }>("SELECT id, at, actor, message FROM changes ORDER BY id DESC LIMIT ?", [RECENT_CHANGES]);
-      const recent_changes = [];
-      for (const change of changes) {
-        let title = change.message;
-        if (title === null || title === "") {
-          // ASSUMPTION: a change without a message is titled by the concepts it touched.
-          const touched = await tx.all<{ concept_id: string; title: string | null }>(
-            `SELECT r.concept_id, c.title FROM concept_revisions r LEFT JOIN concepts c ON c.id = r.concept_id
-             WHERE r.change_id = ? ORDER BY r.concept_id LIMIT 4`,
-            [change.id],
-          );
-          const names = touched.slice(0, 3).map((t) => t.title ?? t.concept_id);
-          title = names.join(", ") + (touched.length > 3 ? ", …" : "");
+
+      if (acl === null) {
+        const head =
+          (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
+        const changes = await tx.all<{
+          id: number;
+          at: string;
+          actor: string | null;
+          message: string | null;
+        }>("SELECT id, at, actor, message FROM changes ORDER BY id DESC LIMIT ?", [RECENT_CHANGES]);
+        const recent_changes = [];
+        for (const change of changes) {
+          let title = change.message;
+          if (title === null || title === "") {
+            // ASSUMPTION: a change without a message is titled by the concepts it touched.
+            const touched = await tx.all<{ concept_id: string; title: string | null }>(
+              `SELECT r.concept_id, c.title FROM concept_revisions r LEFT JOIN concepts c ON c.id = r.concept_id
+               WHERE r.change_id = ? ORDER BY r.concept_id LIMIT 4`,
+              [change.id],
+            );
+            const names = touched.slice(0, 3).map((t) => t.title ?? t.concept_id);
+            title = names.join(", ") + (touched.length > 3 ? ", …" : "");
+          }
+          recent_changes.push({
+            id: formatChangeId(change.id),
+            title,
+            at: change.at,
+            author: change.actor ?? "system",
+          });
         }
-        recent_changes.push({
-          id: formatChangeId(change.id),
-          title,
-          at: change.at,
-          author: change.actor ?? "system",
-        });
+        return { actor, sections, my_open_tasks, inbox_cursor: head, recent_changes };
       }
+
+      const eventCtx = await createEventAclContext(tx, acl, visibility);
+      const head = await findVisibleEventsHead(tx, eventCtx);
+      const recent_changes: OrientResult["recent_changes"] = [];
+      const batchSize = RECENT_CHANGES * 3;
+      let cursorId: number | undefined;
+      while (recent_changes.length < RECENT_CHANGES) {
+        const batch =
+          cursorId === undefined
+            ? await tx.all<{
+                id: number;
+                at: string;
+                actor: string | null;
+                message: string | null;
+              }>("SELECT id, at, actor, message FROM changes ORDER BY id DESC LIMIT ?", [batchSize])
+            : await tx.all<{
+                id: number;
+                at: string;
+                actor: string | null;
+                message: string | null;
+              }>(
+                "SELECT id, at, actor, message FROM changes WHERE id < ? ORDER BY id DESC LIMIT ?",
+                [cursorId, batchSize],
+              );
+        if (batch.length === 0) break;
+        const classified = await classifyChangesForAcl(
+          tx,
+          batch.map((c) => c.id),
+          acl,
+          eventCtx,
+        );
+        for (const change of batch) {
+          const info = classified.get(change.id);
+          if (!info?.visible) continue;
+          let title: string;
+          if (info.hasHidden || change.message === null || change.message === "") {
+            title = summarizeVisibleConcepts(info.visibleConcepts);
+          } else {
+            title = change.message;
+          }
+          recent_changes.push({
+            id: formatChangeId(change.id),
+            title,
+            at: change.at,
+            author: change.actor ?? "system",
+          });
+          if (recent_changes.length >= RECENT_CHANGES) break;
+        }
+        if (batch.length < batchSize) break;
+        const lastInBatch = batch[batch.length - 1];
+        if (!lastInBatch) break;
+        cursorId = lastInBatch.id;
+      }
+
       return { actor, sections, my_open_tasks, inbox_cursor: head, recent_changes };
     });
   }

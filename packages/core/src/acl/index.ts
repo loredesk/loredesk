@@ -18,3 +18,16 @@ export {
   resolveAclAccess,
   validateAclAccess,
 } from "./matcher.js";
+export {
+  type AclVisibility,
+  type ClassifiedChange,
+  canReadConceptState,
+  canReadSectionPath,
+  classifyChangesForAcl,
+  createEventAclContext,
+  createHistoricalAclVisibility,
+  type EventAclContext,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+  summarizeVisibleConcepts,
+} from "./visibility.js";
