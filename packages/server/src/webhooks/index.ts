@@ -10,3 +10,12 @@ export {
   type WebhookFetch,
   type WebhookTickResult,
 } from "./dispatcher.js";
+export {
+  createPinnedWebhookLookup,
+  createPinnedWebhookTransport,
+  type PinnedWebhookTransportOptions,
+  sendPinnedWebhookRequest,
+  type WebhookTransport,
+  type WebhookTransportRequest,
+  type WebhookTransportResponse,
+} from "./transport.js";

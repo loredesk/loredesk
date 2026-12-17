@@ -3,13 +3,21 @@ import {
   type ClaimedWebhookDelivery,
   type Clock,
   DEFAULT_WEBHOOK_CLAIM_LEASE_MS,
+  redactWebhookSecret,
+  type SafeWebhookUrlResult,
   signWebhookPayload,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
   type WebhookDnsLookup,
   type WebhookService,
 } from "@loredesk/core";
+import {
+  sendPinnedWebhookRequest,
+  type WebhookTransport,
+  type WebhookTransportResponse,
+} from "./transport.js";
 
 export const DEFAULT_WEBHOOK_TICK_MS = 1_000;
 export const DEFAULT_WEBHOOK_REQUEST_TIMEOUT_MS = 10_000;
@@ -21,7 +29,9 @@ export type WebhookFetch = (input: string, init: RequestInit) => Promise<Respons
 export interface WebhookDispatcherOptions {
   webhooks: WebhookService;
   clock: Clock;
-  /** Injectable HTTP fetch implementation (defaults to global `fetch`). */
+  /** Injectable IP-pinned HTTP(S) transport (defaults to Node `http`/`https` pinned transport). */
+  transport?: WebhookTransport;
+  /** Injectable HTTP fetch implementation for tests (used only when `transport` is not provided). */
   fetch?: WebhookFetch;
   /** Injectable DNS resolver for delivery-time SSRF checks (defaults to `webhooks.lookup`). */
   lookup?: WebhookDnsLookup;
@@ -62,19 +72,27 @@ export function parseWebhookAllowPrivateEnv(raw: string | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
-function formatSafeError(error: unknown): string {
+function formatSafeError(error: unknown, secret?: string): string {
+  let raw = "Network error";
   if (error instanceof Error) {
+    const code =
+      "code" in error && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : "";
     const cause = (error as { cause?: unknown }).cause;
     const causeCode =
       typeof cause === "object" && cause !== null && "code" in cause
         ? String((cause as { code?: unknown }).code ?? "")
         : "";
-    if (causeCode !== "") {
-      return `${error.message || error.name} (${causeCode})`;
+    const effectiveCode = causeCode !== "" ? causeCode : code;
+    const base = error.message || error.name || "Network error";
+    if (effectiveCode !== "" && !base.includes(effectiveCode)) {
+      raw = `${base} (${effectiveCode})`;
+    } else {
+      raw = base;
     }
-    return error.message || error.name || "Network error";
   }
-  return "Network error";
+  return redactWebhookSecret(raw, secret);
 }
 
 function isStorageClosedError(error: unknown): boolean {
@@ -91,14 +109,18 @@ type SingleDeliveryOutcome = "delivered" | "retrying" | "failed" | "disabled" | 
  * and delivers due head-of-line events per webhook in ascending `event_seq` order.
  *
  * Security:
- * - Re-validates URL and re-resolves DNS before EVERY attempt to resist DNS rebinding.
- * - Never follows HTTP redirects (`redirect: "manual"`); treats 3xx as delivery failure.
- * - Signs the exact raw JSON body with HMAC-SHA256 (`X-Loredesk-Signature: sha256=<hex>`).
+ * - Resolves DNS and validates all returned IPs once per attempt, then pins the HTTP(S)
+ *   connection to a validated IP while preserving `Host` and TLS SNI (`servername`) so a
+ *   DNS change between validation and connect cannot redirect to a blocked address.
+ * - Never follows HTTP redirects; treats `3xx` responses as delivery failures.
+ * - Signs `${timestamp}.${rawBody}` with HMAC-SHA256 (`X-Loredesk-Timestamp`,
+ *   `X-Loredesk-Signature: sha256=<hex>`) for replay protection.
  * - Never logs secrets, request bodies, or response bodies.
  */
 export class WebhookDispatcher {
   readonly #webhooks: WebhookService;
-  readonly #fetch: WebhookFetch;
+  readonly #clock: Clock;
+  readonly #transport: WebhookTransport;
   readonly #lookup: WebhookDnsLookup;
   readonly #allowPrivate: boolean;
   readonly #defaultTickIntervalMs: number;
@@ -115,7 +137,25 @@ export class WebhookDispatcher {
 
   constructor(options: WebhookDispatcherOptions) {
     this.#webhooks = options.webhooks;
-    this.#fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.#clock = options.clock;
+    if (options.transport) {
+      this.#transport = options.transport;
+    } else if (options.fetch) {
+      const customFetch = options.fetch;
+      this.#transport = async (request) => {
+        const response = await customFetch(request.url.href, {
+          method: "POST",
+          redirect: "manual",
+          signal: request.signal,
+          headers: request.headers,
+          body: request.body,
+        });
+        await response.body?.cancel().catch(() => undefined);
+        return { status: response.status };
+      };
+    } else {
+      this.#transport = sendPinnedWebhookRequest;
+    }
     this.#lookup = options.lookup ?? options.webhooks.lookup;
     this.#allowPrivate = options.allowPrivate ?? options.webhooks.allowPrivate;
     this.#defaultTickIntervalMs = Math.max(
@@ -227,14 +267,20 @@ export class WebhookDispatcher {
       return "aborted";
     }
 
-    // Re-validate URL & re-resolve DNS right before each attempt to resist DNS rebinding.
+    // Resolve DNS and validate every address once per attempt, then pin connect to a validated IP.
+    let safeTarget: SafeWebhookUrlResult;
     try {
-      await assertSafeWebhookUrl(claimed.url, {
+      safeTarget = await assertSafeWebhookUrl(claimed.url, {
         allowPrivate: this.#allowPrivate,
         lookup: this.#lookup,
       });
     } catch (error) {
-      return this.#recordFailureOutcome(claimed, formatSafeError(error));
+      return this.#recordFailureOutcome(claimed, formatSafeError(error, claimed.secret));
+    }
+
+    const pinnedAddress = safeTarget.addresses[0];
+    if (!pinnedAddress) {
+      return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
     }
 
     const rawBody = JSON.stringify({
@@ -245,7 +291,8 @@ export class WebhookDispatcher {
       concept_id: claimed.event.concept_id,
       payload: claimed.event.payload,
     });
-    const signature = signWebhookPayload(claimed.secret, rawBody);
+    const timestamp = String(Math.floor(Date.parse(this.#clock.now()) / 1000));
+    const signature = signWebhookPayload(claimed.secret, timestamp, rawBody);
 
     const requestController = new AbortController();
     let timedOut = false;
@@ -262,20 +309,22 @@ export class WebhookDispatcher {
     }, this.#requestTimeoutMs);
     timeoutTimer.unref?.();
 
-    let response: Response;
+    let response: WebhookTransportResponse;
     try {
-      response = await this.#fetch(claimed.url, {
-        method: "POST",
-        redirect: "manual",
-        signal: requestController.signal,
+      response = await this.#transport({
+        url: safeTarget.url,
+        pinnedAddress,
+        allowPrivate: this.#allowPrivate,
         headers: {
           "Content-Type": "application/json",
+          [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
           [WEBHOOK_SIGNATURE_HEADER]: signature,
           [WEBHOOK_EVENT_HEADER]: claimed.event.kind,
           [WEBHOOK_DELIVERY_HEADER]: claimed.deliveryId,
           "User-Agent": "Loredesk-Webhook/0.2",
         },
         body: rawBody,
+        signal: requestController.signal,
       });
     } catch (error) {
       if (this.#stopped && !timedOut) {
@@ -284,15 +333,12 @@ export class WebhookDispatcher {
       }
       const message = timedOut
         ? `Request timed out after ${this.#requestTimeoutMs}ms`
-        : formatSafeError(error);
+        : formatSafeError(error, claimed.secret);
       return this.#recordFailureOutcome(claimed, message);
     } finally {
       clearTimeout(timeoutTimer);
       this.#shutdownController.signal.removeEventListener("abort", onShutdown);
     }
-
-    // Drain/cancel body to avoid leaking underlying sockets without logging response contents.
-    await response.body?.cancel().catch(() => undefined);
 
     if (response.status >= 200 && response.status < 300) {
       try {
@@ -319,7 +365,7 @@ export class WebhookDispatcher {
       const outcome = await this.#webhooks.recordDeliveryFailure(
         claimed.deliveryId,
         claimed.webhookId,
-        errorMessage,
+        redactWebhookSecret(errorMessage, claimed.secret),
       );
       if (outcome.webhookDisabled) return "disabled";
       return outcome.status === "failed" ? "failed" : "retrying";

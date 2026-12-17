@@ -26,6 +26,7 @@ import {
   TaskCreateInputSchema,
   type ToolName,
   WebhookCreateInputSchema,
+  WebhookPatchInputSchema,
 } from "@loredesk/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -717,6 +718,20 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const actor = await actorOf(c);
       const webhooks = await desk.webhooks.list(actor);
       return c.json({ webhooks });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PATCH /api/v1/webhooks/{id} (humans only; re-enable webhook)
+  app.patch("/api/v1/webhooks/:id", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      desk.webhooks.assertCanManage(actor);
+      WebhookPatchInputSchema.parse(await parseJsonBody(c.req.raw));
+      const id = c.req.param("id");
+      const summary = await desk.webhooks.enable(actor, id);
+      return c.json(summary);
     } catch (error) {
       return errorResponse(c, error);
     }

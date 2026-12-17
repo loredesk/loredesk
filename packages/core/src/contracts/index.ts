@@ -210,6 +210,8 @@ export {
   WebhookKindSchema,
   type WebhookListOutput,
   WebhookListOutputSchema,
+  type WebhookPatchContractInput,
+  WebhookPatchInputSchema,
   type WebhookSummaryOutput,
   WebhookSummarySchema,
 } from "./webhooks.js";

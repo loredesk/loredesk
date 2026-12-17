@@ -15,7 +15,7 @@ export const DEFAULT_WEBHOOK_BACKOFF_MS: readonly number[] = [
 export const DEFAULT_WEBHOOK_MAX_ATTEMPTS = 8;
 
 /** Consecutive permanently-failed deliveries before auto-disabling a webhook. */
-export const DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES = 10;
+export const DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES = 3;
 
 /** Lease timeout before a crashed worker's `delivering` claim is reclaimed. */
 export const DEFAULT_WEBHOOK_CLAIM_LEASE_MS = 60_000;
@@ -35,7 +35,7 @@ export interface WebhookServiceOptions {
   backoffMs?: readonly number[];
   /** Maximum total delivery attempts per event (default 8). */
   maxAttempts?: number;
-  /** Consecutive failed deliveries before disabling the webhook (default 10). */
+  /** Consecutive failed deliveries before disabling the webhook (default 3). */
   maxConsecutiveFailures?: number;
 }
 
@@ -192,19 +192,47 @@ export function webhookMatchesKind(kinds: readonly string[], eventKind: string):
   return kinds.includes("*") || kinds.includes(eventKind);
 }
 
-function sanitizeErrorMessage(message: string): string {
-  const compact = message.replace(/\s+/g, " ").trim();
+/** Redacts any occurrence of a webhook signing secret from an error/status string. */
+export function redactWebhookSecret(message: string, secret: string | undefined): string {
+  if (!secret || secret.length === 0) return message;
+  let result = message.split(secret).join("[REDACTED]");
+  const compactSecret = secret.replace(/\s+/g, " ").trim();
+  if (compactSecret !== "" && compactSecret !== secret) {
+    result = result.split(compactSecret).join("[REDACTED]");
+  }
+  return result;
+}
+
+function sanitizeErrorMessage(message: string, secret?: string): string {
+  const redacted = redactWebhookSecret(message, secret);
+  const compact = redactWebhookSecret(redacted.replace(/\s+/g, " ").trim(), secret);
   if (compact === "") return "Delivery failed";
   return compact.length > MAX_ERROR_LENGTH
     ? `${compact.slice(0, MAX_ERROR_LENGTH - 3)}...`
     : compact;
 }
 
+function rowToWebhookSummary(row: WebhookListRow): WebhookSummary {
+  const summary: WebhookSummary = {
+    id: row.id,
+    url: row.url,
+    kinds: parseKindsJson(row.kinds),
+    created_by: row.created_by,
+    created_at: row.created_at,
+    disabled: row.disabled === 1,
+    consecutive_failures: row.consecutive_failures,
+  };
+  if (row.disabled_at !== null) summary.disabled_at = row.disabled_at;
+  if (row.disabled_reason !== null) summary.disabled_reason = row.disabled_reason;
+  if (row.last_error !== null) summary.last_error = row.last_error;
+  return summary;
+}
+
 /**
  * Core webhook management and durable delivery state machine.
  *
  * Security & visibility notes:
- * - Only `human:*` actors may register, list, or delete webhooks.
+ * - Only `human:*` actors may register, list, re-enable, or delete webhooks.
  * - Signing secrets are returned ONLY once on registration and never exposed by `list()`.
  * - Webhook URLs are SSRF-validated at registration and re-validated on every delivery attempt.
  * - Draft visibility: webhooks are registered by a human operator, so deliveries reflect what
@@ -334,20 +362,93 @@ export class WebhookService {
        FROM webhooks
        ORDER BY created_at ASC, id ASC`,
     );
-    return rows.map((row) => {
-      const summary: WebhookSummary = {
-        id: row.id,
-        url: row.url,
-        kinds: parseKindsJson(row.kinds),
-        created_by: row.created_by,
-        created_at: row.created_at,
-        disabled: row.disabled === 1,
-        consecutive_failures: row.consecutive_failures,
-      };
-      if (row.disabled_at !== null) summary.disabled_at = row.disabled_at;
-      if (row.disabled_reason !== null) summary.disabled_reason = row.disabled_reason;
-      if (row.last_error !== null) summary.last_error = row.last_error;
-      return summary;
+    return rows.map(rowToWebhookSummary);
+  }
+
+  /**
+   * Re-enables a webhook (humans only; idempotent if already enabled).
+   * Resets `disabled = 0`, clears `disabled_at` / `disabled_reason`, resets
+   * `consecutive_failures = 0`, resets all `failed` and `pending` deliveries back to
+   * `pending` with `attempts = 0` and `next_attempt_at = now`, and enqueues any matching
+   * events with `events.seq > last_delivered_seq` so delivery resumes strictly in ascending
+   * `seq` order from the oldest undelivered event with no skipped events.
+   * Returns the updated summary (never includes the signing secret).
+   */
+  async enable(actor: string, id: string): Promise<WebhookSummary> {
+    assertHumanActor(actor);
+    if (typeof id !== "string" || id.trim() === "") {
+      throw new LoredeskError("NOT_FOUND", "Webhook not found");
+    }
+    const now = this.#clock.now();
+
+    return this.#storage.transaction(async (tx) => {
+      const existing = await tx.get<{
+        id: string;
+        kinds: string;
+        last_delivered_seq: number;
+      }>("SELECT id, kinds, last_delivered_seq FROM webhooks WHERE id = ?", [id]);
+      if (!existing) {
+        throw new LoredeskError("NOT_FOUND", `Webhook '${id}' not found`, { id });
+      }
+
+      await tx.run(
+        `UPDATE webhooks
+         SET disabled = 0, disabled_at = NULL, disabled_reason = NULL, consecutive_failures = 0
+         WHERE id = ?`,
+        [id],
+      );
+
+      await tx.run(
+        `UPDATE webhook_deliveries
+         SET status = 'pending', attempts = 0, next_attempt_at = ?, claimed_at = NULL, updated_at = ?
+         WHERE webhook_id = ? AND status IN ('failed', 'pending')`,
+        [now, now, id],
+      );
+
+      // Catch up any matching events emitted while the webhook was disabled (or not yet scanned).
+      const kinds = parseKindsJson(existing.kinds);
+      let cursor = existing.last_delivered_seq;
+      const chunkSize = 500;
+      while (true) {
+        const events = await tx.all<{ seq: number; kind: string }>(
+          "SELECT seq, kind FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+          [cursor, chunkSize],
+        );
+        if (events.length === 0) break;
+        for (const ev of events) {
+          if (ev.seq > cursor) cursor = ev.seq;
+          if (!webhookMatchesKind(kinds, ev.kind)) continue;
+          // TODO(PR 9 ACL): filter events by path-prefix ACL visibility once the acl table exists.
+          const deliveryId = generateWebhookDeliveryId(this.#random);
+          await tx.run(
+            `INSERT INTO webhook_deliveries
+               (id, webhook_id, event_seq, attempts, next_attempt_at, status, created_at, updated_at)
+             VALUES (?, ?, ?, 0, ?, 'pending', ?, ?)
+             ON CONFLICT (webhook_id, event_seq) DO NOTHING`,
+            [deliveryId, existing.id, ev.seq, now, now, now],
+          );
+        }
+        if (events.length < chunkSize) break;
+      }
+
+      if (cursor > existing.last_delivered_seq) {
+        await tx.run(
+          "UPDATE webhooks SET last_delivered_seq = ? WHERE id = ? AND last_delivered_seq < ?",
+          [cursor, existing.id, cursor],
+        );
+      }
+
+      const updated = await tx.get<WebhookListRow>(
+        `SELECT id, url, kinds, created_by, created_at, disabled, disabled_at,
+                disabled_reason, consecutive_failures, last_error
+         FROM webhooks
+         WHERE id = ?`,
+        [id],
+      );
+      if (!updated) {
+        throw new LoredeskError("NOT_FOUND", `Webhook '${id}' not found`, { id });
+      }
+      return rowToWebhookSummary(updated);
     });
   }
 
@@ -571,7 +672,6 @@ export class WebhookService {
     errorMessage: string,
   ): Promise<RecordFailureResult> {
     const now = this.#clock.now();
-    const sanitized = sanitizeErrorMessage(errorMessage);
 
     return this.#storage.transaction(async (tx) => {
       const row = await tx.get<{ attempts: number }>(
@@ -581,6 +681,12 @@ export class WebhookService {
       if (!row) {
         return { status: "failed", attempts: 0, webhookDisabled: false };
       }
+
+      const wh = await tx.get<{ secret: string; consecutive_failures: number }>(
+        "SELECT secret, consecutive_failures FROM webhooks WHERE id = ?",
+        [webhookId],
+      );
+      const sanitized = sanitizeErrorMessage(errorMessage, wh?.secret);
 
       const nextAttempts = row.attempts + 1;
       if (nextAttempts < this.#maxAttempts) {
@@ -610,10 +716,6 @@ export class WebhookService {
         [nextAttempts, sanitized, now, deliveryId],
       );
 
-      const wh = await tx.get<{ consecutive_failures: number }>(
-        "SELECT consecutive_failures FROM webhooks WHERE id = ?",
-        [webhookId],
-      );
       if (!wh) {
         return { status: "failed", attempts: nextAttempts, webhookDisabled: false };
       }
@@ -623,6 +725,7 @@ export class WebhookService {
       if (shouldDisable) {
         const reason = sanitizeErrorMessage(
           `Disabled after ${nextConsecutive} consecutive failed deliveries: ${sanitized}`,
+          wh.secret,
         );
         await tx.run(
           `UPDATE webhooks

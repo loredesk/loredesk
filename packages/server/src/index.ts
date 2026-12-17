@@ -68,14 +68,21 @@ export {
 } from "./security.js";
 export { registerStaticUi, resolveDefaultUiDir } from "./static-ui.js";
 export {
+  createPinnedWebhookLookup,
+  createPinnedWebhookTransport,
   DEFAULT_WEBHOOK_CONCURRENCY,
   DEFAULT_WEBHOOK_MAX_DELIVERIES_PER_TICK,
   DEFAULT_WEBHOOK_REQUEST_TIMEOUT_MS,
   DEFAULT_WEBHOOK_TICK_MS,
+  type PinnedWebhookTransportOptions,
   parseWebhookAllowPrivateEnv,
+  sendPinnedWebhookRequest,
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookDispatcherStartOptions,
   type WebhookFetch,
   type WebhookTickResult,
+  type WebhookTransport,
+  type WebhookTransportRequest,
+  type WebhookTransportResponse,
 } from "./webhooks/index.js";

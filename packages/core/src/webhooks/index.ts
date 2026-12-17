@@ -1,12 +1,15 @@
 export {
+  DEFAULT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   generateWebhookDeliveryId,
   generateWebhookId,
   generateWebhookSecret,
   signWebhookPayload,
+  type VerifyWebhookSignatureOptions,
   verifyWebhookSignature,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
 } from "./signing.js";
 export {
   assertSafeWebhookUrl,
@@ -14,6 +17,7 @@ export {
   defaultWebhookDnsLookup,
   type IpClassification,
   isBlockedWebhookIp,
+  type PinnedAddress,
   type ResolvedAddress,
   type SafeWebhookUrlResult,
   validateWebhookUrlSyntax,
@@ -27,6 +31,7 @@ export {
   DEFAULT_WEBHOOK_MAX_ATTEMPTS,
   DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES,
   type RecordFailureResult,
+  redactWebhookSecret,
   type WebhookCreateInput,
   type WebhookCreateResult,
   type WebhookDeleteResult,

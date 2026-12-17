@@ -292,6 +292,7 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/sleeps", {}],
       ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
       ["GET", "/api/v1/webhooks"],
+      ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
       ["DELETE", "/api/v1/webhooks/wh_missing"],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],

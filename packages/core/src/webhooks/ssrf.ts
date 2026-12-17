@@ -7,6 +7,11 @@ export interface ResolvedAddress {
   family?: 4 | 6;
 }
 
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
 export type WebhookDnsLookup = (hostname: string) => Promise<readonly ResolvedAddress[]>;
 
 export type IpClassification =
@@ -32,7 +37,7 @@ export interface WebhookUrlCheckOptions {
 
 export interface SafeWebhookUrlResult {
   url: URL;
-  addresses: readonly ResolvedAddress[];
+  addresses: readonly PinnedAddress[];
 }
 
 export const defaultWebhookDnsLookup: WebhookDnsLookup = async (hostname) => {
@@ -338,15 +343,28 @@ export async function assertSafeWebhookUrl(
     );
   }
 
+  const normalizedAddresses: PinnedAddress[] = [];
   for (const entry of resolved) {
-    if (isBlockedWebhookIp(entry.address, allowPrivate)) {
-      const kind = classifyIpAddress(entry.address) ?? "disallowed";
+    const bareAddress = entry.address.trim().replace(/^\[|\]$/g, "");
+    if (isBlockedWebhookIp(bareAddress, allowPrivate)) {
+      const kind = classifyIpAddress(bareAddress) ?? "disallowed";
       throw new LoredeskError(
         "INVALID_INPUT",
         `Webhook hostname '${bareHost}' resolved to blocked ${kind} IP address`,
       );
     }
+    const detectedFamily = isIP(bareAddress);
+    if (detectedFamily !== 4 && detectedFamily !== 6) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Webhook hostname '${bareHost}' resolved to invalid IP address`,
+      );
+    }
+    normalizedAddresses.push({
+      address: bareAddress,
+      family: detectedFamily,
+    });
   }
 
-  return { url: parsed, addresses: resolved };
+  return { url: parsed, addresses: normalizedAddresses };
 }

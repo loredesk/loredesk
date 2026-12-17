@@ -17,6 +17,7 @@ import {
   parseWebhookAllowPrivateEnv,
   WebhookDispatcher,
   type WebhookFetch,
+  type WebhookTransport,
 } from "./webhooks/index.js";
 
 export interface StartNodeServerWebhookOptions {
@@ -24,7 +25,9 @@ export interface StartNodeServerWebhookOptions {
   allowPrivate?: boolean;
   /** Injectable DNS lookup for SSRF checks (used by both registration and delivery). */
   lookup?: WebhookDnsLookup;
-  /** Injectable fetch implementation for webhook delivery. */
+  /** Injectable IP-pinned HTTP(S) transport for webhook delivery. */
+  transport?: WebhookTransport;
+  /** Injectable fetch implementation for webhook delivery (used when `transport` is omitted). */
   fetch?: WebhookFetch;
   /** Background webhook dispatcher tick interval in ms (default 1_000). */
   tickIntervalMs?: number;
@@ -144,6 +147,7 @@ export async function startNodeServer(
     clock: desk.clock,
     allowPrivate: effectiveAllowPrivate,
     ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
+    ...(options.webhooks?.transport !== undefined ? { transport: options.webhooks.transport } : {}),
     ...(options.webhooks?.fetch !== undefined ? { fetch: options.webhooks.fetch } : {}),
     ...(options.webhooks?.tickIntervalMs !== undefined
       ? { tickIntervalMs: options.webhooks.tickIntervalMs }

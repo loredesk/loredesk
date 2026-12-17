@@ -10,6 +10,7 @@ import type { Storage } from "../storage/types.js";
 import {
   assertSafeWebhookUrl,
   classifyIpAddress,
+  DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES,
   isBlockedWebhookIp,
   signWebhookPayload,
   verifyWebhookSignature,
@@ -37,18 +38,72 @@ afterEach(async () => {
 });
 
 describe("webhook signing", () => {
-  it("computes and verifies sha256 HMAC signatures over exact raw body", () => {
+  it("computes and verifies anti-replay sha256 HMAC signatures over timestamp.rawBody", () => {
     const secret = "whsec_test_secret_value";
+    const timestamp = 1_765_879_200;
     const body = JSON.stringify({ seq: 1, kind: "concept.written", payload: { ok: true } });
-    const expected = `sha256=${createHmac("sha256", secret).update(body, "utf8").digest("hex")}`;
+    const expected = `sha256=${createHmac("sha256", secret).update(`${timestamp}.${body}`, "utf8").digest("hex")}`;
 
-    const signed = signWebhookPayload(secret, body);
+    const signed = signWebhookPayload(secret, timestamp, body);
     expect(signed).toBe(expected);
-    expect(verifyWebhookSignature(secret, body, signed)).toBe(true);
-    expect(verifyWebhookSignature(secret, `${body} `, signed)).toBe(false);
-    expect(verifyWebhookSignature("wrong-secret", body, signed)).toBe(false);
-    expect(verifyWebhookSignature(secret, body, signed.replace("sha256=", "sha1="))).toBe(false);
-    expect(verifyWebhookSignature(secret, body, "sha256=deadbeef")).toBe(false);
+    expect(signWebhookPayload(secret, String(timestamp), body)).toBe(expected);
+
+    // Within default 300s window (exact, past boundary, future boundary)
+    expect(
+      verifyWebhookSignature(secret, String(timestamp), body, signed, { nowSeconds: timestamp }),
+    ).toBe(true);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, { nowSeconds: timestamp + 300 }),
+    ).toBe(true);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, { nowSeconds: timestamp - 300 }),
+    ).toBe(true);
+
+    // Outside default 300s window (stale and far-future rejected)
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, { nowSeconds: timestamp + 301 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, { nowSeconds: timestamp - 301 }),
+    ).toBe(false);
+
+    // Custom tolerance respected
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, {
+        nowSeconds: timestamp + 60,
+        toleranceSeconds: 30,
+      }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed, {
+        nowSeconds: timestamp + 60,
+        toleranceSeconds: 60,
+      }),
+    ).toBe(true);
+
+    // Tampered body, timestamp, secret, or malformed inputs rejected
+    expect(
+      verifyWebhookSignature(secret, timestamp, `${body} `, signed, { nowSeconds: timestamp }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(secret, timestamp + 1, body, signed, { nowSeconds: timestamp + 1 }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature("wrong-secret", timestamp, body, signed, { nowSeconds: timestamp }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, signed.replace("sha256=", "sha1="), {
+        nowSeconds: timestamp,
+      }),
+    ).toBe(false);
+    expect(
+      verifyWebhookSignature(secret, timestamp, body, "sha256=deadbeef", { nowSeconds: timestamp }),
+    ).toBe(false);
+    for (const badTs of ["", "not-a-number", "-10", "123.45", `0${timestamp}`]) {
+      expect(verifyWebhookSignature(secret, badTs, body, signed, { nowSeconds: timestamp })).toBe(
+        false,
+      );
+    }
   });
 });
 
@@ -296,10 +351,11 @@ describe("WebhookService core behavior & migration 014", () => {
     });
     cleanups.push(() => desk.close());
 
-    // Agent actors are forbidden from register, list, remove
+    // Agent actors are forbidden from register, list, enable, remove
     for (const op of [
       () => desk.webhooks.register("agent:bot", { url: "https://hooks.example.com/a" }),
       () => desk.webhooks.list("agent:bot"),
+      () => desk.webhooks.enable("agent:bot", "wh_missing"),
       () => desk.webhooks.remove("agent:bot", "wh_missing"),
     ]) {
       try {
@@ -372,5 +428,167 @@ describe("WebhookService core behavior & migration 014", () => {
     await expect(desk.webhooks.remove("human:owner", created.id)).rejects.toMatchObject({
       code: "NOT_FOUND",
     });
+  });
+
+  it("redacts webhook signing secrets from stored last_error and disabled_reason", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: {
+        lookup: PUBLIC_LOOKUP,
+        maxAttempts: 1,
+        maxConsecutiveFailures: 1,
+      },
+    });
+    cleanups.push(() => desk.close());
+
+    const secret = "whsec_core_secret_must_never_leak_abc123";
+    const created = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/events",
+      secret,
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "company/redact-test",
+      type: "Note",
+      body: "Trigger failure",
+    });
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(1);
+    const claimed = await desk.webhooks.claimDueDeliveries();
+    expect(claimed).toHaveLength(1);
+    const first = claimed[0];
+    if (!first) throw new Error("Expected claimed delivery");
+
+    const outcome = await desk.webhooks.recordDeliveryFailure(
+      first.deliveryId,
+      first.webhookId,
+      `Upstream failed echoing secret ${secret} in diagnostics`,
+    );
+    expect(outcome.webhookDisabled).toBe(true);
+
+    const listed = await desk.webhooks.list("human:owner");
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.last_error).toContain("[REDACTED]");
+    expect(listed[0]?.disabled_reason).toContain("[REDACTED]");
+    expect(JSON.stringify(listed)).not.toContain(secret);
+
+    const deliveries = await desk.webhooks.listDeliveries(created.id);
+    expect(deliveries[0]?.last_error).toContain("[REDACTED]");
+    expect(JSON.stringify(deliveries)).not.toContain(secret);
+  });
+
+  it("auto-disables after default 3 consecutive exhausted deliveries and resumes all undelivered events on enable()", async () => {
+    expect(DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES).toBe(3);
+
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: {
+        lookup: PUBLIC_LOOKUP,
+        maxAttempts: 1,
+      },
+    });
+    cleanups.push(() => desk.close());
+
+    // Pre-existing task so we can emit a pure `task.commented` (non-matching) event later
+    const existingTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Pre-existing task",
+      body: "Used for non-matching comment event",
+    });
+
+    const created = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.example.com/events",
+      kinds: ["concept.written"],
+    });
+
+    // Write 4 matching events: 1-3 exhaust and disable; 4 remains pending
+    for (const n of [1, 2, 3, 4]) {
+      await desk.changes.write("human:owner", {
+        id: `notes/ev-${n}`,
+        type: "Note",
+        body: `Event ${n}`,
+      });
+    }
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(4);
+
+    for (let i = 0; i < 3; i++) {
+      const claimed = await desk.webhooks.claimDueDeliveries();
+      expect(claimed).toHaveLength(1);
+      const item = claimed[0];
+      if (!item) throw new Error("Expected claimed delivery");
+      const res = await desk.webhooks.recordDeliveryFailure(
+        item.deliveryId,
+        item.webhookId,
+        "HTTP 500",
+      );
+      expect(res.webhookDisabled).toBe(i === 2);
+    }
+
+    const disabledSummary = (await desk.webhooks.list("human:owner"))[0];
+    expect(disabledSummary?.disabled).toBe(true);
+    expect(disabledSummary?.consecutive_failures).toBe(3);
+
+    // Emit more matching + non-matching events while disabled
+    await desk.changes.write("human:owner", {
+      id: "notes/ev-5",
+      type: "Note",
+      body: "Created while disabled",
+    });
+    await desk.tasks.taskUpdate("human:owner", {
+      id: existingTask.id,
+      comment: "Non-matching task.commented while disabled",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/ev-6",
+      type: "Note",
+      body: "Also created while disabled",
+    });
+
+    // While disabled, enqueueNewEvents skips this webhook
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(0);
+
+    // Re-enable as human: resets failed + pending deliveries and catches up events while disabled
+    clock.advance(60_000);
+    const reenabled = await desk.webhooks.enable("human:owner", created.id);
+    expect(reenabled.disabled).toBe(false);
+    expect(reenabled.disabled_at).toBeUndefined();
+    expect(reenabled.disabled_reason).toBeUndefined();
+    expect(reenabled.consecutive_failures).toBe(0);
+    expect("secret" in (reenabled as unknown as Record<string, unknown>)).toBe(false);
+
+    // Idempotent when already enabled
+    const reenabledAgain = await desk.webhooks.enable("human:owner", created.id);
+    expect(reenabledAgain.disabled).toBe(false);
+
+    const deliveries = await desk.webhooks.listDeliveries(created.id);
+    // Events 1, 2, 3, 4, 5, 6 (matching concept.written only; task.commented filtered out)
+    expect(deliveries).toHaveLength(6);
+    expect(deliveries.every((d) => d.status === "pending" && d.attempts === 0)).toBe(true);
+    expect(deliveries.every((d) => d.next_attempt_at === clock.now())).toBe(true);
+    expect(deliveries.map((d) => d.event_seq)).toEqual(
+      [...deliveries.map((d) => d.event_seq)].sort((a, b) => a - b),
+    );
+
+    // Unknown id throws NOT_FOUND
+    await expect(desk.webhooks.enable("human:owner", "wh_missing")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("normalizes resolved IP addresses and infers family in assertSafeWebhookUrl", async () => {
+    const res = await assertSafeWebhookUrl("https://hooks.example.com/events", {
+      lookup: async () => [
+        { address: " 93.184.216.34 " },
+        { address: "[2606:2800:220:1:248:1893:25c8:1946]" },
+      ],
+    });
+    expect(res.addresses).toEqual([
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+    ]);
   });
 });

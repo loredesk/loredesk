@@ -1166,18 +1166,50 @@ Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_
 
 Outbound webhooks are managed over REST only (no MCP tools are added to keep the MCP tool list sharp):
 
-- **Management endpoints & auth (humans only):** only `human:*` actors may call `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, or `DELETE /api/v1/webhooks/{id}`; `agent:*` actors fail with `403 FORBIDDEN`. In `public-read` mode, anonymous calls to all three routes (including `GET`) fail with `403 PUBLIC_READ_ONLY`; webhook URLs and secrets are never exposed anonymously.
+- **Management endpoints & auth (humans only):** only `human:*` actors may call `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `PATCH /api/v1/webhooks/{id}`, or `DELETE /api/v1/webhooks/{id}`; `agent:*` actors fail with `403 FORBIDDEN`. In `public-read` mode, anonymous calls to all four routes (including `GET`) fail with `403 PUBLIC_READ_ONLY`; webhook URLs and secrets are never exposed anonymously.
   - `POST /api/v1/webhooks` with `{ url, kinds?: string[], secret?: string }` returns HTTP `201` `{ id, url, kinds, created_at, secret }`. `kinds` defaults to `["*"]` and accepts `"*"` or exact documented event kinds (unknown or empty lists fail with `400 INVALID_INPUT`). `secret` is generated with cryptographically random bytes if omitted and is returned **only** in this creation response. The cursor (`last_delivered_seq`) starts at the current `MAX(events.seq)` so only events after registration are delivered.
   - `GET /api/v1/webhooks` returns `{ webhooks: [{ id, url, kinds, created_by, created_at, disabled, disabled_at?, disabled_reason?, consecutive_failures, last_error? }] }` — never includes secrets.
+  - `PATCH /api/v1/webhooks/{id}` with `{ "enabled": true }` (strict schema; any other body fails with `400 INVALID_INPUT`) re-enables a disabled webhook (`disabled = 0`, clears `disabled_at` and `disabled_reason`, resets `consecutive_failures` to `0`; idempotent if already enabled). It resets the webhook's `failed` and `pending` deliveries back to `pending` with `attempts = 0` and `next_attempt_at = now` and enqueues any matching events emitted while disabled (`events.seq > last_delivered_seq`), resuming strict ascending `seq` delivery from the oldest undelivered event without skipping events. Returns HTTP `200` with the webhook summary (no secret), or `404 NOT_FOUND` if unknown.
   - `DELETE /api/v1/webhooks/{id}` removes the registration and its delivery queue rows (`200 { id, deleted: true }`; `404 NOT_FOUND` if unknown).
 - **Delivery format & signing:** background dispatcher (started/stopped by `startNodeServer`, covering `loredesk serve` and embedded stdio `loredesk mcp`, never in the write request path) POSTs JSON `{ seq, at, kind, actor, concept_id, payload }` (`payload` parsed object; `actor` / `concept_id` `null` when absent) with headers:
   - `Content-Type: application/json`
-  - `X-Loredesk-Signature: sha256=<hex HMAC-SHA256 of the exact raw body using the webhook secret>`
+  - `X-Loredesk-Timestamp: <unix seconds>` (integer Unix seconds from the desk clock at send time, for anti-replay verification)
+  - `X-Loredesk-Signature: sha256=<hex HMAC-SHA256 of "${timestamp}.${rawBody}" using the webhook secret>`
   - `X-Loredesk-Event: <kind>`
   - `X-Loredesk-Delivery: <unique delivery id>`
-- **Ordering, retries & auto-disable:** each tick atomically enqueues new matching events (`events.seq > last_delivered_seq`) and advances the cursor in one transaction, then claims due deliveries via conditional `UPDATE`. Per webhook, events are delivered strictly in ascending `seq` order and later events wait while an earlier delivery is pending retry or in flight. Requests use a `10s` timeout; `2xx` marks `delivered` and resets `consecutive_failures`. Failures retry with exponential backoff (`5s`, `30s`, `2m`, `10m`, `1h`, `2h`, `4h`; `8` attempts max), then mark the delivery `failed` and move on. After `10` consecutive failed deliveries, the webhook is disabled (`disabled = 1`, `disabled_at`, `disabled_reason`). Delivery state is stored in SQLite and survives restarts.
-- **SSRF protection:** validated both at registration and right before every delivery attempt (re-resolving DNS each time to resist DNS rebinding). Only `http:` / `https:` URLs without embedded credentials are permitted. By default, `localhost`, `*.localhost`, loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast/reserved ranges, and IPv4-mapped IPv6 forms are rejected. Set `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1` (off by default) to opt in to loopback and private network targets for local runtimes (link-local/metadata, unspecified, and multicast/reserved remain blocked). Redirects are never followed (`redirect: "manual"`); any `3xx` response is treated as a failure.
-- **Visibility note:** webhooks are configured by a human operator and receive events as authenticated actors see them, so payloads may include draft-related data. Path-prefix ACL filtering arrives with `acl`.
+
+  Delivery is **at-least-once** (retries and process restarts can redeliver the same event); receivers should deduplicate by `seq` (or the `X-Loredesk-Delivery` header id).
+
+  Receiver verification example (Node.js):
+
+  ```js
+  import { createHmac, timingSafeEqual } from "node:crypto";
+
+  function verifyLoredeskWebhook({ secret, rawBody, headers, toleranceSeconds = 300 }) {
+    const timestampHeader = headers["x-loredesk-timestamp"];
+    const signatureHeader = headers["x-loredesk-signature"];
+    if (typeof timestampHeader !== "string" || typeof signatureHeader !== "string") {
+      return false;
+    }
+    if (!/^(?:0|[1-9]\d*)$/.test(timestampHeader)) return false;
+
+    const timestamp = Number(timestampHeader);
+    const now = Math.floor(Date.now() / 1000);
+    if (Math.abs(now - timestamp) > toleranceSeconds) return false;
+
+    const expected = `sha256=${createHmac("sha256", secret)
+      .update(`${timestampHeader}.${rawBody}`, "utf8")
+      .digest("hex")}`;
+    const a = Buffer.from(signatureHeader, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  ```
+
+- **Ordering, retries & auto-disable:** each tick atomically enqueues new matching events (`events.seq > last_delivered_seq`) and advances the cursor in one transaction, then claims due deliveries via conditional `UPDATE`. Per webhook, events are delivered strictly in ascending `seq` order and later events wait while an earlier delivery is pending retry or in flight. Requests use a `10s` timeout; `2xx` marks `delivered` and resets `consecutive_failures`. Failures retry with exponential backoff (`5s`, `30s`, `2m`, `10m`, `1h`, `2h`, `4h`; `8` attempts max), then mark the delivery `failed` and move on. After `3` consecutive exhausted deliveries (roughly a day with the default backoff), the webhook is disabled (`disabled = 1`, `disabled_at`, `disabled_reason`) and can be re-enabled via `PATCH /api/v1/webhooks/{id}`. Delivery state is stored in SQLite and survives restarts.
+- **Secret storage:** in local mode, the signing secret is stored in plaintext in the local SQLite file so the background dispatcher can compute HMAC-SHA256 signatures; it is returned only once at creation (`POST /api/v1/webhooks`) and is never returned by `GET /api/v1/webhooks` (list), `PATCH /api/v1/webhooks/{id}`, error responses, or written to logs (any occurrence in delivery error text is redacted). Loredesk Cloud will encrypt stored webhook secrets.
+- **SSRF protection:** validated both at registration and on every delivery attempt. Delivery resolves DNS and validates every returned address once per attempt, then connects directly to a validated IP (IP pinning) while re-checking the pinned IP against the blocklist at connect time inside the custom `lookup`, preserving the original `Host` header and TLS SNI (`servername` for non-IP HTTPS hostnames), so a DNS change between validation and connect cannot redirect to a blocked address. Only `http:` / `https:` URLs without embedded credentials are permitted. By default, `localhost`, `*.localhost`, loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast/reserved ranges, and IPv4-mapped IPv6 forms are rejected. Set `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1` (off by default) to opt in to loopback and private network targets for local runtimes (link-local/metadata, unspecified, and multicast/reserved remain blocked). Redirects are never followed; any `3xx` response is treated as a failure.
+- **Visibility note:** webhook deliveries may include draft-related data (events are delivered as authenticated actors see them). This is acceptable because only `human:*` actors can register or manage webhooks, so receivers are chosen by a human operator. Path-prefix ACL filtering arrives with `acl`.
 
 ---
 
@@ -1218,6 +1250,7 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
 | `POST` | `/api/v1/webhooks` | register webhook (returns `201` with `secret` once; `human:*` only) |
 | `GET` | `/api/v1/webhooks` | list registered webhooks without secrets (`human:*` only; denied anonymously) |
+| `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; `human:*` only) |
 | `DELETE` | `/api/v1/webhooks/{id}` | remove webhook registration (`human:*` only) |
 
 MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).

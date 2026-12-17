@@ -59,6 +59,13 @@ export const WebhookDeleteOutputSchema = z.object({
   deleted: z.literal(true),
 });
 
+/** PATCH /api/v1/webhooks/{id} request body (re-enable only). */
+export const WebhookPatchInputSchema = z
+  .object({
+    enabled: z.literal(true).describe("Must be true to re-enable the webhook"),
+  })
+  .strict();
+
 /** JSON body POSTed to webhook receivers. */
 export const WebhookDeliveryBodySchema = z.object({
   seq: z.number().int().positive(),
@@ -71,6 +78,7 @@ export const WebhookDeliveryBodySchema = z.object({
 
 export type WebhookCreateContractInput = z.infer<typeof WebhookCreateInputSchema>;
 export type WebhookCreateContractOutput = z.infer<typeof WebhookCreateOutputSchema>;
+export type WebhookPatchContractInput = z.infer<typeof WebhookPatchInputSchema>;
 export type WebhookSummaryOutput = z.infer<typeof WebhookSummarySchema>;
 export type WebhookListOutput = z.infer<typeof WebhookListOutputSchema>;
 export type WebhookDeleteOutput = z.infer<typeof WebhookDeleteOutputSchema>;
