@@ -24,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Public pages CSP (`PUBLIC_PAGE_CSP`): set `img-src` to `'self' http: https:` (removing unused `data:` and allowing `http:`) to match the Markdown image renderer (#102).
 - CLI `--db` / `LOREDESK_DB` leading-`-` error hint: recommend `./-x` or a path containing a directory separator instead of the rejected `--db=<path>` form (#103).
 - `loredesk connect <actor> --url <base>`: key the HTTP `401` rollback-failure `"previous token no longer works"` warning on whether a prior token was actually replaced (`issued.rotated`) rather than the `--rotate` flag (#103).
+- Path-prefix ACL search hardening: compile `AclView` rules (including D3 task-project inheritance) into portable SQL predicates (`aclReadableIdSql` / `aclReadableConceptSql` in `packages/core/src/acl/sql.ts`), push ACL filtering into the `WHERE` clause of `ftsWordRetriever` and `ftsTrigramRetriever` before `LIMIT` so hidden concept ids and bodies are never loaded into JS, and collapse the duplicated ACL/non-ACL FTS5 query branches while keeping `RetrievalRequest.isVisible` and the JS post-filter as defense in depth (#93).
+- Path-prefix ACL visibility performance: resolve current-state D3 task-project visibility in SQL inside `loadCurrentAclVisibility` (querying only tasks with unreadable `project_id`, and skipping the `tasks` query entirely when no `none` rule exists) instead of loading every project-linked task into JS on each request (#93).
 
 ### Changed
 

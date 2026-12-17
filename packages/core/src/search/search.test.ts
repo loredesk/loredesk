@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { aclReadableConceptSql, createAclView } from "../acl/index.js";
+import { createDesk } from "../desk.js";
+import type { SqlValue, Storage } from "../storage/types.js";
 import { createTestDesk, type TestDesk } from "../testing.js";
 import {
   makeSnippet,
@@ -7,7 +10,7 @@ import {
   stemPrefix,
   trigramCoverage,
 } from "./query.js";
-import { SearchService } from "./search-service.js";
+import { ftsTrigramRetriever, type Retriever, SearchService } from "./search-service.js";
 
 const A = "agent:sales";
 let desk: TestDesk;
@@ -804,4 +807,258 @@ describe("lexical dominance regressions (Probierz QA fixtures)", () => {
       }
     });
   }
+});
+
+interface RecordedQuery {
+  method: "all" | "get";
+  sql: string;
+  params: readonly SqlValue[];
+  rows: unknown[];
+}
+
+function spyStorage(storage: Storage): { storage: Storage; queries: RecordedQuery[] } {
+  const queries: RecordedQuery[] = [];
+  const wrapped: Storage = {
+    run: (sql, params) => storage.run(sql, params),
+    async all<T = Record<string, unknown>>(sql: string, params: readonly SqlValue[] = []) {
+      const rows = await storage.all<T>(sql, params);
+      queries.push({ method: "all", sql, params: [...params], rows: [...rows] });
+      return rows;
+    },
+    async get<T = Record<string, unknown>>(sql: string, params: readonly SqlValue[] = []) {
+      const row = await storage.get<T>(sql, params);
+      queries.push({
+        method: "get",
+        sql,
+        params: [...params],
+        rows: row === undefined ? [] : [row],
+      });
+      return row;
+    },
+    exec: (sql) => storage.exec(sql),
+    transaction: (fn) => storage.transaction(fn),
+    close: () => storage.close(),
+  };
+  return { storage: wrapped, queries };
+}
+
+describe("SQL ACL filtering in SearchService", () => {
+  it("filters hidden concepts inside SQL before LIMIT without returning hidden ids or bodies to JS", async () => {
+    const hiddenDocs = Array.from({ length: 60 }, (_, i) => ({
+      id: `secret/doc-${String(i).padStart(2, "0")}`,
+      type: "Note",
+      title: `Quarterly forecast ${i}`,
+      description: `Confidential forecast details ${i}`,
+      body: `Strong forecast forecast forecast match with hidden-secret-marker-${i}.`,
+    }));
+    await desk.changes.writeBatch(A, [
+      ...hiddenDocs,
+      {
+        id: "pub/strong",
+        type: "Note",
+        title: "Public forecast summary",
+        description: "Public forecast overview",
+        body: "Visible forecast notes.",
+      },
+      {
+        id: "pub/weak",
+        type: "Note",
+        title: "General memo",
+        body: "Long general memo that mentions forecast once near the end.",
+      },
+    ]);
+
+    const acl = createAclView("agent:scoped", [
+      { actor: "agent:scoped", prefix: "", access: "none" },
+      { actor: "agent:scoped", prefix: "pub/", access: "read" },
+    ]);
+
+    const spied = spyStorage(desk.storage);
+    const spiedSearch = new SearchService({ storage: spied.storage, clock: desk.clock });
+
+    const res = await spiedSearch.search({ query: "forecast", limit: 10 }, { acl });
+    expect(res.hits.map((h) => h.id)).toEqual(["pub/strong", "pub/weak"]);
+
+    // Every FTS query must include LIMIT and never return any hidden concept id or body to JS
+    const ftsQueries = spied.queries.filter(
+      (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
+    );
+    expect(ftsQueries.length).toBe(2);
+    for (const q of ftsQueries) {
+      expect(q.sql).toMatch(/\bLIMIT\s+\?/i);
+    }
+    for (const q of spied.queries) {
+      const serialized = JSON.stringify(q.rows);
+      expect(serialized).not.toContain("secret/doc-");
+      expect(serialized).not.toContain("hidden-secret-marker-");
+    }
+
+    // Negative case: all-deny actor sees nothing and DB never returns any hidden concept to JS
+    const denyAcl = createAclView("agent:none", [
+      { actor: "agent:none", prefix: "", access: "none" },
+    ]);
+    spied.queries.length = 0;
+    const denyRes = await spiedSearch.search({ query: "forecast", limit: 10 }, { acl: denyAcl });
+    expect(denyRes.hits).toEqual([]);
+    for (const q of spied.queries) {
+      const serialized = JSON.stringify(q.rows);
+      expect(serialized).not.toContain("secret/doc-");
+      expect(serialized).not.toContain("pub/strong");
+      expect(serialized).not.toContain("hidden-secret-marker-");
+    }
+  });
+
+  it("trigram path finds visible concepts even when >2*limit hidden concepts match first", async () => {
+    // 210 hidden docs (> 2 * CANDIDATES = 200) match "approvel" (typo for "approval") strongly in title+body
+    const hiddenDocs = Array.from({ length: 210 }, (_, i) => ({
+      id: `secret/tri-${String(i).padStart(3, "0")}`,
+      type: "Policy",
+      title: `Approval policy ${i}`,
+      description: `Approval workflow ${i}`,
+      body: `Approval approval approval secret-tri-body-${i}.`,
+    }));
+    await desk.changes.writeBatch(A, [
+      ...hiddenDocs,
+      {
+        id: "pub/tri-visible-1",
+        type: "Note",
+        title: "Misc notes",
+        body: "Mentions approval once in the body.",
+      },
+      {
+        id: "pub/tri-visible-2",
+        type: "Note",
+        title: "Approval checklist",
+        body: "Visible approval checklist.",
+      },
+    ]);
+
+    const acl = createAclView("agent:scoped", [
+      { actor: "agent:scoped", prefix: "", access: "none" },
+      { actor: "agent:scoped", prefix: "pub/", access: "read" },
+    ]);
+
+    // 1. Direct trigram retriever with small limit (limit=5, scan cap = 10 << 210 hidden docs)
+    const spied = spyStorage(desk.storage);
+    const trigram = ftsTrigramRetriever(spied.storage);
+    const triIds = await trigram.retrieve({
+      query: "approvel",
+      terms: ["approvel"],
+      filters: { statuses: ["published"], tags: [] },
+      limit: 5,
+      aclSql: aclReadableConceptSql(acl, "c.id"),
+    });
+    expect(triIds).toEqual(["pub/tri-visible-2", "pub/tri-visible-1"]);
+    expect(spied.queries).toHaveLength(1);
+    expect(spied.queries[0]?.sql).toMatch(/\bLIMIT\s+\?/i);
+    expect(JSON.stringify(spied.queries[0]?.rows)).not.toContain("secret/tri-");
+    expect(JSON.stringify(spied.queries[0]?.rows)).not.toContain("secret-tri-body-");
+
+    // 2. Full SearchService with typo query (210 hidden > 2 * CANDIDATES)
+    spied.queries.length = 0;
+    const spiedSearch = new SearchService({ storage: spied.storage, clock: desk.clock });
+    const res = await spiedSearch.search({ query: "approvel", limit: 10 }, { acl });
+    expect(res.hits.map((h) => h.id)).toEqual(["pub/tri-visible-2", "pub/tri-visible-1"]);
+    for (const q of spied.queries) {
+      expect(JSON.stringify(q.rows)).not.toContain("secret/tri-");
+      expect(JSON.stringify(q.rows)).not.toContain("secret-tri-body-");
+    }
+  });
+
+  it("enforces D3 task-project visibility inside SQL search queries", async () => {
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    await fullDesk.actors.addActor("human:owner");
+    await fullDesk.projects.projectCreate("human:owner", {
+      slug: "hidden-proj",
+      title: "Hidden Project",
+      goal: "Confidential zephyr-project-needle",
+    });
+    await fullDesk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Public zephyr-project-needle",
+    });
+    const hiddenProjTask = await fullDesk.tasks.taskCreate("human:owner", {
+      title: "Hidden Task zephyr-project-needle",
+      body: "Secret D3 task body d3-secret-marker.",
+      project: "projects/hidden-proj",
+    });
+    const openProjTask = await fullDesk.tasks.taskCreate("human:owner", {
+      title: "Visible Task zephyr-project-needle",
+      body: "Open project task body.",
+      project: "projects/open-proj",
+    });
+    const standaloneTask = await fullDesk.tasks.taskCreate("human:owner", {
+      title: "Standalone Task zephyr-project-needle",
+      body: "Task without project.",
+    });
+
+    const acl = createAclView("agent:d3", [
+      { actor: "agent:d3", prefix: "projects/hidden-proj", access: "none" },
+    ]);
+
+    const spied = spyStorage(desk.storage);
+    const spiedSearch = new SearchService({ storage: spied.storage, clock: desk.clock });
+    const res = await spiedSearch.search({ query: "zephyr-project-needle", limit: 20 }, { acl });
+    const hitIds = res.hits.map((h) => h.id);
+    expect(hitIds).toContain("projects/open-proj");
+    expect(hitIds).toContain(openProjTask.id);
+    expect(hitIds).toContain(standaloneTask.id);
+    expect(hitIds).not.toContain("projects/hidden-proj");
+    expect(hitIds).not.toContain(hiddenProjTask.id);
+
+    // FTS queries and concepts queries must never return the D3-hidden task id or body
+    const ftsAndConceptQueries = spied.queries.filter(
+      (q) =>
+        q.sql.includes("concepts_fts") ||
+        q.sql.includes("concepts_fts_tri") ||
+        q.sql.includes("FROM concepts"),
+    );
+    for (const q of ftsAndConceptQueries) {
+      const serialized = JSON.stringify(q.rows);
+      expect(serialized).not.toContain(hiddenProjTask.id);
+      expect(serialized).not.toContain("projects/hidden-proj");
+      expect(serialized).not.toContain("d3-secret-marker");
+    }
+  });
+
+  it("keeps JS post-filter defense-in-depth for extraRetrievers and leaves no-ACL search unchanged", async () => {
+    await desk.changes.writeBatch(A, [
+      { id: "secret/alpha", type: "Note", title: "Alpha note", body: "Shared velvet-token." },
+      { id: "pub/beta", type: "Note", title: "Beta note", body: "Shared velvet-token." },
+    ]);
+
+    // A naive third-party extraRetriever that ignores request.aclSql and request.isVisible
+    const naiveExtra: Retriever = {
+      name: "naive-extra",
+      async retrieve() {
+        return ["secret/alpha", "pub/beta"];
+      },
+    };
+    const acl = createAclView("agent:scoped", [
+      { actor: "agent:scoped", prefix: "secret/", access: "none" },
+    ]);
+    const withExtra = new SearchService({
+      storage: desk.storage,
+      clock: desk.clock,
+      extraRetrievers: [naiveExtra],
+    });
+    const aclRes = await withExtra.search({ query: "velvet-token" }, { acl });
+    expect(aclRes.hits.map((h) => h.id)).toEqual(["pub/beta"]);
+
+    // No-ACL and read-only-ACL searches behave identically and do not add ACL SQL clauses
+    const spied = spyStorage(desk.storage);
+    const spiedSearch = new SearchService({ storage: spied.storage, clock: desk.clock });
+    const noAcl = await spiedSearch.search({ query: "velvet-token" });
+    expect(noAcl.hits.map((h) => h.id).sort()).toEqual(["pub/beta", "secret/alpha"]);
+    expect(spied.queries.some((q) => q.sql.includes("FROM tasks"))).toBe(false);
+
+    const readOnlyAcl = createAclView("agent:ro", [
+      { actor: "agent:ro", prefix: "secret/", access: "read" },
+    ]);
+    spied.queries.length = 0;
+    const roRes = await spiedSearch.search({ query: "velvet-token" }, { acl: readOnlyAcl });
+    expect(roRes).toEqual(noAcl);
+    expect(spied.queries.some((q) => q.sql.includes("FROM tasks"))).toBe(false);
+  });
 });

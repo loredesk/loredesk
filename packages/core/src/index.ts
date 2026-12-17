@@ -9,6 +9,8 @@ export {
   aclAccessRank,
   aclAllowsRead,
   aclAllowsWrite,
+  aclReadableConceptSql,
+  aclReadableIdSql,
   type ClassifiedChange,
   canReadConceptState,
   canReadSectionPath,
@@ -31,6 +33,7 @@ export {
   minAclAccess,
   normalizeAclPrefix,
   resolveAclAccess,
+  type SqlPredicate,
   summarizeVisibleConcepts,
   validateAclAccess,
 } from "./acl/index.js";

@@ -4038,24 +4038,42 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     });
     expect(restD3Create.status).toBe(400);
     expect(restFreeCreate.status).toBe(400);
-    const restD3CreateErr = await parseErr(restD3Create);
-    const restFreeCreateErr = await parseErr(restFreeCreate);
+    const restD3CreateRaw = await restD3Create.text();
+    const restFreeCreateRaw = await restFreeCreate.text();
+    expect(restD3CreateRaw.split(hiddenD3Task.id).join("<ID>")).toBe(
+      restFreeCreateRaw.split("tasks/t-new").join("<ID>"),
+    );
+    const restD3CreateErr = ErrorEnvelopeSchema.parse(JSON.parse(restD3CreateRaw));
+    const restFreeCreateErr = ErrorEnvelopeSchema.parse(JSON.parse(restFreeCreateRaw));
     expect(restD3CreateErr.error.code).toBe("INVALID_INPUT");
     expect(restD3CreateErr.error.message).toContain("task_create");
     expect(normalizeIdInError(restD3CreateErr, hiddenD3Task.id)).toEqual(
       normalizeIdInError(restFreeCreateErr, "tasks/t-new"),
     );
 
-    const mcpD3Create = await callErr(d3Mcp, "write", {
-      id: hiddenD3Task.id,
-      type: "Task",
-      body: "Create probe",
-    });
-    const mcpFreeCreate = await callErr(d3Mcp, "write", {
-      id: "tasks/t-new",
-      type: "Task",
-      body: "Create probe",
-    });
+    const mcpD3CreateRaw = (await d3Mcp.callTool({
+      name: "write",
+      arguments: {
+        id: hiddenD3Task.id,
+        type: "Task",
+        body: "Create probe",
+      },
+    })) as ToolCallResult;
+    const mcpFreeCreateRaw = (await d3Mcp.callTool({
+      name: "write",
+      arguments: {
+        id: "tasks/t-new",
+        type: "Task",
+        body: "Create probe",
+      },
+    })) as ToolCallResult;
+    expect(mcpD3CreateRaw.isError).toBe(true);
+    expect(mcpFreeCreateRaw.isError).toBe(true);
+    expect((mcpD3CreateRaw.content?.[0]?.text ?? "").split(hiddenD3Task.id).join("<ID>")).toBe(
+      (mcpFreeCreateRaw.content?.[0]?.text ?? "").split("tasks/t-new").join("<ID>"),
+    );
+    const mcpD3Create = ErrorEnvelopeSchema.parse(parseToolJson(mcpD3CreateRaw));
+    const mcpFreeCreate = ErrorEnvelopeSchema.parse(parseToolJson(mcpFreeCreateRaw));
     expect(mcpD3Create.error.code).toBe("INVALID_INPUT");
     expect(normalizeIdInError(mcpD3Create, hiddenD3Task.id)).toEqual(
       normalizeIdInError(mcpFreeCreate, "tasks/t-new"),
@@ -4074,6 +4092,22 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(restFreeUpd.status).toBe(409);
     expect(normalizeIdInError(await parseErr(restD3Upd), hiddenD3Task.id)).toEqual(
       normalizeIdInError(await parseErr(restFreeUpd), "tasks/t-new"),
+    );
+    const mcpD3Upd = await callErr(d3Mcp, "write", {
+      id: hiddenD3Task.id,
+      type: "Task",
+      body: "Update probe",
+      expected_version: 1,
+    });
+    const mcpFreeUpd = await callErr(d3Mcp, "write", {
+      id: "tasks/t-new",
+      type: "Task",
+      body: "Update probe",
+      expected_version: 1,
+    });
+    expect(mcpD3Upd.error.code).toBe("VERSION_CONFLICT");
+    expect(normalizeIdInError(mcpD3Upd, hiddenD3Task.id)).toEqual(
+      normalizeIdInError(mcpFreeUpd, "tasks/t-new"),
     );
 
     // Updating a visible writable task under ACL still works
@@ -4137,5 +4171,130 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     const reverted = await desk.changes.revert("human:owner", `${deletedTask.id}@1`);
     expect(reverted.reverted).toHaveLength(1);
     expect((await desk.changes.read({ ids: [deletedTask.id] })).concepts).toHaveLength(1);
+  });
+
+  it("enforces SQL-level search ACL over REST and MCP under heavy hidden matches while leaving local and public-read modes unaffected (#93)", async () => {
+    const clock = createFakeClock("2026-12-17T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    const scoped = await desk.actors.addActor("agent:scoped", { withToken: true });
+    const denied = await desk.actors.addActor("agent:denied", { withToken: true });
+    const scopedTok = requireToken(scoped);
+    const deniedTok = requireToken(denied);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "hidden-proj",
+      title: "Hidden Project",
+      goal: "Confidential obsidian-search-key",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Public obsidian-search-key",
+    });
+    const hiddenD3Task = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task obsidian-search-key",
+      body: "Must not appear in search.",
+      project: "projects/hidden-proj",
+    });
+    const visibleTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Visible Task obsidian-search-key",
+      body: "Visible task in open project.",
+      project: "projects/open-proj",
+    });
+
+    const hiddenBatch = Array.from({ length: 60 }, (_, i) => ({
+      id: `secret/match-${String(i).padStart(2, "0")}`,
+      type: "Policy",
+      title: `Obsidian-search-key strong ${i}`,
+      description: `Obsidian-search-key strong ${i}`,
+      body: `Obsidian-search-key repeated obsidian-search-key ${i}.`,
+    }));
+    await desk.changes.writeBatch("human:owner", [
+      ...hiddenBatch,
+      {
+        id: "pub/visible-doc",
+        type: "Note",
+        title: "General public doc",
+        body: "Mentions obsidian-search-key once.",
+      },
+    ]);
+
+    await desk.acl.set("agent:scoped", "", "none");
+    await desk.acl.set("agent:scoped", "pub/", "read");
+    await desk.acl.set("agent:scoped", "projects/open-proj", "read");
+    await desk.acl.set("agent:scoped", "tasks/", "read");
+    await desk.acl.set("agent:denied", "", "none");
+
+    const tokenApp = createApp({ desk, authMode: "token" });
+    const tokenServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      authMode: "token",
+    });
+    cleanups.push(() => tokenServer.close());
+
+    const connectMcp = async (name: string, token: string): Promise<Client> => {
+      const client = new Client({ name, version: "0.0.0" });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`${tokenServer.url}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${token}` } },
+        }),
+      );
+      cleanups.push(() => client.close());
+      return client;
+    };
+    const scopedMcp = await connectMcp("acl-search-scoped", scopedTok);
+    const deniedMcp = await connectMcp("acl-search-denied", deniedTok);
+
+    // 1. Token REST + MCP: returns only visible concepts & open-project task, never secret/ or D3-hidden task
+    const restScoped = (await (
+      await req(tokenApp, "GET", "/api/v1/search?q=obsidian-search-key&limit=20", {
+        token: scopedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpScoped = await callOk(scopedMcp, "search", {
+      query: "obsidian-search-key",
+      limit: 20,
+    });
+    expect(restScoped.hits.map((h) => h.id)).toEqual(mcpScoped.hits.map((h) => h.id));
+    const visibleIds = new Set(restScoped.hits.map((h) => h.id));
+    expect(visibleIds).toEqual(new Set(["pub/visible-doc", "projects/open-proj", visibleTask.id]));
+    expect(visibleIds.has(hiddenD3Task.id)).toBe(false);
+
+    // 2. Negative case: all-deny actor gets empty hits on REST & MCP
+    const restDenied = (await (
+      await req(tokenApp, "GET", "/api/v1/search?q=obsidian-search-key&limit=20", {
+        token: deniedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpDenied = await callOk(deniedMcp, "search", {
+      query: "obsidian-search-key",
+      limit: 20,
+    });
+    expect(restDenied.hits).toEqual([]);
+    expect(mcpDenied.hits).toEqual([]);
+
+    // 3. Local mode without token is unaffected and sees secret/ matches
+    const localApp = createApp({ desk, authMode: "local" });
+    const localRes = (await (
+      await req(localApp, "GET", "/api/v1/search?q=obsidian-search-key&limit=10", {
+        actor: "human:owner",
+      })
+    ).json()) as SearchResult;
+    expect(localRes.hits).toHaveLength(10);
+    expect(localRes.hits.some((h) => h.id.startsWith("secret/match-"))).toBe(true);
+
+    // 4. Anonymous public-read mode bypasses ACL and remains unaffected
+    const publicApp = createApp({ desk, authMode: "public-read" });
+    const publicRes = (await (
+      await req(publicApp, "GET", "/api/v1/search?q=obsidian-search-key&limit=10")
+    ).json()) as SearchResult;
+    expect(publicRes.hits).toHaveLength(10);
+    expect(publicRes.hits.some((h) => h.id.startsWith("secret/match-"))).toBe(true);
   });
 });
