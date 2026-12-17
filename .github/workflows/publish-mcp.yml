@@ -31,22 +31,22 @@ jobs:
             exit 1
           fi
 
-      # Pushing a v* tag starts this workflow before the npm release is published,
-      # and the MCP Registry rejects server.json until loredesk@<version> is visible on npm.
+      # Intended release order: publish to npm first, then push the v* tag.
+      # This wait is only a safety net in case a v* tag is pushed before the npm
+      # release finishes publishing (the MCP Registry rejects server.json until
+      # loredesk@<version> is visible on npm).
       - name: Wait for npm package version
         shell: bash
         run: |
           set -euo pipefail
           version="$(jq -r '.version // ""' server.json)"
-          package_version="$(jq -r '.packages[0].version // ""' server.json)"
-          if [ -z "$version" ] || [ "$version" = "null" ] || [ -z "$package_version" ] || [ "$package_version" = "null" ]; then
-            echo "::error::server.json must define non-empty .version and .packages[0].version (got .version='${version}', .packages[0].version='${package_version}')"
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            echo "::error::server.json must define a non-empty .version (got '${version}')"
             exit 1
           fi
-          if [ "$version" != "$package_version" ]; then
-            echo "::error::server.json .version ('${version}') does not match .packages[0].version ('${package_version}')"
-            exit 1
-          fi
+
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
 
           interval=30
           timeout=1800
@@ -59,7 +59,8 @@ jobs:
             echo "Attempt ${attempt} (${elapsed}s elapsed): checking npm for loredesk@${version}..."
 
             published=""
-            if output="$(npm view "loredesk@${version}" version --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)"; then
+            : > "$err_file"
+            if output="$(npm view "loredesk@${version}" version --registry=https://registry.npmjs.org --prefer-online --fetch-retries=0 --fetch-timeout=30000 2>"$err_file")"; then
               published="$output"
             fi
 
@@ -69,9 +70,14 @@ jobs:
               exit 0
             fi
 
+            last_err="$(tr '\r\n' '  ' < "$err_file" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]][[:space:]]*/ /g')"
+            if [ -z "$last_err" ]; then
+              last_err="(empty stderr)"
+            fi
+
             elapsed=$(( $(date +%s) - start_ts ))
             if [ "$elapsed" -ge "$timeout" ]; then
-              echo "::error::loredesk@${version} did not appear on npm within 30 minutes. The npm package must be published first; afterwards, you can re-run this workflow via workflow_dispatch."
+              echo "::error::loredesk@${version} did not appear on npm within 30 minutes (last npm error: ${last_err}). The npm package must be published first; afterwards, you can re-run this workflow via workflow_dispatch."
               exit 1
             fi
 
@@ -80,7 +86,7 @@ jobs:
             if [ "$remaining" -lt "$sleep_for" ]; then
               sleep_for="$remaining"
             fi
-            echo "loredesk@${version} is not yet visible on npm; retrying in ${sleep_for}s..."
+            echo "loredesk@${version} is not yet visible on npm (last npm error: ${last_err}); retrying in ${sleep_for}s..."
             sleep "$sleep_for"
           done
 

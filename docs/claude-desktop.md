@@ -27,7 +27,7 @@ mcpb/dist/loredesk-<version>.mcpb
 
 1. Open Claude Desktop and go to **Settings → Extensions**, or open the `.mcpb` file directly to trigger Claude Desktop's extension installer.
 2. Configure the optional settings if needed:
-   - **Database file** (`db_path`): path to the SQLite desk file. Defaults to `~/.loredesk/lore.db` (`${HOME}/.loredesk/lore.db`). The launcher expands a leading `~` or `${HOME}` in the database path, and creates the database file and any missing parent directories on first start.
+   - **Database file** (`db_path`): path to the SQLite desk file (an absolute path is recommended). Defaults to `~/.loredesk/lore.db` (`${HOME}/.loredesk/lore.db`). The launcher expands a leading `~`, `~/...`, `$HOME`, `$HOME/...`, `${HOME}`, `${HOME}/...`, `%USERPROFILE%`, or `%USERPROFILE%\...` in the database path, and creates the database file and any missing parent directories on first start.
    - **Actor** (`actor`): actor id in the form `agent:<name>` or `human:<name>` that this Claude Desktop session acts as. Defaults to `agent:assistant`.
 
 The extension runs Loredesk locally over stdio in default local mode, with no login or token required.

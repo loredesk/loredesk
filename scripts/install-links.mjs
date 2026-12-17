@@ -80,7 +80,8 @@ export function findUnexpectedInstallLinks(file, content) {
 
   const unexpected = [];
   for (const match of content.matchAll(INSTALL_LINK_RE)) {
-    const url = match[0];
+    // Sentence punctuation right after a bare link (e.g. "...install-mcp?config=xyz.") is not part of the link.
+    const url = match[0].replace(/[.,;:!?]+$/, "");
     if (!allowed.has(url)) {
       unexpected.push({ file, url });
     }
