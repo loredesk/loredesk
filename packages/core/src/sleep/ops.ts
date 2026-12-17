@@ -13,6 +13,7 @@ import {
   scratchNoteKey,
 } from "../scratch/scratch-service.js";
 import type { Storage } from "../storage/types.js";
+import { loadLiveScratchPromotions } from "./packet.js";
 import type { SleepProtectMode } from "./sleep-service.js";
 
 export interface SleepRewriteOp {
@@ -133,6 +134,11 @@ export interface StageValidationOptions {
   stagedPromoteIds?: ReadonlySet<string>;
   /** Canonical scratch note keys already targeted by staged `promote` ops in this sleep cycle. */
   stagedPromoteNotes?: ReadonlySet<string>;
+  /**
+   * Canonical scratch note keys with an existing live promotion from any prior sleep.
+   * Loaded lazily from `tx` when omitted.
+   */
+  livePromotedNotes?: ReadonlySet<string>;
 }
 
 interface ConceptMetaRow {
@@ -674,7 +680,8 @@ export async function validateSleepOpForStaging(
           message: `Concept '${op.id}' is already targeted by another staged promote op in this sleep`,
         };
       }
-      if (options.stagedPromoteNotes?.has(scratchNoteKey(decoded))) {
+      const noteKey = scratchNoteKey(decoded);
+      if (options.stagedPromoteNotes?.has(noteKey)) {
         return {
           ok: false,
           code: "VERSION_CONFLICT",
@@ -696,6 +703,15 @@ export async function validateSleepOpForStaging(
           ok: false,
           code: "VERSION_CONFLICT",
           message: `Scratch entry '${decoded.actor}/${decoded.key}' changed since sleep_begin`,
+        };
+      }
+
+      const livePromotedNotes = options.livePromotedNotes ?? (await loadLiveScratchPromotions(tx));
+      if (livePromotedNotes.has(noteKey)) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `Scratch entry '${decoded.actor}/${decoded.key}' already has a live promoted concept`,
         };
       }
 
