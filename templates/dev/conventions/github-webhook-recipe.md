@@ -14,4 +14,4 @@ Pattern for keeping Loredesk tasks synced with GitHub pull requests:
 - A lightweight GitHub webhook receiver listens for `pull_request` (`action: "closed"`, `merged: true`), finds the matching task in [Checkout API](../projects/checkout-api.md), claims the task, and then marks it `done` with the merge commit SHA as `result`.
 - Completing that task automatically flips any dependent downstream tasks to `ready` in the queue.
 
-> **Note (v0.2 roadmap):** Outbound webhooks and the first-party GitHub webhook recipe arrive in Loredesk v0.2. In v0.1, track branch and PR links in `task.refs` and close tasks by claiming them and then setting `state: "done"` via MCP `task_update` or REST `PATCH /api/v1/tasks/{id}`.
+> **Note:** Loredesk v0.2 adds outbound webhooks (`POST /api/v1/webhooks`, signed deliveries of desk events such as `task.*`). The inbound GitHub receiver described here is not built in, and an example receiver in `examples/` is still on the roadmap. Track branch and PR links in `task.refs` and close tasks by claiming them and then setting `state: "done"` via MCP `task_update` or REST `PATCH /api/v1/tasks/{id}`.

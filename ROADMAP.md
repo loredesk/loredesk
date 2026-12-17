@@ -18,21 +18,29 @@ This page summarizes where Loredesk is and what is planned next. It follows the 
 
 See the [release notes](https://github.com/loredesk/loredesk/releases/tag/v0.1.0) for details and known limitations.
 
-## v0.2 (planned)
+## v0.2 (shipping in 0.2.0)
 
-Nothing in this section is shipped yet.
+v0.2.0 is published to npm when the `v0.2.0` tag is created; until then `npx loredesk` installs v0.1.x. See the [v0.2.0 release notes](docs/releases/v0.2.0.md), including *Upgrading from 0.1.x* and *Behavior changes*. It ships:
 
-- **Sleep mode:** dream packet, sleep operations, the dream journal and scratchpad promotion. A sleeper agent cleans up knowledge while nobody is working, and all of one sleep's changes land as one revertible change.
-- **Optional hybrid vector search** and **salience-aware ranking**.
+- **Sleep mode:** dream packet, sleep operations, the dream journal and opt-in scratchpad promotion. A sleeper agent cleans up knowledge while nobody is working, and all of one sleep's changes land as one revertible change.
+- **Draft-only mode** covering sleep, archive and delete.
+- **Salience-aware ranking** as a search tie-breaker, and link weights in backlinks and `task_claim` context.
+- **Reminders and recurring tasks** (`remind_at`, RRULE `recur`, `task.remind` / `task.due` / `task.recurred` events).
+- **Path-prefix ACL** for token-authenticated actors.
+- **Outbound webhooks** with signed deliveries and SSRF protection, and the **GitHub webhook recipe** concept in the `dev` template.
+
+### Planned from the original v0.2 scope, not in v0.2.0
+
+- **Optional hybrid vector search.**
 - **History retention.**
-- **Reminders and recurring tasks.**
-- **Path-prefix ACL.**
-- **Webhooks** and the **GitHub webhook recipe** (documentation plus an example receiver in `examples/`).
 - **Graph modes:** last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, and usage heat.
+- An **example GitHub webhook receiver** in `examples/`.
+- **OKF export** of salience and link weights/kinds.
 
 ## v0.3 (planned)
 
 - **Loredesk Cloud** on Cloudflare (D1), with the same REST API, MCP tools, permission rules and OKF export as the self-hosted version.
+- **ACL body redaction** (in v0.2 only structured fields are filtered).
 
 ## Later (planned, not assigned to a version)
 

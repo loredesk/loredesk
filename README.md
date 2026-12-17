@@ -115,7 +115,8 @@ The full product specification, including the data model, MCP tools, REST API, a
 ## Roadmap
 
 - **v0.1 (released):** the shared desk for knowledge and tasks, available today with `npx loredesk`.
-- **v0.2 (planned):** sleep mode, plus optional hybrid vector search, reminders and recurring tasks, path-prefix ACL and webhooks.
+- **v0.2 (shipping in 0.2.0):** sleep mode with a dream journal, reminders and recurring tasks, path-prefix ACL, outbound webhooks and salience-aware ranking. See the [v0.2.0 release notes](docs/releases/v0.2.0.md).
+- **Next (planned):** optional hybrid vector search, history retention and graph modes.
 - **v0.3 (planned):** Loredesk Cloud.
 - **Help wanted:** open [good first issues](https://github.com/loredesk/loredesk/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 

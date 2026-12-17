@@ -94,7 +94,7 @@ npx loredesk init --template business    # small company: offer, clients, proces
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
 | `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders, plus an access-boundary note showing how to hide `finance/` and `health/` from shopping agents with `loredesk acl set` |
-| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation plus an example receiver in `examples/` arrives in v0.2; not a built-in inbound endpoint) |
+| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation; an example receiver in `examples/` is still on the roadmap; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
 
 Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
@@ -357,7 +357,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 - **`as_of` searches:** use neutral boost (`1.0`) because `concept_stats` are operational and not historically versioned, keeping historical `as_of` search ordering unchanged from v0.1.
 - **Link weights in expansion:** current-state `read(with_backlinks)` (including anonymous `public-read`, which continues to exclude drafts) orders `backlinks` by link weight descending (using `MAX(weight)` per source, default `0.5`; for published fallback revisions whose live version is a draft, reconstructing the pre-draft weight from `change_meta` — `before_weight` of the earliest `kind = 'link'` row at or after the source entered draft state if any exists — otherwise `link_meta`, live `links`, or default `0.5`) then source `id` ascending (`as_of` backlinks remain alphabetical). `task_claim` orders expanded `context` concepts (capped at 10) by outgoing link weight descending (default `0.5`) then body link order. Agents see better knowledge first, without anyone hand-curating it.
 
-**OKF stays clean.** Relationships are still plain Markdown links in the body, as OKF requires. `merged_into` is exported in the `loredesk:` frontmatter namespace that other OKF tools ignore (OKF export of salience and link weights/kinds in `loredesk:` arrives in a later PR).
+**OKF stays clean.** Relationships are still plain Markdown links in the body, as OKF requires. `merged_into` is exported in the `loredesk:` frontmatter namespace that other OKF tools ignore (OKF export of salience and link weights/kinds in `loredesk:` is on the roadmap and not part of v0.2.0).
 
 ---
 
@@ -757,7 +757,7 @@ Start here. Progressive disclosure, like OKF `index.md`.
 
 ### `search`
 
-The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion (`k = 60`), so inflected languages like Polish and typos still match. Title and description weigh more than body. Current-state search multiplies the fused RRF score by the bounded salience × recency × usage boost (`[0.85, 1.15]`, see *How weights are used* above); `as_of` searches use a neutral boost (`1.0`). Optional vector retrieval (v0.2) joins the same fusion: `sqlite-vec` locally, embeddings from a local model or your own API key, computed in the background. No separate vector database.
+The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion (`k = 60`), so inflected languages like Polish and typos still match. Title and description weigh more than body. Current-state search orders by the fused RRF score and uses the bounded salience × recency × usage boost (`[0.874, 1.15]`) only to break ties between equal scores (see *How weights are used* above); `as_of` searches use a neutral boost (`1.0`). Optional vector retrieval (planned, not part of v0.2.0) would join the same fusion: `sqlite-vec` locally, embeddings from a local model or your own API key, computed in the background. No separate vector database.
 
 ```ts
 // input
@@ -1496,10 +1496,10 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [ ] v0.1 – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
-- [ ] v0.2 graph modes – last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, usage heat
-- [ ] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), optional hybrid vector search, salience-aware ranking, history retention, reminders and recurring tasks, path-prefix ACL, webhooks, GitHub webhook recipe (docs + example receiver in `examples/`)
-- [ ] v0.3 – Loredesk Cloud on Cloudflare (D1)
+- [x] v0.1 (released) – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
+- [x] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), draft-only coverage of sleep, archive and delete, salience-aware ranking (as a search tie-breaker), reminders and recurring tasks, path-prefix ACL, outbound webhooks, GitHub webhook recipe concept in the `dev` template
+- [ ] Planned from the original v0.2 scope, not shipped in v0.2.0: optional hybrid vector search, history retention, graph modes (last night's sleep on the graph, health with fixes, agent view through ACL, usage heat), example GitHub webhook receiver in `examples/`, OKF export of salience and link weights/kinds
+- [ ] v0.3 – Loredesk Cloud on Cloudflare (D1), ACL body redaction
 - [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)
 - [ ] Git sync: mirror the bundle to a repo on every publish
