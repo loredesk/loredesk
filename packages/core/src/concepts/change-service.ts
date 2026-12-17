@@ -588,7 +588,8 @@ export class ChangeService {
   /** Deletes a concept as a tombstone revision; revert brings it back. */
   async delete(actor: string, input: DeleteInput): Promise<DeleteResult> {
     validateConceptId(input.id);
-    parseActorId(actor);
+    const actorRef = parseActorId(actor);
+    const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     return this.#storage.transaction(async (tx) => {
       const current = await getRow(tx, input.id);
       if (!current)
@@ -599,6 +600,13 @@ export class ChangeService {
           "VERSION_CONFLICT",
           `${input.id} is at version ${current.version}, not ${input.expected_version}`,
           { id: input.id, current_version: current.version },
+        );
+      }
+      if (draftOnly && current.status === "published") {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Agents may not delete a published concept in draft-only mode",
+          { id: input.id, status: current.status },
         );
       }
       const change = await openChange(tx, this.#clock, actor, "write", input.log ?? null, null);
@@ -1278,6 +1286,13 @@ async function planWrite(
       id: input.id,
       status,
     });
+  }
+  if (draftOnly && status === "archived" && previous?.status === "published") {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      "Agents may not archive a published concept in draft-only mode",
+      { id: input.id, status },
+    );
   }
   // ASSUMPTION: on update, omitted optional fields keep their current values
   // (patch semantics); type and body are always given. New concepts are published

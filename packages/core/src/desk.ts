@@ -71,6 +71,7 @@ export function createDesk(options: DeskOptions): Desk {
     storage: options.storage,
     clock,
     changes,
+    agentWrites,
     flushReadStats: () => changes.flushReadStats(),
     ...(options.sleep?.maxOps !== undefined ? { maxOps: options.sleep.maxOps } : {}),
     ...(options.sleep?.protect !== undefined ? { protect: options.sleep.protect } : {}),
