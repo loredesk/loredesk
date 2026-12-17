@@ -14,6 +14,22 @@ Intended access boundaries for personal agents:
 - `agent:assistant` — read/write across household planning, with `--agent-writes draft` so edits wait for review.
 - `agent:shopping` — should only read `preferences/`, `home/`, and `family/routines`, and must **not** see `finance/` or `health/`.
 
-> **Note (v0.2 roadmap):** Enforced path-prefix ACL (`acl(actor, prefix, access)` hiding `finance/` and `health/` from `agent:shopping` with `NOT_FOUND`) arrives in Loredesk v0.2. In v0.1, all actors on the same desk share read visibility — start Loredesk with `--agent-writes draft` to review agent edits, or keep highly sensitive notes in a separate database until v0.2 ACL ships.
+> **Note (v0.2 path-prefix ACL):** Loredesk v0.2 enforces path-prefix ACL (`acl(actor, prefix, access)`) for token-authenticated requests (`--require-token` or remote `loredesk connect --url`), hiding `none` prefixes with `NOT_FOUND`. To enforce the boundaries above on the desk host, run:
+>
+> ```bash
+> loredesk acl set agent:shopping '' none
+> loredesk acl set agent:shopping preferences/ read
+> loredesk acl set agent:shopping home/ read
+> loredesk acl set agent:shopping family/routines read
+> ```
+>
+> Or, to hide only specific folders while keeping full access elsewhere:
+>
+> ```bash
+> loredesk acl set agent:shopping finance/ none
+> loredesk acl set agent:shopping health/ none
+> ```
+>
+> Inspect rules with `loredesk acl list agent:shopping` and remove one with `loredesk acl unset agent:shopping finance/`. Start Loredesk with `--agent-writes draft` if you also want to review agent edits before publishing.
 
 See [Shopping Preferences](shopping.md) for what `agent:shopping` needs.

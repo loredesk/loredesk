@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import {
   type ChangeSummary,
@@ -13,6 +16,7 @@ import {
   type OrientResult,
   openDatabase,
   type ProjectSummary,
+  type RandomBytes,
   type ReadResult,
   type ScratchResult,
   type SearchResult,
@@ -30,9 +34,11 @@ import {
 } from "@loredesk/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER, type AuthMode } from "./actor.js";
 import { createApp } from "./app.js";
+import { startStdioMcp } from "./mcp/stdio.js";
 import { startNodeServer } from "./node-server.js";
 
 interface ToolCallResult {
@@ -475,7 +481,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     cleanups.push(() => fx.desk.close());
     const { app, restrictedToken: tok } = fx;
 
-    // 1. GET /api/v1/concepts/{id} (current, with_backlinks, as_of)
+    // hidden = nonexistent: GET /api/v1/concepts/{id} (current, with_backlinks, as_of)
     for (const suffix of ["", "?with_backlinks=true", `?as_of=${fx.asOfTag}`]) {
       const hiddenConcept = await req(app, "GET", `/api/v1/concepts/finance/budget${suffix}`, {
         token: tok,
@@ -563,30 +569,42 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(depTask.body).toContain("stays stored as-is");
     }
 
-    // 4. history & diff: hidden concept and D3-hidden task === nonexistent
+    // hidden = nonexistent: GET /api/v1/concepts/{id}/history, ?view=history, /diff, ?view=diff
     for (const [hiddenId, ghostId] of [
       ["finance/budget", "finance/nonexistent"],
       [fx.hiddenTaskId, "tasks/t-aaaaaa"],
     ] as const) {
-      const hHidden = await req(app, "GET", `/api/v1/concepts/${hiddenId}/history`, { token: tok });
-      const hGhost = await req(app, "GET", `/api/v1/concepts/${ghostId}/history`, { token: tok });
-      expect(hHidden.status).toBe(404);
-      expect(hHidden.status).toBe(hGhost.status);
-      expect(normalizeIdInError(await hHidden.json(), hiddenId)).toEqual(
-        normalizeIdInError(await hGhost.json(), ghostId),
-      );
+      for (const [hPathHidden, hPathGhost] of [
+        [`/api/v1/concepts/${hiddenId}/history`, `/api/v1/concepts/${ghostId}/history`],
+        [`/api/v1/concepts/${hiddenId}?view=history`, `/api/v1/concepts/${ghostId}?view=history`],
+      ] as const) {
+        const hHidden = await req(app, "GET", hPathHidden, { token: tok });
+        const hGhost = await req(app, "GET", hPathGhost, { token: tok });
+        expect(hHidden.status).toBe(404);
+        expect(hHidden.status).toBe(hGhost.status);
+        expect(normalizeIdInError(await hHidden.json(), hiddenId)).toEqual(
+          normalizeIdInError(await hGhost.json(), ghostId),
+        );
+      }
 
-      const dHidden = await req(app, "GET", `/api/v1/concepts/${hiddenId}/diff?from=1&to=2`, {
-        token: tok,
-      });
-      const dGhost = await req(app, "GET", `/api/v1/concepts/${ghostId}/diff?from=1&to=2`, {
-        token: tok,
-      });
-      expect(dHidden.status).toBe(404);
-      expect(dHidden.status).toBe(dGhost.status);
-      expect(normalizeIdInError(await dHidden.json(), hiddenId)).toEqual(
-        normalizeIdInError(await dGhost.json(), ghostId),
-      );
+      for (const [dPathHidden, dPathGhost] of [
+        [
+          `/api/v1/concepts/${hiddenId}/diff?from=1&to=2`,
+          `/api/v1/concepts/${ghostId}/diff?from=1&to=2`,
+        ],
+        [
+          `/api/v1/concepts/${hiddenId}?view=diff&from=1&to=2`,
+          `/api/v1/concepts/${ghostId}?view=diff&from=1&to=2`,
+        ],
+      ] as const) {
+        const dHidden = await req(app, "GET", dPathHidden, { token: tok });
+        const dGhost = await req(app, "GET", dPathGhost, { token: tok });
+        expect(dHidden.status).toBe(404);
+        expect(dHidden.status).toBe(dGhost.status);
+        expect(normalizeIdInError(await dHidden.json(), hiddenId)).toEqual(
+          normalizeIdInError(await dGhost.json(), ghostId),
+        );
+      }
     }
 
     // History on visible concept touched by a mixed change omits the raw mixed batch message
@@ -598,7 +616,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(visibleHistText).not.toContain("mixed-secret-batch-msg");
     expect(visibleHistText).not.toContain("finance/budget");
 
-    // 5. orient
+    // hidden = nonexistent: GET /api/v1/orient
     const orient = (await (
       await req(app, "GET", "/api/v1/orient", { token: tok })
     ).json()) as OrientResult;
@@ -616,7 +634,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(JSON.stringify(orient)).not.toContain("finance/payroll");
     expect(JSON.stringify(orient)).not.toContain("projects/secret-proj");
 
-    // 6. search (current & as_of)
+    // hidden = nonexistent: GET /api/v1/search (current & as_of)
     for (const asOfParam of ["", `&as_of=${fx.asOfTag}`]) {
       const hiddenTerm = (await (
         await req(app, "GET", `/api/v1/search?q=ambervault999${asOfParam}`, {
@@ -664,7 +682,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(underHidden).toEqual(underGhost);
     }
 
-    // 7. concept_list
+    // hidden = nonexistent: GET /api/v1/concepts (concept_list)
     const allConcepts = (
       (await (await req(app, "GET", "/api/v1/concepts", { token: tok })).json()) as {
         concepts: ConceptListItem[];
@@ -687,7 +705,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     ).json();
     expect(listUnderHidden).toEqual(listUnderGhost);
 
-    // 8. project_list (projects visible per own id; task_counts only over visible tasks)
+    // hidden = nonexistent: GET /api/v1/projects (project_list)
     const projects = (
       (await (await req(app, "GET", "/api/v1/projects", { token: tok })).json()) as {
         projects: ProjectSummary[];
@@ -704,7 +722,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       total: 4,
     });
 
-    // 9. task_list
+    // hidden = nonexistent: GET /api/v1/tasks (task_list)
     const tasks = (
       (await (await req(app, "GET", "/api/v1/tasks", { token: tok })).json()) as {
         tasks: TaskListItem[];
@@ -731,14 +749,14 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     ).json();
     expect(tasksInHiddenProj).toEqual(tasksInGhostProj);
 
-    // 10. inbox
+    // hidden = nonexistent: GET /api/v1/inbox
     const inbox = (await (
       await req(app, "GET", "/api/v1/inbox?since=0", { token: tok })
     ).json()) as InboxResult;
     expect(inbox.events.map((e) => e.concept_id)).not.toContain(fx.hiddenTaskId);
     expect(inbox.events.map((e) => e.concept_id)).toContain(fx.visibleParentTaskId);
 
-    // 11. changes
+    // hidden = nonexistent: GET /api/v1/changes
     const changesBody = (await (
       await req(app, "GET", "/api/v1/changes?limit=200", { token: tok })
     ).json()) as { changes: ChangeSummary[] };
@@ -750,7 +768,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(JSON.stringify(changesBody)).not.toContain("finance/budget");
     expect(JSON.stringify(changesBody)).not.toContain("finance/payroll");
 
-    // 12. events
+    // hidden = nonexistent: GET /api/v1/events (concept_id & kind+concept_id)
     const eventsHiddenConcept = await (
       await req(app, "GET", "/api/v1/events?concept_id=finance/budget", { token: tok })
     ).json();
@@ -759,6 +777,19 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     ).json();
     expect(eventsHiddenConcept).toEqual(eventsGhostConcept);
     expect(eventsHiddenConcept).toEqual({ events: [] });
+
+    const eventsHiddenKindConcept = await (
+      await req(app, "GET", "/api/v1/events?kind=concept.written&concept_id=finance/budget", {
+        token: tok,
+      })
+    ).json();
+    const eventsGhostKindConcept = await (
+      await req(app, "GET", "/api/v1/events?kind=concept.written&concept_id=finance/nonexistent", {
+        token: tok,
+      })
+    ).json();
+    expect(eventsHiddenKindConcept).toEqual(eventsGhostKindConcept);
+    expect(eventsHiddenKindConcept).toEqual({ events: [] });
 
     const eventsHiddenTask = await (
       await req(app, "GET", `/api/v1/events?concept_id=${encodeURIComponent(fx.hiddenTaskId)}`, {
@@ -786,7 +817,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(revertEvents.length).toBe(1);
     expect(revertEvents[0]?.payload.concepts).toEqual(["notes/public-a"]);
 
-    // 13. graph (current & as_of)
+    // hidden = nonexistent: GET /api/v1/graph (current & as_of)
     for (const asOfParam of ["", `&as_of=${fx.asOfTag}`]) {
       const gHidden = await req(app, "GET", `/api/v1/graph?center=finance/budget${asOfParam}`, {
         token: tok,
@@ -839,7 +870,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(onlyHiddenNode?.orphan).toBe(onlyGhostNode?.orphan);
     }
 
-    // 14. export (current & as_of)
+    // hidden = nonexistent: GET /api/v1/export (current & as_of)
     for (const suffix of ["", `?as_of=${fx.asOfTag}`]) {
       const expRes = await req(app, "GET", `/api/v1/export${suffix}`, { token: tok });
       expect(expRes.status).toBe(200);
@@ -867,7 +898,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(depTaskMd).not.toContain(fx.hiddenTaskId);
     }
 
-    // 15. scratch in task scope: hidden task (even with pre-existing scratch key) === nonexistent task
+    // hidden = nonexistent: POST /api/v1/scratch (task scope get/set/delete/list)
     for (const opBody of [
       { op: "get", key: "pre_acl_note" },
       { op: "set", key: "new_key", value: { ok: true } },
@@ -931,13 +962,13 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     await client.connect(transport);
     cleanups.push(() => client.close());
 
-    // orient
+    // hidden = nonexistent: MCP orient
     const orient = await callOk(client, "orient");
     expect(orient.sections.map((s) => s.path)).not.toContain("finance");
     expect(orient.my_open_tasks.map((t) => t.id)).not.toContain(fx.hiddenTaskId);
     expect(orient.recent_changes.map((c) => c.id)).not.toContain(fx.pureHiddenChangeId);
 
-    // search (current & as_of)
+    // hidden = nonexistent: MCP search (current & as_of, term & under filter)
     for (const extra of [{}, { as_of: fx.asOfTag }]) {
       const hiddenSearch = await callOk(client, "search", {
         query: "ambervault999",
@@ -949,9 +980,22 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       });
       expect(hiddenSearch).toEqual(ghostSearch);
       expect(hiddenSearch.hits).toEqual([]);
+
+      const underHiddenSearch = await callOk(client, "search", {
+        query: "quartz-shared-token",
+        under: "finance",
+        ...extra,
+      });
+      const underGhostSearch = await callOk(client, "search", {
+        query: "quartz-shared-token",
+        under: "nonexistent",
+        ...extra,
+      });
+      expect(underHiddenSearch).toEqual(underGhostSearch);
+      expect(underHiddenSearch.hits).toEqual([]);
     }
 
-    // read (current & as_of): hidden lands in missing identically to nonexistent
+    // hidden = nonexistent: MCP read (current & as_of, with_backlinks)
     for (const extra of [{}, { as_of: fx.asOfTag }]) {
       const rHidden = (await callOk(client, "read", {
         ids: ["company/pricing", "finance/budget", fx.hiddenTaskId],
@@ -969,26 +1013,39 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(rHidden.concepts[0]?.backlinks).not.toContain("finance/budget");
     }
 
-    // concept_list
+    // hidden = nonexistent: MCP concept_list
     const conceptsRes = await callOk(client, "concept_list");
     expect(conceptsRes.concepts.map((c) => c.id)).not.toContain("finance/budget");
     expect(conceptsRes.concepts.map((c) => c.id)).not.toContain(fx.hiddenTaskId);
+    const mcpListUnderHidden = await callOk(client, "concept_list", { under: "finance" });
+    const mcpListUnderGhost = await callOk(client, "concept_list", { under: "nonexistent" });
+    expect(mcpListUnderHidden).toEqual(mcpListUnderGhost);
+    expect(mcpListUnderHidden.concepts).toEqual([]);
 
-    // project_list
+    // hidden = nonexistent: MCP project_list
     const projectsRes = await callOk(client, "project_list");
     expect(projectsRes.projects.map((p) => p.id)).toEqual(["projects/public-proj"]);
     expect(projectsRes.projects[0]?.task_counts.total).toBe(4);
 
-    // task_list
+    // hidden = nonexistent: MCP task_list (all, project=, parent=, blocks=)
     const tasksRes = await callOk(client, "task_list");
     expect(tasksRes.tasks.map((t) => t.id)).not.toContain(fx.hiddenTaskId);
     expect(tasksRes.tasks.map((t) => t.id)).not.toContain(fx.hiddenIndividualTaskId);
+    expect(await callOk(client, "task_list", { project: "projects/secret-proj" })).toEqual(
+      await callOk(client, "task_list", { project: "projects/nonexistent" }),
+    );
+    expect(await callOk(client, "task_list", { parent: fx.hiddenTaskId })).toEqual(
+      await callOk(client, "task_list", { parent: "tasks/t-aaaaaa" }),
+    );
+    expect(await callOk(client, "task_list", { blocks: fx.hiddenTaskId })).toEqual(
+      await callOk(client, "task_list", { blocks: "tasks/t-aaaaaa" }),
+    );
 
-    // inbox
+    // hidden = nonexistent: MCP inbox
     const inboxRes = await callOk(client, "inbox", { since: 0 });
     expect(inboxRes.events.map((e) => e.concept_id)).not.toContain(fx.hiddenTaskId);
 
-    // history & diff: hidden === nonexistent modulo id
+    // hidden = nonexistent: MCP history & diff
     const hHidden = await callErr(client, "history", { id: "finance/budget" });
     const hGhost = await callErr(client, "history", { id: "finance/nonexistent" });
     expect(normalizeIdInError(hHidden, "finance/budget")).toEqual(
@@ -1001,18 +1058,29 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       normalizeIdInError(dGhost, "tasks/t-aaaaaa"),
     );
 
-    // changes
+    // hidden = nonexistent: MCP changes
     const changesRes = await callOk(client, "changes", { limit: 200 });
     expect(changesRes.changes.map((c) => c.id)).not.toContain(fx.pureHiddenChangeId);
     const mixed = changesRes.changes.find((c) => c.id === fx.mixedChangeId);
     expect(mixed?.message).not.toContain("mixed-secret-batch-msg");
 
-    // events
+    // hidden = nonexistent: MCP events (all, concept_id, kind+concept_id)
     const eventsRes = await callOk(client, "events", { limit: 200 });
     expect(JSON.stringify(eventsRes)).not.toContain("finance/budget");
     expect(JSON.stringify(eventsRes)).not.toContain(fx.hiddenTaskId);
+    expect(
+      await callOk(client, "events", { kind: "concept.written", concept_id: "finance/budget" }),
+    ).toEqual(
+      await callOk(client, "events", {
+        kind: "concept.written",
+        concept_id: "finance/nonexistent",
+      }),
+    );
+    expect(await callOk(client, "events", { concept_id: fx.hiddenTaskId })).toEqual(
+      await callOk(client, "events", { concept_id: "tasks/t-aaaaaa" }),
+    );
 
-    // export (current & as_of)
+    // hidden = nonexistent: MCP export (current & as_of)
     for (const extra of [{}, { as_of: fx.asOfTag }]) {
       const expRes = await callOk(client, "export", extra);
       const files = extractTarGzEntries(Buffer.from(expRes.data, "base64"));
@@ -1021,7 +1089,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(files.has(`${fx.hiddenTaskId}.md`)).toBe(false);
     }
 
-    // scratch (task scope): hidden === nonexistent
+    // hidden = nonexistent: MCP scratch (task scope get/set/list/delete)
     const scGetHidden = await callErr(client, "scratch", {
       op: "get",
       key: "pre_acl_note",
@@ -1050,6 +1118,16 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(normalizeIdInError(scSetHidden, fx.hiddenTaskId)).toEqual(
       normalizeIdInError(scSetGhost, "tasks/t-aaaaaa"),
     );
+    const scListHidden = await callOk(client, "scratch", {
+      op: "list",
+      task: fx.hiddenTaskId,
+    });
+    const scListGhost = await callOk(client, "scratch", {
+      op: "list",
+      task: "tasks/t-aaaaaa",
+    });
+    expect(scListHidden).toEqual(scListGhost);
+    expect(scListHidden.keys).toEqual([]);
 
     // task_claim returned context
     const claimRes = await callOk(client, "task_claim", { id: fx.visibleClaimTaskId });
@@ -2511,5 +2589,583 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       commit: false,
       summary: "abort",
     });
+  });
+
+  it("hidden = nonexistent: tombstoned hidden concepts/tasks, changes actor filter, orient/inbox cursors, and deleted-task scratch (REST & MCP)", async () => {
+    const clock = createFakeClock("2026-12-16T14:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { name: "Owner" });
+    await desk.actors.addActor("agent:secret-only", { name: "Secret Only" });
+    const restricted = await desk.actors.addActor("agent:restricted", {
+      name: "Restricted",
+      withToken: true,
+    });
+    const tok = requireToken(restricted);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    clock.advance(1000);
+
+    // Visible concept so orient has at least one section and visible cursor
+    await desk.changes.write("human:owner", {
+      id: "notes/visible-doc",
+      type: "Note",
+      title: "Visible Doc",
+      body: "Visible content",
+      log: "create visible doc",
+    });
+    clock.advance(1000);
+
+    // Hidden-prefix concept created (v1, v2) and then tombstoned (v3) by agent:secret-only
+    await desk.changes.write("agent:secret-only", {
+      id: "finance/tombstoned",
+      type: "Note",
+      title: "Tombstoned Secret v1",
+      body: "Hidden body v1",
+      log: "secret-only v1",
+    });
+    clock.advance(1000);
+    await desk.changes.write("agent:secret-only", {
+      id: "finance/tombstoned",
+      type: "Note",
+      title: "Tombstoned Secret v2",
+      body: "Hidden body v2",
+      expected_version: 1,
+      log: "secret-only v2",
+    });
+    clock.advance(1000);
+    await desk.changes.delete("agent:secret-only", {
+      id: "finance/tombstoned",
+      log: "secret-only delete",
+    });
+    clock.advance(1000);
+
+    // Hidden-project task with pre-existing task-scoped scratch, then deleted (tombstoned)
+    const deletedSecretTask = await desk.tasks.taskCreate("agent:secret-only", {
+      title: "Deleted Secret Task",
+      body: "Inside hidden project",
+      project: "projects/secret-proj",
+      assignee: "agent:restricted",
+    });
+    clock.advance(1000);
+    await desk.scratch.scratch("agent:restricted", {
+      op: "set",
+      task: deletedSecretTask.id,
+      key: "orphaned_secret_note",
+      value: { leaked: false },
+    });
+    clock.advance(1000);
+    await desk.changes.delete("agent:secret-only", {
+      id: deletedSecretTask.id,
+      log: "delete hidden project task",
+    });
+    clock.advance(1000);
+
+    await desk.acl.set("agent:restricted", "finance/", "none");
+    await desk.acl.set("agent:restricted", "projects/secret-proj", "none");
+
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const app = createApp({ desk, authMode: "token" });
+
+    const mcp = new Client({ name: "acl-edge-audit", version: "0.1.0" });
+    await mcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${tok}` } },
+      }),
+    );
+    cleanups.push(() => mcp.close());
+
+    // hidden = nonexistent: tombstoned hidden-prefix concept & tombstoned D3-hidden task (history & diff, REST & MCP)
+    for (const [hiddenId, ghostId] of [
+      ["finance/tombstoned", "finance/nonexistent"],
+      [deletedSecretTask.id, "tasks/t-aaaaaa"],
+    ] as const) {
+      const restHistHidden = await req(app, "GET", `/api/v1/concepts/${hiddenId}/history`, {
+        token: tok,
+      });
+      const restHistGhost = await req(app, "GET", `/api/v1/concepts/${ghostId}/history`, {
+        token: tok,
+      });
+      expect(restHistHidden.status).toBe(404);
+      expect(normalizeIdInError(await restHistHidden.json(), hiddenId)).toEqual(
+        normalizeIdInError(await restHistGhost.json(), ghostId),
+      );
+
+      const restDiffHidden = await req(
+        app,
+        "GET",
+        `/api/v1/concepts/${hiddenId}/diff?from=1&to=2`,
+        { token: tok },
+      );
+      const restDiffGhost = await req(app, "GET", `/api/v1/concepts/${ghostId}/diff?from=1&to=2`, {
+        token: tok,
+      });
+      expect(restDiffHidden.status).toBe(404);
+      expect(normalizeIdInError(await restDiffHidden.json(), hiddenId)).toEqual(
+        normalizeIdInError(await restDiffGhost.json(), ghostId),
+      );
+
+      const mcpHistHidden = await callErr(mcp, "history", { id: hiddenId });
+      const mcpHistGhost = await callErr(mcp, "history", { id: ghostId });
+      expect(normalizeIdInError(mcpHistHidden, hiddenId)).toEqual(
+        normalizeIdInError(mcpHistGhost, ghostId),
+      );
+
+      const mcpDiffHidden = await callErr(mcp, "diff", { id: hiddenId, from: 1, to: 2 });
+      const mcpDiffGhost = await callErr(mcp, "diff", { id: ghostId, from: 1, to: 2 });
+      expect(normalizeIdInError(mcpDiffHidden, hiddenId)).toEqual(
+        normalizeIdInError(mcpDiffGhost, ghostId),
+      );
+    }
+
+    // hidden = nonexistent: scratch on tombstoned hidden-project task (get/list/delete, REST & MCP)
+    for (const opBody of [
+      { op: "get", key: "orphaned_secret_note" },
+      { op: "delete", key: "orphaned_secret_note" },
+    ]) {
+      const sHidden = await req(app, "POST", "/api/v1/scratch", {
+        token: tok,
+        body: { ...opBody, task: deletedSecretTask.id },
+      });
+      const sGhost = await req(app, "POST", "/api/v1/scratch", {
+        token: tok,
+        body: { ...opBody, task: "tasks/t-aaaaaa" },
+      });
+      expect(sHidden.status).toBe(404);
+      expect(normalizeIdInError(await sHidden.json(), deletedSecretTask.id)).toEqual(
+        normalizeIdInError(await sGhost.json(), "tasks/t-aaaaaa"),
+      );
+
+      const mcpSHidden = await callErr(mcp, "scratch", { ...opBody, task: deletedSecretTask.id });
+      const mcpSGhost = await callErr(mcp, "scratch", { ...opBody, task: "tasks/t-aaaaaa" });
+      expect(normalizeIdInError(mcpSHidden, deletedSecretTask.id)).toEqual(
+        normalizeIdInError(mcpSGhost, "tasks/t-aaaaaa"),
+      );
+    }
+    const restListDeleted = await (
+      await req(app, "POST", "/api/v1/scratch", {
+        token: tok,
+        body: { op: "list", task: deletedSecretTask.id },
+      })
+    ).json();
+    const restListGhost = await (
+      await req(app, "POST", "/api/v1/scratch", {
+        token: tok,
+        body: { op: "list", task: "tasks/t-aaaaaa" },
+      })
+    ).json();
+    expect(restListDeleted).toEqual(restListGhost);
+    expect((restListDeleted as ScratchResult).keys).toEqual([]);
+    expect(await callOk(mcp, "scratch", { op: "list", task: deletedSecretTask.id })).toEqual(
+      await callOk(mcp, "scratch", { op: "list", task: "tasks/t-aaaaaa" }),
+    );
+
+    // hidden = nonexistent: changes actor filter (actor with only hidden changes === nonexistent actor)
+    const restChangesSecretActor = await (
+      await req(app, "GET", "/api/v1/changes?actor=agent:secret-only", { token: tok })
+    ).json();
+    const restChangesGhostActor = await (
+      await req(app, "GET", "/api/v1/changes?actor=agent:nonexistent", { token: tok })
+    ).json();
+    expect(restChangesSecretActor).toEqual(restChangesGhostActor);
+    expect(restChangesSecretActor).toEqual({ changes: [] });
+
+    expect(await callOk(mcp, "changes", { actor: "agent:secret-only" })).toEqual(
+      await callOk(mcp, "changes", { actor: "agent:nonexistent" }),
+    );
+
+    // hidden = nonexistent: orient inbox_cursor & sections counts, and inbox next_cursor do NOT advance on hidden writes
+    const orientBefore = (await (
+      await req(app, "GET", "/api/v1/orient", { token: tok })
+    ).json()) as OrientResult;
+    const inboxBefore = (await (
+      await req(app, "GET", "/api/v1/inbox?since=0", { token: tok })
+    ).json()) as InboxResult;
+    const mcpOrientBefore = await callOk(mcp, "orient");
+    const mcpInboxBefore = await callOk(mcp, "inbox", { since: 0 });
+
+    // Append new hidden concept and hidden task assigned to agent:restricted
+    await desk.changes.write("agent:secret-only", {
+      id: "finance/new-hidden-after-cursor",
+      type: "Note",
+      title: "Hidden Later",
+      body: "Should not move cursor or section counts",
+    });
+    await desk.tasks.taskCreate("agent:secret-only", {
+      title: "Hidden Task Later",
+      body: "Assigned to restricted but in hidden project",
+      project: "projects/secret-proj",
+      assignee: "agent:restricted",
+    });
+
+    const orientAfter = (await (
+      await req(app, "GET", "/api/v1/orient", { token: tok })
+    ).json()) as OrientResult;
+    const inboxAfter = (await (
+      await req(app, "GET", "/api/v1/inbox?since=0", { token: tok })
+    ).json()) as InboxResult;
+    const mcpOrientAfter = await callOk(mcp, "orient");
+    const mcpInboxAfter = await callOk(mcp, "inbox", { since: 0 });
+
+    expect(orientAfter).toEqual(orientBefore);
+    expect(inboxAfter).toEqual(inboxBefore);
+    expect(mcpOrientAfter).toEqual(mcpOrientBefore);
+    expect(mcpInboxAfter).toEqual(mcpInboxBefore);
+    expect(orientAfter.sections).toEqual([{ path: "notes", concepts: 1 }]);
+  });
+
+  it("backwards compatibility: empty acl table vs unrelated-actor ACL rules produce deep-equal REST+MCP reads and writes, and local mode without token ignores ACL (REST, HTTP MCP, stdio MCP)", async () => {
+    const makeDeterministicRandom = (): RandomBytes => {
+      let counter = 1;
+      return (size: number) => {
+        const bytes = new Uint8Array(size);
+        for (let i = 0; i < size; i++) {
+          bytes[i] = (counter * 31 + i * 17) & 0xff;
+        }
+        counter += 1;
+        return bytes;
+      };
+    };
+
+    const seedDeterministicDesk = async (withUnrelatedAcl: boolean) => {
+      const clock = createFakeClock("2026-12-16T15:00:00.000Z");
+      const storage = await openDatabase({ path: ":memory:", clock });
+      const desk = createDesk({ storage, clock, random: makeDeterministicRandom() });
+
+      await desk.actors.addActor("human:owner", { name: "Owner" });
+      const caller = await desk.actors.addActor("agent:caller", {
+        name: "Caller",
+        withToken: true,
+      });
+      await desk.actors.addActor("agent:unrelated", { name: "Unrelated" });
+
+      await desk.projects.projectCreate("human:owner", {
+        slug: "alpha",
+        title: "Alpha Project",
+        goal: "Shared goal",
+      });
+      clock.advance(1000);
+      await desk.changes.write("human:owner", {
+        id: "company/policy",
+        type: "Policy",
+        title: "Company Policy",
+        body: "Compat searchterm linking [Budget](../finance/budget.md).",
+        log: "create policy",
+      });
+      clock.advance(1000);
+      await desk.changes.write("human:owner", {
+        id: "finance/budget",
+        type: "Plan",
+        title: "Finance Budget v1",
+        body: "Compat searchterm v1 linking [Policy](../company/policy.md).",
+        log: "create budget v1",
+      });
+      clock.advance(1000);
+      await desk.changes.write("human:owner", {
+        id: "finance/budget",
+        type: "Plan",
+        title: "Finance Budget v2",
+        body: "Compat searchterm v2 linking [Policy](../company/policy.md).",
+        expected_version: 1,
+        log: "update budget v2",
+      });
+      clock.advance(1000);
+      const task = await desk.tasks.taskCreate("human:owner", {
+        title: "Alpha Task",
+        body: "Check [Budget](../finance/budget.md).",
+        project: "projects/alpha",
+        assignee: "agent:caller",
+      });
+      clock.advance(1000);
+      await desk.scratch.scratch("agent:caller", {
+        op: "set",
+        task: task.id,
+        key: "note1",
+        value: { step: 1 },
+      });
+      clock.advance(1000);
+
+      if (withUnrelatedAcl) {
+        await desk.acl.set("agent:unrelated", "finance/", "none");
+        await desk.acl.set("agent:unrelated", "projects/alpha", "none");
+        await desk.acl.set("agent:unrelated", "company/", "read");
+      }
+
+      const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+      const app = createApp({ desk, authMode: "token" });
+      const token = requireToken(caller);
+      const mcp = new Client({ name: "compat-client", version: "0.1.0" });
+      await mcp.connect(
+        new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${token}` } },
+        }),
+      );
+
+      return {
+        desk,
+        clock,
+        srv,
+        app,
+        mcp,
+        token,
+        taskId: task.id,
+        async close() {
+          await mcp.close();
+          await srv.close();
+          await desk.close();
+        },
+      };
+    };
+
+    const runFullSuite = async (env: Awaited<ReturnType<typeof seedDeterministicDesk>>) => {
+      const { app, mcp, token, taskId, clock } = env;
+
+      // 1. All REST read paths
+      const restReads = {
+        orient: await (await req(app, "GET", "/api/v1/orient", { token })).json(),
+        search: await (await req(app, "GET", "/api/v1/search?q=searchterm", { token })).json(),
+        concepts: await (await req(app, "GET", "/api/v1/concepts", { token })).json(),
+        conceptBudget: await (
+          await req(app, "GET", "/api/v1/concepts/finance/budget?with_backlinks=true", { token })
+        ).json(),
+        history: await (
+          await req(app, "GET", "/api/v1/concepts/finance/budget/history", { token })
+        ).json(),
+        diff: await (
+          await req(app, "GET", "/api/v1/concepts/finance/budget/diff?from=1&to=2", { token })
+        ).json(),
+        projects: await (await req(app, "GET", "/api/v1/projects", { token })).json(),
+        tasks: await (await req(app, "GET", "/api/v1/tasks", { token })).json(),
+        inbox: await (await req(app, "GET", "/api/v1/inbox?since=0", { token })).json(),
+        changes: await (await req(app, "GET", "/api/v1/changes", { token })).json(),
+        events: await (await req(app, "GET", "/api/v1/events", { token })).json(),
+        graph: await (await req(app, "GET", "/api/v1/graph", { token })).json(),
+        exportFiles: [
+          ...extractTarGzEntries(
+            new Uint8Array(
+              await (await req(app, "GET", "/api/v1/export", { token })).arrayBuffer(),
+            ),
+          ).entries(),
+        ].sort(([a], [b]) => a.localeCompare(b)),
+        scratchGet: await (
+          await req(app, "POST", "/api/v1/scratch", {
+            token,
+            body: { op: "get", task: taskId, key: "note1" },
+          })
+        ).json(),
+        scratchList: await (
+          await req(app, "POST", "/api/v1/scratch", {
+            token,
+            body: { op: "list", task: taskId },
+          })
+        ).json(),
+        actors: await (await req(app, "GET", "/api/v1/actors", { token })).json(),
+      };
+
+      // 2. All MCP read tools
+      const mcpExport = await callOk(mcp, "export");
+      const mcpReads = {
+        orient: await callOk(mcp, "orient"),
+        search: await callOk(mcp, "search", { query: "searchterm" }),
+        read: await callOk(mcp, "read", {
+          ids: ["company/policy", "finance/budget", taskId],
+          with_backlinks: true,
+        }),
+        concept_list: await callOk(mcp, "concept_list"),
+        project_list: await callOk(mcp, "project_list"),
+        task_list: await callOk(mcp, "task_list"),
+        inbox: await callOk(mcp, "inbox", { since: 0 }),
+        history: await callOk(mcp, "history", { id: "finance/budget" }),
+        diff: await callOk(mcp, "diff", { id: "finance/budget", from: 1, to: 2 }),
+        changes: await callOk(mcp, "changes"),
+        events: await callOk(mcp, "events"),
+        exportFiles: [...extractTarGzEntries(Buffer.from(mcpExport.data, "base64")).entries()].sort(
+          ([a], [b]) => a.localeCompare(b),
+        ),
+        scratchGet: await callOk(mcp, "scratch", { op: "get", task: taskId, key: "note1" }),
+        scratchList: await callOk(mcp, "scratch", { op: "list", task: taskId }),
+        actors: await callOk(mcp, "actors"),
+      };
+
+      // 3. Set of REST + MCP writes
+      clock.advance(1000);
+      const restWriteRes = await (
+        await req(app, "PUT", "/api/v1/concepts/finance/new-rest", {
+          token,
+          body: { type: "Note", title: "Rest Write", body: "Written via REST" },
+        })
+      ).json();
+      clock.advance(1000);
+      const mcpWriteRes = await callOk(mcp, "write", {
+        id: "company/new-mcp",
+        type: "Policy",
+        title: "MCP Write",
+        body: "Written via MCP",
+      });
+      clock.advance(1000);
+      const restProjRes = await (
+        await req(app, "POST", "/api/v1/projects", {
+          token,
+          body: { slug: "beta", title: "Beta", goal: "Beta goal" },
+        })
+      ).json();
+      clock.advance(1000);
+      const mcpTaskRes = await callOk(mcp, "task_create", {
+        title: "Beta Task",
+        body: "Task in beta",
+        project: "projects/beta",
+      });
+      clock.advance(1000);
+      const mcpClaimRes = await callOk(mcp, "task_claim", { id: taskId });
+      clock.advance(1000);
+      const restTaskUpdRes = await (
+        await req(app, "PATCH", `/api/v1/tasks/${encodeURIComponent(taskId)}`, {
+          token,
+          body: { state: "done", result: "Completed" },
+        })
+      ).json();
+      clock.advance(1000);
+      const mcpScratchSetRes = await callOk(mcp, "scratch", {
+        op: "set",
+        key: "agent_k",
+        value: { ok: true },
+      });
+      clock.advance(1000);
+      const mcpTagRes = await callOk(mcp, "tag", { name: "compat-v1" });
+      clock.advance(1000);
+      const mcpRevertRes = await callOk(mcp, "revert", { target: "finance/budget@1" });
+
+      return {
+        restReads,
+        mcpReads,
+        writes: {
+          restWriteRes,
+          mcpWriteRes,
+          restProjRes,
+          mcpTaskRes,
+          mcpClaimRes,
+          restTaskUpdRes,
+          mcpScratchSetRes,
+          mcpTagRes,
+          mcpRevertRes,
+        },
+      };
+    };
+
+    const emptyAclDesk = await seedDeterministicDesk(false);
+    cleanups.push(() => emptyAclDesk.close());
+    const unrelatedAclDesk = await seedDeterministicDesk(true);
+    cleanups.push(() => unrelatedAclDesk.close());
+
+    const emptyOut = await runFullSuite(emptyAclDesk);
+    const unrelatedOut = await runFullSuite(unrelatedAclDesk);
+    expect(unrelatedOut).toEqual(emptyOut);
+
+    // (b) Local mode without token ignores ACL rows of the actor across REST, HTTP /mcp, and embedded stdio MCP
+    const tmpDir = mkdtempSync(join(tmpdir(), "loredesk-acl-local-"));
+    cleanups.push(async () => {
+      rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const dbPath = join(tmpDir, "lore.db");
+    const localClock = createFakeClock("2026-12-16T16:00:00.000Z");
+    const fileStorage = await openDatabase({ path: dbPath, clock: localClock });
+    const fileDesk = createDesk({ storage: fileStorage, clock: localClock });
+
+    await fileDesk.actors.addActor("human:local", { name: "Local Human" });
+    const localAgent = await fileDesk.actors.addActor("agent:local-restricted", {
+      name: "Local Restricted",
+      withToken: true,
+    });
+    const localAgentToken = requireToken(localAgent);
+    await fileDesk.changes.write("human:local", {
+      id: "finance/private-note",
+      type: "Note",
+      title: "Private Note",
+      body: "Visible in local mode without token",
+    });
+    await fileDesk.acl.set("human:local", "finance/", "none");
+    await fileDesk.acl.set("agent:local-restricted", "finance/", "none");
+
+    // REST & HTTP /mcp in local mode
+    const localSrv = await startNodeServer({
+      desk: fileDesk,
+      authMode: "local",
+      host: "127.0.0.1",
+      port: 0,
+      writeDiscovery: false,
+    });
+
+    // Default human:local without headers ignores ACL
+    const restDefault = await fetch(`${localSrv.url}/api/v1/concepts/finance/private-note`);
+    expect(restDefault.status).toBe(200);
+
+    // X-Loredesk-Actor without token ignores ACL on REST
+    const restHeader = await fetch(`${localSrv.url}/api/v1/concepts/finance/private-note`, {
+      headers: { [ACTOR_HEADER]: "agent:local-restricted" },
+    });
+    expect(restHeader.status).toBe(200);
+
+    // X-Loredesk-Actor without token ignores ACL on HTTP /mcp
+    const httpMcpNoTok = new Client({ name: "local-http-mcp-notok", version: "0.1.0" });
+    await httpMcpNoTok.connect(
+      new StreamableHTTPClientTransport(new URL(`${localSrv.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:local-restricted" } },
+      }),
+    );
+    const httpNoTokRead = await callOk(httpMcpNoTok, "read", { ids: ["finance/private-note"] });
+    expect(httpNoTokRead.concepts.map((c) => c.id)).toEqual(["finance/private-note"]);
+    await httpMcpNoTok.close();
+
+    // Bearer token in local mode DOES enforce ACL on HTTP /mcp
+    const httpMcpWithTok = new Client({ name: "local-http-mcp-tok", version: "0.1.0" });
+    await httpMcpWithTok.connect(
+      new StreamableHTTPClientTransport(new URL(`${localSrv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${localAgentToken}` } },
+      }),
+    );
+    const httpWithTokRead = await callOk(httpMcpWithTok, "read", { ids: ["finance/private-note"] });
+    expect(httpWithTokRead.concepts).toEqual([]);
+    expect(httpWithTokRead.missing).toEqual(["finance/private-note"]);
+    await httpMcpWithTok.close();
+
+    await localSrv.close();
+    await fileDesk.close();
+
+    // Embedded stdio MCP without --token ignores ACL; with --token enforces ACL (D1)
+    const [stdioClientNoTokTx, stdioServerNoTokTx] = InMemoryTransport.createLinkedPair();
+    const stdioNoTokHandle = await startStdioMcp({
+      dbPath,
+      actor: "agent:local-restricted",
+      transport: stdioServerNoTokTx,
+    });
+    const stdioNoTokClient = new Client({ name: "stdio-notok", version: "0.1.0" });
+    await stdioNoTokClient.connect(stdioClientNoTokTx);
+    const stdioNoTokRead = await callOk(stdioNoTokClient, "read", {
+      ids: ["finance/private-note"],
+    });
+    expect(stdioNoTokRead.concepts.map((c) => c.id)).toEqual(["finance/private-note"]);
+    await stdioNoTokClient.close();
+    await stdioNoTokHandle.close();
+
+    const [stdioClientTokTx, stdioServerTokTx] = InMemoryTransport.createLinkedPair();
+    const stdioTokHandle = await startStdioMcp({
+      dbPath,
+      token: localAgentToken,
+      transport: stdioServerTokTx,
+    });
+    const stdioTokClient = new Client({ name: "stdio-tok", version: "0.1.0" });
+    await stdioTokClient.connect(stdioClientTokTx);
+    const stdioTokRead = await callOk(stdioTokClient, "read", { ids: ["finance/private-note"] });
+    expect(stdioTokRead.concepts).toEqual([]);
+    expect(stdioTokRead.missing).toEqual(["finance/private-note"]);
+    await stdioTokClient.close();
+    await stdioTokHandle.close();
   });
 });

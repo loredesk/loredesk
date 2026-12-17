@@ -93,7 +93,7 @@ npx loredesk init --template business    # small company: offer, clients, proces
 
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
-| `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders as plain tasks (real recurrence/reminders arrive in v0.2), access-boundary note for hiding `finance/` and `health/` from shopping agents (enforced path-prefix ACL arrives in v0.2) |
+| `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders, plus an access-boundary note showing how to hide `finance/` and `health/` from shopping agents with `loredesk acl set` |
 | `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation plus an example receiver in `examples/` arrives in v0.2; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
 
@@ -204,9 +204,36 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 - **Starting the server and setting desk policy** (`loredesk` / `loredesk serve`, `--host`, `--port`, `--db`, `--require-token`, `--public-read`, `--public-rate-limit`, `--trust-proxy`, `--agent-writes draft|published`, `--sleep-every`, `--sleep-after`, `--sleep-max-ops`, `--sleep-protect human|none`): controls process lifecycle, bind address, auth mode, rate limit, proxy trust, write policy, and sleep trigger/guardrail configuration.
 - **Issuing or rotating actor tokens in OSS** (`loredesk connect <actor> --url <base> [--rotate]`, `loredesk actor add <id> --print-token`): writes the token hash directly to the local SQLite database so unauthenticated remote token issuance is impossible.
 - **Granting or revoking actor roles** (`loredesk actor role grant|revoke|list`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`): writes `actor_roles` directly in the local SQLite database; never exposed over REST or MCP. `actor role` commands and `actor add` require `--db` on the desk host and refuse `--url`; `connect --url ... --role sleeper` remains supported and prints a stderr warning naming the local database path that received the role because `--url` only sets the server address in the printed client snippets.
+- **Managing path-prefix ACL rules** (`loredesk acl set <actor> <prefix> <none|read|write>`, `loredesk acl unset <actor> <prefix>`, `loredesk acl list [<actor>]`): writes `acl` directly in the local SQLite database on the desk host and refuses `--url` (read-only inspection is available via `GET /api/v1/acl` and the `acl` field of `actors`). Because the host CLI bypasses ACL, the desk owner can never lock themselves out.
 - **Inspecting sleep status** (`loredesk sleep --status [--db <path>] [--json]`): reads recent sleeps, running sleep, last persisted server triggers, and next-due estimate from the local database on the desk host; refuses `--url`.
 - **Importing from a local directory** (`loredesk import <dir>`): reads OKF/Markdown files from the desk host filesystem.
 - **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
+
+### Path-prefix ACL
+
+Optional per-actor access control stored in `acl(actor, prefix, access)` (migration `015_acl.sql`, primary key `(actor, prefix)`, `REFERENCES actors(id)` with no `ON DELETE CASCADE`):
+
+- **Access levels & matching:** levels are ordered `none` < `read` < `write` (`write` implies `read`). Matching is **segment-wise** on concept ids and **longest matching prefix wins**:
+  - `''` (empty string) is the root default row and matches every concept id;
+  - `'finance/'` matches `'finance/x'` and deeper (any id starting with `'finance/'`);
+  - a prefix without a trailing slash such as `'family/routines'` matches the exact id `'family/routines'` and `'family/routines/...'`, but **not** `'family/routines-old'`.
+  - **No matching prefix = full access (`write`):** a desk with an empty `acl` table, or an actor with no rows, behaves byte-for-byte unchanged via a fast path. To restrict an actor to only specific prefixes, add a default deny row (`loredesk acl set <actor> '' none`) plus narrower `read`/`write` rules.
+- **Enforcement scope:** ACL is enforced **only** for requests authenticated with a Bearer token (`Authorization: Bearer <token>` in `token`, `public-read`, and `local` modes, and stdio `loredesk mcp` when the actor came from a validated `--token` / `LOREDESK_TOKEN`). Requests without a token in `local` mode (`X-Loredesk-Actor` / `human:local`), embedded stdio without `--token`, and all desk-host CLI commands (`import`, `export`, `actor`, `acl`, …) bypass ACL and behave unchanged. ACL applies to `human:*` token requests just like `agent:*` requests; because the desk-host CLI bypasses ACL, the owner can never lock themselves out.
+- **Task project inheritance:** effective access for a task concept is `min(access(task_id), access(project_id))` whenever the task belongs to a project (`projects/<slug>`). Tasks without a project use only their own id; projects and all other concepts use their own id.
+- **Indistinguishable `none` & error mapping:** ACL checks run before existence, version, lease, draft, and human-protection checks:
+  - `none` behaves identically to a nonexistent id across every read and write path (`404 NOT_FOUND`, absent from lists, listed in `read.missing`, identical empty result on `events`/`task_list`/`concept_list`/`search`/`scratch`, and `VERSION_CONFLICT` with `current_version: null` when updating with `expected_version`). Creating a concept with an id that already exists but is hidden — or creating a new id under a `none` prefix — returns `NOT_FOUND` (never `VERSION_CONFLICT`).
+  - `read` without `write` returns `403 FORBIDDEN` on any write, including creating a new id under a `read` prefix, claiming or updating a read-only task, or reverting a change touching a read-only concept.
+- **Filtering, pagination, links, and multi-concept history:**
+  - Hidden concepts, tasks, changes, and events are filtered **before** `limit`, pagination cursors (`changes.next_cursor`, `inbox.next_cursor`, `orient.inbox_cursor`), search top-k, and counters/roll-ups (`orient.sections`, `project_list.task_counts`, `task.children`, `graph.total_nodes`, `degree`, `orphan`).
+  - Outgoing `links`, `backlinks`, `graph` edges, and `task_claim` `context` treat hidden concepts as nonexistent; `write.broken_links` and sleep `broken_links` report links to hidden concepts as broken.
+  - Multi-concept changes (`changes`, `orient.recent_changes`, `history`, `diff`, `events`, `log.md`) are filtered per concept (including tombstoned concepts and D3-hidden tasks): a change left with nothing visible is skipped, and mixed-change messages are replaced with a summary of visible concepts only. Reverting a change (`c-<n>`) that touches any hidden concept returns `NOT_FOUND`.
+  - *Assumptions:* concept body text is returned as stored (prose or ids written inside other visible concepts' bodies are not redacted under ACL; only structured fields such as `links`, `backlinks`, `task.refs`, `task.depends_on`, and event payloads are filtered). `tag` remains allowed regardless of path-prefix ACL because tags are desk-wide change pointers and reveal no concept content.
+- **Sleeper, `public-read`, webhooks, and inspection:**
+  - **Sleeper:** `sleep_begin` filters all dream packet sections (`changed`, `near_duplicates`, `orphans`, `broken_links`, `hot`, `stale`, `cold`, `scratch_candidates`) before `max_candidates`; `sleep_apply` rejects ops on hidden concepts with `NOT_FOUND` and on read-only concepts with `FORBIDDEN`; `sleep_end` re-checks ACL at commit and `merge` skips inbound link rewrites in hidden or read-only concepts (see *Sleeper tools*).
+  - **`public-read`:** anonymous visitors bypass ACL and see all published concepts; at server start, when `--public-read` is enabled and any `acl` row with `none` or `read` exists, Loredesk prints a warning on stderr (see *HTTP auth modes*).
+  - **Webhooks:** deliveries are filtered at send time using the current ACL of `webhooks.created_by`; events for unreadable concepts are skipped without HTTP (leaving a gap in `seq` that receivers must tolerate), and hidden references are stripped from delivered payloads (see *Webhooks*).
+  - **Read-only inspection:** an `agent:*` actor sees only its own ACL rules; `human:*` actors see all rules across all actors. Exposed via `GET /api/v1/acl` (`{ rules: { actor, prefix, access }[] }`) and the `acl` field on `GET /api/v1/actors` / MCP `actors` (no new MCP tool). Anonymous `GET /api/v1/acl` fails with `403 PUBLIC_READ_ONLY`, and anonymous `actors` stays redacted `{ id, name }` without `acl`.
+  - **CLI management (desk host `--db` only; refuses `--url`):** `loredesk acl set <actor> <prefix> <none|read|write>`, `loredesk acl unset <actor> <prefix>`, `loredesk acl list [<actor>]`.
 
 ### Concept status
 
@@ -1032,14 +1059,15 @@ List recorded desk events newest-first (for example, reading `task.commented` ev
 
 ### `actors`
 
-List registered actors. Never exposes plaintext tokens or token hashes (reports only `has_token: boolean`).
+List registered actors and inspect visible path-prefix ACL rules. Never exposes plaintext tokens or token hashes (reports only `has_token: boolean`). For authenticated `agent:*` callers, `acl` contains only the caller's own rules; for `human:*` callers, `acl` contains all rules on the desk. For anonymous `public-read` callers, actors are redacted to `{ id, name }` and `acl` is omitted.
 
 ```ts
 // input
 { }
 // output
 { actors: { id: string; kind: "agent" | "human"; name: string;
-            has_token: boolean; created_at: string }[] }
+            has_token: boolean; created_at: string }[];
+  acl?: { actor: string; prefix: string; access: "none" | "read" | "write" }[] }
 ```
 
 ### `export`
@@ -1240,7 +1268,7 @@ Outbound webhooks are managed over REST only (no MCP tools are added to keep the
 
 The same operations over HTTP for your own runtime or scripts.
 
-- **Auth:** `Authorization: Bearer <actor token>` is always honoured, required for all data routes in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`), and required for writes, `inbox`, and `export` in `public-read` mode (`--public-read` / `LOREDESK_PUBLIC_READ=1`). In `public-read` mode, anonymous `GET`/`HEAD` reads on allow-listed endpoints succeed with drafts/scratch/actor metadata redacted, while anonymous writes, `GET /api/v1/inbox`, and `GET /api/v1/export` return HTTP `403` (`PUBLIC_READ_ONLY`), and anonymous traffic over `--public-rate-limit` returns HTTP `429` (`RATE_LIMITED`) with `Retry-After`. In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (present loopback `Host`, no rejected reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`; these guards are not a network boundary, so always use `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` behind a reverse proxy or tunnel). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
+- **Auth:** `Authorization: Bearer <actor token>` is always honoured, required for all data routes in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`), and required for writes, `inbox`, `export`, `acl`, and `webhooks` in `public-read` mode (`--public-read` / `LOREDESK_PUBLIC_READ=1`). In `public-read` mode, anonymous `GET`/`HEAD` reads on allow-listed endpoints succeed with drafts/scratch/actor metadata redacted, while anonymous writes, `GET /api/v1/inbox`, `GET /api/v1/acl`, `GET /api/v1/webhooks`, and `GET /api/v1/export` return HTTP `403` (`PUBLIC_READ_ONLY`), and anonymous traffic over `--public-rate-limit` returns HTTP `429` (`RATE_LIMITED`) with `Retry-After`. In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (present loopback `Host`, no rejected reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`; these guards are not a network boundary, so always use `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` behind a reverse proxy or tunnel). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
 - **Content-Type:** REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a request body must use `Content-Type: application/json` (or `+json`); other media types return HTTP `415` (`INVALID_INPUT`).
 - **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, db, auth: "local" | "token" | "public-read" }` (`db` is omitted for anonymous requests in `public-read` mode).
 
@@ -1265,7 +1293,8 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/changes?actor=&kind=&before=&limit=` | `changes` (newest-first; filter by actor, kind; cursor pagination via `before=c-<n>` or positive integer, `limit` 1..200 default 50; returns `{ changes, next_cursor? }`) |
 | `POST` | `/api/v1/changes/{target}/revert` | `revert` (undo a whole change `c-<n>` or restore a concept version `{id}@{version}`) |
 | `GET` | `/api/v1/events?concept_id=&kind=&limit=` | `events` (recorded events such as task comments and activity) |
-| `GET` | `/api/v1/actors` | `actors` (list registered actors; never exposes tokens or hashes) |
+| `GET` | `/api/v1/actors` | `actors` (list registered actors + visible `acl` rules; anonymous response redacted to `{ id, name }` without `acl`; never exposes tokens or hashes) |
+| `GET` | `/api/v1/acl` | read-only ACL inspection (`{ rules: { actor, prefix, access }[] }`: own rules for `agent:*`, all rules for `human:*`; denied anonymously with `403 PUBLIC_READ_ONLY`; no MCP tool) |
 | `POST` | `/api/v1/tags` | `tag` (tag the current state) |
 | `POST` | `/api/v1/sleeps` | `sleep_begin` (returns HTTP `201`; sleeper role required) |
 | `PATCH` | `/api/v1/sleeps/{id}` | `sleep_apply` (body `{ "ops": [...] }`) or `sleep_end` (body `{ "end": { "commit": true|false, "summary": "..." } }`); sleeper role required |

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import { type AclView, canReadTask, hasReadRestrictions } from "../acl/index.js";
+import {
+  type AclView,
+  canReadConceptState,
+  canReadTask,
+  hasReadRestrictions,
+} from "../acl/index.js";
 import type { Clock } from "../clock.js";
+import { decodeMeta } from "../concepts/revisions.js";
 import { ensureActor } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
@@ -412,8 +418,20 @@ export class ScratchService {
             "SELECT project_id FROM tasks WHERE concept_id = ?",
             [taskId],
           );
-          if (taskRow !== undefined && !canReadTask(acl, taskId, taskRow.project_id)) {
-            taskHidden = true;
+          if (taskRow !== undefined) {
+            if (!canReadTask(acl, taskId, taskRow.project_id)) {
+              taskHidden = true;
+            }
+          } else {
+            const rev = await tx.get<{ snapshot: string }>(
+              `SELECT snapshot FROM concept_revisions
+               WHERE concept_id = ? AND snapshot IS NOT NULL
+               ORDER BY version DESC LIMIT 1`,
+              [taskId],
+            );
+            if (rev !== undefined && !canReadConceptState(acl, taskId, decodeMeta(rev.snapshot))) {
+              taskHidden = true;
+            }
           }
         }
       }

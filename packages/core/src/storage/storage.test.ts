@@ -1,8 +1,12 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
+import { encodeMeta } from "../concepts/revisions.js";
+import { createDesk } from "../desk.js";
 import { loadBundledMigrations, migrate } from "./migrate.js";
 import { openDatabase } from "./open.js";
 import { openSqliteStorage } from "./sqlite.js";
@@ -628,6 +632,281 @@ describe("migrations", () => {
       { concept_id: "kb/fresh", concept_version: 1 },
       { concept_id: "kb/missing-rev", concept_version: null },
       { concept_id: "kb/reused", concept_version: 3 },
+    ]);
+  });
+
+  it("migrates a v0.1.0 database (001..006) with data to head, preserving all data with an empty acl table", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const now = () => {
+      clock.advance(1000);
+      return clock.now();
+    };
+
+    // 1. Build a genuine v0.1.0 database (migrations 001..006 only).
+    const initial = await migrate(
+      s,
+      all.filter((m) => m.id < "007"),
+      now,
+    );
+    expect(initial).toEqual([
+      "001_init",
+      "002_revision_storage",
+      "003_search_trigram",
+      "004_task_deps",
+      "005_scratch",
+      "006_event_lease_owner",
+    ]);
+
+    const t0 = now();
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "human:owner",
+      "human",
+      "Owner",
+      t0,
+    ]);
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:worker",
+      "agent",
+      "Worker",
+      t0,
+    ]);
+
+    // Seed concept, revision + blob, link, project, task, scratch, and event under v0.1.0 schema.
+    const body = "Pricing details for v0.1.0 customers.";
+    const bodyHash = createHash("sha256").update(body, "utf8").digest("hex");
+    await s.run("INSERT INTO blobs (hash, data) VALUES (?, ?)", [
+      bodyHash,
+      gzipSync(Buffer.from(body, "utf8")),
+    ]);
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES (?, 'human:owner', 'write', 'v0.1.0 seed')",
+      [t0],
+    );
+    await s.run(
+      `INSERT INTO concepts (id, type, title, tags, extra, body, status, author, version, created_at, updated_at)
+       VALUES ('company/pricing', 'Policy', 'Pricing Policy', '["billing"]', '{}', ?, 'published', 'human:owner', 1, ?, ?)`,
+      [body, t0, t0],
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta)
+       VALUES ('company/pricing', 1, 1, ?, ?, NULL)`,
+      [
+        encodeMeta({
+          type: "Policy",
+          title: "Pricing Policy",
+          tags: ["billing"],
+          extra: {},
+          status: "published",
+        }),
+        bodyHash,
+      ],
+    );
+
+    const projBody = "Ship v0.2 cleanly.";
+    const projHash = createHash("sha256").update(projBody, "utf8").digest("hex");
+    await s.run("INSERT INTO blobs (hash, data) VALUES (?, ?)", [
+      projHash,
+      gzipSync(Buffer.from(projBody, "utf8")),
+    ]);
+    await s.run(
+      `INSERT INTO concepts (id, type, title, tags, extra, body, status, author, version, created_at, updated_at)
+       VALUES ('projects/alpha', 'Project', 'Alpha', '[]', '{}', ?, 'published', 'human:owner', 1, ?, ?)`,
+      [projBody, t0, t0],
+    );
+    await s.run(
+      "INSERT INTO projects (concept_id, state, owner, kinds) VALUES ('projects/alpha', 'active', 'human:owner', '[\"task\"]')",
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta)
+       VALUES ('projects/alpha', 1, 1, ?, ?, NULL)`,
+      [
+        encodeMeta({
+          type: "Project",
+          title: "Alpha",
+          tags: [],
+          extra: {},
+          status: "published",
+          project: { state: "active", owner: "human:owner", kinds: ["task"] },
+        }),
+        projHash,
+      ],
+    );
+
+    const taskBody = "Check [Pricing](../company/pricing.md).";
+    const taskHash = createHash("sha256").update(taskBody, "utf8").digest("hex");
+    await s.run("INSERT INTO blobs (hash, data) VALUES (?, ?)", [
+      taskHash,
+      gzipSync(Buffer.from(taskBody, "utf8")),
+    ]);
+    await s.run(
+      `INSERT INTO concepts (id, type, title, tags, extra, body, status, author, version, created_at, updated_at)
+       VALUES ('tasks/t-v01001', 'Task', 'Audit v0.1 task', '[]', '{}', ?, 'published', 'human:owner', 1, ?, ?)`,
+      [taskBody, t0, t0],
+    );
+    await s.run(
+      `INSERT INTO tasks (concept_id, project_id, state, assignee, created_by, kind, priority, refs, ready)
+       VALUES ('tasks/t-v01001', 'projects/alpha', 'open', 'agent:worker', 'human:owner', 'task', 2, '[]', 1)`,
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot, body_hash, body_delta)
+       VALUES ('tasks/t-v01001', 1, 1, ?, ?, NULL)`,
+      [
+        encodeMeta({
+          type: "Task",
+          title: "Audit v0.1 task",
+          tags: [],
+          extra: {},
+          status: "published",
+          task: {
+            kind: "task",
+            state: "open",
+            assignee: "agent:worker",
+            created_by: "human:owner",
+            project: "projects/alpha",
+            depends_on: [],
+            priority: 2,
+            refs: [],
+          },
+        }),
+        taskHash,
+      ],
+    );
+    await s.run(
+      "INSERT INTO links (src, dst, label) VALUES ('tasks/t-v01001', 'company/pricing', 'Pricing')",
+    );
+    await s.run(
+      `INSERT INTO scratch (actor, scope, task_id, key, value, expires_at, updated_at)
+       VALUES ('agent:worker', 'task', 'tasks/t-v01001', 'memo', '"saved"', NULL, ?)`,
+      [t0],
+    );
+    await s.run(
+      `INSERT INTO events (at, actor, kind, concept_id, payload, lease_owner)
+       VALUES (?, 'human:owner', 'concept.written', 'company/pricing', '{"change":"c-1","version":1}', NULL)`,
+      [t0],
+    );
+
+    // 2. Migrate to head and verify idempotence.
+    const applied = await migrate(s, all, now);
+    expect(applied).toEqual(all.filter((m) => m.id >= "007").map((m) => m.id));
+    expect(applied[applied.length - 1]).toBe("015_acl");
+    expect(await migrate(s, all, now)).toEqual([]);
+
+    // 3. Verify acl table exists and is empty, and all v0.1.0 data survived intact.
+    expect(await s.all("SELECT * FROM acl")).toEqual([]);
+    const desk = createDesk({ storage: s, clock });
+    expect(await desk.acl.list()).toEqual([]);
+
+    const readRes = await desk.changes.read({
+      ids: ["company/pricing", "projects/alpha", "tasks/t-v01001"],
+      with_backlinks: true,
+    });
+    expect(readRes.missing).toEqual([]);
+    expect(readRes.concepts.map((c) => c.id)).toEqual([
+      "company/pricing",
+      "projects/alpha",
+      "tasks/t-v01001",
+    ]);
+    expect(readRes.concepts[0]?.body).toBe(body);
+    expect(readRes.concepts[0]?.backlinks).toEqual(["tasks/t-v01001"]);
+
+    const projects = await desk.projects.listProjects();
+    expect(projects.map((p) => p.id)).toEqual(["projects/alpha"]);
+    expect(projects[0]?.task_counts.total).toBe(1);
+
+    const tasks = await desk.tasks.listTasks();
+    expect(tasks.map((t) => t.id)).toEqual(["tasks/t-v01001"]);
+
+    const scratchRes = await desk.scratch.scratch("agent:worker", {
+      op: "get",
+      task: "tasks/t-v01001",
+      key: "memo",
+    });
+    expect(scratchRes.value).toBe("saved");
+
+    const events = await desk.changes.listEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.concept_id).toBe("company/pricing");
+  });
+
+  it("015_acl migrates cleanly from 014, keeps data intact, enforces schema constraints (no ON DELETE CASCADE per D9), and starts empty", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const now = () => {
+      clock.advance(1000);
+      return clock.now();
+    };
+
+    await migrate(
+      s,
+      all.filter((m) => m.id < "015"),
+      now,
+    );
+    const beforeTables = (
+      await s.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+    ).map((r) => r.name);
+    expect(beforeTables).not.toContain("acl");
+
+    const t0 = now();
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "human:owner",
+      "human",
+      "Owner",
+      t0,
+    ]);
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:shopper",
+      "agent",
+      "Shopper",
+      t0,
+    ]);
+    await s.run(
+      `INSERT INTO webhooks (id, url, secret, kinds, created_by, created_at)
+       VALUES ('wh_014test', 'https://example.com/hook', 'secret-value-16chars', '["*"]', 'human:owner', ?)`,
+      [t0],
+    );
+
+    const applied = await migrate(s, all, now);
+    expect(applied).toEqual(["015_acl"]);
+    expect(await migrate(s, all, now)).toEqual([]);
+
+    // Empty acl table, pre-existing data preserved
+    expect(await s.all("SELECT * FROM acl")).toEqual([]);
+    expect(await s.get<{ id: string }>("SELECT id FROM webhooks WHERE id = 'wh_014test'")).toEqual({
+      id: "wh_014test",
+    });
+
+    // D9: FK references actors(id) with NO ON DELETE CASCADE
+    const fks = await s.all<{ table: string; from: string; to: string; on_delete: string }>(
+      "PRAGMA foreign_key_list(acl)",
+    );
+    expect(fks).toEqual([
+      expect.objectContaining({
+        table: "actors",
+        from: "actor",
+        to: "id",
+        on_delete: "NO ACTION",
+      }),
+    ]);
+
+    // CHECK constraint rejects invalid access level; FK rejects unknown actor
+    await expect(
+      s.run(
+        "INSERT INTO acl (actor, prefix, access) VALUES ('agent:shopper', 'finance/', 'admin')",
+      ),
+    ).rejects.toThrow();
+    await expect(
+      s.run("INSERT INTO acl (actor, prefix, access) VALUES ('agent:ghost', 'finance/', 'none')"),
+    ).rejects.toThrow();
+
+    // Desk AclService works cleanly on the migrated database
+    const desk = createDesk({ storage: s, clock });
+    await desk.acl.set("agent:shopper", "finance/", "none");
+    await desk.acl.set("agent:shopper", "finance/", "read");
+    expect(await desk.acl.list("agent:shopper")).toEqual([
+      { actor: "agent:shopper", prefix: "finance/", access: "read" },
     ]);
   });
 });
