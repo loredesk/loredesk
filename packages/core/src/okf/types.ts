@@ -16,7 +16,8 @@ export type ImportWarningCode =
   | "INVALID_ID"
   | "MISSING_TYPE"
   | "INVALID_NAMESPACE"
-  | "SKIPPED_EXISTING";
+  | "SKIPPED_EXISTING"
+  | "ID_COLLISION";
 
 export interface ImportWarning {
   code: ImportWarningCode;
