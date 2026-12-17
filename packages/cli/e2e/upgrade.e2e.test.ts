@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -295,6 +295,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.0)", () => {
       // 5. Inspect upgraded SQLite DB read-only via node:sqlite
       const db = new DatabaseSync(dbPath, { readOnly: true });
       try {
+        db.exec("PRAGMA busy_timeout = 5000");
         const appliedRows = db
           .prepare("SELECT id FROM schema_migrations ORDER BY id ASC")
           .all() as { id: string }[];
@@ -332,4 +333,75 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.0)", () => {
       });
     }, 120_000);
   }
+
+  it("concurrent first start after upgrade", async () => {
+    if (!currentPacked) throw new Error("Expected current packed CLI in beforeAll");
+    const packed = currentPacked;
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-upgrade-concurrent-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const oldPkg = await fetchPublishedTarball("0.1.1", workDir);
+    const dbPath = join(workDir, "lore.db");
+
+    runNpx(oldPkg.tarball, ["init", "--template", "dev", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: oldPkg.npxEnv,
+    });
+
+    // Warm the packed CLI cache so the 4 spawned processes race on the database rather than npm extraction.
+    runNpx(packed.tarball, ["--version"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const runConcurrentCli = () =>
+      new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        stdout: string;
+        stderr: string;
+      }>((resolveRun, rejectRun) => {
+        const child = spawn(
+          "npx",
+          ["--yes", "--package", packed.tarball, "loredesk", "actor", "list", "--db", dbPath],
+          {
+            cwd: workDir,
+            env: packed.npxEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout?.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+        child.stderr?.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.once("error", rejectRun);
+        child.once("close", (code, signal) => {
+          resolveRun({ code, signal, stdout, stderr });
+        });
+      });
+
+    const results = await Promise.all(Array.from({ length: 4 }, () => runConcurrentCli()));
+    for (const [idx, res] of results.entries()) {
+      expect(
+        res.code,
+        `Process ${idx} exited with code ${String(res.code)} (signal ${String(res.signal)}).\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`,
+      ).toBe(0);
+    }
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      const appliedRows = db.prepare("SELECT id FROM schema_migrations ORDER BY id ASC").all() as {
+        id: string;
+      }[];
+      expect(appliedRows.map((row) => row.id)).toEqual(expectedMigrations);
+    } finally {
+      db.close();
+    }
+  }, 120_000);
 });

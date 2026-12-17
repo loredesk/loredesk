@@ -140,6 +140,25 @@ export interface StartedServer {
   stop: () => Promise<void>;
 }
 
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pgid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      throw error;
+    }
+  }
+}
+
 export async function startPackedServer(
   tarball: string,
   dbPath: string,
@@ -157,34 +176,35 @@ export async function startPackedServer(
     },
   );
 
-  const killGroup = async (): Promise<void> => {
-    if (child.exitCode !== null) return;
-    await new Promise<void>((resolveStop) => {
-      const timer = setTimeout(() => {
-        if (child.pid !== undefined) {
-          try {
-            process.kill(-child.pid, "SIGKILL");
-          } catch {
-            // Already exited
-          }
-        }
-        resolveStop();
-      }, 5_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolveStop();
-      });
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGTERM");
-        } catch {
-          clearTimeout(timer);
-          resolveStop();
-        }
-      } else {
-        child.kill("SIGTERM");
+  let childExited = false;
+  child.once("exit", () => {
+    childExited = true;
+  });
+
+  const waitForGroupGone = async (pgid: number, timeoutMs: number): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (childExited && !isProcessGroupAlive(pgid)) {
+        return true;
       }
-    });
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 25));
+    }
+    return childExited && !isProcessGroupAlive(pgid);
+  };
+
+  const killGroup = async (): Promise<void> => {
+    const pgid = child.pid;
+    if (pgid === undefined) {
+      if (!childExited) child.kill("SIGTERM");
+      return;
+    }
+    if (childExited && !isProcessGroupAlive(pgid)) return;
+    signalProcessGroup(pgid, "SIGTERM");
+    const exitedCleanly = await waitForGroupGone(pgid, 10_000);
+    if (!exitedCleanly) {
+      signalProcessGroup(pgid, "SIGKILL");
+      await waitForGroupGone(pgid, 2_000);
+    }
   };
 
   let stdout = "";
