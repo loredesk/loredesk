@@ -157,7 +157,7 @@ function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string)
   const target = raw !== undefined ? `${source} value '${raw}'` : `${source} value`;
   const example = raw?.startsWith("-") ? `./${raw}` : "./-x";
   return new Error(
-    `Invalid ${target}: database path must not start with '-' (use --db=<path> or ${example} if a relative file name starts with a dash).`,
+    `Invalid ${target}: database path must not start with '-' (use ${example} or a path containing a directory separator if a relative file name starts with a dash).`,
   );
 }
 

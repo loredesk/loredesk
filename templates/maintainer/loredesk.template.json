@@ -1,0 +1,20 @@
+{
+  "name": "maintainer",
+  "title": "Open-Source Maintainer Desk",
+  "description": "Open-source maintainer knowledge base with roadmap principles, issue triage rules, PR review checklist, release runbook, contributor onboarding, security policy, and GitHub issue/PR refs.",
+  "project_kinds": ["milestone", "issue", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-m00001", "title": "Ship Kestrel CLI v1.4.0" },
+    { "id": "tasks/t-m00002", "title": "Fix config parser crash on empty YAML file" },
+    { "id": "tasks/t-m00003", "title": "Verify minimal reproduction and label issue #118" },
+    { "id": "tasks/t-m00004", "title": "Review fix PR #121 against PR review checklist" },
+    { "id": "tasks/t-m00005", "title": "Curate good-first-issue #124 for JSON output flag" },
+    { "id": "tasks/t-m00006", "title": "Cut v1.4.0 release candidate and publish changelog" }
+  ],
+  "suggested_actors": [
+    { "id": "human:maintainer", "name": "Lead Maintainer" },
+    { "id": "agent:triage", "name": "Issue Triage Agent" },
+    { "id": "agent:reviewer", "name": "PR Review Agent" }
+  ],
+  "recommended_flags": {}
+}

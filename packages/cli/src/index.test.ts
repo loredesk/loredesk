@@ -1332,8 +1332,9 @@ describe("loredesk CLI", () => {
       expect(res.stdout).toBe("");
       expect(res.stderr.trim().split("\n")).toHaveLength(1);
       expect(res.stderr).toContain("must not start with '-'");
-      expect(res.stderr).toContain("--db=<path>");
       expect(res.stderr).toContain("./-");
+      expect(res.stderr).toContain("directory separator");
+      expect(res.stderr).not.toContain("--db=<path>");
       expect(res.stderr.toLowerCase()).not.toContain("ambiguous");
       expect(existsSync(resolve(c.expectedName))).toBe(false);
     }

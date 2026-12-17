@@ -232,6 +232,10 @@ describe("public pages (/p, /p/<id>, /p/og-image.png, /sitemap.xml, /robots.txt)
     expect(pricingRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(pricingRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(pricingRes.headers.get("content-security-policy")).toBe(PUBLIC_PAGE_CSP);
+    expect(pricingRes.headers.get("content-security-policy")).toContain(
+      "img-src 'self' http: https:",
+    );
+    expect(pricingRes.headers.get("content-security-policy")).not.toContain("data:");
     expect(pricingRes.headers.get("referrer-policy")).toBe("no-referrer");
     expect(pricingRes.headers.get("cache-control")).toBe("public, max-age=60");
 

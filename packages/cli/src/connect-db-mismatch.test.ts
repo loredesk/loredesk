@@ -1028,6 +1028,59 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     }
   });
 
+  it("omits the previous-token warning on --rotate rollback failure when the existing actor had no prior token", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-rb-rot-noprev-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const setupDesk = await openDesk({ path: dbB });
+    try {
+      await setupDesk.actors.ensureActor("agent:rb-rot-noprev", { name: "No Prior Token" });
+    } finally {
+      await setupDesk.close();
+    }
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.storage.exec(
+            "CREATE TRIGGER fail_actor_update BEFORE UPDATE ON actors BEGIN SELECT RAISE(ABORT, 'simulated no-prev rollback failure'); END;",
+          );
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:rb-rot-noprev", "--url", stubUrl, "--db", dbB, "--rotate", "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      `note: could not roll back the token written to ${resolve(dbB)}`,
+    );
+    expect(result.stderr).toContain("simulated no-prev rollback failure");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).toContain(`the local rollback in ${resolve(dbB)} failed`);
+    expect(result.stderr).not.toContain("previous token no longer works");
+    expect(result.stderr).toContain("--rotate");
+    expect(result.stderr).toContain(stubUrl);
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+  });
+
   it("prints no unverified note when health confirms matching db even if /orient returns 302 redirect", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-confirmed-302-"));
     cleanups.push(() => rm(dirA, { recursive: true, force: true }));
