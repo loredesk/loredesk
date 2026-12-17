@@ -1463,6 +1463,7 @@ describe("MCP contract tests", () => {
     const begun = SleepBeginOutputSchema.parse(parseToolJson(rawBegin));
     expect(begun.sleep_id).toBe(1);
     expect(begun.since_change).toBe("c-0");
+    expect(begun.reads_scratch).toBe(false);
     expect(begun.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
 
     // Second call while running -> SLEEP_RUNNING
@@ -1629,6 +1630,7 @@ describe("MCP contract tests", () => {
     })) as ToolCallResult;
     expect(rawBegun.isError).not.toBe(true);
     const begun = SleepBeginOutputSchema.parse(parseToolJson(rawBegun));
+    expect(begun.reads_scratch).toBe(true);
     expect(begun.packet.scratch_candidates).toHaveLength(1);
     const cand = begun.packet.scratch_candidates?.[0];
     if (!cand) throw new Error("Expected scratch candidate");

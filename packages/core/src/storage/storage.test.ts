@@ -513,7 +513,11 @@ describe("migrations", () => {
        VALUES ('agent:night', 'committed', 0, 1, '2026-12-16T09:30:00.000Z', '{}', '2026-12-16T09:00:00.000Z')`,
     );
 
-    const applied = await migrate(s, all, now);
+    const applied = await migrate(
+      s,
+      all.filter((m) => m.id < "013"),
+      now,
+    );
     expect(applied).toEqual(["012_sleep_scratch"]);
 
     const sleep = await s.get<{ reads_scratch: number }>(
@@ -540,5 +544,80 @@ describe("migrations", () => {
       "SELECT actor, scope, concept_id FROM scratch_promotions WHERE concept_id = 'kb/retry-draft'",
     );
     expect(promo).toEqual({ actor: "agent:worker", scope: "agent", concept_id: "kb/retry-draft" });
+  });
+
+  it("013_scratch_promotion_version migrates cleanly from 012 and backfills concept_version from concept_revisions", async () => {
+    const s = memory();
+    const all = await loadBundledMigrations();
+    const now = createFakeClock("2026-12-16T09:00:00.000Z").now;
+
+    await migrate(
+      s,
+      all.filter((m) => m.id < "013"),
+      now,
+    );
+    await s.run("INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
+      "agent:night",
+      "agent",
+      "night",
+      "2026-12-01T00:00:00.000Z",
+    ]);
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES ('2026-12-01T00:00:00.000Z', 'agent:night', 'write', 'v1')",
+    );
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES ('2026-12-02T00:00:00.000Z', 'agent:night', 'write', 'delete')",
+    );
+    await s.run(
+      "INSERT INTO changes (at, actor, kind, message) VALUES ('2026-12-03T00:00:00.000Z', 'agent:night', 'sleep', 'promote')",
+    );
+
+    // First concept: promoted fresh at v1 in change 3
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot)
+       VALUES ('kb/fresh', 1, 3, '{"type":"Concept"}')`,
+    );
+    // Second concept: existed at v1, tombstoned at v2, promoted at v3 in change 3
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot)
+       VALUES ('kb/reused', 1, 1, '{"type":"Concept"}')`,
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot)
+       VALUES ('kb/reused', 2, 2, NULL)`,
+    );
+    await s.run(
+      `INSERT INTO concept_revisions (concept_id, version, change_id, snapshot)
+       VALUES ('kb/reused', 3, 3, '{"type":"Concept"}')`,
+    );
+
+    await s.run(
+      `INSERT INTO scratch_promotions (change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at)
+       VALUES (3, 'agent:worker', 'agent', '', 'fresh-key', 'h1', 'kb/fresh', ?)`,
+      [now()],
+    );
+    await s.run(
+      `INSERT INTO scratch_promotions (change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at)
+       VALUES (3, 'agent:worker', 'agent', '', 'reused-key', 'h2', 'kb/reused', ?)`,
+      [now()],
+    );
+    await s.run(
+      `INSERT INTO scratch_promotions (change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at)
+       VALUES (3, 'agent:worker', 'agent', '', 'unmatched-key', 'h3', 'kb/missing-rev', ?)`,
+      [now()],
+    );
+
+    const applied = await migrate(s, all, now);
+    expect(applied).toEqual(["013_scratch_promotion_version"]);
+    expect(await migrate(s, all, now)).toEqual([]);
+
+    const rows = await s.all<{ concept_id: string; concept_version: number | null }>(
+      "SELECT concept_id, concept_version FROM scratch_promotions ORDER BY concept_id ASC",
+    );
+    expect(rows).toEqual([
+      { concept_id: "kb/fresh", concept_version: 1 },
+      { concept_id: "kb/missing-rev", concept_version: null },
+      { concept_id: "kb/reused", concept_version: 3 },
+    ]);
   });
 });

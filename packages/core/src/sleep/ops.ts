@@ -10,6 +10,7 @@ import {
   decodeScratchRef,
   getAgentScratchEntryForSleep,
   hashScratchValue,
+  scratchNoteKey,
 } from "../scratch/scratch-service.js";
 import type { Storage } from "../storage/types.js";
 import type { SleepProtectMode } from "./sleep-service.js";
@@ -130,6 +131,8 @@ export interface StageValidationOptions {
   now?: string;
   /** Concept ids already targeted by staged `promote` ops in this sleep cycle. */
   stagedPromoteIds?: ReadonlySet<string>;
+  /** Canonical scratch note keys already targeted by staged `promote` ops in this sleep cycle. */
+  stagedPromoteNotes?: ReadonlySet<string>;
 }
 
 interface ConceptMetaRow {
@@ -669,6 +672,13 @@ export async function validateSleepOpForStaging(
           ok: false,
           code: "VERSION_CONFLICT",
           message: `Concept '${op.id}' is already targeted by another staged promote op in this sleep`,
+        };
+      }
+      if (options.stagedPromoteNotes?.has(scratchNoteKey(decoded))) {
+        return {
+          ok: false,
+          code: "VERSION_CONFLICT",
+          message: `Scratch entry '${decoded.actor}/${decoded.key}' is already targeted by another staged promote op in this sleep`,
         };
       }
 

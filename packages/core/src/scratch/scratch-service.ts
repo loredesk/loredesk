@@ -206,6 +206,16 @@ export function hashScratchValue(serializedValue: string): string {
 }
 
 /**
+ * Returns a canonical, collision-free string key for a scratch note identity
+ * `(actor, scope, task_id, key, value_hash)`.
+ */
+export function scratchNoteKey(
+  parts: Pick<DecodedScratchRef, "actor" | "scope" | "task_id" | "key" | "value_hash">,
+): string {
+  return JSON.stringify([parts.actor, parts.scope, parts.task_id, parts.key, parts.value_hash]);
+}
+
+/**
  * Formats a raw JSON-serialised scratch value as readable text/Markdown for sleep
  * candidate previews and default promoted draft bodies. Plain strings are unwrapped;
  * objects and arrays are pretty-printed JSON.

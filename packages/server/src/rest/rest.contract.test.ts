@@ -1537,6 +1537,7 @@ describe("REST API contract tests", () => {
     expect(parsed.since_change).toBe("c-0");
     expect(parsed.packet.changed.map((c) => c.id)).toEqual(["company/pricing"]);
     expect(parsed.limits).toEqual({ max_ops: 200, protect: "human" });
+    expect(parsed.reads_scratch).toBe(false);
 
     // 5. Concurrent call returns 409 SLEEP_RUNNING
     const conflictRes = await req(app, "POST", "/api/v1/sleeps", {
@@ -1676,6 +1677,7 @@ describe("REST API contract tests", () => {
     });
     expect(offBeginRes.status).toBe(201);
     const offBegun = SleepBeginOutputSchema.parse(await offBeginRes.json());
+    expect(offBegun.reads_scratch).toBe(false);
     expect("scratch_candidates" in offBegun.packet).toBe(false);
 
     const offApplyRes = await req(appOff, "PATCH", `/api/v1/sleeps/${offBegun.sleep_id}`, {
@@ -1719,6 +1721,7 @@ describe("REST API contract tests", () => {
     });
     expect(onBeginRes.status).toBe(201);
     const onBegun = SleepBeginOutputSchema.parse(await onBeginRes.json());
+    expect(onBegun.reads_scratch).toBe(true);
     expect(onBegun.packet.scratch_candidates).toHaveLength(1);
     const cand = onBegun.packet.scratch_candidates?.[0];
     if (!cand) throw new Error("Expected scratch candidate");

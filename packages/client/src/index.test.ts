@@ -268,6 +268,7 @@ describe("@loredesk/client", () => {
     await worker.scratch({ op: "set", key: "retry-tip", value: "Always cap retries at 5." });
 
     const begun = await sleeper.sleepBegin();
+    expect(begun.reads_scratch).toBe(true);
     expect(begun.packet.scratch_candidates).toHaveLength(1);
     const cand = begun.packet.scratch_candidates?.[0];
     if (!cand) throw new Error("Expected scratch candidate");

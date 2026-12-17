@@ -142,8 +142,25 @@ describe("MCP tool contracts", () => {
           ],
         },
         limits: { max_ops: 200, protect: "human" },
+        reads_scratch: true,
       }),
-    ).toMatchObject({ sleep_id: 1, since_change: "c-0" });
+    ).toMatchObject({ sleep_id: 1, since_change: "c-0", reads_scratch: true });
+    expect(() =>
+      SleepBeginOutputSchema.parse({
+        sleep_id: 1,
+        since_change: "c-0",
+        packet: {
+          changed: [],
+          near_duplicates: [],
+          orphans: [],
+          broken_links: [],
+          hot: [],
+          stale: [],
+          cold: [],
+        },
+        limits: { max_ops: 200, protect: "human" },
+      }),
+    ).toThrow(z.ZodError);
 
     expect(
       SleepApplyInputSchema.parse({
