@@ -160,7 +160,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 - **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
-  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/actors`, `/api/v1/graph`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox` and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/actors`, `/api/v1/graph`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
   - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - scratchpad content (`scratch` table);
@@ -264,7 +264,7 @@ Loredesk does the bookkeeping, your agent does the thinking:
                                    (or abort ─▶ nothing happened)
 ```
 
-**1. Trigger.** `--sleep-every <duration>` (e.g. `30m`, `6h`, `24h`, `7d`) and/or `--sleep-after <N>` (non-sleep changes since the last committed sleep) are evaluated by the in-process scheduler (running in both `loredesk serve` and embedded stdio `loredesk mcp`, default tick every `30s`; both triggers are off by default). When a trigger is met and no sleep is running, the scheduler emits `sleep.due` (`{ reason: "every" | "after", changes_since, last_sleep_at }`) to the `inbox` of actors with the `sleeper` role *(webhook delivery is planned)*. Logged-in (authenticated) non-sleeper actors can also observe `sleep.due` events in `GET /api/v1/events` and the MCP `events` tool, while anonymous `public-read` excludes all `sleep.*` events. Pending `sleep.due` state is persisted durably in `desk_settings` so restarts never emit duplicates; a new `sleep.due` can fire only after a sleep begins. Only one sleep runs at a time.
+**1. Trigger.** `--sleep-every <duration>` (e.g. `30m`, `6h`, `24h`, `7d`) and/or `--sleep-after <N>` (non-sleep changes since the last committed sleep) are evaluated by the in-process scheduler (running in both `loredesk serve` and embedded stdio `loredesk mcp`, default tick every `30s`; both triggers are off by default). When a trigger is met and no sleep is running, the scheduler emits `sleep.due` (`{ reason: "every" | "after", changes_since, last_sleep_at }`) to the `inbox` of actors with the `sleeper` role and to any enabled webhook subscribed to `sleep.due` (or `*`). Logged-in (authenticated) non-sleeper actors can also observe `sleep.due` events in `GET /api/v1/events` and the MCP `events` tool, while anonymous `public-read` excludes all `sleep.*` events. Pending `sleep.due` state is persisted durably in `desk_settings` so restarts never emit duplicates; a new `sleep.due` can fire only after a sleep begins. Only one sleep runs at a time.
 
 **2. Dream packet.** `sleep_begin` returns deterministic candidates computed from the database since the last sleep:
 
@@ -321,7 +321,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status; `012_sleep_scratch` adds `sleeps.reads_scratch` and `scratch_promotions` for opt-in scratchpad promotion; `013_scratch_promotion_version` adds `scratch_promotions.concept_version` backfilled from the promoted revision so markers stay tied to the promoted incarnation across reverts). Tables for webhooks (`webhooks`) and access control (`acl`) arrive in subsequent `014_+` migrations.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status; `012_sleep_scratch` adds `sleeps.reads_scratch` and `scratch_promotions` for opt-in scratchpad promotion; `013_scratch_promotion_version` adds `scratch_promotions.concept_version` backfilled from the promoted revision so markers stay tied to the promoted incarnation across reverts; `014_webhooks` adds `webhooks` and `webhook_deliveries` for outbound webhook registrations and durable delivery state). The table for path-prefix access control (`acl`) arrives in a subsequent migration.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -598,11 +598,38 @@ CREATE INDEX scratch_promotions_lookup ON scratch_promotions(actor, scope, task_
 CREATE INDEX scratch_promotions_concept ON scratch_promotions(concept_id);
 
 CREATE TABLE webhooks (
-  id          TEXT PRIMARY KEY,
-  url         TEXT NOT NULL,
-  secret      TEXT NOT NULL,                     -- HMAC-SHA256 signature
-  kinds       TEXT NOT NULL DEFAULT '["*"]'
+  id                   TEXT PRIMARY KEY,
+  url                  TEXT NOT NULL,
+  secret               TEXT NOT NULL,            -- HMAC-SHA256 signing secret (returned once at creation)
+  kinds                TEXT NOT NULL DEFAULT '["*"]',
+  created_by           TEXT NOT NULL REFERENCES actors(id),
+  created_at           TEXT NOT NULL,
+  disabled             INTEGER NOT NULL DEFAULT 0 CHECK (disabled IN (0, 1)),
+  disabled_at          TEXT,
+  disabled_reason      TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_error           TEXT,
+  last_delivered_seq   INTEGER NOT NULL DEFAULT 0 -- initialised to MAX(events.seq) at registration
 );
+
+CREATE TABLE webhook_deliveries (
+  id              TEXT PRIMARY KEY,              -- unique delivery id sent in X-Loredesk-Delivery
+  webhook_id      TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+  event_seq       INTEGER NOT NULL REFERENCES events(seq),
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','delivering','delivered','failed')),
+  claimed_at      TEXT,                          -- conditional claim timestamp (reclaimed on stale lease)
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (webhook_id, event_seq)
+);
+CREATE INDEX webhook_deliveries_due
+  ON webhook_deliveries(status, next_attempt_at, webhook_id, event_seq);
+CREATE INDEX webhook_deliveries_webhook_seq
+  ON webhook_deliveries(webhook_id, event_seq);
 ```
 
 ### Usage stats, link metadata & section descriptions
@@ -1145,7 +1172,54 @@ Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_
 
 `concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted`
 
-Webhooks receive `POST { seq, at, kind, actor, concept_id, payload }` with header `X-Loredesk-Signature: sha256=<hmac>`.
+### Webhooks
+
+Outbound webhooks are managed over REST only (no MCP tools are added to keep the MCP tool list sharp):
+
+- **Management endpoints & auth (humans only):** only `human:*` actors may call `POST /api/v1/webhooks`, `GET /api/v1/webhooks`, `PATCH /api/v1/webhooks/{id}`, or `DELETE /api/v1/webhooks/{id}`; `agent:*` actors fail with `403 FORBIDDEN`. In `public-read` mode, anonymous calls to all four routes (including `GET`) fail with `403 PUBLIC_READ_ONLY`; webhook URLs and secrets are never exposed anonymously.
+  - `POST /api/v1/webhooks` with `{ url, kinds?: string[], secret?: string }` returns HTTP `201` `{ id, url, kinds, created_at, secret }`. `kinds` defaults to `["*"]` and accepts `"*"` or exact documented event kinds (unknown or empty lists fail with `400 INVALID_INPUT`). `secret` is generated with cryptographically random bytes if omitted and is returned **only** in this creation response. The cursor (`last_delivered_seq`) starts at the current `MAX(events.seq)` so only events after registration are delivered.
+  - `GET /api/v1/webhooks` returns `{ webhooks: [{ id, url, kinds, created_by, created_at, disabled, disabled_at?, disabled_reason?, consecutive_failures, last_error? }] }` — never includes secrets.
+  - `PATCH /api/v1/webhooks/{id}` with `{ "enabled": true }` (strict schema; any other body fails with `400 INVALID_INPUT`) re-enables a disabled webhook (`disabled = 0`, clears `disabled_at` and `disabled_reason`, resets `consecutive_failures` to `0`; idempotent if already enabled). It resets the webhook's `failed` and `pending` deliveries back to `pending` with `attempts = 0` and `next_attempt_at = now` and enqueues any matching events emitted while disabled (`events.seq > last_delivered_seq`), resuming strict ascending `seq` delivery from the oldest undelivered event without skipping events. Returns HTTP `200` with the webhook summary (no secret), or `404 NOT_FOUND` if unknown.
+  - `DELETE /api/v1/webhooks/{id}` removes the registration and its delivery queue rows (`200 { id, deleted: true }`; `404 NOT_FOUND` if unknown).
+- **Delivery format & signing:** background dispatcher (started/stopped by `startNodeServer`, covering `loredesk serve` and embedded stdio `loredesk mcp`, never in the write request path) POSTs JSON `{ seq, at, kind, actor, concept_id, payload }` (`payload` parsed object; `actor` / `concept_id` `null` when absent) with headers:
+  - `Content-Type: application/json`
+  - `X-Loredesk-Timestamp: <unix seconds>` (integer Unix seconds from the desk clock at send time, for anti-replay verification)
+  - `X-Loredesk-Signature: sha256=<hex HMAC-SHA256 of "${timestamp}.${rawBody}" using the webhook secret>`
+  - `X-Loredesk-Event: <kind>`
+  - `X-Loredesk-Delivery: <unique delivery id>`
+
+  Delivery is **at-least-once** (retries and process restarts can redeliver the same event); receivers should deduplicate by `seq` (or the `X-Loredesk-Delivery` header id).
+
+  Receiver verification example (Node.js):
+
+  ```js
+  import { createHmac, timingSafeEqual } from "node:crypto";
+
+  function verifyLoredeskWebhook({ secret, rawBody, headers, toleranceSeconds = 300 }) {
+    const timestampHeader = headers["x-loredesk-timestamp"];
+    const signatureHeader = headers["x-loredesk-signature"];
+    if (typeof timestampHeader !== "string" || typeof signatureHeader !== "string") {
+      return false;
+    }
+    if (!/^(?:0|[1-9]\d*)$/.test(timestampHeader)) return false;
+
+    const timestamp = Number(timestampHeader);
+    const now = Math.floor(Date.now() / 1000);
+    if (Math.abs(now - timestamp) > toleranceSeconds) return false;
+
+    const expected = `sha256=${createHmac("sha256", secret)
+      .update(`${timestampHeader}.${rawBody}`, "utf8")
+      .digest("hex")}`;
+    const a = Buffer.from(signatureHeader, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+  ```
+
+- **Ordering, retries & auto-disable:** each tick atomically enqueues new matching events (`events.seq > last_delivered_seq`) and advances the cursor in one transaction, then claims due deliveries via conditional `UPDATE`. Per webhook, events are delivered strictly in ascending `seq` order and later events wait while an earlier delivery is pending retry or in flight. Requests use a `10s` timeout; `2xx` marks `delivered` and resets `consecutive_failures`. Failures retry with exponential backoff (`5s`, `30s`, `2m`, `10m`, `1h`, `2h`, `4h`; `8` attempts max), then mark the delivery `failed` and move on. After `3` consecutive exhausted deliveries (roughly a day with the default backoff), the webhook is disabled (`disabled = 1`, `disabled_at`, `disabled_reason`) and can be re-enabled via `PATCH /api/v1/webhooks/{id}`. Delivery state is stored in SQLite and survives restarts.
+- **Secret storage:** in local mode, the signing secret is stored in plaintext in the local SQLite file so the background dispatcher can compute HMAC-SHA256 signatures; it is returned only once at creation (`POST /api/v1/webhooks`) and is never returned by `GET /api/v1/webhooks` (list), `PATCH /api/v1/webhooks/{id}`, error responses, or written to logs (any occurrence in delivery error text is redacted). Loredesk Cloud will encrypt stored webhook secrets.
+- **SSRF protection:** validated both at registration and on every delivery attempt. Delivery resolves DNS and validates every returned address once per attempt, then connects directly to a validated IP (IP pinning) while re-checking the pinned IP against the blocklist at connect time inside the custom `lookup`, preserving the original `Host` header and TLS SNI (`servername` for non-IP HTTPS hostnames), so a DNS change between validation and connect cannot redirect to a blocked address. Only `http:` / `https:` URLs without embedded credentials are permitted. By default, `localhost`, `*.localhost`, loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), IPv6 ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast/reserved ranges, and IPv4-mapped IPv6 forms are rejected. Set `LOREDESK_WEBHOOK_ALLOW_PRIVATE=1` (off by default) to opt in to loopback and private network targets for local runtimes (link-local/metadata, unspecified, and multicast/reserved remain blocked). Redirects are never followed; any `3xx` response is treated as a failure.
+- **Visibility note:** webhook deliveries may include draft-related data (events are delivered as authenticated actors see them). This is acceptable because only `human:*` actors can register or manage webhooks, so receivers are chosen by a human operator. Path-prefix ACL filtering arrives with `acl`.
 
 ---
 
@@ -1184,7 +1258,10 @@ The same operations over HTTP for your own runtime or scripts.
 | `PATCH` | `/api/v1/sleeps/{id}` | `sleep_apply` (body `{ "ops": [...] }`) or `sleep_end` (body `{ "end": { "commit": true|false, "summary": "..." } }`); sleeper role required |
 | `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
-| `POST` | `/api/v1/webhooks` | register webhook |
+| `POST` | `/api/v1/webhooks` | register webhook (returns `201` with `secret` once; `human:*` only) |
+| `GET` | `/api/v1/webhooks` | list registered webhooks without secrets (`human:*` only; denied anonymously) |
+| `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; `human:*` only) |
+| `DELETE` | `/api/v1/webhooks/{id}` | remove webhook registration (`human:*` only) |
 
 MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
 
@@ -1275,6 +1352,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--sleep-max-ops <n>` | `LOREDESK_SLEEP_MAX_OPS` | `200` | Maximum staged ops per sleep cycle (recorded on the `sleeps` row at `sleep_begin`) |
 | `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
 | `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | Opt-in: allow the sleeper to read non-expired `agent:*` (`agent` and `task` scope) scratchpads as `scratch_candidates` and stage `promote` ops creating new `draft` concepts; off by default, recorded on each `sleeps` row and persisted for `loredesk sleep --status` |
+| – | `LOREDESK_WEBHOOK_ALLOW_PRIVATE` | `0` (off) | Opt-in: permit loopback and private network webhook targets (for local runtimes); link-local/metadata, unspecified, and multicast/reserved targets remain blocked |
 
 ---
 

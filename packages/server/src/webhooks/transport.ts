@@ -1,0 +1,222 @@
+import { type RequestOptions as HttpRequestOptions, request as httpRequest } from "node:http";
+import { type RequestOptions as HttpsRequestOptions, request as httpsRequest } from "node:https";
+import { isIP, type LookupFunction } from "node:net";
+import { classifyIpAddress, isBlockedWebhookIp, type PinnedAddress } from "@loredesk/core";
+
+export interface WebhookTransportRequest {
+  url: URL;
+  pinnedAddress: PinnedAddress;
+  /** Opt-in to allow loopback/private targets (defaults to false). */
+  allowPrivate?: boolean;
+  headers: Record<string, string>;
+  body: string;
+  signal: AbortSignal;
+}
+
+export interface WebhookTransportResponse {
+  status: number;
+}
+
+export type WebhookTransport = (
+  request: WebhookTransportRequest,
+) => Promise<WebhookTransportResponse>;
+
+export interface PinnedWebhookTransportOptions {
+  /** Additional trusted CA certificate(s) for TLS verification (primarily for tests). */
+  ca?: string | Buffer | readonly (string | Buffer)[];
+}
+
+function abortReasonToError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason.trim() !== "") return new Error(reason);
+  return new Error("Request aborted");
+}
+
+/**
+ * Builds a Node `net` `lookup` callback that returns ONLY `pinnedAddress` after re-checking it
+ * against the SSRF IP blocklist at connect time (`isBlockedWebhookIp`).
+ */
+export function createPinnedWebhookLookup(
+  pinnedAddress: PinnedAddress,
+  allowPrivate = false,
+): LookupFunction {
+  const pinnedIp = pinnedAddress.address.trim().replace(/^\[|\]$/g, "");
+  const pinnedFamily = isIP(pinnedIp);
+
+  return (_hostname, lookupOptions, callback) => {
+    const cb = typeof lookupOptions === "function" ? lookupOptions : callback;
+    const opts = typeof lookupOptions === "object" && lookupOptions !== null ? lookupOptions : {};
+
+    const fail = (err: Error) => {
+      if (opts.all) {
+        (
+          cb as unknown as (
+            err: NodeJS.ErrnoException | null,
+            addresses: { address: string; family: number }[],
+          ) => void
+        )(err as NodeJS.ErrnoException, []);
+      } else {
+        cb(err as NodeJS.ErrnoException, "", 0);
+      }
+    };
+
+    if (pinnedFamily !== 4 && pinnedFamily !== 6) {
+      fail(new Error("Invalid pinned IP address for webhook delivery"));
+      return;
+    }
+
+    if (isBlockedWebhookIp(pinnedIp, allowPrivate)) {
+      const kind = classifyIpAddress(pinnedIp) ?? "disallowed";
+      fail(new Error(`Webhook connect blocked: ${kind} IP address is disallowed`));
+      return;
+    }
+
+    if (opts.all) {
+      (
+        cb as unknown as (
+          err: NodeJS.ErrnoException | null,
+          addresses: { address: string; family: number }[],
+        ) => void
+      )(null, [{ address: pinnedIp, family: pinnedFamily }]);
+    } else {
+      cb(null, pinnedIp, pinnedFamily);
+    }
+  };
+}
+
+/**
+ * Creates a webhook HTTP(S) transport built on Node's `node:http` / `node:https` that pins
+ * TCP connections to the already-validated IP address returned by `assertSafeWebhookUrl`.
+ *
+ * Security properties:
+ * - Custom `lookup` re-checks `request.pinnedAddress` against `isBlockedWebhookIp` at connect
+ *   time and returns ONLY that address, eliminating DNS-rebinding TOCTOU between SSRF validation
+ *   and TCP connect.
+ * - Disables connection pooling (`agent: false`) so sockets are never reused across attempts.
+ * - Preserves the original `Host` header (`hostname[:port]`) and TLS SNI (`servername` for
+ *   non-IP HTTPS hostnames; omitted for IP literals per RFC 6066).
+ * - Never follows `3xx` redirects (`node:http`/`node:https` return the 3xx status directly).
+ * - Drains/destroys response streams immediately after reading the status code to release sockets.
+ */
+export function createPinnedWebhookTransport(
+  options: PinnedWebhookTransportOptions = {},
+): WebhookTransport {
+  return (request: WebhookTransportRequest): Promise<WebhookTransportResponse> => {
+    const protocol = request.url.protocol;
+    if (protocol !== "http:" && protocol !== "https:") {
+      return Promise.reject(new Error(`Unsupported webhook protocol: ${protocol}`));
+    }
+
+    if (request.signal.aborted) {
+      return Promise.reject(abortReasonToError(request.signal.reason));
+    }
+
+    const isHttps = protocol === "https:";
+    const allowPrivate = request.allowPrivate ?? false;
+    const bareHost = request.url.hostname.replace(/^\[|\]$/g, "");
+    const hostIpFamily = isIP(bareHost);
+    const pinnedIp = request.pinnedAddress.address.trim().replace(/^\[|\]$/g, "");
+    const pinnedFamily = isIP(pinnedIp);
+    if (pinnedFamily !== 4 && pinnedFamily !== 6) {
+      return Promise.reject(new Error("Invalid pinned IP address for webhook delivery"));
+    }
+
+    // Node's net.Socket skips custom `lookup` when `hostname` is an IP literal, so enforce
+    // the same connect-time blocklist check here before initiating the socket.
+    if (hostIpFamily !== 0 && isBlockedWebhookIp(pinnedIp, allowPrivate)) {
+      const kind = classifyIpAddress(pinnedIp) ?? "disallowed";
+      return Promise.reject(new Error(`Webhook connect blocked: ${kind} IP address is disallowed`));
+    }
+
+    const port =
+      request.url.port !== "" ? Number.parseInt(request.url.port, 10) : isHttps ? 443 : 80;
+    const path = `${request.url.pathname}${request.url.search}`;
+    const bodyBuffer = Buffer.from(request.body, "utf8");
+
+    const headers: Record<string, string | number> = {
+      ...request.headers,
+      Host: request.url.host,
+      "Content-Length": bodyBuffer.byteLength,
+    };
+
+    const pinnedLookup = createPinnedWebhookLookup(
+      { address: pinnedIp, family: pinnedFamily },
+      allowPrivate,
+    );
+
+    const baseOptions: HttpRequestOptions = {
+      hostname: hostIpFamily !== 0 ? pinnedIp : bareHost,
+      port,
+      path,
+      method: "POST",
+      headers,
+      agent: false,
+      family: pinnedFamily,
+      lookup: pinnedLookup,
+    };
+
+    return new Promise<WebhookTransportResponse>((resolve, reject) => {
+      let settled = false;
+
+      const cleanup = () => {
+        request.signal.removeEventListener("abort", onAbort);
+      };
+
+      const resolveOnce = (result: WebhookTransportResponse) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const rejectOnce = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+
+      let req: ReturnType<typeof httpRequest>;
+      if (isHttps) {
+        const sniHost = hostIpFamily === 0 ? bareHost.replace(/\.+$/, "") : "";
+        const httpsOptions: HttpsRequestOptions = {
+          ...baseOptions,
+          ...(sniHost !== "" ? { servername: sniHost } : {}),
+          ...(options.ca !== undefined
+            ? { ca: options.ca as string | Buffer | (string | Buffer)[] }
+            : {}),
+        };
+        req = httpsRequest(httpsOptions);
+      } else {
+        req = httpRequest(baseOptions);
+      }
+
+      const onAbort = () => {
+        const err = abortReasonToError(request.signal.reason);
+        req.destroy(err);
+        rejectOnce(err);
+      };
+
+      request.signal.addEventListener("abort", onAbort, { once: true });
+
+      req.on("error", (err) => {
+        rejectOnce(err);
+      });
+
+      req.on("response", (res) => {
+        const status = res.statusCode ?? 0;
+        res.on("error", () => {
+          // Ignore trailing stream errors while releasing the socket after status is known.
+        });
+        res.resume();
+        res.destroy();
+        resolveOnce({ status });
+      });
+
+      req.end(bodyBuffer);
+    });
+  };
+}
+
+/** Default IP-pinned HTTP(S) transport for webhook deliveries. */
+export const sendPinnedWebhookRequest: WebhookTransport = createPinnedWebhookTransport();

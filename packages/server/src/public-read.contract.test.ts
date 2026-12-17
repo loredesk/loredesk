@@ -290,6 +290,10 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/changes/c-1/revert", {}],
       ["POST", "/api/v1/tags", { name: "v1" }],
       ["POST", "/api/v1/sleeps", {}],
+      ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
+      ["GET", "/api/v1/webhooks"],
+      ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
+      ["DELETE", "/api/v1/webhooks/wh_missing"],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],
     ];
@@ -826,6 +830,7 @@ describe("public-read auth mode contract tests", () => {
       publicRateLimit: 0,
       uiDir: false,
       writeDiscovery: false,
+      webhooks: { enabled: false },
     });
     cleanups.push(() => server.close());
 
@@ -860,6 +865,8 @@ describe("public-read auth mode contract tests", () => {
     const SCRATCH_TASK_KEY = "task-scratch-key-marker105";
     const SCRATCH_TASK_VAL = "TaskScratchValueMarker106";
     const INBOX_COMMENT = "InboxCommentMarker107 handoff to owner";
+    const WEBHOOK_URL_MARKER = "webhook-target-marker108";
+    const WEBHOOK_SECRET_MARKER = "whsec_WebhookSecretMarker109";
 
     // 1. Seed published concepts via token-authenticated REST API
     expect(
@@ -1053,6 +1060,19 @@ describe("public-read auth mode contract tests", () => {
       ).status,
     ).toBe(200);
 
+    // Seed a webhook registration via human token (must never be exposed anonymously)
+    expect(
+      (
+        await authedFetch(ownerToken, "/api/v1/webhooks", {
+          method: "POST",
+          body: JSON.stringify({
+            url: `https://93.184.216.34/${WEBHOOK_URL_MARKER}`,
+            secret: WEBHOOK_SECRET_MARKER,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
     // 6b. Seed a published concept under a separate folder containing UI-route, folder-relative,
     // image, autolink, titled, and code-block references to DRAFT_ID for table-driven audit.
     const refMatrixBody = [
@@ -1180,6 +1200,8 @@ describe("public-read auth mode contract tests", () => {
       SCRATCH_TASK_KEY,
       SCRATCH_TASK_VAL,
       INBOX_COMMENT,
+      WEBHOOK_URL_MARKER,
+      WEBHOOK_SECRET_MARKER,
       writerToken,
       ownerToken,
       writerTokenHash,
@@ -1215,6 +1237,7 @@ describe("public-read auth mode contract tests", () => {
       "graph",
       "inbox",
       "export",
+      "webhooks",
     ] as const;
     type RestGetRouteKey = (typeof ALL_REST_GET_ROUTE_KEYS)[number];
 
@@ -1452,6 +1475,7 @@ describe("public-read auth mode contract tests", () => {
       { route: "inbox", path: "/api/v1/inbox", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
+      { route: "webhooks", path: "/api/v1/webhooks", expectedStatus: 403 },
     ];
 
     // Sanity check: table must cover every REST GET route in the canonical list

@@ -25,6 +25,8 @@ import {
   TaskClaimInputSchema,
   TaskCreateInputSchema,
   type ToolName,
+  WebhookCreateInputSchema,
+  WebhookPatchInputSchema,
 } from "@loredesk/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -146,7 +148,6 @@ function assertPublicReadAllowed(tool: ToolName): void {
 
 /**
  * Registers the Loredesk REST API routes from docs/spec.md under `/api/v1`.
- * Webhooks arrive in a later v0.2 PR.
  */
 export function registerRestRoutes(app: Hono, options: RegisterRestOptions): void {
   const { desk } = options;
@@ -692,6 +693,56 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         commit: body.end.commit,
         summary: body.end.summary,
       });
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/webhooks (humans only; signing secret returned once)
+  app.post("/api/v1/webhooks", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      desk.webhooks.assertCanManage(actor);
+      const input = WebhookCreateInputSchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.webhooks.register(actor, stripUndefined(input));
+      return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/webhooks (humans only; never returns secrets; denied anonymously)
+  app.get("/api/v1/webhooks", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const webhooks = await desk.webhooks.list(actor);
+      return c.json({ webhooks });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PATCH /api/v1/webhooks/{id} (humans only; re-enable webhook)
+  app.patch("/api/v1/webhooks/:id", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      desk.webhooks.assertCanManage(actor);
+      WebhookPatchInputSchema.parse(await parseJsonBody(c.req.raw));
+      const id = c.req.param("id");
+      const summary = await desk.webhooks.enable(actor, id);
+      return c.json(summary);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // DELETE /api/v1/webhooks/{id} (humans only)
+  app.delete("/api/v1/webhooks/:id", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const id = c.req.param("id");
+      const result = await desk.webhooks.remove(actor, id);
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);

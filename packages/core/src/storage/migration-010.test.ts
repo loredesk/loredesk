@@ -414,17 +414,13 @@ describe("migration 010_content_author revert chain backfill", () => {
       "unmatched c-<n> revert",
     );
 
-    // 2. Run the full migration (applies 010_content_author .. 013_scratch_promotion_version).
+    // 2. Run the full migration from 010_content_author through latest.
     const applied = await migrate(s, all, () => {
       clock.advance(1000);
       return clock.now();
     });
-    expect(applied).toEqual([
-      "010_content_author",
-      "011_scheduler",
-      "012_sleep_scratch",
-      "013_scratch_promotion_version",
-    ]);
+    expect(applied).toEqual(all.filter((m) => m.id >= "010").map((m) => m.id));
+    expect(applied[0]).toBe("010_content_author");
 
     // 3. Assert resolved `content_author` on every revision (audit actor stays the reverter).
     expect(await getRevisionAuthor(s, "notes/agent-d-change", 3)).toBe("agent:ops");
@@ -745,17 +741,13 @@ describe("migration 010_content_author revert chain backfill", () => {
       humanCreated.changeId,
     );
 
-    // Upgrade the desk from 009 to latest (runs 010_content_author .. 013_scratch_promotion_version).
+    // Upgrade the desk from 009 to latest (010_content_author .. latest).
     const applied = await migrate(s, all, () => {
       clock.advance(1000);
       return clock.now();
     });
-    expect(applied).toEqual([
-      "010_content_author",
-      "011_scheduler",
-      "012_sleep_scratch",
-      "013_scratch_promotion_version",
-    ]);
+    expect(applied).toEqual(all.filter((m) => m.id >= "010").map((m) => m.id));
+    expect(applied[0]).toBe("010_content_author");
 
     // Assert resolved content_author and unchanged audit actor.
     expect(await getRevisionAuthor(s, "notes/amb1-default", 5)).toBe("human:patryk");
