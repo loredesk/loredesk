@@ -8,6 +8,7 @@ import {
   escapeXml,
   extractPlainText,
   isPublicPageConceptId,
+  PUBLIC_PAGE_CSP,
   renderConceptPageHtml,
   renderIndexPageHtml,
   renderMarkdownToHtml,
@@ -113,6 +114,98 @@ describe("public-pages escaping and markdown renderer", () => {
     expect(html).toContain("bad-data");
     expect(html).toContain("rel");
     expect(html).toContain('title="a&quot; onmouseover=&quot;alert(1)"');
+  });
+
+  it("drops relative link hrefs containing literal or percent-encoded backslashes while keeping normal relative links", () => {
+    const md = [
+      "[slash-bs](/\\evil.example)",
+      "[double-bs](\\\\evil.example)",
+      "[escaped-slash](/\\/evil)",
+      "[leading-bs](\\evil.example)",
+      "[pct-upper](/%5Cevil.example)",
+      "[pct-lower](/%5cevil.example)",
+      "[pct-double](/%255Cevil.example)",
+      "[pct-nested](/%25%35%43evil.example)",
+      "[mid-escaped](foo\\/bar.html)",
+      "[angle](</\\evil.example>)",
+      "[entity](/&#92;evil.example)",
+      "[ref-bs][badbs]",
+      "[ref-esc][badesc]",
+      "[normal-asset](/p/og-image.png)",
+      "[normal-dot](./guide.html)",
+      "[normal-up](../files/spec.pdf)",
+      "[normal-frag](#frag)",
+      "[normal-sub](foo/bar.html)",
+      '[label-with-\\*-escape](./guide.html "title \\"quoted\\"")',
+      "[public-concept](./pricing.md)",
+      "",
+      "[badbs]: /\\evil.example",
+      "[badesc]: /\\/evil",
+    ].join("\n");
+
+    const html = renderMarkdownToHtml(md, {
+      fromId: "company/overview",
+      publicPageIds: new Set(["company/overview", "company/pricing"]),
+    });
+
+    // All backslash-bearing relative links must be dropped to plain label text
+    expect(html).not.toContain("evil.example");
+    expect(html).not.toContain("/evil");
+    for (const label of [
+      "slash-bs",
+      "double-bs",
+      "escaped-slash",
+      "leading-bs",
+      "pct-upper",
+      "pct-lower",
+      "pct-double",
+      "pct-nested",
+      "angle",
+      "entity",
+      "ref-bs",
+      "ref-esc",
+    ]) {
+      expect(html).toContain(label);
+      expect(html).not.toContain(`>${label}</a>`);
+    }
+
+    // Normal relative links remain clickable <a> elements
+    expect(html).toContain('<a href="/p/og-image.png">normal-asset</a>');
+    expect(html).toContain('<a href="./guide.html">normal-dot</a>');
+    expect(html).toContain('<a href="../files/spec.pdf">normal-up</a>');
+    expect(html).toContain('<a href="#frag">normal-frag</a>');
+    expect(html).toContain('<a href="foo/bar.html">normal-sub</a>');
+    // A Markdown-escaped slash is unescaped by the parser, so the emitted href has no backslash.
+    expect(html).toContain('<a href="foo/bar.html">mid-escaped</a>');
+    expect(html).toContain(
+      '<a href="./guide.html" title="title &quot;quoted&quot;">label-with-*-escape</a>',
+    );
+    expect(html).toContain('<a href="/p/company/pricing">public-concept</a>');
+  });
+
+  it("matches PUBLIC_PAGE_CSP img-src to rendered http:/https: images and never emits data: images", () => {
+    const directives = PUBLIC_PAGE_CSP.split(";").map((part) => part.trim());
+    const imgSrc = directives.find((d) => d.startsWith("img-src "));
+    expect(imgSrc).toBe("img-src 'self' http: https:");
+    expect(PUBLIC_PAGE_CSP).not.toContain("data:");
+
+    const html = renderMarkdownToHtml(
+      [
+        "![HttpImg](http://example.com/a.png)",
+        "![HttpsImg](https://example.com/b.png)",
+        "![DataImg](data:image/png;base64,iVBORw0KGgo=)",
+      ].join("\n"),
+      {
+        fromId: "company/images",
+        publicPageIds: new Set(["company/images"]),
+      },
+    );
+
+    expect(html).toContain('<img src="http://example.com/a.png" alt="HttpImg" loading="lazy">');
+    expect(html).toContain('<img src="https://example.com/b.png" alt="HttpsImg" loading="lazy">');
+    expect(html).not.toContain("data:image/png");
+    expect(html).toContain("DataImg");
+    expect(html.match(/<img\b/g)).toHaveLength(2);
   });
 
   it("resolves concept links to /p/<id> only when target is a public page", () => {

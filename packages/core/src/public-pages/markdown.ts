@@ -172,6 +172,21 @@ function replaceWikiLinksWithLabels(text: string): string {
   return out;
 }
 
+function containsBackslash(value: string): boolean {
+  let current = value;
+  for (let i = 0; i < 8; i++) {
+    if (current.includes("\\") || /%(?:25)*5c/i.test(current)) {
+      return true;
+    }
+    const next = current.replace(/%([0-9a-fA-F]{2})/g, (_match, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    );
+    if (next === current) break;
+    current = next;
+  }
+  return current.includes("\\") || /%(?:25)*5c/i.test(current);
+}
+
 type ResolvedHref =
   { kind: "external"; href: string } | { kind: "relative"; href: string } | { kind: "drop" };
 
@@ -199,8 +214,10 @@ function resolveLinkHref(rawUrl: string, options: RenderMarkdownOptions): Resolv
     return { kind: "external", href: trimmed };
   }
 
-  // Reject protocol-relative URLs (e.g. //evil.example).
-  if (trimmed.startsWith("//")) {
+  // Reject protocol-relative URLs (e.g. //evil.example) and relative URLs containing
+  // literal or percent-encoded backslashes, because browsers treat `\` like `/` in URLs,
+  // turning e.g. `/\evil.example` into `//evil.example`.
+  if (trimmed.startsWith("//") || containsBackslash(trimmed)) {
     return { kind: "drop" };
   }
 

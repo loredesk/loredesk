@@ -712,6 +712,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
                   baseUrl,
                   localDbPath,
                   rotate: flags.rotate,
+                  rotated: issued.rotated,
                   ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
                   createdDbFile,
                   rollbackStatus,
