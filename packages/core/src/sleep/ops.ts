@@ -1,6 +1,13 @@
 import { posix } from "node:path";
 import type { Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import {
+  type AclView,
+  canReadSectionPath,
+  canWriteSectionPath,
+  effectiveLiveConceptAccess,
+  hasWriteRestrictions,
+} from "../acl/index.js";
 import { contentAuthorOf, normalizeSectionPath } from "../concepts/change-service.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { isValidConceptId } from "../ids.js";
@@ -94,14 +101,18 @@ export type SleepOp =
   | SleepDescribeSectionOp
   | SleepPromoteOp;
 
-export type SleepOpRejectionCode =
-  | "OP_LIMIT"
-  | "DRAFT_PROTECTED"
-  | "HUMAN_PROTECTED"
-  | "SCRATCH_NOT_ENABLED"
-  | "NOT_FOUND"
-  | "INVALID_INPUT"
-  | "VERSION_CONFLICT";
+export const SLEEP_OP_REJECTION_CODES = [
+  "OP_LIMIT",
+  "DRAFT_PROTECTED",
+  "HUMAN_PROTECTED",
+  "SCRATCH_NOT_ENABLED",
+  "NOT_FOUND",
+  "FORBIDDEN",
+  "INVALID_INPUT",
+  "VERSION_CONFLICT",
+] as const;
+
+export type SleepOpRejectionCode = (typeof SLEEP_OP_REJECTION_CODES)[number];
 
 export interface SleepRejectedOp {
   index: number;
@@ -139,6 +150,8 @@ export interface StageValidationOptions {
    * Loaded lazily from `tx` when omitted.
    */
   livePromotedNotes?: ReadonlySet<string>;
+  /** Optional path-prefix ACL view for token-authenticated sleeper calls (D1, D5). */
+  acl?: AclView | null;
 }
 
 interface ConceptMetaRow {
@@ -187,6 +200,7 @@ export async function validateSleepOpForStaging(
   if (!op || typeof op !== "object" || typeof op.op !== "string") {
     return { ok: false, code: "INVALID_INPUT", message: "Operation must be an object with 'op'" };
   }
+  const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
 
   switch (op.op) {
     case "rewrite": {
@@ -221,6 +235,16 @@ export async function validateSleepOpForStaging(
       }
       if (op.tags !== undefined && !isStringArray(op.tags)) {
         return { ok: false, code: "INVALID_INPUT", message: "rewrite tags must be strings" };
+      }
+
+      if (acl !== null) {
+        const access = await effectiveLiveConceptAccess(tx, acl, op.id);
+        if (access === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (access === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
       }
 
       const row = await loadConceptMeta(tx, op.id);
@@ -308,6 +332,23 @@ export async function validateSleepOpForStaging(
         return { ok: false, code: "INVALID_INPUT", message: "merge requires a non-empty 'why'" };
       }
 
+      if (acl !== null) {
+        const fromAccess = await effectiveLiveConceptAccess(tx, acl, op.from);
+        const intoAccess = await effectiveLiveConceptAccess(tx, acl, op.into);
+        if (fromAccess === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.from}' does not exist` };
+        }
+        if (intoAccess === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.into}' does not exist` };
+        }
+        if (fromAccess === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.from}'` };
+        }
+        if (intoAccess === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.into}'` };
+        }
+      }
+
       const fromRow = await loadConceptMeta(tx, op.from);
       if (!fromRow) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.from}' does not exist` };
@@ -391,6 +432,24 @@ export async function validateSleepOpForStaging(
         };
       }
 
+      if (acl !== null) {
+        const srcAccess = await effectiveLiveConceptAccess(tx, acl, op.src);
+        const dstAccess = await effectiveLiveConceptAccess(tx, acl, op.dst);
+        if (srcAccess === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.src}' does not exist` };
+        }
+        if (dstAccess === "none") {
+          return {
+            ok: false,
+            code: "NOT_FOUND",
+            message: `Link from '${op.src}' to '${op.dst}' does not exist`,
+          };
+        }
+        if (srcAccess === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.src}'` };
+        }
+      }
+
       const srcRow = await loadConceptMeta(tx, op.src);
       if (!srcRow) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.src}' does not exist` };
@@ -453,6 +512,16 @@ export async function validateSleepOpForStaging(
         };
       }
 
+      if (acl !== null) {
+        const access = await effectiveLiveConceptAccess(tx, acl, op.id);
+        if (access === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (access === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
+      }
+
       const row = await loadConceptMeta(tx, op.id);
       if (!row) {
         return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
@@ -488,6 +557,16 @@ export async function validateSleepOpForStaging(
       }
       if (!isNonEmptyString(op.why)) {
         return { ok: false, code: "INVALID_INPUT", message: "archive requires a non-empty 'why'" };
+      }
+
+      if (acl !== null) {
+        const access = await effectiveLiveConceptAccess(tx, acl, op.id);
+        if (access === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (access === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
       }
 
       const row = await loadConceptMeta(tx, op.id);
@@ -536,6 +615,16 @@ export async function validateSleepOpForStaging(
       }
       if (!isStringArray(op.tags)) {
         return { ok: false, code: "INVALID_INPUT", message: "retag requires an array of strings" };
+      }
+
+      if (acl !== null) {
+        const access = await effectiveLiveConceptAccess(tx, acl, op.id);
+        if (access === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (access === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
       }
 
       const row = await loadConceptMeta(tx, op.id);
@@ -592,6 +681,23 @@ export async function validateSleepOpForStaging(
           code: "INVALID_INPUT",
           message: error instanceof Error ? error.message : `Invalid section path '${op.path}'`,
         };
+      }
+
+      if (acl !== null) {
+        if (!canReadSectionPath(acl, normalized)) {
+          return {
+            ok: false,
+            code: "NOT_FOUND",
+            message: `Section '${normalized}' does not exist`,
+          };
+        }
+        if (!canWriteSectionPath(acl, normalized)) {
+          return {
+            ok: false,
+            code: "FORBIDDEN",
+            message: `Write access denied for section '${normalized}'`,
+          };
+        }
       }
 
       const cleanOp: SleepDescribeSectionOp = {
@@ -662,6 +768,26 @@ export async function validateSleepOpForStaging(
       }
       if (op.body !== undefined && typeof op.body !== "string") {
         return { ok: false, code: "INVALID_INPUT", message: "promote 'body' must be a string" };
+      }
+
+      if (acl !== null) {
+        const targetAccess = acl.accessFor(op.id);
+        if (targetAccess === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (targetAccess === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
+        if (decoded.scope === "task" && decoded.task_id !== "") {
+          const taskAccess = await effectiveLiveConceptAccess(tx, acl, decoded.task_id);
+          if (taskAccess === "none") {
+            return {
+              ok: false,
+              code: "NOT_FOUND",
+              message: `Scratch entry '${decoded.actor}/${decoded.key}' does not exist or has expired`,
+            };
+          }
+        }
       }
 
       // Never allow promote to overwrite or target any existing live concept (draft, published, or archived).

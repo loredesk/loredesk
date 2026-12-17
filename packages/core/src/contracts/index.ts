@@ -180,6 +180,7 @@ export {
   SleepLimitsSchema,
   SleepLinkOpSchema,
   SleepMergeOpSchema,
+  SleepOpRejectionCodeSchema,
   SleepOpSchema,
   SleepPromoteOpSchema,
   SleepRejectedOpSchema,

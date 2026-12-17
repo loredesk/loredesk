@@ -3,11 +3,17 @@ import {
   type AclView,
   type AclVisibility,
   canReadConceptState,
+  canReadSectionPath,
+  canWriteSectionPath,
   classifyChangesForAcl,
   createEventAclContext,
   createHistoricalAclVisibility,
+  effectiveConceptStateAccess,
+  effectiveLiveConceptAccess,
   hasReadRestrictions,
+  hasWriteRestrictions,
   loadCurrentAclVisibility,
+  minAclAccess,
   summarizeVisibleConcepts,
 } from "../acl/index.js";
 import type { Clock } from "../clock.js";
@@ -532,12 +538,15 @@ export class ChangeService {
   }
 
   /** Create (no expected_version) or update (expected_version = current) a concept. */
-  async write(actor: string, input: WriteInput): Promise<WriteResult> {
-    const { results } = await this.writeBatch(
-      actor,
-      [input],
-      input.log === undefined ? {} : { log: input.log },
-    );
+  async write(
+    actor: string,
+    input: WriteInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<WriteResult> {
+    const batchOptions: WriteBatchOptions = {};
+    if (input.log !== undefined) batchOptions.log = input.log;
+    if (options.acl !== undefined) batchOptions.acl = options.acl;
+    const { results } = await this.writeBatch(actor, [input], batchOptions);
     const [result] = results;
     if (!result) throw new Error("writeBatch returned no result");
     return result;
@@ -552,6 +561,8 @@ export class ChangeService {
     // Input shapes are validated by the zod contracts; core checks domain rules.
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
     const seen = new Set<string>();
     for (const input of inputs) {
       validateConceptId(input.id);
@@ -564,7 +575,7 @@ export class ChangeService {
     }
     return this.#storage.transaction(async (tx) => {
       const plans: PlannedWrite[] = [];
-      for (const input of inputs) plans.push(await planWrite(tx, input, draftOnly));
+      for (const input of inputs) plans.push(await planWrite(tx, input, draftOnly, writeAcl));
       const changed = plans.filter((p) => !p.noop);
       let change: ChangeContext | undefined;
       if (changed.length > 0) {
@@ -576,6 +587,7 @@ export class ChangeService {
         }
         if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
       }
+      const visibility = readAcl ? await loadCurrentAclVisibility(tx, readAcl) : undefined;
       const results: WriteResult[] = [];
       for (const plan of plans) {
         const row = await getRow(tx, plan.input.id);
@@ -593,7 +605,7 @@ export class ChangeService {
           id: row.id,
           version: row.version,
           status: row.status,
-          broken_links: await brokenLinks(tx, row.id),
+          broken_links: await brokenLinks(tx, row.id, row.body, visibility),
           change: formatChangeId(changeId),
         });
       }
@@ -604,14 +616,41 @@ export class ChangeService {
   }
 
   /** Deletes a concept as a tombstone revision; revert brings it back. */
-  async delete(actor: string, input: DeleteInput): Promise<DeleteResult> {
+  async delete(
+    actor: string,
+    input: DeleteInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<DeleteResult> {
     validateConceptId(input.id);
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
+    const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
     return this.#storage.transaction(async (tx) => {
+      if (acl !== null) {
+        const idAccess = acl.accessFor(input.id);
+        if (idAccess === "none") {
+          throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+        }
+        if (idAccess === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
       const current = await getRow(tx, input.id);
       if (!current)
         throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+      if (acl !== null) {
+        const effective = await effectiveLiveConceptAccess(tx, acl, input.id);
+        if (effective === "none") {
+          throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+        }
+        if (effective === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
       // ASSUMPTION: expected_version is optional for deletes; when given it must match.
       if (input.expected_version !== undefined && input.expected_version !== current.version) {
         throw new LoredeskError(
@@ -918,10 +957,11 @@ export class ChangeService {
   async revert(
     actor: string,
     target: string,
-    options: { log?: string } = {},
+    options: { log?: string; acl?: AclView | null } = {},
   ): Promise<RevertResult> {
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
+    const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
     const changeId = parseChangeId(target);
     const at = /^(.+)@(\d+)$/.exec(target);
     if (changeId === undefined && !at) {
@@ -965,13 +1005,160 @@ export class ChangeService {
           // ASSUMPTION: later edits are overwritten (and reported); they stay in history.
           if ((latest?.v ?? 0) > t.max_v) overwritten.push(t.concept_id);
         }
+
+        if (acl !== null) {
+          let hasHidden = false;
+          let hasReadOnly = false;
+          const changeRevs = await tx.all<{ concept_id: string; snapshot: string | null }>(
+            "SELECT concept_id, snapshot FROM concept_revisions WHERE change_id = ?",
+            [changeId],
+          );
+          const snapshotsByConcept = new Map<string, string[]>();
+          for (const rev of changeRevs) {
+            if (rev.snapshot === null) continue;
+            let list = snapshotsByConcept.get(rev.concept_id);
+            if (!list) {
+              list = [];
+              snapshotsByConcept.set(rev.concept_id, list);
+            }
+            list.push(rev.snapshot);
+          }
+
+          for (const item of wanted) {
+            let access = await effectiveLiveConceptAccess(tx, acl, item.id);
+            if (item.state !== null) {
+              access = minAclAccess(access, effectiveConceptStateAccess(acl, item.id, item.state));
+            }
+            for (const snap of snapshotsByConcept.get(item.id) ?? []) {
+              access = minAclAccess(
+                access,
+                effectiveConceptStateAccess(acl, item.id, decodeMeta(snap)),
+              );
+            }
+            if (access === "none") {
+              hasHidden = true;
+              break;
+            }
+            if (access === "read") {
+              hasReadOnly = true;
+            }
+          }
+
+          if (!hasHidden) {
+            const metaRows = await tx.all<{
+              kind: "link" | "salience" | "section";
+              src: string;
+              dst: string;
+            }>("SELECT kind, src, dst FROM change_meta WHERE change_id = ?", [changeId]);
+            if (metaRows.length > 0) {
+              const eventCtx = hasReadRestrictions(acl)
+                ? await createEventAclContext(tx, acl)
+                : undefined;
+              for (const meta of metaRows) {
+                if (meta.kind === "section") {
+                  if (!canReadSectionPath(acl, meta.src)) {
+                    hasHidden = true;
+                    break;
+                  }
+                  if (!canWriteSectionPath(acl, meta.src)) {
+                    hasReadOnly = true;
+                  }
+                } else if (meta.kind === "link") {
+                  const srcReadable = eventCtx
+                    ? await eventCtx.canReadConcept(meta.src)
+                    : acl.canRead(meta.src);
+                  const dstReadable = eventCtx
+                    ? await eventCtx.canReadConcept(meta.dst)
+                    : acl.canRead(meta.dst);
+                  if (!srcReadable || !dstReadable) {
+                    hasHidden = true;
+                    break;
+                  }
+                  const srcAccess = await effectiveLiveConceptAccess(tx, acl, meta.src);
+                  if (srcAccess === "none") {
+                    hasHidden = true;
+                    break;
+                  }
+                  if (srcAccess === "read") {
+                    hasReadOnly = true;
+                  }
+                } else {
+                  const srcReadable = eventCtx
+                    ? await eventCtx.canReadConcept(meta.src)
+                    : acl.canRead(meta.src);
+                  if (!srcReadable) {
+                    hasHidden = true;
+                    break;
+                  }
+                  const srcAccess = await effectiveLiveConceptAccess(tx, acl, meta.src);
+                  if (srcAccess === "none") {
+                    hasHidden = true;
+                    break;
+                  }
+                  if (srcAccess === "read") {
+                    hasReadOnly = true;
+                  }
+                }
+              }
+            }
+          }
+
+          if (hasHidden) {
+            throw new LoredeskError("NOT_FOUND", `Change ${target} does not exist`, { target });
+          }
+          if (hasReadOnly) {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for revert of ${target}`, {
+              target,
+            });
+          }
+        }
       } else if (at?.[1] && at[2]) {
         const id = at[1];
         validateConceptId(id);
         const targetVersion = Number.parseInt(at[2], 10);
+        if (acl !== null) {
+          const idAccess = acl.accessFor(id);
+          if (idAccess === "none") {
+            throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
+          }
+          if (idAccess === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, {
+              id,
+              target,
+            });
+          }
+        }
         const state = await loadRevisionState(tx, id, targetVersion);
         if (state === undefined)
           throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
+        if (acl !== null) {
+          let access = await effectiveLiveConceptAccess(tx, acl, id);
+          if (state !== null) {
+            access = minAclAccess(access, effectiveConceptStateAccess(acl, id, state));
+          } else {
+            const prev = await tx.get<{ snapshot: string }>(
+              `SELECT snapshot FROM concept_revisions
+               WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
+               ORDER BY version DESC LIMIT 1`,
+              [id, targetVersion],
+            );
+            if (prev !== undefined) {
+              access = minAclAccess(
+                access,
+                effectiveConceptStateAccess(acl, id, decodeMeta(prev.snapshot)),
+              );
+            }
+          }
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `${target} does not exist`, { target });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, {
+              id,
+              target,
+            });
+          }
+        }
         const restoredAuthor = await contentAuthorOfRevision(tx, id, targetVersion);
         wanted.push({ id, state, contentAuthor: restoredAuthor });
       }
@@ -1149,6 +1336,8 @@ export class ChangeService {
 
   /** Names the current state (the latest change). */
   async tag(actor: string, name: string): Promise<TagResult> {
+    // ASSUMPTION: tags are desk-wide names pointing to the latest change id and do not
+    // reveal concept content, so tag creation remains allowed regardless of path-prefix ACL.
     parseActorId(actor);
     // Tags must not look like change ids or dates, so as_of stays unambiguous.
     if (
@@ -1580,7 +1769,28 @@ async function planWrite(
   tx: Storage,
   input: WriteInput,
   draftOnly: boolean,
+  acl: AclView | null,
 ): Promise<PlannedWrite> {
+  if (acl !== null) {
+    const effectiveAccess = await effectiveLiveConceptAccess(tx, acl, input.id);
+    if (effectiveAccess === "none") {
+      // D4: ACL runs before VERSION_CONFLICT/existence checks.
+      // - Update with expected_version behaves identically to a nonexistent id (VERSION_CONFLICT, current_version: null).
+      // - Create without expected_version returns NOT_FOUND (never VERSION_CONFLICT).
+      if (input.expected_version !== undefined) {
+        throw new LoredeskError("VERSION_CONFLICT", `${input.id} does not exist`, {
+          id: input.id,
+          current_version: null,
+        });
+      }
+      throw new LoredeskError("NOT_FOUND", `${input.id} does not exist`, { id: input.id });
+    }
+    if (effectiveAccess === "read") {
+      throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+        id: input.id,
+      });
+    }
+  }
   const current = await getRow(tx, input.id);
   if (current && input.expected_version !== current.version) {
     throw new LoredeskError(
@@ -2272,11 +2482,27 @@ export async function putConcept(
   return version;
 }
 
-async function brokenLinks(tx: Storage, id: string): Promise<string[]> {
-  const rows = await tx.all<{ dst: string }>(
-    `SELECT DISTINCT l.dst FROM links l LEFT JOIN concepts c ON c.id = l.dst
-     WHERE l.src = ? AND c.id IS NULL ORDER BY l.rowid`,
-    [id],
+async function brokenLinks(
+  tx: Storage,
+  id: string,
+  body: string,
+  visibility?: AclVisibility,
+): Promise<string[]> {
+  if (!visibility) {
+    const rows = await tx.all<{ dst: string }>(
+      `SELECT DISTINCT l.dst FROM links l LEFT JOIN concepts c ON c.id = l.dst
+       WHERE l.src = ? AND c.id IS NULL ORDER BY l.rowid`,
+      [id],
+    );
+    return rows.map((r) => r.dst);
+  }
+  const orderedDsts = uniqueInOrder(extractLinks(body, id).map((l) => l.dst));
+  if (orderedDsts.length === 0) return [];
+  const placeholders = orderedDsts.map(() => "?").join(", ");
+  const existing = await tx.all<{ id: string }>(
+    `SELECT id FROM concepts WHERE id IN (${placeholders})`,
+    orderedDsts,
   );
-  return rows.map((r) => r.dst);
+  const existingSet = new Set(existing.map((r) => r.id));
+  return orderedDsts.filter((dst) => !existingSet.has(dst) || !visibility.canReadId(dst));
 }

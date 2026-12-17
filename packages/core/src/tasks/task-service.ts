@@ -1,7 +1,10 @@
 import {
   type AclView,
   canReadTask,
+  canWriteTask,
+  effectiveTaskAccess,
   hasReadRestrictions,
+  hasWriteRestrictions,
   loadCurrentAclVisibility,
 } from "../acl/index.js";
 import {
@@ -120,6 +123,32 @@ function assertValidParentKind(
   }
 }
 
+async function loadVisibleTask(
+  scope: ChangeScope,
+  id: string,
+  acl: AclView | null,
+): Promise<LoadedTask> {
+  if (acl !== null && !acl.canRead(id)) {
+    throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+  }
+  const loaded = await loadTask(scope, id);
+  if (acl !== null && !canReadTask(acl, id, loaded.task.project)) {
+    throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+  }
+  return loaded;
+}
+
+async function isTaskReadable(
+  scope: ChangeScope,
+  id: string,
+  acl: AclView | null,
+): Promise<boolean> {
+  if (acl === null) return true;
+  if (!acl.canRead(id)) return false;
+  const row = await loadTaskRow(scope.tx, id);
+  return row === undefined || canReadTask(acl, id, row.project_id);
+}
+
 /**
  * task_create, task_claim and task_update. Every change goes through
  * ChangeService.transact; transitions come from tasks/state.ts only.
@@ -138,7 +167,11 @@ export class TaskService {
     return expireExpiredLeases(this.#changes);
   }
 
-  async taskCreate(actor: string, input: TaskCreateInput): Promise<TaskCreateResult> {
+  async taskCreate(
+    actor: string,
+    input: TaskCreateInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskCreateResult> {
     parseActorId(actor);
     if (input.assignee !== undefined) parseActorId(input.assignee);
     const remindMs = input.remind_at !== undefined ? parseTaskTime(input.remind_at) : undefined;
@@ -161,14 +194,33 @@ export class TaskService {
         );
       }
     }
+    const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
     await this.expireLeases();
     return this.#changes.transact(actor, "task", `create task: ${input.title}`, async (scope) => {
       let parent: LoadedTask | undefined;
       if (input.parent !== undefined) {
-        parent = await loadTask(scope, input.parent);
+        parent = await loadVisibleTask(scope, input.parent, acl);
       }
       // ASSUMPTION: omitting project on a child inherits its parent's project.
       const projectId = input.project ?? parent?.task.project;
+      const id = await this.#newTaskId(scope);
+      if (acl !== null) {
+        if (projectId !== undefined && !acl.canRead(projectId)) {
+          throw new LoredeskError("NOT_FOUND", `Project ${projectId} does not exist`, {
+            id: projectId,
+          });
+        }
+        const newAccess = effectiveTaskAccess(acl, id, projectId);
+        if (newAccess === "none") {
+          throw new LoredeskError("NOT_FOUND", `${id} does not exist`, { id });
+        }
+        if (newAccess === "read") {
+          const deniedTarget = projectId !== undefined && !acl.canWrite(projectId) ? projectId : id;
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${deniedTarget}'`, {
+            id: deniedTarget,
+          });
+        }
+      }
       const kinds = await loadProjectKinds(scope, projectId);
       if (parent !== undefined && projectId !== parent.task.project) {
         throw new LoredeskError(
@@ -203,7 +255,12 @@ export class TaskService {
 
       let blocked: LoadedTask | undefined;
       if (input.blocks !== undefined) {
-        blocked = await loadTask(scope, input.blocks);
+        blocked = await loadVisibleTask(scope, input.blocks, acl);
+        if (acl !== null && !canWriteTask(acl, input.blocks, blocked.task.project)) {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.blocks}'`, {
+            id: input.blocks,
+          });
+        }
         // ASSUMPTION: you cannot park a task someone else holds a live lease on.
         if (blocked.holder !== undefined && blocked.holder !== actor) {
           throw new LoredeskError("LEASE_HELD", `${input.blocks} is claimed by ${blocked.holder}`, {
@@ -216,10 +273,9 @@ export class TaskService {
 
       const dependsOn = input.depends_on ? [...new Set(input.depends_on)].sort() : [];
       for (const depId of dependsOn) {
-        await loadTask(scope, depId);
+        await loadVisibleTask(scope, depId, acl);
       }
 
-      const id = await this.#newTaskId(scope);
       const task: TaskState = {
         kind,
         state: "open",
@@ -276,16 +332,34 @@ export class TaskService {
   ): Promise<TaskClaimResult> {
     parseActorId(actor);
     await this.expireLeases();
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
     const readOptions = options.acl ? { acl: options.acl } : undefined;
     return this.#changes.transact(actor, "task", "claim task", async (scope) => {
       const seconds = clampLease(input.lease_seconds);
       let id = input.id;
       if (id === undefined) {
-        id = await this.#nextInQueue(scope, actor, input);
+        id = await this.#nextInQueue(scope, actor, input, writeAcl);
         if (id === undefined)
           throw new LoredeskError("NOTHING_TO_CLAIM", "No ready task to claim", {});
+      } else if (writeAcl !== null) {
+        const idAccess = writeAcl.accessFor(id);
+        if (idAccess === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+        }
+        if (idAccess === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+        }
       }
       const loaded = await loadTask(scope, id);
+      if (writeAcl !== null) {
+        const access = effectiveTaskAccess(writeAcl, id, loaded.task.project);
+        if (access === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+        }
+        if (access === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+        }
+      }
       if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
         throw new LoredeskError(
           "NOT_ASSIGNED_TO_YOU",
@@ -352,13 +426,41 @@ export class TaskService {
     });
   }
 
-  async taskUpdate(actor: string, input: TaskUpdateInput): Promise<TaskUpdateResult> {
+  async taskUpdate(
+    actor: string,
+    input: TaskUpdateInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskUpdateResult> {
     parseActorId(actor);
     assertNoDueInTaskUpdate(input);
     if (input.reassign !== undefined) parseActorId(input.reassign);
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
     await this.expireLeases();
     return this.#changes.transact(actor, "task", `update task ${input.id}`, async (scope) => {
+      if (writeAcl !== null) {
+        const idAccess = writeAcl.accessFor(input.id);
+        if (idAccess === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, { id: input.id });
+        }
+        if (idAccess === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
       const loaded = await loadTask(scope, input.id);
+      if (writeAcl !== null) {
+        const access = effectiveTaskAccess(writeAcl, input.id, loaded.task.project);
+        if (access === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, { id: input.id });
+        }
+        if (access === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
       const { holder, effective } = loaded;
       const id = input.id;
       const title = loaded.current.row.title;
@@ -457,11 +559,15 @@ export class TaskService {
             delete next.parent;
             parentChanged = true;
           }
-        } else if (input.parent !== loaded.task.parent) {
+        } else if (input.parent === loaded.task.parent) {
+          if (readAcl !== null) {
+            await loadVisibleTask(scope, input.parent, readAcl);
+          }
+        } else {
           if (input.parent === id) {
             throw new LoredeskError("INVALID_KIND", `${id} cannot be its own parent`, { id });
           }
-          const newParent = await loadTask(scope, input.parent);
+          const newParent = await loadVisibleTask(scope, input.parent, readAcl);
           if (newParent.task.project !== loaded.task.project) {
             throw new LoredeskError(
               "INVALID_KIND",
@@ -493,7 +599,9 @@ export class TaskService {
         // ASSUMPTION: when both are provided in one update, removals apply before additions.
         const deps = new Set(loaded.task.depends_on);
         for (const depId of input.depends_on_remove ?? []) {
-          deps.delete(depId);
+          if (readAcl === null || (await isTaskReadable(scope, depId, readAcl))) {
+            deps.delete(depId);
+          }
         }
         for (const depId of input.depends_on_add ?? []) {
           if (depId === id) {
@@ -502,7 +610,7 @@ export class TaskService {
               depends_on: depId,
             });
           }
-          await loadTask(scope, depId);
+          await loadVisibleTask(scope, depId, readAcl);
           deps.add(depId);
         }
         next.depends_on = [...deps].sort();
@@ -613,7 +721,9 @@ export class TaskService {
       const newlyFinished = isFinished(next.state) && !isFinished(effective);
       if (newlyFinished) {
         const unblocked = await onTaskFinished(scope, id, next);
-        if (unblocked !== undefined) result.unblocked_parent = unblocked;
+        if (unblocked !== undefined && (await isTaskReadable(scope, unblocked, readAcl))) {
+          result.unblocked_parent = unblocked;
+        }
         if (next.state === "done" && next.recur !== undefined) {
           await this.#spawnNextRecurrence(scope, id, loaded.current.state, next);
         }
@@ -800,7 +910,11 @@ export class TaskService {
     scope: ChangeScope,
     actor: string,
     input: TaskClaimInput,
+    acl: AclView | null,
   ): Promise<string | undefined> {
+    if (acl !== null && input.project !== undefined && !acl.canWrite(input.project)) {
+      return undefined;
+    }
     const params: SqlValue[] = [scope.now, actor];
     let filters = "";
     if (input.project !== undefined) {
@@ -813,15 +927,30 @@ export class TaskService {
     }
     // ASSUMPTION: queue order is priority, then due date (none last), then tasks
     // assigned to me before unassigned ones, then oldest first.
-    const row = await scope.tx.get<{ concept_id: string }>(
-      `SELECT t.concept_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
+    if (acl === null) {
+      const row = await scope.tx.get<{ concept_id: string }>(
+        `SELECT t.concept_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
+         WHERE (t.state = 'open' OR (t.state = 'claimed' AND (t.lease_until IS NULL OR t.lease_until <= ?)))
+           AND t.ready = 1 AND (t.assignee = ? OR t.assignee IS NULL)${filters}
+         ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id
+         LIMIT 1`,
+        params,
+      );
+      return row?.concept_id;
+    }
+    const rows = await scope.tx.all<{ concept_id: string; project_id: string | null }>(
+      `SELECT t.concept_id, t.project_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
        WHERE (t.state = 'open' OR (t.state = 'claimed' AND (t.lease_until IS NULL OR t.lease_until <= ?)))
          AND t.ready = 1 AND (t.assignee = ? OR t.assignee IS NULL)${filters}
-       ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id
-       LIMIT 1`,
+       ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id`,
       params,
     );
-    return row?.concept_id;
+    for (const row of rows) {
+      if (canWriteTask(acl, row.concept_id, row.project_id)) {
+        return row.concept_id;
+      }
+    }
+    return undefined;
   }
 
   async #spawnNextRecurrence(

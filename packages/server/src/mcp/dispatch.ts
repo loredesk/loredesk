@@ -112,22 +112,28 @@ export async function callTool(
 ): Promise<unknown> {
   const args = rawArgs ?? {};
 
+  const acl = options.authenticated ? await desk.acl.viewFor(actor) : null;
+
   if (isSleeperToolName(name)) {
     switch (name) {
       case "sleep_begin": {
         const input = SLEEPER_TOOL_CONTRACTS.sleep_begin.input.parse(args);
-        return desk.sleep.begin(actor, stripUndefined(input));
+        return desk.sleep.begin(actor, stripUndefined(input), { acl });
       }
       case "sleep_apply": {
         const input = SLEEPER_TOOL_CONTRACTS.sleep_apply.input.parse(args);
-        return desk.sleep.apply(actor, {
-          sleep_id: input.sleep_id,
-          ops: input.ops.map((op) => stripUndefined(op) as SleepOp),
-        });
+        return desk.sleep.apply(
+          actor,
+          {
+            sleep_id: input.sleep_id,
+            ops: input.ops.map((op) => stripUndefined(op) as SleepOp),
+          },
+          { acl },
+        );
       }
       case "sleep_end": {
         const input = SLEEPER_TOOL_CONTRACTS.sleep_end.input.parse(args);
-        return desk.sleep.end(actor, input);
+        return desk.sleep.end(actor, input, { acl });
       }
     }
   }
@@ -135,8 +141,6 @@ export async function callTool(
   if (!isToolName(name)) {
     throw new LoredeskError("NOT_FOUND", `Unknown tool: ${name}`, { tool: name });
   }
-
-  const acl = options.authenticated ? await desk.acl.viewFor(actor) : null;
 
   switch (name) {
     case "orient": {
@@ -153,7 +157,7 @@ export async function callTool(
     }
     case "write": {
       const input = TOOL_CONTRACTS.write.input.parse(args);
-      const result = await desk.changes.write(actor, stripUndefined(input));
+      const result = await desk.changes.write(actor, stripUndefined(input), { acl });
       return {
         id: result.id,
         version: result.version,
@@ -173,7 +177,7 @@ export async function callTool(
     }
     case "project_create": {
       const input = TOOL_CONTRACTS.project_create.input.parse(args);
-      return desk.projects.projectCreate(actor, stripUndefined(input));
+      return desk.projects.projectCreate(actor, stripUndefined(input), { acl });
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
@@ -183,10 +187,14 @@ export async function callTool(
     case "task_create": {
       const input = TOOL_CONTRACTS.task_create.input.parse(args);
       const { refs, ...rest } = input;
-      return desk.tasks.taskCreate(actor, {
-        ...stripUndefined(rest),
-        ...(refs !== undefined ? { refs: refs.map(stripUndefined) } : {}),
-      });
+      return desk.tasks.taskCreate(
+        actor,
+        {
+          ...stripUndefined(rest),
+          ...(refs !== undefined ? { refs: refs.map(stripUndefined) } : {}),
+        },
+        { acl },
+      );
     }
     case "task_claim": {
       const input = TOOL_CONTRACTS.task_claim.input.parse(args);
@@ -196,10 +204,14 @@ export async function callTool(
       assertNoDueInTaskUpdate(args);
       const input = TOOL_CONTRACTS.task_update.input.parse(args);
       const { refs_add, ...rest } = input;
-      return desk.tasks.taskUpdate(actor, {
-        ...stripUndefined(rest),
-        ...(refs_add !== undefined ? { refs_add: refs_add.map(stripUndefined) } : {}),
-      });
+      return desk.tasks.taskUpdate(
+        actor,
+        {
+          ...stripUndefined(rest),
+          ...(refs_add !== undefined ? { refs_add: refs_add.map(stripUndefined) } : {}),
+        },
+        { acl },
+      );
     }
     case "inbox": {
       const input = TOOL_CONTRACTS.inbox.input.parse(args);
@@ -224,8 +236,8 @@ export async function callTool(
     }
     case "revert": {
       const input = TOOL_CONTRACTS.revert.input.parse(args);
-      const { target, ...options } = input;
-      return desk.changes.revert(actor, target, stripUndefined(options));
+      const { target, ...revertOptions } = input;
+      return desk.changes.revert(actor, target, { ...stripUndefined(revertOptions), acl });
     }
     case "tag": {
       const input = TOOL_CONTRACTS.tag.input.parse(args);

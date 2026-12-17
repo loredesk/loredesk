@@ -1,3 +1,4 @@
+import type { AclView } from "../acl/index.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import type { ProjectFields, ProjectState, TaskFields, TaskState } from "../tasks/types.js";
 
@@ -81,6 +82,8 @@ export interface WriteBatchOptions {
   /** "import" for bundle imports; default "write". */
   kind?: "write" | "import";
   log?: string;
+  /** Optional path-prefix ACL view for token-authenticated callers (D1). */
+  acl?: AclView | null;
 }
 
 export interface WriteBatchResult {

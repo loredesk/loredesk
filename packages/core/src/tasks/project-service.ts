@@ -1,4 +1,9 @@
-import { type AclView, canReadTask, hasReadRestrictions } from "../acl/index.js";
+import {
+  type AclView,
+  canReadTask,
+  hasReadRestrictions,
+  hasWriteRestrictions,
+} from "../acl/index.js";
 import type { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
 import type { ProjectSummary, ProjectTaskCounts } from "../contracts/rest.js";
@@ -40,11 +45,25 @@ export class ProjectService {
     this.#changes = options.changes;
   }
 
-  async projectCreate(actor: string, input: ProjectCreateInput): Promise<ProjectCreateResult> {
+  async projectCreate(
+    actor: string,
+    input: ProjectCreateInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<ProjectCreateResult> {
     const id = projectId(input.slug);
     const kinds = input.kinds ?? [...DEFAULT_KINDS];
     validateKinds(kinds);
     if (input.owner !== undefined) parseActorId(input.owner);
+    const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    if (acl !== null) {
+      const access = acl.accessFor(id);
+      if (access === "none") {
+        throw new LoredeskError("NOT_FOUND", `${id} does not exist`, { id });
+      }
+      if (access === "read") {
+        throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+      }
+    }
     return this.#changes.transact(actor, "task", `create project ${id}`, async (scope) => {
       const existing = await scope.load(id);
       if (existing) {

@@ -1,11 +1,11 @@
 import type { HistoricalConcept } from "../concepts/asof.js";
 import { decodeMeta } from "../concepts/revisions.js";
 import type { ConceptState } from "../concepts/types.js";
-import { parseChangeId } from "../ids.js";
+import { isValidConceptId, parseChangeId } from "../ids.js";
 import { type DraftResolutionContext, resolveDraftLinkTarget } from "../links.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskRef } from "../tasks/types.js";
-import { type AclView, canReadTask } from "./matcher.js";
+import { type AclAccess, type AclView, canReadTask, effectiveTaskAccess } from "./matcher.js";
 
 /**
  * Fast-path check for read enforcement: returns true only when an ACL view is
@@ -14,6 +14,46 @@ import { type AclView, canReadTask } from "./matcher.js";
  */
 export function hasReadRestrictions(acl: AclView | null | undefined): acl is AclView {
   return Boolean(acl?.rules.some((rule) => rule.access === "none"));
+}
+
+/**
+ * Fast-path check for write enforcement: returns true only when an ACL view is
+ * present AND contains at least one non-`"write"` rule (`"none"` or `"read"`).
+ */
+export function hasWriteRestrictions(acl: AclView | null | undefined): acl is AclView {
+  return Boolean(acl?.rules.some((rule) => rule.access !== "write"));
+}
+
+/**
+ * Computes effective access for a concept with a known `ConceptState` (or decoded
+ * revision metadata), applying D3 for task concepts.
+ */
+export function effectiveConceptStateAccess(
+  acl: AclView | null | undefined,
+  id: string,
+  state: Pick<ConceptState, "task">,
+): AclAccess {
+  if (!acl) return "write";
+  return state.task !== undefined
+    ? effectiveTaskAccess(acl, id, state.task.project)
+    : acl.accessFor(id);
+}
+
+/**
+ * Resolves effective access for a live concept id, applying D3 if it is a live task.
+ */
+export async function effectiveLiveConceptAccess(
+  db: Storage,
+  acl: AclView,
+  id: string,
+): Promise<AclAccess> {
+  const idAccess = acl.accessFor(id);
+  if (idAccess === "none") return "none";
+  const taskRow = await db.get<{ project_id: string | null }>(
+    "SELECT project_id FROM tasks WHERE concept_id = ?",
+    [id],
+  );
+  return taskRow ? effectiveTaskAccess(acl, id, taskRow.project_id) : idAccess;
 }
 
 /**
@@ -40,6 +80,20 @@ export function canReadSectionPath(acl: AclView, path: string): boolean {
   const prefixWithSlash = `${normalized}/`;
   return acl.rules.some(
     (rule) => rule.access !== "none" && rule.prefix.startsWith(prefixWithSlash),
+  );
+}
+
+/**
+ * Checks whether a folder/section path (e.g. `"finance"`) allows writes under `acl`.
+ * Accounts for longer writable sub-prefixes under a restricted folder.
+ */
+export function canWriteSectionPath(acl: AclView, path: string): boolean {
+  const normalized = path.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (normalized === "") return true;
+  if (acl.canWrite(`${normalized}/a`)) return true;
+  const prefixWithSlash = `${normalized}/`;
+  return acl.rules.some(
+    (rule) => rule.access === "write" && rule.prefix.startsWith(prefixWithSlash),
   );
 }
 
@@ -415,7 +469,11 @@ export async function createEventAclContext(
       const clean: Record<string, unknown> = { ...payload };
       for (const key of SINGLE_ID_PAYLOAD_KEYS) {
         const value = clean[key];
-        if (typeof value === "string" && !(await canReadConcept(value))) {
+        if (
+          typeof value === "string" &&
+          isValidConceptId(value) &&
+          !(await canReadConcept(value))
+        ) {
           delete clean[key];
         }
       }

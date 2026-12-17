@@ -377,7 +377,8 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // PUT /api/v1/concepts/{id} (supports If-Match: <version>)
   app.put("/api/v1/concepts/*", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const rawTail = extractRawTail(c.req.url, "/api/v1/concepts/");
       const id = decodePathParam(rawTail);
       const body = RestWriteBodySchema.parse(await parseJsonBody(c.req.raw));
@@ -391,12 +392,13 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
       const expectedVersion = ifMatch ?? body.expected_version;
       const result = await desk.changes.write(
-        actor,
+        principal.actor,
         stripUndefined({
           ...body,
           id,
           expected_version: expectedVersion,
         }),
+        { acl },
       );
       c.header("ETag", `"${result.version}"`);
       const status: ContentfulStatusCode =
@@ -435,9 +437,12 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/projects
   app.post("/api/v1/projects", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const input = ProjectCreateInputSchema.parse(await parseJsonBody(c.req.raw));
-      const result = await desk.projects.projectCreate(actor, stripUndefined(input));
+      const result = await desk.projects.projectCreate(principal.actor, stripUndefined(input), {
+        acl,
+      });
       return c.json(result, 201);
     } catch (error) {
       return errorResponse(c, error);
@@ -486,13 +491,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/tasks
   app.post("/api/v1/tasks", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const input = TaskCreateInputSchema.parse(await parseJsonBody(c.req.raw));
       const { refs, ...rest } = input;
-      const result = await desk.tasks.taskCreate(actor, {
-        ...stripUndefined(rest),
-        ...(refs !== undefined ? { refs: refs.map(stripUndefined) } : {}),
-      });
+      const result = await desk.tasks.taskCreate(
+        principal.actor,
+        {
+          ...stripUndefined(rest),
+          ...(refs !== undefined ? { refs: refs.map(stripUndefined) } : {}),
+        },
+        { acl },
+      );
       return c.json(result, 201);
     } catch (error) {
       return errorResponse(c, error);
@@ -502,18 +512,23 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // PATCH /api/v1/tasks/{id}
   app.patch("/api/v1/tasks/*", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
       const id = normalizeTaskIdParam(rawTail);
       const rawBody = await parseJsonBody(c.req.raw);
       assertNoDueInTaskUpdate(rawBody);
       const body = RestTaskUpdateBodySchema.parse(rawBody);
       const { refs_add, ...rest } = body;
-      const result = await desk.tasks.taskUpdate(actor, {
-        id,
-        ...stripUndefined(rest),
-        ...(refs_add !== undefined ? { refs_add: refs_add.map(stripUndefined) } : {}),
-      });
+      const result = await desk.tasks.taskUpdate(
+        principal.actor,
+        {
+          id,
+          ...stripUndefined(rest),
+          ...(refs_add !== undefined ? { refs_add: refs_add.map(stripUndefined) } : {}),
+        },
+        { acl },
+      );
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
@@ -578,14 +593,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/changes/{id}/revert (supports both c-<n> and <concept-id>@<version>)
   app.post("/api/v1/changes/*", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const rawTail = extractRawTail(c.req.url, "/api/v1/changes/");
       if (!rawTail.endsWith("/revert") || rawTail.length <= "/revert".length) {
         throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
       }
       const target = decodePathParam(rawTail.slice(0, -"/revert".length));
       const body = RevertInputSchema.parse(await parseJsonBody(c.req.raw, true));
-      const result = await desk.changes.revert(actor, target, stripUndefined(body));
+      const result = await desk.changes.revert(principal.actor, target, {
+        ...stripUndefined(body),
+        acl,
+      });
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
@@ -684,9 +703,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/sleeps
   app.post("/api/v1/sleeps", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const input = SleepBeginInputSchema.parse(await parseJsonBody(c.req.raw, true));
-      const result = await desk.sleep.begin(actor, stripUndefined(input));
+      const result = await desk.sleep.begin(principal.actor, stripUndefined(input), { acl });
       return c.json(result, 201);
     } catch (error) {
       return errorResponse(c, error);
@@ -696,7 +716,8 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // PATCH /api/v1/sleeps/{id}  ({"ops":[...]} to stage ops, or {"end":{"commit":...,"summary":...}} to end)
   app.patch("/api/v1/sleeps/:id", async (c) => {
     try {
-      const actor = await actorOf(c);
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
       const rawId = c.req.param("id");
       if (!/^\d+$/.test(rawId)) {
         throw new LoredeskError(
@@ -719,17 +740,25 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
       const body = RestSleepPatchBodySchema.parse(await parseJsonBody(c.req.raw));
       if ("ops" in body) {
-        const result = await desk.sleep.apply(actor, {
-          sleep_id: sleepId,
-          ops: body.ops.map((op) => stripUndefined(op) as SleepOp),
-        });
+        const result = await desk.sleep.apply(
+          principal.actor,
+          {
+            sleep_id: sleepId,
+            ops: body.ops.map((op) => stripUndefined(op) as SleepOp),
+          },
+          { acl },
+        );
         return c.json(result);
       }
-      const result = await desk.sleep.end(actor, {
-        sleep_id: sleepId,
-        commit: body.end.commit,
-        summary: body.end.summary,
-      });
+      const result = await desk.sleep.end(
+        principal.actor,
+        {
+          sleep_id: sleepId,
+          commit: body.end.commit,
+          summary: body.end.summary,
+        },
+        { acl },
+      );
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);

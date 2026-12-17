@@ -1,3 +1,10 @@
+import {
+  type AclRule,
+  createAclView,
+  createEventAclContext,
+  type EventAclContext,
+  hasReadRestrictions,
+} from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import { EVENT_KINDS } from "../contracts/common.js";
 import { WEBHOOK_SECRET_MAX_LENGTH, WEBHOOK_SECRET_MIN_LENGTH } from "../contracts/webhooks.js";
@@ -238,8 +245,12 @@ function rowToWebhookSummary(row: WebhookListRow): WebhookSummary {
  * - Webhook URLs are SSRF-validated at registration and re-validated on every delivery attempt.
  * - Draft visibility: webhooks are registered by a human operator, so deliveries reflect what
  *   authenticated actors see (payloads may reference draft concepts).
- * - TODO(PR 9 ACL): when path-prefix ACL lands, filter enqueued events per webhook scope/owner
- *   so restricted concept prefixes are never leaked to unauthorized receivers.
+ * - Path-prefix ACL (D8): deliveries are filtered at send/claim time using the current ACL of
+ *   `webhooks.created_by`. Events for concepts the creator cannot read (including D3 task-project
+ *   inheritance and tombstone history) are skipped without HTTP by marking the delivery row
+ *   `delivered` with `last_error = NULL` (reusing the existing `014_webhooks` status constraint),
+ *   without counting as failures or disabling the webhook. Visible event payloads have hidden
+ *   concept references stripped; creators with no read-restrictive ACL rows receive unchanged payloads.
  */
 export class WebhookService {
   readonly #storage: Storage;
@@ -428,7 +439,8 @@ export class WebhookService {
         for (const ev of events) {
           if (ev.seq > cursor) cursor = ev.seq;
           if (!webhookMatchesKind(kinds, ev.kind)) continue;
-          // TODO(PR 9 ACL): filter events by path-prefix ACL visibility once the acl table exists.
+          // ACL filtering runs at send/claim time (claimDueDeliveries) per D8 so creator ACL
+          // changes apply immediately to queued and retried deliveries.
           const deliveryId = generateWebhookDeliveryId(this.#random);
           await tx.run(
             `INSERT INTO webhook_deliveries
@@ -518,7 +530,8 @@ export class WebhookService {
           if (ev.seq > newCursor) newCursor = ev.seq;
           if (!webhookMatchesKind(kinds, ev.kind)) continue;
 
-          // TODO(PR 9 ACL): filter events by path-prefix ACL visibility once the acl table exists.
+          // ACL filtering runs at send/claim time (claimDueDeliveries) per D8 so creator ACL
+          // changes apply immediately to queued and retried deliveries.
           const deliveryId = generateWebhookDeliveryId(this.#random);
           const inserted = await tx.run(
             `INSERT INTO webhook_deliveries
@@ -565,9 +578,12 @@ export class WebhookService {
     const staleBefore = new Date(Date.parse(now) - claimLeaseMs).toISOString();
 
     return this.#storage.transaction(async (tx) => {
-      const webhooks = await tx.all<{ id: string; url: string; secret: string }>(
-        "SELECT id, url, secret FROM webhooks WHERE disabled = 0 ORDER BY id ASC",
-      );
+      const webhooks = await tx.all<{
+        id: string;
+        url: string;
+        secret: string;
+        created_by: string;
+      }>("SELECT id, url, secret, created_by FROM webhooks WHERE disabled = 0 ORDER BY id ASC");
       let orderedWebhooks = webhooks;
       if (startAfterWebhookId !== undefined) {
         const startIndex = webhooks.findIndex((wh) => wh.id > startAfterWebhookId);
@@ -575,81 +591,124 @@ export class WebhookService {
           orderedWebhooks = [...webhooks.slice(startIndex), ...webhooks.slice(0, startIndex)];
         }
       }
+      // Load creator ACL views fresh per claim pass so ACL changes apply immediately (including
+      // to pending retries), memoized within this transaction for webhooks sharing a creator.
+      const creatorEventAclCache = new Map<string, EventAclContext | null>();
+      const getCreatorEventAcl = async (creator: string): Promise<EventAclContext | null> => {
+        if (creatorEventAclCache.has(creator)) {
+          return creatorEventAclCache.get(creator) ?? null;
+        }
+        const rules = await tx.all<AclRule>(
+          "SELECT actor, prefix, access FROM acl WHERE actor = ? ORDER BY prefix ASC",
+          [creator],
+        );
+        const view = rules.length > 0 ? createAclView(creator, rules) : null;
+        const ctx = hasReadRestrictions(view) ? await createEventAclContext(tx, view) : null;
+        creatorEventAclCache.set(creator, ctx);
+        return ctx;
+      };
       const claimed: ClaimedWebhookDelivery[] = [];
 
       for (const wh of orderedWebhooks) {
         if (claimed.length >= limit) break;
         if (excluded?.has(wh.id)) continue;
 
-        // Inspect ONLY the earliest uncompleted delivery for this webhook to preserve ordering.
-        const head = await tx.get<{
-          id: string;
-          event_seq: number;
-          attempts: number;
-          status: string;
-          next_attempt_at: string;
-          claimed_at: string | null;
-        }>(
-          `SELECT id, event_seq, attempts, status, next_attempt_at, claimed_at
-           FROM webhook_deliveries
-           WHERE webhook_id = ? AND status IN ('pending', 'delivering')
-           ORDER BY event_seq ASC
-           LIMIT 1`,
-          [wh.id],
-        );
-
-        if (!head) continue;
-
-        const isDuePending = head.status === "pending" && head.next_attempt_at <= now;
-        const isStaleClaim =
-          head.status === "delivering" &&
-          (head.claimed_at === null || head.claimed_at <= staleBefore);
-        if (!isDuePending && !isStaleClaim) {
-          // Earlier event is waiting for retry backoff or actively in flight: hold later events.
-          continue;
-        }
-
-        const claimRes = await tx.run(
-          `UPDATE webhook_deliveries
-           SET status = 'delivering', claimed_at = ?, updated_at = ?
-           WHERE id = ?
-             AND (
-               (status = 'pending' AND next_attempt_at <= ?)
-               OR (status = 'delivering' AND (claimed_at IS NULL OR claimed_at <= ?))
-             )`,
-          [now, now, head.id, now, staleBefore],
-        );
-        if (claimRes.changes !== 1) continue;
-
-        const eventRow = await tx.get<EventRow>(
-          "SELECT seq, at, actor, kind, concept_id, payload FROM events WHERE seq = ?",
-          [head.event_seq],
-        );
-        if (!eventRow) {
-          // Defensive: should never happen because of FK, mark failed so queue never stalls.
-          await tx.run(
-            "UPDATE webhook_deliveries SET status = 'failed', last_error = ?, claimed_at = NULL, updated_at = ? WHERE id = ?",
-            ["Referenced event missing", now, head.id],
+        while (true) {
+          // Inspect ONLY the earliest uncompleted delivery for this webhook to preserve ordering.
+          const head = await tx.get<{
+            id: string;
+            event_seq: number;
+            attempts: number;
+            status: string;
+            next_attempt_at: string;
+            claimed_at: string | null;
+          }>(
+            `SELECT id, event_seq, attempts, status, next_attempt_at, claimed_at
+             FROM webhook_deliveries
+             WHERE webhook_id = ? AND status IN ('pending', 'delivering')
+             ORDER BY event_seq ASC
+             LIMIT 1`,
+            [wh.id],
           );
-          continue;
-        }
 
-        claimed.push({
-          deliveryId: head.id,
-          webhookId: wh.id,
-          url: wh.url,
-          secret: wh.secret,
-          eventSeq: head.event_seq,
-          attempts: head.attempts,
-          event: {
-            seq: eventRow.seq,
-            at: eventRow.at,
-            kind: eventRow.kind,
-            actor: eventRow.actor,
-            concept_id: eventRow.concept_id,
-            payload: parseEventPayload(eventRow.payload),
-          },
-        });
+          if (!head) break;
+
+          const isDuePending = head.status === "pending" && head.next_attempt_at <= now;
+          const isStaleClaim =
+            head.status === "delivering" &&
+            (head.claimed_at === null || head.claimed_at <= staleBefore);
+          if (!isDuePending && !isStaleClaim) {
+            // Earlier event is waiting for retry backoff or actively in flight: hold later events.
+            break;
+          }
+
+          const claimRes = await tx.run(
+            `UPDATE webhook_deliveries
+             SET status = 'delivering', claimed_at = ?, updated_at = ?
+             WHERE id = ?
+               AND (
+                 (status = 'pending' AND next_attempt_at <= ?)
+                 OR (status = 'delivering' AND (claimed_at IS NULL OR claimed_at <= ?))
+               )`,
+            [now, now, head.id, now, staleBefore],
+          );
+          if (claimRes.changes !== 1) break;
+
+          const eventRow = await tx.get<EventRow>(
+            "SELECT seq, at, actor, kind, concept_id, payload FROM events WHERE seq = ?",
+            [head.event_seq],
+          );
+          if (!eventRow) {
+            // Defensive: should never happen because of FK, mark failed so queue never stalls.
+            await tx.run(
+              "UPDATE webhook_deliveries SET status = 'failed', last_error = ?, claimed_at = NULL, updated_at = ? WHERE id = ?",
+              ["Referenced event missing", now, head.id],
+            );
+            break;
+          }
+
+          const rawPayload = parseEventPayload(eventRow.payload);
+          const creatorAcl = await getCreatorEventAcl(wh.created_by);
+          let effectivePayload = rawPayload;
+          if (creatorAcl !== null) {
+            const sanitized = await creatorAcl.sanitizeEventPayload(
+              eventRow.kind,
+              eventRow.concept_id,
+              rawPayload,
+            );
+            if (sanitized === undefined) {
+              // Event is unreadable by webhooks.created_by (D8): skip without HTTP by reusing
+              // status='delivered' and last_error=NULL (keeping migration 014 unchanged), without
+              // incrementing failures or disabling the webhook, then advance to the next queued event.
+              await tx.run(
+                `UPDATE webhook_deliveries
+                 SET status = 'delivered', last_error = NULL, claimed_at = NULL, updated_at = ?
+                 WHERE id = ?`,
+                [now, head.id],
+              );
+              continue;
+            }
+            effectivePayload = sanitized;
+          }
+
+          claimed.push({
+            deliveryId: head.id,
+            webhookId: wh.id,
+            url: wh.url,
+            secret: wh.secret,
+            eventSeq: head.event_seq,
+            attempts: head.attempts,
+            event: {
+              seq: eventRow.seq,
+              at: eventRow.at,
+              kind: eventRow.kind,
+              actor: eventRow.actor,
+              concept_id: eventRow.concept_id,
+              payload: effectivePayload,
+            },
+          });
+          break;
+        }
       }
 
       return claimed;

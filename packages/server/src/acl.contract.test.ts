@@ -16,6 +16,12 @@ import {
   type ReadResult,
   type ScratchResult,
   type SearchResult,
+  SLEEPER_TOOL_CONTRACTS,
+  type SleepApplyResult,
+  type SleepBeginResult,
+  type SleepEndResult,
+  type SleeperToolName,
+  type SleeperToolOutput,
   type TaskClaimResult,
   type TaskListItem,
   TOOL_CONTRACTS,
@@ -50,6 +56,16 @@ async function callOk<T extends ToolName>(
   const raw = (await client.callTool({ name, arguments: args })) as ToolCallResult;
   expect(raw.isError, `Expected ${name} to succeed, got ${JSON.stringify(raw)}`).not.toBe(true);
   return TOOL_CONTRACTS[name].output.parse(parseToolJson(raw)) as ToolOutput<T>;
+}
+
+async function callSleeperOk<T extends SleeperToolName>(
+  client: Client,
+  name: T,
+  args: Record<string, unknown> = {},
+): Promise<SleeperToolOutput<T>> {
+  const raw = (await client.callTool({ name, arguments: args })) as ToolCallResult;
+  expect(raw.isError, `Expected ${name} to succeed, got ${JSON.stringify(raw)}`).not.toBe(true);
+  return SLEEPER_TOOL_CONTRACTS[name].output.parse(parseToolJson(raw)) as SleeperToolOutput<T>;
 }
 
 async function callErr(client: Client, name: string, args: Record<string, unknown> = {}) {
@@ -109,6 +125,10 @@ function normalizeIdInError(body: unknown, id: string): unknown {
 function requireToken(actor: { token?: string }): string {
   if (!actor.token) throw new Error("Expected issued actor token");
   return actor.token;
+}
+
+async function parseErr(res: Response) {
+  return ErrorEnvelopeSchema.parse(await res.json());
 }
 
 interface Fixture {
@@ -1438,5 +1458,1058 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     ).text();
     expect(allChangesText).not.toContain("delete secret task");
     expect(allChangesText).not.toContain("Ephemeral Secret Task");
+  });
+
+  it("enforces D3/D4 write ACL on all REST and MCP write paths (hidden === nonexistent, read-only => FORBIDDEN)", async () => {
+    const clock = createFakeClock("2026-12-17T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const owner = await desk.actors.addActor("human:owner", { withToken: true });
+    const restricted = await desk.actors.addActor("agent:restricted", { withToken: true });
+    const tasksHiddenActor = await desk.actors.addActor("agent:no-tasks", { withToken: true });
+    const tasksReadActor = await desk.actors.addActor("agent:ro-tasks", { withToken: true });
+    const humanRestricted = await desk.actors.addActor("human:limited", { withToken: true });
+    const unrestricted = await desk.actors.addActor("agent:unrestricted", { withToken: true });
+
+    const tok = requireToken(restricted);
+    const noTasksTok = requireToken(tasksHiddenActor);
+    const roTasksTok = requireToken(tasksReadActor);
+    const humanTok = requireToken(humanRestricted);
+    const openTok = requireToken(unrestricted);
+
+    // Seed concepts: writable (notes/), read-only (readonly/), hidden (finance/)
+    await desk.changes.write("human:owner", {
+      id: "notes/writable",
+      type: "Note",
+      title: "Writable Note",
+      body: "Initial writable body",
+      log: "create writable",
+    });
+    const roWrite = await desk.changes.write("human:owner", {
+      id: "readonly/policy",
+      type: "Policy",
+      title: "Readonly Policy",
+      body: "Initial readonly body",
+      log: "create readonly",
+    });
+    const hiddenWrite = await desk.changes.write("human:owner", {
+      id: "finance/budget",
+      type: "Note",
+      title: "Secret Budget",
+      body: "Confidential Q4 numbers",
+      log: "create secret budget",
+    });
+    // Multi-concept change touching one writable + one hidden concept
+    const mixedChange = await desk.changes.writeBatch(
+      "human:owner",
+      [
+        {
+          id: "notes/writable",
+          type: "Note",
+          title: "Writable Note",
+          body: "Updated in mixed change",
+          expected_version: 1,
+        },
+        {
+          id: "finance/budget",
+          type: "Note",
+          title: "Secret Budget",
+          body: "Updated secret in mixed change",
+          expected_version: 1,
+        },
+      ],
+      { log: "mixed batch" },
+    );
+    // Single-concept change on readonly/policy for revert => FORBIDDEN
+    const roChange2 = await desk.changes.write("human:owner", {
+      id: "readonly/policy",
+      type: "Policy",
+      title: "Readonly Policy",
+      body: "Updated readonly body",
+      expected_version: roWrite.version,
+      log: "update readonly",
+    });
+
+    // Projects: writable, read-only, hidden
+    await desk.projects.projectCreate("human:owner", {
+      slug: "public-proj",
+      title: "Public Project",
+      goal: "Visible & writable",
+      kinds: ["epic", "task"],
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "Readonly Project",
+      goal: "Visible but read-only",
+      kinds: ["epic", "task"],
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden project",
+      kinds: ["epic", "task"],
+    });
+
+    // Tasks across all visibility/writability buckets:
+    // - hiddenProjTask: priority 0 (highest in queue!), claimed by human:owner (so LEASE_HELD would trigger if ACL ran late)
+    const hiddenProjTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden Project Task",
+      body: "Secret task",
+      project: "projects/secret-proj",
+      kind: "epic",
+      priority: 0,
+    });
+    await desk.tasks.taskClaim("human:owner", { id: hiddenProjTask.id });
+
+    // - hiddenProjOpenTask: priority 0, open & ready (claim-next MUST skip it!)
+    const hiddenProjOpenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden Project Open Task",
+      body: "Open secret task",
+      project: "projects/secret-proj",
+      priority: 0,
+    });
+
+    // - roProjTask: priority 0, open & ready (claim-next MUST skip it; specific claim/update => FORBIDDEN!)
+    const roProjTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Readonly Project Task",
+      body: "Read-only task",
+      project: "projects/ro-proj",
+      priority: 0,
+    });
+
+    // - roProjClaimedTask: claimed by human:owner so we verify FORBIDDEN beats LEASE_HELD
+    const roProjClaimedTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Readonly Project Claimed Task",
+      body: "Claimed read-only task",
+      project: "projects/ro-proj",
+      priority: 1,
+    });
+    await desk.tasks.taskClaim("human:owner", { id: roProjClaimedTask.id });
+
+    // - publicTask: priority 2, open & ready (claim-next MUST land on this!)
+    const publicTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Public Task",
+      body: "Writable task",
+      project: "projects/public-proj",
+      priority: 2,
+    });
+
+    // - visibleBlocker blocking hiddenProjOpenTask -> finishing visibleBlocker must NOT return unblocked_parent=hiddenProjOpenTask
+    const visibleBlocker = await desk.tasks.taskCreate("human:owner", {
+      title: "Visible Blocker",
+      body: "Blocks a hidden task",
+      project: "projects/public-proj",
+      blocks: hiddenProjOpenTask.id,
+      priority: 3,
+    });
+
+    // Set ACL rules:
+    // restricted: finance/ none, projects/secret-proj none, readonly/ read, projects/ro-proj read
+    await desk.acl.set("agent:restricted", "finance/", "none");
+    await desk.acl.set("agent:restricted", "projects/secret-proj", "none");
+    await desk.acl.set("agent:restricted", "readonly/", "read");
+    await desk.acl.set("agent:restricted", "projects/ro-proj", "read");
+
+    await desk.acl.set("agent:no-tasks", "tasks/", "none");
+    await desk.acl.set("agent:ro-tasks", "tasks/", "read");
+    await desk.acl.set("human:limited", "finance/", "none");
+    await desk.acl.set("human:limited", "readonly/", "read");
+
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const app = createApp({ desk, authMode: "token" });
+
+    const mcpTransport = new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${tok}` } },
+    });
+    const mcp = new Client({ name: "acl-write-test", version: "0.0.1" });
+    await mcp.connect(mcpTransport);
+    cleanups.push(() => mcp.close());
+
+    // --- 1. write (create & update) ---
+    // 1a. Create on existing hidden id => NOT_FOUND (never VERSION_CONFLICT), identical to nonexistent under hidden prefix
+    const restCreateHidden = await req(app, "PUT", "/api/v1/concepts/finance/budget", {
+      token: tok,
+      body: { type: "Note", body: "Attempt overwrite" },
+    });
+    const restCreateHiddenGhost = await req(app, "PUT", "/api/v1/concepts/finance/nonexistent", {
+      token: tok,
+      body: { type: "Note", body: "Attempt create under none" },
+    });
+    expect(restCreateHidden.status).toBe(404);
+    expect(restCreateHiddenGhost.status).toBe(404);
+    const restCreateHiddenBody = await parseErr(restCreateHidden);
+    expect(restCreateHiddenBody.error.code).toBe("NOT_FOUND");
+    expect(normalizeIdInError(restCreateHiddenBody, "finance/budget")).toEqual(
+      normalizeIdInError(await parseErr(restCreateHiddenGhost), "finance/nonexistent"),
+    );
+
+    const mcpCreateHidden = await callErr(mcp, "write", {
+      id: "finance/budget",
+      type: "Note",
+      body: "Attempt overwrite",
+    });
+    const mcpCreateHiddenGhost = await callErr(mcp, "write", {
+      id: "finance/nonexistent",
+      type: "Note",
+      body: "Attempt create under none",
+    });
+    expect(mcpCreateHidden.error.code).toBe("NOT_FOUND");
+    expect(normalizeIdInError(mcpCreateHidden, "finance/budget")).toEqual(
+      normalizeIdInError(mcpCreateHiddenGhost, "finance/nonexistent"),
+    );
+
+    // 1b. Update with expected_version on existing hidden id => identical to nonexistent id (VERSION_CONFLICT, current_version: null)
+    const restUpdHidden = await req(app, "PUT", "/api/v1/concepts/finance/budget", {
+      token: tok,
+      body: { type: "Note", body: "Attempt update", expected_version: 99 },
+    });
+    const restUpdGhost = await req(app, "PUT", "/api/v1/concepts/notes/nonexistent", {
+      token: tok,
+      body: { type: "Note", body: "Attempt update", expected_version: 99 },
+    });
+    expect(restUpdHidden.status).toBe(restUpdGhost.status);
+    expect(restUpdHidden.status).toBe(409);
+    const restUpdHiddenJson = await parseErr(restUpdHidden);
+    expect(restUpdHiddenJson.error.details).toEqual({
+      id: "finance/budget",
+      current_version: null,
+    });
+    expect(normalizeIdInError(restUpdHiddenJson, "finance/budget")).toEqual(
+      normalizeIdInError(await parseErr(restUpdGhost), "notes/nonexistent"),
+    );
+
+    // 1c. Create/update on hidden D3 task concept id via write
+    const restCreateHiddenTask = await req(app, "PUT", `/api/v1/concepts/${hiddenProjTask.id}`, {
+      token: tok,
+      body: { type: "Task", body: "Attempt create" },
+    });
+    expect(restCreateHiddenTask.status).toBe(404);
+    expect((await parseErr(restCreateHiddenTask)).error.code).toBe("NOT_FOUND");
+
+    const restUpdHiddenTask = await req(app, "PUT", `/api/v1/concepts/${hiddenProjTask.id}`, {
+      token: tok,
+      body: { type: "Task", body: "Attempt update", expected_version: 1 },
+    });
+    const restUpdGhostTask = await req(app, "PUT", "/api/v1/concepts/tasks/t-aaaaaa", {
+      token: tok,
+      body: { type: "Task", body: "Attempt update", expected_version: 1 },
+    });
+    expect(restUpdHiddenTask.status).toBe(restUpdGhostTask.status);
+    expect(normalizeIdInError(await parseErr(restUpdHiddenTask), hiddenProjTask.id)).toEqual(
+      normalizeIdInError(await parseErr(restUpdGhostTask), "tasks/t-aaaaaa"),
+    );
+
+    // 1d. Write on read-only prefix & D3 read-only task => FORBIDDEN (BEFORE VERSION_CONFLICT!)
+    const restRoCreate = await req(app, "PUT", "/api/v1/concepts/readonly/new-doc", {
+      token: tok,
+      body: { type: "Note", body: "Denied create" },
+    });
+    expect(restRoCreate.status).toBe(403);
+    expect((await parseErr(restRoCreate)).error.code).toBe("FORBIDDEN");
+
+    const restRoStale = await req(app, "PUT", "/api/v1/concepts/readonly/policy", {
+      token: tok,
+      body: { type: "Policy", body: "Denied stale update", expected_version: 999 },
+    });
+    expect(restRoStale.status).toBe(403);
+    expect((await parseErr(restRoStale)).error.code).toBe("FORBIDDEN");
+
+    const restRoTaskWrite = await req(app, "PUT", `/api/v1/concepts/${roProjTask.id}`, {
+      token: tok,
+      body: { type: "Task", body: "Denied task write", expected_version: 999 },
+    });
+    expect(restRoTaskWrite.status).toBe(403);
+    expect((await parseErr(restRoTaskWrite)).error.code).toBe("FORBIDDEN");
+
+    const mcpRoUpdate = await callErr(mcp, "write", {
+      id: "readonly/policy",
+      type: "Policy",
+      body: "Denied",
+      expected_version: 999,
+    });
+    expect(mcpRoUpdate.error.code).toBe("FORBIDDEN");
+
+    // 1e. Writing content linking to a hidden id is allowed; broken_links & subsequent read treat it identically to a nonexistent id
+    const writeLinkHidden = await callOk(mcp, "write", {
+      id: "notes/links-to-hidden-write",
+      type: "Note",
+      body: "See [Secret](../finance/budget.md) and [Writable](./writable.md).",
+    });
+    const writeLinkGhost = await callOk(mcp, "write", {
+      id: "notes/links-to-ghost-write",
+      type: "Note",
+      body: "See [Ghost](../finance/nonexistent.md) and [Writable](./writable.md).",
+    });
+    expect(writeLinkHidden.broken_links).toEqual(["finance/budget"]);
+    expect(writeLinkGhost.broken_links).toEqual(["finance/nonexistent"]);
+
+    const readLinkHidden = await callOk(mcp, "read", { ids: ["notes/links-to-hidden-write"] });
+    const readLinkGhost = await callOk(mcp, "read", { ids: ["notes/links-to-ghost-write"] });
+    expect(readLinkHidden.concepts[0]?.links).toEqual(["notes/writable"]);
+    expect(readLinkHidden.concepts[0]?.links).toEqual(readLinkGhost.concepts[0]?.links);
+
+    // 1f. Core delete: hidden => NOT_FOUND, read-only => FORBIDDEN (before VERSION_CONFLICT)
+    const restrictedAcl = await desk.acl.viewFor("agent:restricted");
+    await expect(
+      desk.changes.delete(
+        "agent:restricted",
+        { id: "finance/budget", expected_version: 999 },
+        { acl: restrictedAcl },
+      ),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      desk.changes.delete(
+        "agent:restricted",
+        { id: hiddenProjTask.id, expected_version: 999 },
+        { acl: restrictedAcl },
+      ),
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(
+      desk.changes.delete(
+        "agent:restricted",
+        { id: "readonly/policy", expected_version: 999 },
+        { acl: restrictedAcl },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(
+      desk.changes.delete(
+        "agent:restricted",
+        { id: roProjTask.id, expected_version: 999 },
+        { acl: restrictedAcl },
+      ),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    // --- 2. project_create ---
+    const restProjHidden = await req(app, "POST", "/api/v1/projects", {
+      token: tok,
+      body: { slug: "secret-proj", title: "Dup", goal: "Should not reveal existence" },
+    });
+    expect(restProjHidden.status).toBe(404);
+    expect((await parseErr(restProjHidden)).error.code).toBe("NOT_FOUND");
+
+    const restProjRo = await req(app, "POST", "/api/v1/projects", {
+      token: tok,
+      body: { slug: "ro-proj", title: "RO", goal: "Should forbid before VERSION_CONFLICT" },
+    });
+    expect(restProjRo.status).toBe(403);
+    expect((await parseErr(restProjRo)).error.code).toBe("FORBIDDEN");
+
+    const mcpProjHidden = await callErr(mcp, "project_create", {
+      slug: "secret-proj",
+      title: "Dup",
+      goal: "Hidden",
+    });
+    expect(mcpProjHidden.error.code).toBe("NOT_FOUND");
+    const mcpProjRo = await callErr(mcp, "project_create", {
+      slug: "ro-proj",
+      title: "RO",
+      goal: "RO",
+    });
+    expect(mcpProjRo.error.code).toBe("FORBIDDEN");
+
+    // --- 3. task_create ---
+    // 3a. Hidden project === nonexistent project
+    const tcHiddenProj = await req(app, "POST", "/api/v1/tasks", {
+      token: tok,
+      body: { title: "T", body: "B", project: "projects/secret-proj" },
+    });
+    const tcGhostProj = await req(app, "POST", "/api/v1/tasks", {
+      token: tok,
+      body: { title: "T", body: "B", project: "projects/does-not-exist" },
+    });
+    expect(tcHiddenProj.status).toBe(tcGhostProj.status);
+    expect(tcHiddenProj.status).toBe(404);
+    expect(normalizeIdInError(await tcHiddenProj.json(), "projects/secret-proj")).toEqual(
+      normalizeIdInError(await tcGhostProj.json(), "projects/does-not-exist"),
+    );
+
+    // 3b. Read-only project => FORBIDDEN (even with invalid kind)
+    const tcRoProj = await req(app, "POST", "/api/v1/tasks", {
+      token: tok,
+      body: { title: "T", body: "B", project: "projects/ro-proj", kind: "bogus" },
+    });
+    expect(tcRoProj.status).toBe(403);
+    expect((await parseErr(tcRoProj)).error.code).toBe("FORBIDDEN");
+
+    // 3c. Hidden parent, depends_on, blocks === nonexistent task
+    for (const [field, hiddenVal, ghostVal] of [
+      ["parent", hiddenProjTask.id, "tasks/t-aaaaaa"],
+      ["depends_on", [hiddenProjTask.id], ["tasks/t-aaaaaa"]],
+      ["blocks", hiddenProjTask.id, "tasks/t-aaaaaa"],
+    ] as const) {
+      const rHidden = await req(app, "POST", "/api/v1/tasks", {
+        token: tok,
+        body: { title: "T", body: "B", project: "projects/public-proj", [field]: hiddenVal },
+      });
+      const rGhost = await req(app, "POST", "/api/v1/tasks", {
+        token: tok,
+        body: { title: "T", body: "B", project: "projects/public-proj", [field]: ghostVal },
+      });
+      expect(rHidden.status).toBe(rGhost.status);
+      expect(rHidden.status).toBe(404);
+      expect(normalizeIdInError(await rHidden.json(), hiddenProjTask.id)).toEqual(
+        normalizeIdInError(await rGhost.json(), "tasks/t-aaaaaa"),
+      );
+    }
+
+    // 3d. blocks targeting read-only claimed task => FORBIDDEN (before LEASE_HELD)
+    const tcBlocksRo = await callErr(mcp, "task_create", {
+      title: "T",
+      body: "B",
+      project: "projects/public-proj",
+      blocks: roProjClaimedTask.id,
+    });
+    expect(tcBlocksRo.error.code).toBe("FORBIDDEN");
+
+    // 3e. tasks/ = none => NOT_FOUND; tasks/ = read => FORBIDDEN
+    const tcNoTasks = await req(app, "POST", "/api/v1/tasks", {
+      token: noTasksTok,
+      body: { title: "T", body: "B" },
+    });
+    expect(tcNoTasks.status).toBe(404);
+    expect((await parseErr(tcNoTasks)).error.code).toBe("NOT_FOUND");
+
+    const tcRoTasks = await req(app, "POST", "/api/v1/tasks", {
+      token: roTasksTok,
+      body: { title: "T", body: "B" },
+    });
+    expect(tcRoTasks.status).toBe(403);
+    expect((await parseErr(tcRoTasks)).error.code).toBe("FORBIDDEN");
+
+    // --- 4. task_claim ---
+    // 4a. Specific hidden task (claimed by owner!) => NOT_FOUND identical to nonexistent (never LEASE_HELD)
+    const claimHidden = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: tok,
+      body: { id: hiddenProjTask.id },
+    });
+    const claimGhost = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: tok,
+      body: { id: "tasks/t-aaaaaa" },
+    });
+    expect(claimHidden.status).toBe(claimGhost.status);
+    expect(claimHidden.status).toBe(404);
+    expect(normalizeIdInError(await claimHidden.json(), hiddenProjTask.id)).toEqual(
+      normalizeIdInError(await claimGhost.json(), "tasks/t-aaaaaa"),
+    );
+
+    // 4b. Specific read-only task (claimed by owner!) => FORBIDDEN (before LEASE_HELD)
+    const claimRo = await callErr(mcp, "task_claim", { id: roProjClaimedTask.id });
+    expect(claimRo.error.code).toBe("FORBIDDEN");
+
+    // 4c. Claim-next skips priority-0 hidden & read-only tasks and claims priority-2 publicTask
+    const claimNext = await callOk(mcp, "task_claim", {});
+    expect(claimNext.task.id).toBe(publicTask.id);
+
+    // 4d. Claim-next filtered to hidden or read-only project => NOTHING_TO_CLAIM (identical to nonexistent project)
+    const claimNextHiddenProj = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: tok,
+      body: { project: "projects/secret-proj" },
+    });
+    const claimNextGhostProj = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: tok,
+      body: { project: "projects/does-not-exist" },
+    });
+    expect(claimNextHiddenProj.status).toBe(claimNextGhostProj.status);
+    expect(await claimNextHiddenProj.json()).toEqual(await claimNextGhostProj.json());
+
+    // 4e. Actor with tasks/ = none or tasks/ = read gets NOTHING_TO_CLAIM on claim-next
+    const claimNextNoTasks = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: noTasksTok,
+      body: {},
+    });
+    expect((await parseErr(claimNextNoTasks)).error.code).toBe("NOTHING_TO_CLAIM");
+    const claimNextRoTasks = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: roTasksTok,
+      body: {},
+    });
+    expect((await parseErr(claimNextRoTasks)).error.code).toBe("NOTHING_TO_CLAIM");
+
+    // --- 5. task_update ---
+    // 5a. Hidden task (claimed by owner!) => NOT_FOUND identical to nonexistent (never LEASE_HELD / INVALID_TRANSITION)
+    const updHidden = await req(app, "PATCH", `/api/v1/tasks/${hiddenProjTask.id}`, {
+      token: tok,
+      body: { state: "done", result: "nope" },
+    });
+    const updGhost = await req(app, "PATCH", "/api/v1/tasks/tasks/t-aaaaaa", {
+      token: tok,
+      body: { state: "done", result: "nope" },
+    });
+    expect(updHidden.status).toBe(updGhost.status);
+    expect(updHidden.status).toBe(404);
+    expect(normalizeIdInError(await updHidden.json(), hiddenProjTask.id)).toEqual(
+      normalizeIdInError(await updGhost.json(), "tasks/t-aaaaaa"),
+    );
+
+    // 5b. Read-only project task (claimed by owner!) => FORBIDDEN (before LEASE_HELD / INVALID_TRANSITION)
+    const updRo = await callErr(mcp, "task_update", {
+      id: roProjClaimedTask.id,
+      state: "done",
+      result: "nope",
+    });
+    expect(updRo.error.code).toBe("FORBIDDEN");
+
+    // 5c. Hidden parent & depends_on_add in task_update => NOT_FOUND identical to nonexistent
+    const updHiddenParent = await req(app, "PATCH", `/api/v1/tasks/${publicTask.id}`, {
+      token: tok,
+      body: { parent: hiddenProjTask.id },
+    });
+    const updGhostParent = await req(app, "PATCH", `/api/v1/tasks/${publicTask.id}`, {
+      token: tok,
+      body: { parent: "tasks/t-aaaaaa" },
+    });
+    expect(updHiddenParent.status).toBe(updGhostParent.status);
+    expect(normalizeIdInError(await updHiddenParent.json(), hiddenProjTask.id)).toEqual(
+      normalizeIdInError(await updGhostParent.json(), "tasks/t-aaaaaa"),
+    );
+
+    const updHiddenDep = await callErr(mcp, "task_update", {
+      id: publicTask.id,
+      depends_on_add: [hiddenProjTask.id],
+    });
+    const updGhostDep = await callErr(mcp, "task_update", {
+      id: publicTask.id,
+      depends_on_add: ["tasks/t-aaaaaa"],
+    });
+    expect(normalizeIdInError(updHiddenDep, hiddenProjTask.id)).toEqual(
+      normalizeIdInError(updGhostDep, "tasks/t-aaaaaa"),
+    );
+
+    // 5d. Finishing visibleBlocker unblocks hiddenProjOpenTask internally but omits unblocked_parent
+    await callOk(mcp, "task_claim", { id: visibleBlocker.id });
+    const doneVisibleBlocker = await callOk(mcp, "task_update", {
+      id: visibleBlocker.id,
+      state: "done",
+      result: "Finished",
+    });
+    expect(doneVisibleBlocker.unblocked_parent).toBeUndefined();
+
+    // --- 6. revert (c-<n> and <id>@<v>) ---
+    // 6a. Single hidden change & multi-concept change touching a hidden concept => NOT_FOUND identical to nonexistent change
+    for (const target of [hiddenWrite.change, mixedChange.change ?? "c-0"]) {
+      const revHidden = await req(app, "POST", `/api/v1/changes/${target}/revert`, {
+        token: tok,
+        body: {},
+      });
+      const revGhost = await req(app, "POST", "/api/v1/changes/c-999999/revert", {
+        token: tok,
+        body: {},
+      });
+      expect(revHidden.status).toBe(revGhost.status);
+      expect(revHidden.status).toBe(404);
+      expect(normalizeIdInError(await revHidden.json(), target)).toEqual(
+        normalizeIdInError(await revGhost.json(), "c-999999"),
+      );
+    }
+
+    // 6b. <id>@<v> for hidden concept and hidden D3 task => NOT_FOUND identical to nonexistent
+    const revVerHidden = await callErr(mcp, "revert", { target: "finance/budget@1" });
+    const revVerGhost = await callErr(mcp, "revert", { target: "notes/nonexistent@1" });
+    expect(normalizeIdInError(revVerHidden, "finance/budget@1")).toEqual(
+      normalizeIdInError(revVerGhost, "notes/nonexistent@1"),
+    );
+
+    const revTaskVerHidden = await callErr(mcp, "revert", { target: `${hiddenProjTask.id}@1` });
+    const revTaskVerGhost = await callErr(mcp, "revert", { target: "tasks/t-aaaaaa@1" });
+    expect(normalizeIdInError(revTaskVerHidden, `${hiddenProjTask.id}@1`)).toEqual(
+      normalizeIdInError(revTaskVerGhost, "tasks/t-aaaaaa@1"),
+    );
+
+    // 6c. Read-only concept revert (both c-<n> and <id>@<v>) => FORBIDDEN
+    const revRoChange = await req(app, "POST", `/api/v1/changes/${roChange2.change}/revert`, {
+      token: tok,
+      body: {},
+    });
+    expect(revRoChange.status).toBe(403);
+    expect((await parseErr(revRoChange)).error.code).toBe("FORBIDDEN");
+
+    const revRoVer = await callErr(mcp, "revert", { target: "readonly/policy@1" });
+    expect(revRoVer.error.code).toBe("FORBIDDEN");
+
+    // --- 7. scratch task scope set/delete on hidden task => NOT_FOUND identical to nonexistent ---
+    const scrSetHidden = await req(app, "POST", "/api/v1/scratch", {
+      token: tok,
+      body: { op: "set", task: hiddenProjTask.id, key: "note", value: "v" },
+    });
+    const scrSetGhost = await req(app, "POST", "/api/v1/scratch", {
+      token: tok,
+      body: { op: "set", task: "tasks/t-aaaaaa", key: "note", value: "v" },
+    });
+    expect(scrSetHidden.status).toBe(scrSetGhost.status);
+    expect(scrSetHidden.status).toBe(404);
+    expect(normalizeIdInError(await scrSetHidden.json(), hiddenProjTask.id)).toEqual(
+      normalizeIdInError(await scrSetGhost.json(), "tasks/t-aaaaaa"),
+    );
+
+    const scrDelHidden = await callErr(mcp, "scratch", {
+      op: "delete",
+      task: hiddenProjTask.id,
+      key: "note",
+    });
+    const scrDelGhost = await callErr(mcp, "scratch", {
+      op: "delete",
+      task: "tasks/t-aaaaaa",
+      key: "note",
+    });
+    expect(normalizeIdInError(scrDelHidden, hiddenProjTask.id)).toEqual(
+      normalizeIdInError(scrDelGhost, "tasks/t-aaaaaa"),
+    );
+
+    // --- 8. tag remains allowed (documented assumption) ---
+    const tagRes = await callOk(mcp, "tag", { name: "restricted-tag" });
+    expect(tagRes.name).toBe("restricted-tag");
+
+    // --- 9. D10 (human:* with token) & D1 (local mode without token vs with token) & unrestricted actor ---
+    const humanHiddenWrite = await req(app, "PUT", "/api/v1/concepts/finance/budget", {
+      token: humanTok,
+      body: { type: "Note", body: "Denied human" },
+    });
+    expect(humanHiddenWrite.status).toBe(404);
+    const humanRoWrite = await req(app, "PUT", "/api/v1/concepts/readonly/policy", {
+      token: humanTok,
+      body: { type: "Policy", body: "Denied human" },
+    });
+    expect(humanRoWrite.status).toBe(403);
+
+    // Local mode: without token bypasses ACL; with Bearer token enforces ACL
+    const localApp = createApp({ desk, authMode: "local" });
+    const localWithTok = await req(localApp, "PUT", "/api/v1/concepts/readonly/policy", {
+      token: tok,
+      body: { type: "Policy", body: "Blocked with token" },
+    });
+    expect(localWithTok.status).toBe(403);
+    const localNoTok = await req(localApp, "PUT", "/api/v1/concepts/readonly/policy", {
+      actor: "agent:restricted",
+      body: { type: "Policy", body: "Allowed without token in local mode", expected_version: 2 },
+    });
+    expect(localNoTok.status).toBe(200);
+
+    // Unrestricted actor (no ACL rules) can write everywhere as before
+    const openWrite = await req(app, "PUT", "/api/v1/concepts/finance/new-ok", {
+      token: openTok,
+      body: { type: "Note", body: "Unrestricted write" },
+    });
+    expect(openWrite.status).toBe(201);
+    expect(owner.id).toBe("human:owner");
+  });
+
+  it("enforces D5 sleeper ACL on dream packet sections, sleep_apply ops, and sleep_end merge (REST and MCP)", async () => {
+    const clock = createFakeClock("2026-10-01T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      sleep: { readsScratch: true, protect: "none" },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    const sleeper = await desk.actors.addActor("agent:sleeper", { withToken: true });
+    const openSleeper = await desk.actors.addActor("agent:open-sleeper", { withToken: true });
+    await desk.actors.grantRole("agent:sleeper", "sleeper");
+    await desk.actors.grantRole("agent:open-sleeper", "sleeper");
+    const sleeperTok = requireToken(sleeper);
+    const openSleeperTok = requireToken(openSleeper);
+
+    // --- Seed old concepts (>30 days before 2026-12-17) for stale and cold sections ---
+    await desk.changes.write("human:owner", {
+      id: "finance/stale-secret",
+      type: "Note",
+      title: "Stale Secret",
+      body: "Old secret doc",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/stale-public",
+      type: "Note",
+      title: "Stale Public",
+      body: "Old public doc",
+    });
+    await desk.changes.write("human:owner", {
+      id: "finance/cold-secret",
+      type: "Note",
+      title: "Cold Secret",
+      body: "Cold secret doc",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/cold-public",
+      type: "Note",
+      title: "Cold Public",
+      body: "Cold public doc",
+    });
+    // Mark stale docs as frequently read (reads >= 3) and cold docs as low salience (< 0.3)
+    for (let i = 0; i < 4; i++) {
+      await desk.changes.read({ ids: ["finance/stale-secret", "notes/stale-public"] });
+    }
+    await desk.flushReadStats();
+    await storage.run(
+      `INSERT INTO concept_stats (concept_id, salience) VALUES ('finance/cold-secret', 0.1)
+       ON CONFLICT(concept_id) DO UPDATE SET salience = 0.1`,
+    );
+    await storage.run(
+      `INSERT INTO concept_stats (concept_id, salience) VALUES ('notes/cold-public', 0.15)
+       ON CONFLICT(concept_id) DO UPDATE SET salience = 0.15`,
+    );
+
+    // Advance 45 days so stale/cold concepts exceed 30-day age threshold
+    clock.advance(45 * 86_400_000);
+
+    // --- Seed near-duplicates, orphans, broken_links, hot, scratch_candidates, and read-only concepts ---
+    await desk.changes.write("human:owner", {
+      id: "finance/dup-secret",
+      type: "Note",
+      title: "Retry Policy Guide",
+      body: "Exponential backoff retry policy for outbound HTTP webhooks and requests.",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/dup-a",
+      type: "Note",
+      title: "Retry Policy Guide",
+      body: "Exponential backoff retry policy for outbound HTTP webhooks and requests.",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/dup-b",
+      type: "Note",
+      title: "Retry Policy Guide Copy",
+      body: "Exponential backoff retry policy for outbound HTTP webhooks and requests.",
+    });
+
+    // Hidden concept linking to notes/a-orphan-public: notes/a-orphan-public has NO visible inbound links so it IS an orphan for restricted sleeper.
+    // Also add hidden finance/a-orphan-secret (alphabetically first) so max_candidates=2 verifies filter-before-limit on orphans.
+    await desk.changes.write("human:owner", {
+      id: "finance/a-orphan-secret",
+      type: "Note",
+      title: "Hidden Orphan",
+      body: "No links at all",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/a-orphan-public",
+      type: "Note",
+      title: "Public Orphan",
+      body: "No outbound links here",
+    });
+    await desk.changes.write("human:owner", {
+      id: "finance/secret-linker",
+      type: "Note",
+      title: "Secret Linker",
+      body: "Links to [Orphan](../notes/a-orphan-public.md) and [Missing](../missing/hidden-src-broken.md).",
+    });
+
+    // Visible concept linking to hidden finance/dup-secret (must appear in broken_links!) + to notes/dup-a (valid)
+    await desk.changes.write("human:owner", {
+      id: "notes/links-to-secret",
+      type: "Note",
+      title: "Links To Secret",
+      body: "See [Secret](../finance/dup-secret.md), [Missing](../notes/missing-one.md), and [DupA](./dup-a.md).",
+    });
+
+    // Read-only concept linking to notes/dup-a (merge of dup-a -> dup-b must NOT rewrite readonly/ref-to-dup!)
+    await desk.changes.write("human:owner", {
+      id: "readonly/ref-to-dup",
+      type: "Policy",
+      title: "Readonly Ref",
+      body: "References [DupA](../notes/dup-a.md).",
+    });
+    await desk.changes.write("human:owner", {
+      id: "finance/ref-to-dup",
+      type: "Note",
+      title: "Hidden Ref",
+      body: "References [DupA](../notes/dup-a.md).",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/ref-to-dup",
+      type: "Note",
+      title: "Writable Ref",
+      body: "References [DupA](./dup-a.md).",
+    });
+
+    // Hidden draft (to verify NOT_FOUND beats DRAFT_PROTECTED!)
+    await desk.changes.write("human:owner", {
+      id: "finance/secret-draft",
+      type: "Note",
+      title: "Secret Draft",
+      body: "Hidden draft",
+      status: "draft",
+    });
+
+    // Hot: read finance/dup-secret 10 times and notes/dup-a 2 times
+    for (let i = 0; i < 10; i++) {
+      await desk.changes.read({ ids: ["finance/dup-secret"] });
+    }
+    for (let i = 0; i < 2; i++) {
+      await desk.changes.read({ ids: ["notes/dup-a"] });
+    }
+    await desk.flushReadStats();
+
+    // Scratch candidates: one on hidden task (D3), one on visible task, one agent-scoped
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Proj",
+      goal: "Hidden",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "public-proj",
+      title: "Public Proj",
+      goal: "Visible",
+    });
+    const secretTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Secret Task",
+      body: "Cites [ColdPublic](../notes/cold-public.md)",
+      project: "projects/secret-proj",
+    });
+    const publicTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Public Task",
+      body: "Public task body",
+      project: "projects/public-proj",
+    });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      task: secretTask.id,
+      key: "secret-note",
+      value: "Secret scratch note",
+    });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      task: publicTask.id,
+      key: "public-note",
+      value: "Public scratch note",
+    });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "agent-note",
+      value: "Agent scratch note",
+    });
+
+    // Configure ACL on agent:sleeper
+    await desk.acl.set("agent:sleeper", "finance/", "none");
+    await desk.acl.set("agent:sleeper", "projects/secret-proj", "none");
+    await desk.acl.set("agent:sleeper", "readonly/", "read");
+
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const app = createApp({ desk, authMode: "token" });
+
+    // --- 1. REST sleep_begin with restricted sleeper (max_candidates=2 verifies filter-before-limit) ---
+    const beginRes = await req(app, "POST", "/api/v1/sleeps", {
+      token: sleeperTok,
+      body: { max_candidates: 2 },
+    });
+    expect(beginRes.status).toBe(201);
+    const begun = (await beginRes.json()) as SleepBeginResult;
+    const p = begun.packet;
+
+    // No hidden concept or hidden task anywhere in changed, near_duplicates, orphans, hot, stale, cold, scratch_candidates
+    expect(p.changed.some((c) => c.id.startsWith("finance/") || c.id === secretTask.id)).toBe(
+      false,
+    );
+    expect(p.changed).toHaveLength(2);
+    expect(
+      p.near_duplicates.some(
+        (pair) => pair.a.startsWith("finance/") || pair.b.startsWith("finance/"),
+      ),
+    ).toBe(false);
+    expect(
+      p.near_duplicates.some((pair) => pair.a === "notes/dup-a" && pair.b === "notes/dup-b"),
+    ).toBe(true);
+    expect(p.orphans.some((c) => c.id.startsWith("finance/"))).toBe(false);
+    expect(p.orphans).toHaveLength(2);
+    // notes/a-orphan-public is only linked by hidden finance/secret-linker => treated as orphan!
+    expect(p.orphans.some((c) => c.id === "notes/a-orphan-public")).toBe(true);
+    // broken_links: excludes links FROM hidden concepts, INCLUDES link from visible concept TO hidden concept!
+    expect(p.broken_links.some((b) => b.src.startsWith("finance/"))).toBe(false);
+    expect(p.broken_links).toContainEqual({
+      src: "notes/links-to-secret",
+      dst: "finance/dup-secret",
+      src_draft: false,
+    });
+    expect(p.broken_links).toContainEqual({
+      src: "notes/links-to-secret",
+      dst: "notes/missing-one",
+      src_draft: false,
+    });
+    // hot: excludes finance/* and does NOT include notes/cold-public (only cited by hidden secretTask!)
+    expect(p.hot.some((c) => c.id.startsWith("finance/"))).toBe(false);
+    expect(p.hot.some((c) => c.id === "notes/cold-public")).toBe(false);
+    expect(p.hot.some((c) => c.id === "notes/dup-a")).toBe(true);
+    // stale & cold: exclude finance/* and still return visible notes/* even with small max_candidates
+    expect(p.stale.map((c) => c.id)).toEqual(["notes/stale-public"]);
+    expect(p.cold.map((c) => c.id)).toEqual(["notes/cold-public"]);
+    // scratch_candidates: excludes secretTask's scratch, keeps publicTask + agent scratch
+    expect(p.scratch_candidates?.some((s) => s.task_id === secretTask.id)).toBe(false);
+    expect(p.scratch_candidates?.some((s) => s.task_id === publicTask.id)).toBe(true);
+    const agentScratchCandidate = p.scratch_candidates?.find((s) => s.key === "agent-note");
+    expect(agentScratchCandidate).toBeDefined();
+
+    // --- 2. REST PATCH /api/v1/sleeps/{id} (sleep_apply): hidden => NOT_FOUND, read-only => FORBIDDEN ---
+    const applyRes = await req(app, "PATCH", `/api/v1/sleeps/${begun.sleep_id}`, {
+      token: sleeperTok,
+      body: {
+        ops: [
+          // 0: rewrite hidden draft => NOT_FOUND (BEFORE DRAFT_PROTECTED / VERSION_CONFLICT!)
+          { op: "rewrite", id: "finance/secret-draft", expected_version: 99, body: "x", why: "w" },
+          // 1: rewrite read-only => FORBIDDEN (BEFORE VERSION_CONFLICT!)
+          { op: "rewrite", id: "readonly/ref-to-dup", expected_version: 99, body: "x", why: "w" },
+          // 2: merge from hidden => NOT_FOUND
+          { op: "merge", from: "finance/dup-secret", into: "notes/dup-a", body: "m", why: "w" },
+          // 3: merge into hidden => NOT_FOUND
+          { op: "merge", from: "notes/dup-a", into: "finance/dup-secret", body: "m", why: "w" },
+          // 4: merge from read-only => FORBIDDEN
+          { op: "merge", from: "readonly/ref-to-dup", into: "notes/dup-a", body: "m", why: "w" },
+          // 5: merge into read-only => FORBIDDEN
+          { op: "merge", from: "notes/dup-a", into: "readonly/ref-to-dup", body: "m", why: "w" },
+          // 6: link from hidden src => NOT_FOUND
+          { op: "link", src: "finance/secret-linker", dst: "notes/a-orphan-public", weight: 0.8 },
+          // 7: link to hidden dst => NOT_FOUND
+          { op: "link", src: "notes/links-to-secret", dst: "finance/dup-secret", weight: 0.8 },
+          // 8: link from read-only src => FORBIDDEN
+          { op: "link", src: "readonly/ref-to-dup", dst: "notes/dup-a", weight: 0.8 },
+          // 9: salience on hidden => NOT_FOUND
+          { op: "salience", id: "finance/dup-secret", value: 0.9 },
+          // 10: salience on read-only => FORBIDDEN
+          { op: "salience", id: "readonly/ref-to-dup", value: 0.9 },
+          // 11: archive hidden => NOT_FOUND
+          { op: "archive", id: "finance/dup-secret", why: "w" },
+          // 12: archive read-only => FORBIDDEN
+          { op: "archive", id: "readonly/ref-to-dup", why: "w" },
+          // 13: retag hidden => NOT_FOUND
+          { op: "retag", id: "finance/dup-secret", tags: ["x"] },
+          // 14: retag read-only => FORBIDDEN
+          { op: "retag", id: "readonly/ref-to-dup", tags: ["x"] },
+          // 15: describe_section hidden => NOT_FOUND
+          { op: "describe_section", path: "finance", description: "Finance" },
+          // 16: describe_section read-only => FORBIDDEN
+          { op: "describe_section", path: "readonly", description: "RO" },
+          // 17: promote into hidden existing id => NOT_FOUND (NEVER VERSION_CONFLICT!)
+          {
+            op: "promote",
+            scratch_ref: agentScratchCandidate?.ref ?? "",
+            id: "finance/dup-secret",
+            why: "w",
+          },
+          // 18: promote into read-only prefix => FORBIDDEN
+          {
+            op: "promote",
+            scratch_ref: agentScratchCandidate?.ref ?? "",
+            id: "readonly/new-promoted",
+            why: "w",
+          },
+          // 19: valid merge on writable concepts (notes/dup-a -> notes/dup-b)
+          {
+            op: "merge",
+            from: "notes/dup-a",
+            into: "notes/dup-b",
+            body: "Merged public retry guide.",
+            why: "dedup writable",
+          },
+        ],
+      },
+    });
+    expect(applyRes.status).toBe(200);
+    const applied = (await applyRes.json()) as SleepApplyResult;
+    expect(applied.staged).toBe(1);
+    expect(applied.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "NOT_FOUND"],
+      [1, "FORBIDDEN"],
+      [2, "NOT_FOUND"],
+      [3, "NOT_FOUND"],
+      [4, "FORBIDDEN"],
+      [5, "FORBIDDEN"],
+      [6, "NOT_FOUND"],
+      [7, "NOT_FOUND"],
+      [8, "FORBIDDEN"],
+      [9, "NOT_FOUND"],
+      [10, "FORBIDDEN"],
+      [11, "NOT_FOUND"],
+      [12, "FORBIDDEN"],
+      [13, "NOT_FOUND"],
+      [14, "FORBIDDEN"],
+      [15, "NOT_FOUND"],
+      [16, "FORBIDDEN"],
+      [17, "NOT_FOUND"],
+      [18, "FORBIDDEN"],
+    ]);
+
+    // --- 3. Commit via REST PATCH end: merge rewrites writable inbound link ONLY, NOT hidden or read-only ---
+    const endRes = await req(app, "PATCH", `/api/v1/sleeps/${begun.sleep_id}`, {
+      token: sleeperTok,
+      body: { end: { commit: true, summary: "Consolidated public docs." } },
+    });
+    expect(endRes.status).toBe(200);
+    const ended = (await endRes.json()) as SleepEndResult;
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(1);
+
+    const afterRefs = await desk.changes.read({
+      ids: ["notes/ref-to-dup", "readonly/ref-to-dup", "finance/ref-to-dup"],
+    });
+    const byId = new Map(afterRefs.concepts.map((c) => [c.id, c]));
+    expect(byId.get("notes/ref-to-dup")?.body).toContain("dup-b");
+    expect(byId.get("readonly/ref-to-dup")?.body).toContain("dup-a");
+    expect(byId.get("finance/ref-to-dup")?.body).toContain("dup-a");
+
+    // --- 4. MCP sleeper tools enforce the same ACL, and unrestricted sleeper sees everything ---
+    await desk.changes.write("human:owner", {
+      id: "finance/new-after-sleep",
+      type: "Note",
+      title: "New Secret",
+      body: "Created after first sleep",
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/new-after-sleep",
+      type: "Note",
+      title: "New Public",
+      body: "Created after first sleep",
+    });
+
+    const restrictedMcp = new Client({ name: "sleeper-restricted", version: "0.0.1" });
+    await restrictedMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${sleeperTok}` } },
+      }),
+    );
+    cleanups.push(() => restrictedMcp.close());
+
+    const mcpBegin = await callSleeperOk(restrictedMcp, "sleep_begin", {});
+    expect(mcpBegin.packet.changed.map((c) => c.id)).toEqual(["notes/new-after-sleep"]);
+    const mcpApply = await callSleeperOk(restrictedMcp, "sleep_apply", {
+      sleep_id: mcpBegin.sleep_id,
+      ops: [
+        { op: "archive", id: "finance/new-after-sleep", why: "hidden" },
+        { op: "archive", id: "readonly/ref-to-dup", why: "readonly" },
+      ],
+    });
+    expect(mcpApply.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "NOT_FOUND"],
+      [1, "FORBIDDEN"],
+    ]);
+    await callSleeperOk(restrictedMcp, "sleep_end", {
+      sleep_id: mcpBegin.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+
+    // Unrestricted sleeper (no ACL rows) still sees finance/* and can stage ops on it
+    const openMcp = new Client({ name: "sleeper-open", version: "0.0.1" });
+    await openMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${openSleeperTok}` } },
+      }),
+    );
+    cleanups.push(() => openMcp.close());
+
+    const openBegin = await callSleeperOk(openMcp, "sleep_begin", {});
+    expect(openBegin.packet.changed.map((c) => c.id)).toContain("finance/new-after-sleep");
+    const openApply = await callSleeperOk(openMcp, "sleep_apply", {
+      sleep_id: openBegin.sleep_id,
+      ops: [{ op: "archive", id: "finance/new-after-sleep", why: "ok for unrestricted" }],
+    });
+    expect(openApply.staged).toBe(1);
+    expect(openApply.rejected).toEqual([]);
+    await callSleeperOk(openMcp, "sleep_end", {
+      sleep_id: openBegin.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
   });
 });

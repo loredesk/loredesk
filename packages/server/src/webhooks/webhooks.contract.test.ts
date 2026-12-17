@@ -2363,4 +2363,269 @@ describe("webhooks REST contracts and dispatcher", () => {
       next_attempt_at: expectedNextAttemptAt,
     });
   });
+
+  it("filters webhook deliveries at send time by creator ACL (D8): skips hidden events with seq gap, strips payload refs, reacts to ACL changes between enqueue and send, and keeps no-ACL creators unchanged", async () => {
+    const clock = createFakeClock("2026-12-17T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: {
+        lookup: PUBLIC_LOOKUP,
+        backoffMs: [30_000],
+        maxAttempts: 3,
+        maxConsecutiveFailures: 2,
+      },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:restricted", { withToken: true });
+    await desk.actors.addActor("human:open", { withToken: true });
+
+    // Pre-create projects before registering webhooks
+    await desk.projects.projectCreate("human:open", {
+      slug: "public-proj",
+      title: "Public Proj",
+      goal: "Visible",
+    });
+    await desk.projects.projectCreate("human:open", {
+      slug: "secret-proj",
+      title: "Secret Proj",
+      goal: "Hidden",
+    });
+
+    // Apply initial ACL on human:restricted (human:open has NO ACL rows)
+    await desk.acl.set("human:restricted", "finance/", "none");
+    await desk.acl.set("human:restricted", "projects/secret-proj", "none");
+
+    const whRestricted = await desk.webhooks.register("human:restricted", {
+      url: "https://hooks.example.com/restricted",
+      secret: "restricted-secret-16",
+    });
+    const whOpen = await desk.webhooks.register("human:open", {
+      url: "https://hooks.example.com/open",
+      secret: "open-secret-16ch",
+    });
+
+    const receivedRestricted: Array<{
+      seq: number;
+      kind: string;
+      concept_id: string | null;
+      payload: Record<string, unknown>;
+    }> = [];
+    const receivedOpen: Array<{
+      seq: number;
+      kind: string;
+      concept_id: string | null;
+      payload: Record<string, unknown>;
+    }> = [];
+    let failRestrictedRetryConcept = false;
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: PUBLIC_LOOKUP,
+      transport: async (opts) => {
+        const parsed = WebhookDeliveryBodySchema.parse(JSON.parse(opts.body));
+        if (opts.url.pathname === "/restricted") {
+          if (failRestrictedRetryConcept && parsed.concept_id === "notes/will-hide-on-retry") {
+            return { status: 500 };
+          }
+          receivedRestricted.push({
+            seq: parsed.seq,
+            kind: parsed.kind,
+            concept_id: parsed.concept_id,
+            payload: parsed.payload,
+          });
+        } else {
+          receivedOpen.push({
+            seq: parsed.seq,
+            kind: parsed.kind,
+            concept_id: parsed.concept_id,
+            payload: parsed.payload,
+          });
+        }
+        return { status: 200 };
+      },
+    });
+
+    // --- 1. Hidden concept, hidden-project task, deleted hidden-project task, and visible concept ---
+    const hiddenConceptWrite = await desk.changes.write("human:open", {
+      id: "finance/budget",
+      type: "Note",
+      body: "Secret numbers",
+    });
+    const visibleConceptWrite = await desk.changes.write("human:open", {
+      id: "notes/public",
+      type: "Note",
+      body: "Public note",
+    });
+    // D3 task under hidden project, then deleted (tombstone)
+    const deletedSecretTask = await desk.tasks.taskCreate("human:open", {
+      title: "Secret Ephemeral Task",
+      body: "Hidden by D3",
+      project: "projects/secret-proj",
+    });
+    await desk.changes.delete("human:open", { id: deletedSecretTask.id });
+
+    // Visible task blocked & unblocked by a hidden-project task -> payload.by must be stripped for restricted, preserved for open!
+    const visibleTask = await desk.tasks.taskCreate("human:open", {
+      title: "Visible Waiting Task",
+      body: "Public",
+      project: "projects/public-proj",
+    });
+    const hiddenBlocker = await desk.tasks.taskCreate("human:open", {
+      title: "Hidden Blocker Task",
+      body: "Secret",
+      project: "projects/secret-proj",
+      blocks: visibleTask.id,
+    });
+    await desk.tasks.taskClaim("human:open", { id: hiddenBlocker.id });
+    await desk.tasks.taskUpdate("human:open", {
+      id: hiddenBlocker.id,
+      state: "done",
+      result: "Secret answer",
+    });
+
+    // Mixed change reverted (touches notes/public + finance/budget) -> restricted gets only notes/public in concepts
+    const mixedBatch = await desk.changes.writeBatch("human:open", [
+      {
+        id: "notes/public",
+        type: "Note",
+        body: "Public v2",
+        expected_version: visibleConceptWrite.version,
+      },
+      {
+        id: "finance/budget",
+        type: "Note",
+        body: "Secret v2",
+        expected_version: hiddenConceptWrite.version,
+      },
+    ]);
+    await desk.changes.revert("human:open", mixedBatch.change ?? "c-0");
+
+    // Hidden-only change reverted -> skipped completely for restricted
+    await desk.changes.revert("human:open", hiddenConceptWrite.change);
+
+    await dispatcher.tick();
+
+    // Restricted receiver MUST NOT see finance/budget, deletedSecretTask, or hiddenBlocker anywhere
+    expect(receivedRestricted.some((e) => e.concept_id === "finance/budget")).toBe(false);
+    expect(receivedRestricted.some((e) => e.concept_id === deletedSecretTask.id)).toBe(false);
+    expect(receivedRestricted.some((e) => e.concept_id === hiddenBlocker.id)).toBe(false);
+    expect(JSON.stringify(receivedRestricted)).not.toContain("finance/budget");
+    expect(JSON.stringify(receivedRestricted)).not.toContain(deletedSecretTask.id);
+    expect(JSON.stringify(receivedRestricted)).not.toContain(hiddenBlocker.id);
+
+    // Restricted receiver DOES see notes/public and visibleTask, with a seq gap before notes/public
+    const openPublicEv = receivedOpen.find(
+      (e) => e.kind === "concept.written" && e.concept_id === "notes/public",
+    );
+    const openSecretEv = receivedOpen.find(
+      (e) => e.kind === "concept.written" && e.concept_id === "finance/budget",
+    );
+    const restrictedPublicEv = receivedRestricted.find(
+      (e) => e.kind === "concept.written" && e.concept_id === "notes/public",
+    );
+    expect(openSecretEv).toBeDefined();
+    expect(openPublicEv).toBeDefined();
+    expect(restrictedPublicEv).toBeDefined();
+    expect(restrictedPublicEv?.seq).toBe(openPublicEv?.seq);
+    // Receiver sees seq gap: finance/budget seq < notes/public seq and is absent
+    expect((openSecretEv?.seq ?? 0) < (restrictedPublicEv?.seq ?? 0)).toBe(true);
+    expect(receivedRestricted.some((e) => e.seq === openSecretEv?.seq)).toBe(false);
+
+    // Payload references stripped for restricted, preserved unchanged for no-ACL open creator
+    const restrictedBlocked = receivedRestricted.find(
+      (e) => e.kind === "task.blocked" && e.concept_id === visibleTask.id,
+    );
+    const openBlocked = receivedOpen.find(
+      (e) => e.kind === "task.blocked" && e.concept_id === visibleTask.id,
+    );
+    expect(restrictedBlocked).toBeDefined();
+    expect(restrictedBlocked?.payload.by).toBeUndefined();
+    expect(openBlocked?.payload.by).toBe(hiddenBlocker.id);
+
+    const restrictedUnblocked = receivedRestricted.find(
+      (e) => e.kind === "task.unblocked" && e.concept_id === visibleTask.id,
+    );
+    const openUnblocked = receivedOpen.find(
+      (e) => e.kind === "task.unblocked" && e.concept_id === visibleTask.id,
+    );
+    expect(restrictedUnblocked).toBeDefined();
+    expect(restrictedUnblocked?.payload.by).toBeUndefined();
+    expect(openUnblocked?.payload.by).toBe(hiddenBlocker.id);
+
+    // Mixed revert: restricted sees only ["notes/public"]; hidden-only revert skipped completely
+    const restrictedReverts = receivedRestricted.filter((e) => e.kind === "change.reverted");
+    const openReverts = receivedOpen.filter((e) => e.kind === "change.reverted");
+    expect(openReverts).toHaveLength(2);
+    expect(restrictedReverts).toHaveLength(1);
+    expect(restrictedReverts[0]?.payload.concepts).toEqual(["notes/public"]);
+
+    // Skipped deliveries are marked 'delivered' with no last_error and 0 attempts; webhook stays healthy
+    const restrictedDeliveries = await desk.webhooks.listDeliveries(whRestricted.id);
+    const skippedRow = restrictedDeliveries.find((d) => d.event_seq === openSecretEv?.seq);
+    expect(skippedRow).toMatchObject({ status: "delivered", attempts: 0 });
+    expect(skippedRow?.last_error).toBeUndefined();
+    const summaries = await desk.webhooks.list("human:restricted");
+    const restrictedSummary = summaries.find((w) => w.id === whRestricted.id);
+    expect(restrictedSummary?.disabled).toBe(false);
+    expect(restrictedSummary?.consecutive_failures).toBe(0);
+
+    // --- 2. ACL changed BETWEEN enqueue and send takes effect immediately ---
+    await desk.changes.write("human:open", {
+      id: "notes/will-hide-before-send",
+      type: "Note",
+      body: "Visible at enqueue time",
+    });
+    await desk.changes.write("human:open", {
+      id: "notes/stays-visible",
+      type: "Note",
+      body: "Always visible",
+    });
+    // Enqueue ONLY (do not send yet)
+    await desk.webhooks.enqueueNewEvents();
+    // Now hide notes/will-hide-before-send BEFORE sending
+    await desk.acl.set("human:restricted", "notes/will-hide-before-send", "none");
+
+    receivedRestricted.length = 0;
+    receivedOpen.length = 0;
+    await dispatcher.tick();
+
+    expect(receivedRestricted.map((e) => e.concept_id)).toEqual(["notes/stays-visible"]);
+    expect(receivedOpen.map((e) => e.concept_id)).toEqual([
+      "notes/will-hide-before-send",
+      "notes/stays-visible",
+    ]);
+
+    // --- 3. ACL changed DURING retry backoff takes effect on retry without failing/disabling ---
+    failRestrictedRetryConcept = true;
+    await desk.changes.write("human:open", {
+      id: "notes/will-hide-on-retry",
+      type: "Note",
+      body: "Fails attempt 1, then hidden before retry",
+    });
+    await desk.changes.write("human:open", {
+      id: "notes/after-retry-skip",
+      type: "Note",
+      body: "Delivered right after retry is skipped",
+    });
+
+    receivedRestricted.length = 0;
+    await dispatcher.tick(); // attempt 1 fails with HTTP 500 -> enters backoff
+    expect(receivedRestricted).toEqual([]);
+
+    // Restrict the concept BEFORE retry fires
+    await desk.acl.set("human:restricted", "notes/will-hide-on-retry", "none");
+    clock.advance(30_000);
+    await dispatcher.tick(); // retry is skipped via ACL without HTTP; next event delivered!
+
+    expect(receivedRestricted.map((e) => e.concept_id)).toEqual(["notes/after-retry-skip"]);
+    const afterSummaries = await desk.webhooks.list("human:restricted");
+    const afterRestricted = afterSummaries.find((w) => w.id === whRestricted.id);
+    expect(afterRestricted?.disabled).toBe(false);
+    expect(afterRestricted?.consecutive_failures).toBe(0);
+    expect(whOpen.id).toBeTruthy();
+  });
 });

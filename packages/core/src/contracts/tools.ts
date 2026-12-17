@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { LoredeskError } from "../errors.js";
+import { SLEEP_OP_REJECTION_CODES } from "../sleep/ops.js";
 import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
@@ -767,9 +768,11 @@ export const SleepApplyInputSchema = z.object({
   ops: z.array(SleepOpSchema).describe("Operations to validate and stage for commit on sleep_end"),
 });
 
+export const SleepOpRejectionCodeSchema = z.enum(SLEEP_OP_REJECTION_CODES);
+
 export const SleepRejectedOpSchema = z.object({
   index: z.number().int().nonnegative(),
-  code: z.string(),
+  code: SleepOpRejectionCodeSchema,
   message: z.string(),
 });
 

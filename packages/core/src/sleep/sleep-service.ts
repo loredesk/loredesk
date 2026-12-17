@@ -1,3 +1,12 @@
+import {
+  type AclView,
+  canReadSectionPath,
+  canWriteSectionPath,
+  effectiveConceptStateAccess,
+  effectiveLiveConceptAccess,
+  hasReadRestrictions,
+  hasWriteRestrictions,
+} from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import {
   type AgentWriteMode,
@@ -312,6 +321,41 @@ async function allocateReportId(
   throw new LoredeskError("INVALID_ID", `Unable to allocate dream journal id for ${date}`);
 }
 
+async function sleepOpConflictUnderAcl(
+  tx: Storage,
+  acl: AclView,
+  staged: StagedSleepOp,
+): Promise<string | undefined> {
+  const { op } = staged;
+  switch (op.op) {
+    case "rewrite":
+    case "salience":
+    case "archive":
+    case "retag":
+      return (await effectiveLiveConceptAccess(tx, acl, op.id)) === "write" ? undefined : op.id;
+    case "merge":
+      if ((await effectiveLiveConceptAccess(tx, acl, op.from)) !== "write") return op.from;
+      if ((await effectiveLiveConceptAccess(tx, acl, op.into)) !== "write") return op.into;
+      return undefined;
+    case "link":
+      if ((await effectiveLiveConceptAccess(tx, acl, op.src)) !== "write") return op.src;
+      if ((await effectiveLiveConceptAccess(tx, acl, op.dst)) === "none") return op.dst;
+      return undefined;
+    case "describe_section":
+      return canReadSectionPath(acl, op.path) && canWriteSectionPath(acl, op.path)
+        ? undefined
+        : op.path;
+    case "promote": {
+      if (acl.accessFor(op.id) !== "write") return op.id;
+      const meta = staged.promote ?? decodeScratchRef(op.scratch_ref);
+      if (meta?.scope === "task" && meta.task_id !== "") {
+        if ((await effectiveLiveConceptAccess(tx, acl, meta.task_id)) === "none") return op.id;
+      }
+      return undefined;
+    }
+  }
+}
+
 async function assertSleeperRole(tx: Storage, actorId: string): Promise<void> {
   const roleRow = await tx.get<{ role: string }>(
     "SELECT role FROM actor_roles WHERE actor = ? AND role = 'sleeper'",
@@ -435,10 +479,15 @@ export class SleepService {
    * - Computes and persists the dream packet in `sleeps` without modifying `concept_stats`
    *   or opening a `changes` row.
    */
-  async begin(actor: string, input: SleepBeginInput = {}): Promise<SleepBeginResult> {
+  async begin(
+    actor: string,
+    input: SleepBeginInput = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<SleepBeginResult> {
     const ref = parseActorId(actor);
     const leaseSeconds = validateLeaseSeconds(input.lease_seconds);
     const maxCandidates = validateMaxCandidates(input.max_candidates);
+    const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
 
     // Flush any buffered read counters before opening the sleep transaction so hot/stale/cold
     // reflect recent reads deterministically.
@@ -470,6 +519,8 @@ export class SleepService {
       const headRow = await tx.get<{ head: number | null }>("SELECT MAX(id) AS head FROM changes");
       const headChange = headRow?.head ?? 0;
 
+      // Keep work detection aligned with desk-wide `sleep.due` triggers; all packet sections
+      // below are filtered by the sleeper's ACL (D5).
       const workRow = await tx.get<{ id: number }>(
         "SELECT id FROM changes WHERE id > ? AND id <= ? AND kind <> 'sleep' LIMIT 1",
         [sinceChange, headChange],
@@ -480,6 +531,7 @@ export class SleepService {
           tx,
           now,
           Math.min(maxCandidates, SCRATCH_CANDIDATE_LIMIT),
+          readAcl,
         );
       }
       if (!workRow && (!scratchCandidates || scratchCandidates.length === 0)) {
@@ -500,6 +552,7 @@ export class SleepService {
         ...(scratchCandidates !== undefined
           ? { precomputed_scratch_candidates: scratchCandidates }
           : {}),
+        ...(readAcl !== null ? { acl: readAcl } : {}),
       });
 
       const leaseUntil = new Date(Date.parse(now) + leaseSeconds * 1000).toISOString();
@@ -546,9 +599,14 @@ export class SleepService {
    * Validates and stages operations in `sleeps.ops`. Nothing becomes visible in
    * concepts, links, stats, or sections until `sleep_end(commit: true)`.
    */
-  async apply(actor: string, input: SleepApplyInput): Promise<SleepApplyResult> {
+  async apply(
+    actor: string,
+    input: SleepApplyInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<SleepApplyResult> {
     const ref = parseActorId(actor);
     const sleepId = validateSleepId(input.sleep_id);
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
     if (!Array.isArray(input.ops)) {
       throw new LoredeskError("INVALID_ARGUMENT", "ops must be an array");
     }
@@ -625,6 +683,7 @@ export class SleepService {
             stagedPromoteIds,
             stagedPromoteNotes,
             ...(livePromotedNotes !== undefined ? { livePromotedNotes } : {}),
+            ...(writeAcl !== null ? { acl: writeAcl } : {}),
           });
           if (!check.ok) {
             rejected.push({
@@ -691,9 +750,14 @@ export class SleepService {
    *   draft dream journal in ONE `ChangeService` transaction (`kind = 'sleep'`), resets
    *   `concept_stats.reads_since_sleep` to 0, and emits `sleep.committed`.
    */
-  async end(actor: string, input: SleepEndInput): Promise<SleepEndResult> {
+  async end(
+    actor: string,
+    input: SleepEndInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<SleepEndResult> {
     const ref = parseActorId(actor);
     const sleepId = validateSleepId(input.sleep_id);
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
     if (typeof input.commit !== "boolean") {
       throw new LoredeskError("INVALID_ARGUMENT", "commit must be a boolean");
     }
@@ -804,6 +868,13 @@ export class SleepService {
             recordConflict(i, conflictedId, staged);
             continue;
           }
+          if (writeAcl !== null) {
+            const aclConflictId = await sleepOpConflictUnderAcl(tx, writeAcl, staged);
+            if (aclConflictId !== undefined) {
+              recordConflict(i, aclConflictId, staged);
+              continue;
+            }
+          }
 
           const { op } = staged;
           switch (op.op) {
@@ -876,6 +947,12 @@ export class SleepService {
               for (const inboundId of inboundIds) {
                 const srcCur = await scope.load(inboundId);
                 if (!srcCur || srcCur.row.status === "draft" || srcCur.row.status === "archived") {
+                  continue;
+                }
+                if (
+                  writeAcl !== null &&
+                  effectiveConceptStateAccess(writeAcl, inboundId, srcCur.state) !== "write"
+                ) {
                   continue;
                 }
                 const rewritten = rewriteMarkdownLinks(
