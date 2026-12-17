@@ -31,6 +31,59 @@ jobs:
             exit 1
           fi
 
+      # Pushing a v* tag starts this workflow before the npm release is published,
+      # and the MCP Registry rejects server.json until loredesk@<version> is visible on npm.
+      - name: Wait for npm package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.version // ""' server.json)"
+          package_version="$(jq -r '.packages[0].version // ""' server.json)"
+          if [ -z "$version" ] || [ "$version" = "null" ] || [ -z "$package_version" ] || [ "$package_version" = "null" ]; then
+            echo "::error::server.json must define non-empty .version and .packages[0].version (got .version='${version}', .packages[0].version='${package_version}')"
+            exit 1
+          fi
+          if [ "$version" != "$package_version" ]; then
+            echo "::error::server.json .version ('${version}') does not match .packages[0].version ('${package_version}')"
+            exit 1
+          fi
+
+          interval=30
+          timeout=1800
+          start_ts="$(date +%s)"
+          attempt=0
+
+          while true; do
+            attempt=$((attempt + 1))
+            elapsed=$(( $(date +%s) - start_ts ))
+            echo "Attempt ${attempt} (${elapsed}s elapsed): checking npm for loredesk@${version}..."
+
+            published=""
+            if output="$(npm view "loredesk@${version}" version --registry=https://registry.npmjs.org --prefer-online 2>/dev/null)"; then
+              published="$output"
+            fi
+
+            if [ "$published" = "$version" ]; then
+              elapsed=$(( $(date +%s) - start_ts ))
+              echo "Found loredesk@${version} on npm (attempt ${attempt}, ${elapsed}s elapsed)."
+              exit 0
+            fi
+
+            elapsed=$(( $(date +%s) - start_ts ))
+            if [ "$elapsed" -ge "$timeout" ]; then
+              echo "::error::loredesk@${version} did not appear on npm within 30 minutes. The npm package must be published first; afterwards, you can re-run this workflow via workflow_dispatch."
+              exit 1
+            fi
+
+            remaining=$((timeout - elapsed))
+            sleep_for="$interval"
+            if [ "$remaining" -lt "$sleep_for" ]; then
+              sleep_for="$remaining"
+            fi
+            echo "loredesk@${version} is not yet visible on npm; retrying in ${sleep_for}s..."
+            sleep "$sleep_for"
+          done
+
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
