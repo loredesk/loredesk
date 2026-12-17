@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { hashActorToken } from "./actors.js";
 import { createFakeClock } from "./clock.js";
 import { createDesk } from "./desk.js";
 import type { LoredeskError } from "./errors.js";
@@ -88,12 +89,71 @@ describe("ActorService and ChangeService draft-only mode", () => {
       const brandNew = await desk.actors.issueToken("agent:fresh");
       expect(brandNew.tokenIssued).toBe(true);
       expect(brandNew.rotated).toBe(false);
+      expect(brandNew.existedBefore).toBe(false);
+      expect(brandNew.previousTokenHash).toBeNull();
       expect(await desk.actors.resolveToken(brandNew.token ?? "")).toBe("agent:fresh");
 
       // Rejects invalid actor ids
       await expect(desk.actors.issueToken("not-valid")).rejects.toMatchObject({
         code: "INVALID_ID",
       } satisfies Partial<LoredeskError>);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("reports existedBefore and previousTokenHash atomically from inside the issueToken transaction", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    try {
+      // 1. Actor absent (without rotate)
+      const created = await desk.actors.issueToken("agent:absent");
+      expect(created.existedBefore).toBe(false);
+      expect(created.previousTokenHash).toBeNull();
+      expect(created.tokenIssued).toBe(true);
+      expect(created.rotated).toBe(false);
+
+      // 2. Actor absent (with rotate: true)
+      const createdWithRotate = await desk.actors.issueToken("agent:absent-rot", { rotate: true });
+      expect(createdWithRotate.existedBefore).toBe(false);
+      expect(createdWithRotate.previousTokenHash).toBeNull();
+      expect(createdWithRotate.tokenIssued).toBe(true);
+      expect(createdWithRotate.rotated).toBe(false);
+
+      // 3. Actor present without token (without rotate)
+      await desk.actors.ensureActor("agent:no-tok");
+      const firstIssue = await desk.actors.issueToken("agent:no-tok");
+      expect(firstIssue.existedBefore).toBe(true);
+      expect(firstIssue.previousTokenHash).toBeNull();
+      expect(firstIssue.tokenIssued).toBe(true);
+      expect(firstIssue.rotated).toBe(false);
+      const firstToken = firstIssue.token ?? "";
+
+      // 4. Actor present without token (with rotate: true)
+      await desk.actors.ensureActor("agent:no-tok-rot");
+      const firstIssueRot = await desk.actors.issueToken("agent:no-tok-rot", { rotate: true });
+      expect(firstIssueRot.existedBefore).toBe(true);
+      expect(firstIssueRot.previousTokenHash).toBeNull();
+      expect(firstIssueRot.tokenIssued).toBe(true);
+      expect(firstIssueRot.rotated).toBe(false);
+
+      // 5. Actor present with token (without rotate)
+      const preserved = await desk.actors.issueToken("agent:no-tok");
+      expect(preserved.existedBefore).toBe(true);
+      expect(preserved.previousTokenHash).toBe(hashActorToken(firstToken));
+      expect(preserved.tokenIssued).toBe(false);
+      expect(preserved.rotated).toBe(false);
+      expect(preserved.token).toBeUndefined();
+
+      // 6. Actor present with token (with rotate: true)
+      const rotated = await desk.actors.issueToken("agent:no-tok", { rotate: true });
+      expect(rotated.existedBefore).toBe(true);
+      expect(rotated.previousTokenHash).toBe(hashActorToken(firstToken));
+      expect(rotated.tokenIssued).toBe(true);
+      expect(rotated.rotated).toBe(true);
+      expect(rotated.token).toBeDefined();
+      expect(rotated.token).not.toBe(firstToken);
     } finally {
       await desk.close();
     }

@@ -653,4 +653,27 @@ describe("loredesk init & templates", () => {
     expect(res.code).toBe(1);
     expect(res.stderr).toContain(":memory:");
   });
+
+  it("creates missing parent directories on init but fails with a friendly one-line error when a parent ancestor is a file", async () => {
+    const dir = await makeTempDir("loredesk-init-parent-");
+    const nestedDb = join(dir, "new-dir", "sub", "lore.db");
+
+    const ok = await captureCli(["init", "--db", nestedDb], { env: {} });
+    expect(ok.code).toBe(0);
+    expect(ok.stderr).toBe("");
+    expect(existsSync(nestedDb)).toBe(true);
+
+    const blockingFile = join(dir, "not-a-dir");
+    await writeFile(blockingFile, "occupied", "utf8");
+    const blockedDb = join(blockingFile, "nested", "lore.db");
+
+    const blocked = await captureCli(["init", "--db", blockedDb], { env: {} });
+    expect(blocked.code).toBe(1);
+    expect(blocked.stdout).toBe("");
+    expect(blocked.stderr.trim().split("\n")).toHaveLength(1);
+    expect(blocked.stderr).toContain(blockedDb);
+    expect(blocked.stderr).toContain(`'${blockingFile}' exists and is not a directory`);
+    expect(blocked.stderr).not.toContain("ENOTDIR");
+    expect(blocked.stderr).not.toContain("EEXIST");
+  });
 });

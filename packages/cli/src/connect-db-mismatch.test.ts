@@ -958,7 +958,74 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(result.stderr).toContain("the local rollback failed");
     expect(result.stderr).toContain(`this run created the local database at ${resolve(dbB)}`);
     expect(result.stderr).toContain(stubUrl);
+    expect(result.stderr).not.toContain("previous token no longer works");
     expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+  });
+
+  it("warns on --rotate rollback failure that the previous token was replaced and no working token remains", async () => {
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-rb-rot-err-"));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    const dbB = join(dirB, "lore.db");
+
+    const setupDesk = await openDesk({ path: dbB });
+    let oldToken = "";
+    try {
+      const issued = await setupDesk.actors.issueToken("agent:rb-rot-err");
+      oldToken = issued.token ?? "";
+    } finally {
+      await setupDesk.close();
+    }
+    expect(oldToken).toMatch(/^ld_/);
+
+    const stubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbB });
+        try {
+          await concurrentDesk.storage.exec(
+            "CREATE TRIGGER fail_actor_update BEFORE UPDATE ON actors BEGIN SELECT RAISE(ABORT, 'simulated rotate rollback failure'); END;",
+          );
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const result = await captureCli(
+      ["connect", "agent:rb-rot-err", "--url", stubUrl, "--db", dbB, "--rotate", "--json"],
+      { env: {} },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      `note: could not roll back the token written to ${resolve(dbB)}`,
+    );
+    expect(result.stderr).toContain("simulated rotate rollback failure");
+    expect(result.stderr).toContain("401");
+    expect(result.stderr).toContain(`the local rollback in ${resolve(dbB)} failed`);
+    expect(result.stderr).toContain(
+      "The previous token no longer works because it was already replaced by the rotation, and the new token was rejected, so this actor currently has no working token until you re-run connect on the desk host.",
+    );
+    expect(result.stderr).toContain("--rotate");
+    expect(result.stderr).toContain(stubUrl);
+    expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    // Verify old token truly no longer resolves in dbB because the rollback failed
+    const deskCheck = await openDesk({ path: dbB });
+    try {
+      expect(await deskCheck.actors.resolveToken(oldToken)).toBeUndefined();
+    } finally {
+      await deskCheck.close();
+    }
   });
 
   it("prints no unverified note when health confirms matching db even if /orient returns 302 redirect", async () => {

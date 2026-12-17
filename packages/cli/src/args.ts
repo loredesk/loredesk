@@ -11,7 +11,7 @@ import {
   validateSleepMaxOps,
   validateSleepProtect,
 } from "@loredesk/core";
-import { DEFAULT_PUBLIC_RATE_LIMIT } from "@loredesk/server";
+import { DEFAULT_PUBLIC_RATE_LIMIT, normalizePublicUrl } from "@loredesk/server";
 
 export interface CliSleepConfig extends SleepConfig {
   maxOps: number;
@@ -30,6 +30,7 @@ export interface CliConfig {
   requireToken: boolean;
   publicRead: boolean;
   publicRateLimit: number;
+  publicUrl: string | undefined;
   trustProxy: boolean;
   sleep: CliSleepConfig;
 }
@@ -102,6 +103,17 @@ function parsePublicRateLimit(raw: string | undefined, fallback: number): number
   return value;
 }
 
+function parseOptionalPublicUrl(
+  flagRaw: string | undefined,
+  envRaw: string | undefined,
+): string | undefined {
+  if (flagRaw !== undefined) {
+    return normalizePublicUrl(flagRaw);
+  }
+  if (envRaw === undefined || envRaw.trim() === "") return undefined;
+  return normalizePublicUrl(envRaw);
+}
+
 function parseOptionalSleepEvery(raw: string | undefined): string | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const trimmed = raw.trim();
@@ -131,6 +143,68 @@ function parseSleepProtectFlag(raw: string | undefined): SleepProtectMode {
   return validateSleepProtect(raw.trim());
 }
 
+function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string): Error {
+  const target = raw !== undefined ? `${source} value '${raw}'` : `${source} value`;
+  const example = raw?.startsWith("-") ? `./${raw}` : "./-x";
+  return new Error(
+    `Invalid ${target}: database path must not start with '-' (use --db=<path> or ${example} if a relative file name starts with a dash).`,
+  );
+}
+
+function parseRawArgs(argv: readonly string[]) {
+  try {
+    return parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      strict: true,
+      options: {
+        help: { type: "boolean", short: "h", default: false },
+        version: { type: "boolean", short: "v", default: false },
+        db: { type: "string" },
+        port: { type: "string" },
+        host: { type: "string" },
+        as: { type: "string" },
+        "agent-writes": { type: "string" },
+        url: { type: "string" },
+        token: { type: "string" },
+        "require-token": { type: "boolean", default: false },
+        "public-read": { type: "boolean", default: false },
+        "public-rate-limit": { type: "string" },
+        "public-url": { type: "string" },
+        "trust-proxy": { type: "boolean", default: false },
+        "sleep-every": { type: "string" },
+        "sleep-after": { type: "string" },
+        "sleep-max-ops": { type: "string" },
+        "sleep-protect": { type: "string" },
+        "sleep-reads-scratch": { type: "boolean", default: false },
+        status: { type: "boolean", default: false },
+        rotate: { type: "boolean", default: false },
+        json: { type: "boolean", default: false },
+        "print-token": { type: "boolean", default: false },
+        mine: { type: "boolean", default: false },
+        "include-drafts": { type: "boolean", default: false },
+        "as-of": { type: "string" },
+        "default-type": { type: "string" },
+        "on-existing": { type: "string" },
+        log: { type: "string" },
+        name: { type: "string" },
+        template: { type: "string" },
+        role: { type: "string" },
+      },
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE" &&
+      error.message.includes("Option '--db' argument is ambiguous")
+    ) {
+      throw invalidLeadingDashDbError("--db");
+    }
+    throw error;
+  }
+}
+
 /**
  * Parses CLI argv with `LOREDESK_*` environment variable fallbacks.
  * Flags always override environment variables.
@@ -139,48 +213,22 @@ export function parseCliArgs(
   argv: readonly string[],
   env: Record<string, string | undefined> = process.env,
 ): ParsedCli {
-  const { values, positionals } = parseArgs({
-    args: [...argv],
-    allowPositionals: true,
-    strict: true,
-    options: {
-      help: { type: "boolean", short: "h", default: false },
-      version: { type: "boolean", short: "v", default: false },
-      db: { type: "string" },
-      port: { type: "string" },
-      host: { type: "string" },
-      as: { type: "string" },
-      "agent-writes": { type: "string" },
-      url: { type: "string" },
-      token: { type: "string" },
-      "require-token": { type: "boolean", default: false },
-      "public-read": { type: "boolean", default: false },
-      "public-rate-limit": { type: "string" },
-      "trust-proxy": { type: "boolean", default: false },
-      "sleep-every": { type: "string" },
-      "sleep-after": { type: "string" },
-      "sleep-max-ops": { type: "string" },
-      "sleep-protect": { type: "string" },
-      "sleep-reads-scratch": { type: "boolean", default: false },
-      status: { type: "boolean", default: false },
-      rotate: { type: "boolean", default: false },
-      json: { type: "boolean", default: false },
-      "print-token": { type: "boolean", default: false },
-      mine: { type: "boolean", default: false },
-      "include-drafts": { type: "boolean", default: false },
-      "as-of": { type: "string" },
-      "default-type": { type: "string" },
-      "on-existing": { type: "string" },
-      log: { type: "string" },
-      name: { type: "string" },
-      template: { type: "string" },
-      role: { type: "string" },
-    },
-  });
+  const { values, positionals } = parseRawArgs(argv);
 
   const command = positionals[0] ?? "serve";
   const restPositionals = positionals.length > 0 ? positionals.slice(1) : [];
   const explicitDb = values.db ?? env.LOREDESK_DB;
+  if (
+    explicitDb !== undefined &&
+    !values.help &&
+    !values.version &&
+    command !== "help" &&
+    explicitDb.startsWith("-") &&
+    !explicitDb.includes("/") &&
+    !explicitDb.includes("\\")
+  ) {
+    throw invalidLeadingDashDbError(values.db !== undefined ? "--db" : "LOREDESK_DB", explicitDb);
+  }
 
   const sleepEvery = parseOptionalSleepEvery(values["sleep-every"] ?? env.LOREDESK_SLEEP_EVERY);
   const sleepAfter = parsePositiveIntFlag(
@@ -224,6 +272,7 @@ export function parseCliArgs(
       values["public-rate-limit"] ?? env.LOREDESK_PUBLIC_RATE_LIMIT,
       DEFAULT_PUBLIC_RATE_LIMIT,
     ),
+    publicUrl: parseOptionalPublicUrl(values["public-url"], env.LOREDESK_PUBLIC_URL),
     trustProxy:
       values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
     sleep: sleepConfig,

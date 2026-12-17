@@ -8,6 +8,7 @@ import {
   tryResolveBearerActor,
 } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
+import { normalizePublicUrl, registerPublicPageRoutes } from "./pages/index.js";
 import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
 import { registerRestRoutes } from "./rest/routes.js";
 import { registerSecurityMiddleware } from "./security.js";
@@ -22,6 +23,11 @@ export interface CreateAppOptions {
   authMode?: AuthMode;
   /** Anonymous requests-per-minute limit in `public-read` mode (default 600; `0` disables). */
   publicRateLimit?: number;
+  /**
+   * Public base URL (e.g. `https://docs.example.com`) used for canonical, Open Graph,
+   * sitemap, and robots.txt absolute URLs in `public-read` mode.
+   */
+  publicUrl?: string;
   /**
    * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
    * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
@@ -44,6 +50,8 @@ export function createApp(options: CreateAppOptions): Hono {
   const authMode: AuthMode = options.authMode ?? "local";
   const publicRateLimit = options.publicRateLimit ?? DEFAULT_PUBLIC_RATE_LIMIT;
   const trustProxy = options.trustProxy ?? false;
+  const publicUrl =
+    options.publicUrl !== undefined ? normalizePublicUrl(options.publicUrl) : undefined;
 
   registerSecurityMiddleware(app, authMode);
 
@@ -93,9 +101,12 @@ export function createApp(options: CreateAppOptions): Hono {
       await next();
     };
 
-    // Only API (excluding GET/HEAD /api/v1/health) and MCP endpoints count toward the anonymous rate limit; static UI assets do not.
+    // API (excluding GET/HEAD /api/v1/health), MCP, and public pages/sitemap/robots count toward the anonymous rate limit; static UI assets do not.
     app.use("/api/v1/*", rateLimitMiddleware);
     app.use("/mcp", rateLimitMiddleware);
+    app.use("/p/*", rateLimitMiddleware);
+    app.use("/sitemap.xml", rateLimitMiddleware);
+    app.use("/robots.txt", rateLimitMiddleware);
   }
 
   app.get("/api/v1/health", async (c) => {
@@ -125,6 +136,13 @@ export function createApp(options: CreateAppOptions): Hono {
         : { desk: options.desk, defaultActor, authMode, version: options.version },
     ),
   );
+
+  if (authMode === "public-read") {
+    registerPublicPageRoutes(app, {
+      desk: options.desk,
+      ...(publicUrl !== undefined ? { publicUrl } : {}),
+    });
+  }
 
   registerStaticUi(app, options.uiDir);
 

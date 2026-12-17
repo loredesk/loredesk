@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, type Stats, statSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -119,6 +119,7 @@ export function formatHelp(): string {
     "  --require-token               Require Bearer token auth even on loopback (LOREDESK_REQUIRE_TOKEN=1)",
     "  --public-read                 Allow anonymous read-only access; writes need Bearer token (LOREDESK_PUBLIC_READ=1)",
     "  --public-rate-limit <rpm>     Anonymous requests/min in public-read mode (LOREDESK_PUBLIC_RATE_LIMIT, default 600; 0 disables)",
+    "  --public-url <url>            Public base URL for canonical/OG/sitemap/robots in public-read mode (LOREDESK_PUBLIC_URL)",
     "  --trust-proxy                 Trust CF-Connecting-IP / X-Forwarded-For for public-read rate limiting (LOREDESK_TRUST_PROXY=1; only behind a trusted proxy)",
     "  --as <actor>                  Actor id, e.g. agent:assistant or human:patryk (LOREDESK_AS)",
     "  --agent-writes <mode>         draft | published (LOREDESK_AGENT_WRITES, default published)",
@@ -361,7 +362,59 @@ function parseVersionArg(raw: string | undefined, label: string): number {
   return num;
 }
 
+function tryStatSync(targetPath: string): Stats | undefined {
+  try {
+    return statSync(targetPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function findNearestExistingAncestor(
+  dirPath: string,
+): { path: string; isDirectory: boolean } | undefined {
+  let current = dirPath;
+  while (true) {
+    try {
+      const info = statSync(current);
+      return { path: current, isDirectory: info.isDirectory() };
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? err.code : undefined;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return undefined;
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
+
+function assertDbPathUsable(rawDbPath: string, options: { allowMissingParent: boolean }): void {
+  if (rawDbPath === ":memory:") return;
+  const dbPath = resolve(rawDbPath);
+  const parentDir = dirname(dbPath);
+  const nearest = findNearestExistingAncestor(parentDir);
+
+  if (nearest !== undefined && !nearest.isDirectory) {
+    throw new Error(
+      `Cannot open database '${dbPath}': '${nearest.path}' exists and is not a directory.`,
+    );
+  }
+  if (!options.allowMissingParent && nearest !== undefined && nearest.path !== parentDir) {
+    throw new Error(
+      `Cannot open database '${dbPath}': parent directory '${parentDir}' does not exist.`,
+    );
+  }
+  if (tryStatSync(dbPath)?.isDirectory()) {
+    throw new Error(`Cannot open database '${dbPath}': path is a directory, not a file.`);
+  }
+}
+
 async function runServe(config: CliConfig, io: CliIo): Promise<number> {
+  assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const dbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
   const firstRun = dbPath !== ":memory:" && !existsSync(dbPath);
   const running = await startNodeServer({
@@ -375,6 +428,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     trustProxy: config.trustProxy,
     sleep: config.sleep,
     stderr: io.stderr,
+    ...(config.publicUrl !== undefined ? { publicUrl: config.publicUrl } : {}),
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
@@ -407,6 +461,9 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
   ) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
+  if (config.url === undefined) {
+    assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+  }
   const handle = await startStdioMcp({
     ...(config.actor !== undefined ? { actor: config.actor } : {}),
     dbPath: config.dbPath,
@@ -432,6 +489,7 @@ async function runWithDesk(
   config: CliConfig,
   fn: (desk: Awaited<ReturnType<typeof openDesk>>) => Promise<void>,
 ): Promise<void> {
+  assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const desk = await openDesk({
     path: config.dbPath,
     agentWrites: config.agentWrites,
@@ -483,7 +541,22 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             `Database already exists at ${dbPath}. Pick another path with --db <path> or delete the existing file first.`,
           );
         }
-        await mkdir(dirname(dbPath), { recursive: true });
+        assertDbPathUsable(dbPath, { allowMissingParent: true });
+        try {
+          await mkdir(dirname(dbPath), { recursive: true });
+        } catch (err) {
+          if (
+            err &&
+            typeof err === "object" &&
+            "code" in err &&
+            (err.code === "EEXIST" || err.code === "ENOTDIR")
+          ) {
+            throw new Error(
+              `Cannot open database '${dbPath}': a parent path component is not a directory.`,
+            );
+          }
+          throw err;
+        }
         const customDbPath = resolveCustomDbPath(flags.explicitDb);
         const desk = await openDesk({
           path: dbPath,
@@ -623,14 +696,13 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
         const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
         await runWithDesk(config, async (desk) => {
-          const previousActor = await desk.storage.get<{
-            token_hash: string | null;
-          }>("SELECT token_hash FROM actors WHERE id = ?", [normalizedActor]);
-
           const issued = await desk.actors.issueToken(normalizedActor, {
             rotate: flags.rotate,
             ...(flags.name !== undefined ? { name: flags.name } : {}),
           });
+          const previousActor = issued.existedBefore
+            ? { token_hash: issued.previousTokenHash }
+            : undefined;
 
           if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
             const verification = await verifyConnectToken(
