@@ -18,6 +18,7 @@ export {
   type FindRunningServerOptions,
   findRunningServer,
   findRunningServerInfo,
+  type ProbeServerOptions,
   probeServerHealth,
   probeServerInfo,
   type RunningServerInfo,
