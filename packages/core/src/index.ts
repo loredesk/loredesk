@@ -1,5 +1,6 @@
 export {
   ACL_ACCESS_LEVELS,
+  ACL_SQL_MAX_RULES,
   type AclAccess,
   type AclRule,
   AclService,
@@ -10,6 +11,8 @@ export {
   aclAccessRank,
   aclAllowsRead,
   aclAllowsWrite,
+  aclReadableConceptSql,
+  aclReadableIdSql,
   type ClassifiedChange,
   canReadConceptState,
   canReadSectionPath,
@@ -32,6 +35,8 @@ export {
   minAclAccess,
   normalizeAclPrefix,
   resolveAclAccess,
+  type SqlPredicate,
+  type SqlPredicateKind,
   summarizeVisibleConcepts,
   validateAclAccess,
 } from "./acl/index.js";

@@ -10,6 +10,7 @@ import {
 import type { Storage } from "../storage/types.js";
 import type { TaskRef } from "../tasks/types.js";
 import { type AclAccess, type AclView, canReadTask, effectiveTaskAccess } from "./matcher.js";
+import { ACL_SQL_MAX_RULES, aclReadableIdSql } from "./sql.js";
 
 /**
  * Fast-path check for read enforcement: returns true only when an ACL view is
@@ -157,18 +158,40 @@ function buildAclVisibility(acl: AclView, hiddenTaskIds: ReadonlySet<string>): A
 
 /**
  * Loads current-state ACL visibility for one request, resolving task project
- * inheritance (D3) in a single portable query.
+ * inheritance (D3). Up to `ACL_SQL_MAX_RULES` rules, resolves unreadable
+ * `project_id`s in SQL; above that threshold, falls back to loading all
+ * project-linked tasks and filtering in JS (matching `main`) so large rule sets
+ * avoid linear SQL overhead and SQLite's bind-parameter limit.
  */
 export async function loadCurrentAclVisibility(db: Storage, acl: AclView): Promise<AclVisibility> {
-  const rows = await db.all<{ concept_id: string; project_id: string }>(
-    "SELECT concept_id, project_id FROM tasks WHERE project_id IS NOT NULL",
-  );
-  const hiddenTaskIds = new Set<string>();
-  for (const row of rows) {
-    if (!canReadTask(acl, row.concept_id, row.project_id)) {
-      hiddenTaskIds.add(row.concept_id);
-    }
+  // OKF import permits project concepts outside `projects/`, so skip the tasks query
+  // only when no ACL rule has `access = "none"` (no project id can be unreadable).
+  if (!hasReadRestrictions(acl)) {
+    return buildAclVisibility(acl, new Set());
   }
+  if (acl.rules.length > ACL_SQL_MAX_RULES) {
+    const rows = await db.all<{ concept_id: string; project_id: string }>(
+      "SELECT concept_id, project_id FROM tasks WHERE project_id IS NOT NULL",
+    );
+    const hiddenTaskIds = new Set<string>();
+    for (const row of rows) {
+      if (!canReadTask(acl, row.concept_id, row.project_id)) {
+        hiddenTaskIds.add(row.concept_id);
+      }
+    }
+    return buildAclVisibility(acl, hiddenTaskIds);
+  }
+  const projectReadable = aclReadableIdSql(acl, "project_id");
+  const rows = await db.all<{ concept_id: string }>(
+    `SELECT concept_id FROM tasks WHERE project_id IS NOT NULL AND NOT (${projectReadable.sql})`,
+    projectReadable.params,
+  );
+  // Note: on the SQL path, `hiddenTaskIds` contains only tasks hidden by an unreadable
+  // project and does not include tasks hidden solely by their own id (those are excluded
+  // by `acl.canRead(id)` in `canReadId`), unlike the JS fallback above which includes both.
+  // This is harmless because `canReadId` is `acl.canRead(id) && !hiddenTaskIds.has(id)`
+  // (and `createEventAclContext` also checks `acl.canRead(id)` before `hiddenTaskIds.has(id)`).
+  const hiddenTaskIds = new Set<string>(rows.map((row) => row.concept_id));
   return buildAclVisibility(acl, hiddenTaskIds);
 }
 
