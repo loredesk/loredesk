@@ -231,20 +231,6 @@ export async function currentTaskFields(
   }
 
   const dependsOn = task.depends_on.filter((dep) => visibility.canReadId(dep));
-  let ready = true;
-  if (dependsOn.length > 0) {
-    const placeholders = dependsOn.map(() => "?").join(", ");
-    const depRows = await db.all<{ concept_id: string; state: TaskStateName }>(
-      `SELECT concept_id, state FROM tasks WHERE concept_id IN (${placeholders})`,
-      dependsOn,
-    );
-    const stateById = new Map(depRows.map((r) => [r.concept_id, r.state]));
-    ready = dependsOn.every((dep) => {
-      const state = stateById.get(dep);
-      return state === undefined || isFinished(state);
-    });
-  }
-
   const fields: TaskFields = {
     kind: task.kind,
     state: task.state,
@@ -252,7 +238,7 @@ export async function currentTaskFields(
     depends_on: dependsOn,
     priority: task.priority,
     refs: visibility.filterTaskRefs(task.refs, id),
-    ready,
+    ready: row ? row.ready === 1 : true,
   };
   if (task.assignee !== undefined) fields.assignee = task.assignee;
   if (task.project !== undefined && visibility.canReadId(task.project)) {

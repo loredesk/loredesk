@@ -1895,11 +1895,8 @@ async function historicalTaskFields(
   allConcepts: readonly HistoricalConcept[],
   visibility?: AclVisibility,
 ): Promise<TaskFields> {
-  const deps = visibility
-    ? task.depends_on.filter((dep) => visibility.canReadId(dep))
-    : task.depends_on;
   let ready = true;
-  for (const dep of deps) {
+  for (const dep of task.depends_on) {
     const past = await conceptAt(db, dep, changeId);
     const state = past?.state.task?.state;
     if (state !== undefined && !isFinished(state)) ready = false;
@@ -1913,7 +1910,7 @@ async function historicalTaskFields(
       kind: task.kind,
       state: task.state,
       created_by: task.created_by,
-      depends_on: deps,
+      depends_on: task.depends_on.filter((dep) => visibility.canReadId(dep)),
       priority: task.priority,
       refs: visibility.filterTaskRefs(task.refs, id),
       ready,

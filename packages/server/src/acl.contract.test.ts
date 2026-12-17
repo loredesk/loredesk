@@ -316,7 +316,7 @@ async function seedAclFixture(authMode: AuthMode = "token"): Promise<Fixture> {
   });
   clock.advance(1000);
 
-  // Visible task depending on the hidden task (depends_on & ready must ignore hidden dep)
+  // Visible task depending on the hidden task (depends_on hides hidden dep, ready stays real)
   // and with a ref pointing to finance/budget + a visible ref
   const visibleBlockedByDep = await desk.tasks.taskCreate("human:owner", {
     title: "Visible Task With Hidden Dep",
@@ -561,7 +561,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
         })
       ).json()) as Concept;
       expect(depTask.task?.depends_on).toEqual([]);
-      expect(depTask.task?.ready).toBe(true);
+      expect(depTask.task?.ready).toBe(false);
       expect(depTask.task?.refs).toEqual([
         { type: "pr", url: "https://example.com/pr/42", name: "Public PR" },
       ]);
@@ -624,7 +624,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(orient.sections.map((s) => s.path)).toContain("company");
     expect(orient.my_open_tasks.map((t) => t.id)).not.toContain(fx.hiddenTaskId);
     const depOpen = orient.my_open_tasks.find((t) => t.id === fx.visibleBlockedByDepTaskId);
-    expect(depOpen?.ready).toBe(true);
+    expect(depOpen?.ready).toBe(false);
     expect(orient.recent_changes.map((c) => c.id)).not.toContain(fx.pureHiddenChangeId);
     const mixedRecent = orient.recent_changes.find((c) => c.id === fx.mixedChangeId);
     expect(mixedRecent).toBeDefined();
@@ -739,7 +739,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     });
     const depItem = tasks.find((t) => t.id === fx.visibleBlockedByDepTaskId);
     expect(depItem?.depends_on).toEqual([]);
-    expect(depItem?.ready).toBe(true);
+    expect(depItem?.ready).toBe(false);
 
     const tasksInHiddenProj = await (
       await req(app, "GET", "/api/v1/tasks?project=projects/secret-proj", { token: tok })
@@ -3167,5 +3167,199 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(stdioTokRead.missing).toEqual(["finance/private-note"]);
     await stdioTokClient.close();
     await stdioTokHandle.close();
+  });
+
+  it("keeps task ready consistent with hidden dependencies across reads, export, and claim", async () => {
+    const clock = createFakeClock("2026-12-17T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:boss", { name: "Boss" });
+    const ops = await desk.actors.addActor("agent:ops", { name: "Ops", withToken: true });
+    const opsToken = requireToken(ops);
+
+    await desk.projects.projectCreate("human:boss", {
+      slug: "acme-q1-deal",
+      title: "Acme Q1 Deal",
+      goal: "Confidential deal tracking",
+    });
+    clock.advance(1000);
+
+    const hiddenDep = await desk.tasks.taskCreate("human:boss", {
+      title: "Finalize deal terms",
+      body: "Secret prerequisite in hidden project.",
+      project: "projects/acme-q1-deal",
+      assignee: "human:boss",
+    });
+    clock.advance(1000);
+
+    const visibleTask = await desk.tasks.taskCreate("human:boss", {
+      title: "Provision customer environment",
+      body: "Wait until deal prerequisite is complete.",
+      assignee: "agent:ops",
+      depends_on: [hiddenDep.id],
+    });
+    clock.advance(1000);
+
+    await desk.changes.tag("human:boss", "before-dep-done");
+    await desk.acl.set("agent:ops", "projects/acme-q1-deal", "none");
+
+    const app = createApp({ desk, authMode: "token" });
+    const srv = await startNodeServer({
+      desk,
+      authMode: "token",
+      host: "127.0.0.1",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => srv.close());
+
+    const client = new Client({ name: "ops-hidden-dep-mcp", version: "0.1.0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${opsToken}` } },
+      }),
+    );
+    cleanups.push(() => client.close());
+
+    // While hiddenDep is open: ready is false and depends_on is [] everywhere.
+    const restOrientBefore = (await (
+      await req(app, "GET", "/api/v1/orient", { token: opsToken })
+    ).json()) as OrientResult;
+    expect(restOrientBefore.my_open_tasks.map((t) => t.id)).toEqual([visibleTask.id]);
+    expect(restOrientBefore.my_open_tasks[0]?.ready).toBe(false);
+
+    const mcpOrientBefore = await callOk(client, "orient");
+    expect(mcpOrientBefore.my_open_tasks.map((t) => t.id)).toEqual([visibleTask.id]);
+    expect(mcpOrientBefore.my_open_tasks[0]?.ready).toBe(false);
+
+    const restListBefore = (
+      (await (await req(app, "GET", "/api/v1/tasks", { token: opsToken })).json()) as {
+        tasks: TaskListItem[];
+      }
+    ).tasks;
+    expect(restListBefore.map((t) => t.id)).toEqual([visibleTask.id]);
+    expect(restListBefore[0]?.ready).toBe(false);
+    expect(restListBefore[0]?.depends_on).toEqual([]);
+
+    const mcpListBefore = await callOk(client, "task_list");
+    expect(mcpListBefore.tasks.map((t) => t.id)).toEqual([visibleTask.id]);
+    expect(mcpListBefore.tasks[0]?.ready).toBe(false);
+    expect(mcpListBefore.tasks[0]?.depends_on).toEqual([]);
+
+    for (const suffix of ["", "?as_of=before-dep-done"]) {
+      const restRead = (await (
+        await req(app, "GET", `/api/v1/concepts/${visibleTask.id}${suffix}`, { token: opsToken })
+      ).json()) as Concept;
+      expect(restRead.task?.ready).toBe(false);
+      expect(restRead.task?.depends_on).toEqual([]);
+    }
+
+    for (const extra of [{}, { as_of: "before-dep-done" }]) {
+      const mcpRead = await callOk(client, "read", { ids: [visibleTask.id], ...extra });
+      expect(mcpRead.concepts).toHaveLength(1);
+      expect(mcpRead.concepts[0]?.task?.ready).toBe(false);
+      expect(mcpRead.concepts[0]?.task?.depends_on).toEqual([]);
+    }
+
+    for (const suffix of ["", "?as_of=before-dep-done"]) {
+      const expRes = await req(app, "GET", `/api/v1/export${suffix}`, { token: opsToken });
+      expect(expRes.status).toBe(200);
+      const files = extractTarGzEntries(new Uint8Array(await expRes.arrayBuffer()));
+      expect(files.has(`${hiddenDep.id}.md`)).toBe(false);
+      const taskMd = files.get(`${visibleTask.id}.md`) ?? "";
+      expect(taskMd).not.toBe("");
+      expect(taskMd).not.toContain("depends_on");
+      expect(taskMd).not.toContain(hiddenDep.id);
+    }
+
+    // Explicit claim => NOT_READY; claim-next => NOTHING_TO_CLAIM (REST & MCP).
+    const restExplicitClaim = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: opsToken,
+      body: { id: visibleTask.id },
+    });
+    expect(restExplicitClaim.status).toBe(409);
+    expect((await parseErr(restExplicitClaim)).error.code).toBe("NOT_READY");
+
+    const mcpExplicitClaim = await callErr(client, "task_claim", { id: visibleTask.id });
+    expect(mcpExplicitClaim.error.code).toBe("NOT_READY");
+
+    const restClaimNext = await req(app, "POST", "/api/v1/tasks/claim", {
+      token: opsToken,
+      body: {},
+    });
+    expect(restClaimNext.status).toBe(404);
+    expect((await parseErr(restClaimNext)).error.code).toBe("NOTHING_TO_CLAIM");
+
+    const mcpClaimNext = await callErr(client, "task_claim", {});
+    expect(mcpClaimNext.error.code).toBe("NOTHING_TO_CLAIM");
+
+    // Once the hidden dependency finishes, visibleTask becomes ready:true and claimable,
+    // while historical as_of=before-dep-done still reports ready:false and depends_on:[].
+    clock.advance(1000);
+    await desk.tasks.taskClaim("human:boss", { id: hiddenDep.id });
+    await desk.tasks.taskUpdate("human:boss", {
+      id: hiddenDep.id,
+      state: "done",
+      result: "Deal signed",
+    });
+
+    const restOrientAfter = (await (
+      await req(app, "GET", "/api/v1/orient", { token: opsToken })
+    ).json()) as OrientResult;
+    expect(restOrientAfter.my_open_tasks[0]?.id).toBe(visibleTask.id);
+    expect(restOrientAfter.my_open_tasks[0]?.ready).toBe(true);
+
+    const mcpOrientAfter = await callOk(client, "orient");
+    expect(mcpOrientAfter.my_open_tasks[0]?.id).toBe(visibleTask.id);
+    expect(mcpOrientAfter.my_open_tasks[0]?.ready).toBe(true);
+
+    const restListAfter = (
+      (await (await req(app, "GET", "/api/v1/tasks", { token: opsToken })).json()) as {
+        tasks: TaskListItem[];
+      }
+    ).tasks;
+    expect(restListAfter[0]?.id).toBe(visibleTask.id);
+    expect(restListAfter[0]?.ready).toBe(true);
+    expect(restListAfter[0]?.depends_on).toEqual([]);
+
+    const mcpListAfter = await callOk(client, "task_list");
+    expect(mcpListAfter.tasks[0]?.id).toBe(visibleTask.id);
+    expect(mcpListAfter.tasks[0]?.ready).toBe(true);
+    expect(mcpListAfter.tasks[0]?.depends_on).toEqual([]);
+
+    const restReadAfter = (await (
+      await req(app, "GET", `/api/v1/concepts/${visibleTask.id}`, { token: opsToken })
+    ).json()) as Concept;
+    expect(restReadAfter.task?.ready).toBe(true);
+    expect(restReadAfter.task?.depends_on).toEqual([]);
+
+    const mcpReadAfter = await callOk(client, "read", { ids: [visibleTask.id] });
+    expect(mcpReadAfter.concepts[0]?.task?.ready).toBe(true);
+    expect(mcpReadAfter.concepts[0]?.task?.depends_on).toEqual([]);
+
+    // Historical read before hiddenDep finished still computes real historical ready: false.
+    const restReadAsOfBefore = (await (
+      await req(app, "GET", `/api/v1/concepts/${visibleTask.id}?as_of=before-dep-done`, {
+        token: opsToken,
+      })
+    ).json()) as Concept;
+    expect(restReadAsOfBefore.task?.ready).toBe(false);
+    expect(restReadAsOfBefore.task?.depends_on).toEqual([]);
+
+    const mcpReadAsOfBefore = await callOk(client, "read", {
+      ids: [visibleTask.id],
+      as_of: "before-dep-done",
+    });
+    expect(mcpReadAsOfBefore.concepts[0]?.task?.ready).toBe(false);
+    expect(mcpReadAsOfBefore.concepts[0]?.task?.depends_on).toEqual([]);
+
+    // Claim-next now succeeds and returns ready:true, depends_on:[].
+    const claimed = await callOk(client, "task_claim", {});
+    expect(claimed.task.id).toBe(visibleTask.id);
+    expect(claimed.task.task.state).toBe("claimed");
+    expect(claimed.task.task.ready).toBe(true);
+    expect(claimed.task.task.depends_on).toEqual([]);
   });
 });

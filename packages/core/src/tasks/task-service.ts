@@ -816,7 +816,6 @@ export class TaskService {
         ids,
       );
       const depsByTask = new Map<string, string[]>();
-      const allVisibleDepIds = new Set<string>();
       for (const d of depRows) {
         if (visibility && !visibility.canReadId(d.depends_on)) continue;
         let list = depsByTask.get(d.task_id);
@@ -825,18 +824,6 @@ export class TaskService {
           depsByTask.set(d.task_id, list);
         }
         list.push(d.depends_on);
-        allVisibleDepIds.add(d.depends_on);
-      }
-
-      let depStateById: Map<string, TaskStateName> | undefined;
-      if (visibility && allVisibleDepIds.size > 0) {
-        const depIds = [...allVisibleDepIds];
-        const depPlaceholders = depIds.map(() => "?").join(", ");
-        const depStateRows = await db.all<{ concept_id: string; state: TaskStateName }>(
-          `SELECT concept_id, state FROM tasks WHERE concept_id IN (${depPlaceholders})`,
-          depIds,
-        );
-        depStateById = new Map(depStateRows.map((r) => [r.concept_id, r.state]));
       }
 
       const childRows = await db.all<{
@@ -862,12 +849,7 @@ export class TaskService {
 
       return effectiveRows.map(({ row, live, effectiveState }) => {
         const dependsOn = depsByTask.get(row.concept_id) ?? [];
-        const ready = visibility
-          ? dependsOn.every((dep) => {
-              const state = depStateById?.get(dep);
-              return state === undefined || isFinished(state);
-            })
-          : row.ready === 1;
+        const ready = row.ready === 1;
         // ASSUMPTION: under ACL, task body text written by others is returned as stored;
         // structured fields (depends_on, parent, blocks, project, children) never reveal hidden ids.
         const item: TaskListItem = {

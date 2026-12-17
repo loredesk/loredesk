@@ -14,7 +14,6 @@ import { leaseLive } from "../concepts/structured.js";
 import { formatChangeId, parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "./lifecycle.js";
-import { isFinished } from "./state.js";
 import type { TaskStateName } from "./types.js";
 
 export const DEFAULT_INBOX_LIMIT = 50;
@@ -438,49 +437,19 @@ export class InboxService {
          ORDER BY t.priority, t.due_at IS NULL, t.due_at, c.created_at, t.concept_id`,
         [actor, actor],
       );
-      const filteredMine: { row: (typeof tasks)[number]; live: boolean }[] = [];
+      const my_open_tasks: TaskSummary[] = [];
       for (const t of tasks) {
         if (acl && !canReadTask(acl, t.concept_id, t.project_id)) continue;
         const live = leaseLive(t, now);
         // assigned to me and open (an expired claim counts as open), or claimed by me
         const mine = live ? t.lease_owner === actor : t.assignee === actor;
         if (!mine) continue;
-        filteredMine.push({ row: t, live });
-      }
-
-      let visibleReadyByTask: Map<string, boolean> | undefined;
-      if (visibility && filteredMine.length > 0) {
-        const taskIds = filteredMine.map((item) => item.row.concept_id);
-        const placeholders = taskIds.map(() => "?").join(", ");
-        const depRows = await tx.all<{
-          task_id: string;
-          depends_on: string;
-          dep_state: TaskStateName;
-        }>(
-          `SELECT td.task_id, td.depends_on, dt.state AS dep_state
-           FROM task_deps td
-           JOIN tasks dt ON dt.concept_id = td.depends_on
-           WHERE td.task_id IN (${placeholders})`,
-          taskIds,
-        );
-        visibleReadyByTask = new Map<string, boolean>();
-        for (const id of taskIds) visibleReadyByTask.set(id, true);
-        for (const dep of depRows) {
-          if (!visibility.canReadId(dep.depends_on)) continue;
-          if (!isFinished(dep.dep_state)) visibleReadyByTask.set(dep.task_id, false);
-        }
-      }
-
-      const my_open_tasks: TaskSummary[] = [];
-      for (const { row: t, live } of filteredMine) {
         const summary: TaskSummary = {
           id: t.concept_id,
           state: live ? "claimed" : "open",
           kind: t.kind,
           priority: t.priority,
-          ready: visibleReadyByTask
-            ? (visibleReadyByTask.get(t.concept_id) ?? true)
-            : t.ready === 1,
+          ready: t.ready === 1,
         };
         if (t.title !== null) summary.title = t.title;
         if (t.project_id !== null) summary.project = t.project_id;
