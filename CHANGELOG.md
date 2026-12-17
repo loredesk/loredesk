@@ -8,12 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-<<<<<<< HEAD
 - Four new starter templates for `loredesk init --template <name>`: `support` (Customer Support Desk with product docs, SLA/refund policies, playbooks, canned replies, fictional customer records, and an ask-a-human goodwill refund escalation flow), `sales` (Sales Pipeline Desk with ICP, qualification criteria, pipeline stages, discovery guide, objection handling, and follow-up cadence), `research` (Research Desk with hypotheses, cited sources, literature notes, protocol, findings, and evidence matrix), and `maintainer` (Open-Source Maintainer Desk with roadmap principles, security reporting policy, triage rules, PR review checklist, contributor onboarding, release runbook, and GitHub issue/PR refs); CLI help now lists available templates dynamically. (#40)
 - Template gallery at `docs/templates.md` with previews of all seven starter templates and community contribution guidelines, generated deterministically from `templates/` by `scripts/template-gallery.mjs` (`pnpm templates:gallery`, with `--check` verification in `scripts/template-gallery.test.mjs`). (#40)
-=======
 - Public desk indexable knowledge pages in `public-read` mode: server-rendered, JavaScript-free HTML at `/p`, `/p/`, and `/p/<concept-id>` (with Open Graph and Twitter link-preview tags, embedded 512×512 preview image at `/p/og-image.png`, breadcrumb, updated date, public-only backlinks, and `"Powered by Loredesk"` footer), `/sitemap.xml`, `/robots.txt`, `--public-url` / `LOREDESK_PUBLIC_URL` for canonical absolute URLs, anonymous rate limiting on the new routes, and strict `PublicReadService` redaction leaving `local` and `token` modes unchanged (#42).
->>>>>>> origin/main
 - Claude Desktop `.mcpb` bundle (manifest, build script `scripts/build-mcpb.mjs`, CI workflow artifact `"loredesk-mcpb"`; nothing is published or attached to releases).
 - One-click HTTPS MCP install links for Cursor (`cursor.com/en/install-mcp`) and VS Code / VS Code Insiders (`vscode.dev/redirect`), a Gemini CLI extension manifest (`gemini-extension.json`) at the repository root, and ready-made config snippets for Windsurf (Devin Desktop) and Zed, documented in `docs/install.md` and linked from the README.
 
