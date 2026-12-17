@@ -1276,6 +1276,73 @@ describe("loredesk CLI", () => {
     expect(badPrefix.stderr).toContain("INVALID_ID");
   });
 
+  it("auto-creates reserved agent:anonymous on acl set, refuses tokens/roles, and excludes it from actor list", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-anon-acl-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "anon.db");
+    const missingDbPath = join(dir, "must-not-create.db");
+
+    // 1. loredesk acl set agent:anonymous '' none auto-creates the principal without prior actor add
+    const setRoot = await captureCli(
+      ["acl", "set", "agent:anonymous", "", "none", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(setRoot.code).toBe(0);
+    expect(JSON.parse(setRoot.stdout)).toEqual({
+      actor: "agent:anonymous",
+      prefix: "",
+      access: "none",
+    });
+
+    const setDocs = await captureCli(
+      ["acl", "set", "agent:anonymous", "docs/", "read", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(setDocs.code).toBe(0);
+
+    // 2. Rules remain visible via loredesk acl list
+    const aclList = await captureCli(["acl", "list", "--db", dbPath, "--json"], { env: {} });
+    expect(aclList.code).toBe(0);
+    expect(JSON.parse(aclList.stdout)).toEqual({
+      rules: [
+        { actor: "agent:anonymous", prefix: "", access: "none" },
+        { actor: "agent:anonymous", prefix: "docs/", access: "read" },
+      ],
+    });
+
+    // 3. agent:anonymous is excluded from loredesk actor list
+    await captureCli(["actor", "add", "human:owner", "--db", dbPath], { env: {} });
+    const actorList = await captureCli(["actor", "list", "--db", dbPath, "--json"], { env: {} });
+    expect(actorList.code).toBe(0);
+    const listedActors = (JSON.parse(actorList.stdout) as { actors: { id: string }[] }).actors;
+    expect(listedActors.map((a) => a.id)).toEqual(["human:owner"]);
+
+    // 4. Token issuance and role grants are refused with INVALID_INPUT
+    const addWithToken = await captureCli(
+      ["actor", "add", "agent:anonymous", "--print-token", "--db", dbPath],
+      { env: {} },
+    );
+    expect(addWithToken.code).toBe(1);
+    expect(addWithToken.stderr).toContain("INVALID_INPUT");
+    expect(addWithToken.stderr).toContain("cannot have a token");
+
+    const connectRemote = await captureCli(
+      ["connect", "agent:anonymous", "--url", "http://127.0.0.1:4747", "--db", missingDbPath],
+      { env: {} },
+    );
+    expect(connectRemote.code).toBe(1);
+    expect(connectRemote.stderr).toContain("INVALID_INPUT");
+    expect(connectRemote.stderr).toContain("cannot have a token");
+    await expect(readFile(missingDbPath)).rejects.toThrow();
+
+    const grantRole = await captureCli(
+      ["actor", "role", "grant", "agent:anonymous", "sleeper", "--db", dbPath],
+      { env: {} },
+    );
+    expect(grantRole.code).toBe(1);
+    expect(grantRole.stderr).toContain("INVALID_INPUT");
+  });
+
   it("refuses --url and LOREDESK_URL on acl commands without touching any local DB", async () => {
     const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-acl-url-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));

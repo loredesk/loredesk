@@ -7,6 +7,7 @@ export {
   type AclUnsetResult,
   type AclView,
   type AclVisibility,
+  ANONYMOUS_ACL_ACTOR,
   aclAccessRank,
   aclAllowsRead,
   aclAllowsWrite,

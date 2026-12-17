@@ -1,6 +1,18 @@
 import { createTwoFilesPatch } from "diff";
 import type { Definition, Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import {
+  type AclRule,
+  type AclView,
+  type AclVisibility,
+  ANONYMOUS_ACL_ACTOR,
+  canReadConceptState,
+  canReadSectionPath,
+  canReadTask,
+  createAclView,
+  hasReadRestrictions,
+  loadCurrentAclVisibility,
+} from "./acl/index.js";
 import type { Clock } from "./clock.js";
 import {
   fallbackPublicConcepts,
@@ -47,7 +59,7 @@ import {
   type GraphResult,
   type GraphService,
 } from "./graph/graph-service.js";
-import { formatChangeId, parseChangeId } from "./ids.js";
+import { formatChangeId, isValidConceptId, parseChangeId } from "./ids.js";
 import {
   type DraftResolutionContext,
   extractLinksWithUrls,
@@ -193,18 +205,324 @@ function escapeRegex(literal: string): string {
 }
 
 interface RedactionContext {
+  readonly acl: AclView | null;
   readonly publicConceptIds: ReadonlySet<string>;
   readonly draftOnlyIds: ReadonlySet<string>;
   readonly draftCtx: DraftResolutionContext;
+  /** Prefix-only target-reference check (draft-only OR hidden by anonymous ACL prefix). */
+  isHiddenTargetRef(id: string): boolean;
   redactText(text: string): string;
   redactMarkdown(body: string, fromId: string): string;
   sanitizeTaskRefs(refs: readonly TaskRef[], fromId: string): TaskRef[];
   sanitizeState(id: string, state: ConceptState): ConceptState;
 }
 
+/**
+ * Loads the anonymous principal's ACL view per request (read-only, no caching).
+ * Returns `null` on the fast path when `agent:anonymous` has no `"none"` rules.
+ */
+async function loadAnonymousAcl(db: Storage): Promise<AclView | null> {
+  const rows = await db.all<AclRule>(
+    "SELECT actor, prefix, access FROM acl WHERE actor = ? ORDER BY prefix ASC",
+    [ANONYMOUS_ACL_ACTOR],
+  );
+  if (rows.length === 0) return null;
+  const view = createAclView(ANONYMOUS_ACL_ACTOR, rows);
+  return hasReadRestrictions(view) ? view : null;
+}
+
 interface TextRedactor {
   redact(text: string): string;
   hasSecret(text: string): boolean;
+}
+
+const ID_CHAR_RE = /[a-zA-Z0-9_-]/;
+const TOKEN_CHAR_RE = /[a-zA-Z0-9_./%-]/;
+const AFTER_BLOCK_RE = /[a-zA-Z0-9_/-]/;
+
+function isPercentSlash(text: string, i: number): boolean {
+  return text[i] === "%" && text[i + 1] === "2" && (text[i + 2] === "f" || text[i + 2] === "F");
+}
+
+const HASH_BASE_1 = 0x01000193;
+const HASH_BASE_2 = 0x5bd1e995;
+
+/**
+ * Per-text index that lets every candidate check run in O(1) after O(n) preprocessing:
+ * - `pathEnd[x]`: end of the concept-id-like path starting at `x` (id chars, `/`, `%2f`),
+ *   capped at the end of the token run containing `x`. Equals `x` if nothing can be read.
+ * - prefix hashes over the lowercased text with every `%2f` (case-insensitive) folded to `/`,
+ *   so the normalized id of any span is compared through its hash and length, and the
+ *   actual string is only built when a hidden id has the same hash and length.
+ */
+interface ScanIndex {
+  pathEnd: Int32Array;
+  unit: Uint8Array;
+  pos: Int32Array;
+  h1: Float64Array;
+  h2: Float64Array;
+  p1: Float64Array;
+  p2: Float64Array;
+}
+
+function buildScanIndex(text: string): ScanIndex {
+  const n = text.length;
+  const pathEnd = new Int32Array(n + 1);
+  const unit = new Uint8Array(n + 1);
+  const pos = new Int32Array(n + 1);
+  const h1 = new Float64Array(n + 2);
+  const h2 = new Float64Array(n + 2);
+  const p1 = new Float64Array(n + 2);
+  const p2 = new Float64Array(n + 2);
+  unit.fill(1);
+  p1[0] = 1;
+  p2[0] = 1;
+  let m = 0;
+  let i = 0;
+  while (i < n) {
+    if (!TOKEN_CHAR_RE.test(text[i] as string)) {
+      pos[i] = m;
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && TOKEN_CHAR_RE.test(text[j] as string)) j++;
+    // pathEnd within this run, from the right.
+    pathEnd[j] = j;
+    for (let x = j - 1; x >= i; x--) {
+      const c = text[x] as string;
+      if (ID_CHAR_RE.test(c) || c === "/") {
+        pathEnd[x] = pathEnd[x + 1] as number;
+      } else if (isPercentSlash(text, x) && x + 3 <= j) {
+        pathEnd[x] = pathEnd[x + 3] as number;
+      } else {
+        pathEnd[x] = x;
+      }
+    }
+    // Normalized units.
+    let x = i;
+    while (x < j) {
+      pos[x] = m;
+      let code: number;
+      if (isPercentSlash(text, x) && x + 3 <= j) {
+        unit[x + 1] = 0;
+        unit[x + 2] = 0;
+        pos[x + 1] = m;
+        pos[x + 2] = m;
+        code = 47;
+        x += 3;
+      } else {
+        const c = text[x] as string;
+        code = c >= "A" && c <= "Z" ? c.charCodeAt(0) + 32 : c.charCodeAt(0);
+        x++;
+      }
+      h1[m + 1] = (Math.imul(h1[m] as number, HASH_BASE_1) + code) >>> 0;
+      h2[m + 1] = (Math.imul(h2[m] as number, HASH_BASE_2) + code) >>> 0;
+      p1[m + 1] = Math.imul(p1[m] as number, HASH_BASE_1) >>> 0;
+      p2[m + 1] = Math.imul(p2[m] as number, HASH_BASE_2) >>> 0;
+      m++;
+    }
+    pos[j] = m;
+    i = j;
+  }
+  pathEnd[n] = n;
+  pos[n] = m;
+  return { pathEnd, unit, pos, h1, h2, p1, p2 };
+}
+
+interface HiddenIndex {
+  byKey: Map<string, string[]>;
+  lengths: Set<number>;
+}
+
+function hashId(id: string): string {
+  let a = 0;
+  let b = 0;
+  for (let k = 0; k < id.length; k++) {
+    const code = id.charCodeAt(k);
+    a = (Math.imul(a, HASH_BASE_1) + code) >>> 0;
+    b = (Math.imul(b, HASH_BASE_2) + code) >>> 0;
+  }
+  return `${id.length}:${a}:${b}`;
+}
+
+function buildHiddenIndex(hidden: ReadonlySet<string>): HiddenIndex {
+  const byKey = new Map<string, string[]>();
+  const lengths = new Set<number>();
+  for (const id of hidden) {
+    const key = hashId(id);
+    const list = byKey.get(key);
+    if (list) list.push(id);
+    else byKey.set(key, [id]);
+    lengths.add(id.length);
+  }
+  return { byKey, lengths };
+}
+
+function rangeHash(ix: ScanIndex, a: number, b: number, base: 1 | 2): number {
+  const h = base === 1 ? ix.h1 : ix.h2;
+  const p = base === 1 ? ix.p1 : ix.p2;
+  return ((h[b] as number) - Math.imul(h[a] as number, p[b - a] as number)) >>> 0;
+}
+
+/**
+ * Checks whether the normalized id path text[a..b) is a hidden id, in O(1) unless a hidden id
+ * has the same length and both hashes. `lit` is a literal lowercase prefix (used when the
+ * candidate starts inside a `%2f` sequence, whose `%` lies before `a`).
+ */
+function isHiddenSpan(
+  text: string,
+  ix: ScanIndex,
+  hiddenIdx: HiddenIndex,
+  a: number,
+  b: number,
+  lit: string,
+): boolean {
+  let na: number;
+  let nb: number;
+  if (lit === "") {
+    na = ix.pos[a] as number;
+    nb = ix.pos[b] as number;
+  } else {
+    // `a` is the `2` of `%2f`; literal `2`, literal `f`, then units from a + 2.
+    na = -1;
+    nb = ix.pos[b] as number;
+  }
+  let len: number;
+  let k1: number;
+  let k2: number;
+  if (lit === "") {
+    len = nb - na;
+    k1 = rangeHash(ix, na, nb, 1);
+    k2 = rangeHash(ix, na, nb, 2);
+  } else {
+    const from = a + lit.length;
+    const ra = ix.pos[from] as number;
+    const restLen = from <= b ? nb - ra : 0;
+    len = lit.length + restLen;
+    k1 = 0;
+    k2 = 0;
+    for (let t = 0; t < lit.length; t++) {
+      const code = lit.charCodeAt(t);
+      k1 = (Math.imul(k1, HASH_BASE_1) + code) >>> 0;
+      k2 = (Math.imul(k2, HASH_BASE_2) + code) >>> 0;
+    }
+    if (restLen > 0) {
+      k1 = (Math.imul(k1, ix.p1[restLen] as number) + rangeHash(ix, ra, nb, 1)) >>> 0;
+      k2 = (Math.imul(k2, ix.p2[restLen] as number) + rangeHash(ix, ra, nb, 2)) >>> 0;
+    }
+  }
+  if (!hiddenIdx.lengths.has(len)) return false;
+  const list = hiddenIdx.byKey.get(`${len}:${k1}:${k2}`);
+  if (list === undefined) return false;
+  const raw = lit + text.slice(a + lit.length, b);
+  const lower = raw.toLowerCase();
+  const id = lower.includes("%") ? lower.replace(/%2f/g, "/") : lower;
+  if (!id.includes("/")) return false;
+  return list.includes(id);
+}
+
+/**
+ * Checks a candidate starting at `s` (inside a token run ending at `runEnd`).
+ * Mirrors `(?:(?:\\.\\.?/)+|/)?(?:(?:api/v1/)?concepts/)?ID(?:\\.md)?` and additionally
+ * accepts a `p/` public-page route prefix. Returns the end of the matched text or -1.
+ */
+function matchHiddenCandidate(
+  text: string,
+  s: number,
+  runEnd: number,
+  ix: ScanIndex,
+  hiddenIdx: HiddenIndex,
+): number {
+  let p = s;
+  let sawRelative = false;
+  for (;;) {
+    if (text[p] === "." && text[p + 1] === "/") {
+      p += 2;
+      sawRelative = true;
+    } else if (text[p] === "." && text[p + 1] === "." && text[p + 2] === "/") {
+      p += 3;
+      sawRelative = true;
+    } else break;
+  }
+  if (!sawRelative && text[p] === "/") p++;
+  const starts = [p];
+  const rest = text.slice(p, Math.min(runEnd, p + 16)).toLowerCase();
+  if (rest.startsWith("api/v1/concepts/")) starts.push(p + 16);
+  if (rest.startsWith("concepts/")) starts.push(p + 9);
+  if (rest.startsWith("p/")) starts.push(p + 2);
+  for (const idStart of starts) {
+    const idEnd = Math.min(ix.pathEnd[idStart] as number, runEnd);
+    if (idEnd === idStart) continue;
+    // Optional `.md` suffix.
+    let matchEnd = idEnd;
+    if (
+      idEnd + 3 <= runEnd &&
+      text[idEnd] === "." &&
+      (text[idEnd + 1] === "m" || text[idEnd + 1] === "M") &&
+      (text[idEnd + 2] === "d" || text[idEnd + 2] === "D")
+    ) {
+      matchEnd = idEnd + 3;
+    }
+    if (matchEnd < text.length && AFTER_BLOCK_RE.test(text[matchEnd] as string)) continue;
+    // Candidate starting at the `2` of a `%2f`: the `%` is before it, so `2f` is literal.
+    // A candidate may start inside a `%2f` sequence (right after `%`, or right after a
+    // match); there the `%` lies before `idStart`, so the remaining `2`/`f` are literal.
+    let lit = "";
+    if (idStart > 0 && (ix.unit[idStart] as number) === 0) {
+      if (text[idStart] === "2") {
+        lit = idStart + 2 <= idEnd ? `2${(text[idStart + 1] as string).toLowerCase()}` : "2";
+      } else {
+        lit = (text[idStart] as string).toLowerCase();
+      }
+      if (lit.length > idEnd - idStart) lit = lit.slice(0, idEnd - idStart);
+    }
+    if (isHiddenSpan(text, ix, hiddenIdx, idStart, idEnd, lit)) return matchEnd;
+  }
+  return -1;
+}
+
+/**
+ * Replaces whole-token references to hidden concept ids with `[redacted]` in one linear pass.
+ */
+function redactHiddenIdTokens(text: string, hidden: ReadonlySet<string>): string {
+  if (text === "" || hidden.size === 0) return text;
+  const ix = buildScanIndex(text);
+  const hiddenIdx = buildHiddenIndex(hidden);
+  let out = "";
+  let copied = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    if (!TOKEN_CHAR_RE.test(text[i] as string)) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && TOKEN_CHAR_RE.test(text[j] as string)) j++;
+    let s = i;
+    let afterMatch = false;
+    while (s < j) {
+      // Candidate starts: the run start, any position right after `%`, and the position right
+      // after a match (kept for backward compatibility with the previous scanner).
+      const isStart = s === i || text[s - 1] === "%" || afterMatch;
+      afterMatch = false;
+      if (isStart) {
+        const end = matchHiddenCandidate(text, s, j, ix, hiddenIdx);
+        if (end !== -1) {
+          out += `${text.slice(copied, s)}${REDACTED}`;
+          copied = end;
+          s = end;
+          afterMatch = true;
+          continue;
+        }
+      }
+      s++;
+    }
+    i = j;
+  }
+  if (copied === 0) return text;
+  return out + text.slice(copied);
 }
 
 function buildTextRedactor(options: {
@@ -217,20 +535,19 @@ function buildTextRedactor(options: {
     .map(escapeRegex);
   const hashRe = hashPatterns.length > 0 ? new RegExp(hashPatterns.join("|"), "gi") : undefined;
 
-  // Redact only exact full `folder/slug` draft-only ids as whole tokens (including optional
-  // relative prefixes and/or `concepts/` / `api/v1/concepts/` route prefixes, percent-encoded
-  // slashes, or `.md`); ordinary prose, draft titles, bare folder names, and external URLs
-  // are never redacted.
-  const idPatterns = [...options.draftOnlyIds]
-    .filter((id) => id.includes("/"))
-    .sort((a, b) => b.length - a.length)
-    .map((id) => {
-      const escapedId = id.split("/").map(escapeRegex).join("(?:\\/|%2f)");
-      return `(?<![a-zA-Z0-9_./-])(?:(?:\\.\\.?\\/)+|\\/)?(?:(?:api\\/v1\\/)?concepts\\/)?${escapedId}(?:\\.md)?(?![a-zA-Z0-9_/-])`;
-    });
-  const idRe = idPatterns.length > 0 ? new RegExp(idPatterns.join("|"), "gi") : undefined;
+  // Redact only exact full `folder/slug` hidden (draft-only or anonymous-ACL-hidden) ids as
+  // whole tokens (including optional relative prefixes and/or `concepts/` /
+  // `api/v1/concepts/` / `p/` route prefixes, percent-encoded slashes, or `.md`); ordinary
+  // prose, draft titles, bare folder names, and external URLs are never redacted.
+  // A linear scan with a Set lookup replaces the former per-id alternation regex, which was
+  // superlinear and exceeded V8's regex size limit (~6.5k ids), failing with an error whose
+  // message contained every hidden id.
+  const hiddenIds = new Set<string>();
+  for (const id of options.draftOnlyIds) {
+    if (id.includes("/")) hiddenIds.add(id.toLowerCase());
+  }
 
-  const testRe = (re: RegExp, text: string): boolean => {
+  const hits = (re: RegExp, text: string): boolean => {
     re.lastIndex = 0;
     const hit = re.test(text);
     re.lastIndex = 0;
@@ -242,15 +559,13 @@ function buildTextRedactor(options: {
       if (text === "") return text;
       let out = text.replace(TOKEN_LITERAL_RE, REDACTED);
       if (hashRe) out = out.replace(hashRe, REDACTED);
-      if (idRe) out = out.replace(idRe, REDACTED);
-      return out;
+      return redactHiddenIdTokens(out, hiddenIds);
     },
     hasSecret(text: string): boolean {
       if (text === "") return false;
-      if (testRe(TOKEN_LITERAL_RE, text)) return true;
-      if (hashRe && testRe(hashRe, text)) return true;
-      if (idRe && testRe(idRe, text)) return true;
-      return false;
+      if (hits(TOKEN_LITERAL_RE, text)) return true;
+      if (hashRe && hits(hashRe, text)) return true;
+      return redactHiddenIdTokens(text, hiddenIds) !== text;
     },
   };
 }
@@ -437,10 +752,10 @@ function scanCodeRegionDraftLinks(
 function redactDraftLinks(
   body: string,
   fromId: string,
-  draftOnlyIds: ReadonlySet<string>,
+  hasHiddenTargets: boolean,
   draftCtx: DraftResolutionContext,
 ): string {
-  if (body === "" || draftOnlyIds.size === 0) return body;
+  if (body === "" || !hasHiddenTargets) return body;
   const tree = fromMarkdown(body);
   const definitions = new Map<string, Definition>();
   const docDefUrls = new Map<string, string>();
@@ -571,38 +886,90 @@ function refMentionsSecret(
   );
 }
 
-async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
-  const [publicIdRows, draftIdRows, tokenHashRows] = await Promise.all([
-    db.all<{ concept_id: string }>(
-      `SELECT DISTINCT concept_id FROM concept_revisions
+async function loadRedactionContext(
+  db: Storage,
+  acl: AclView | null = null,
+): Promise<RedactionContext> {
+  const [publicIdRows, draftIdRows, tokenHashRows, allRevIdRows, exposedTaskRows] =
+    await Promise.all([
+      db.all<{ concept_id: string }>(
+        `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
          AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
-    ),
-    db.all<{ concept_id: string }>(
-      `SELECT DISTINCT concept_id FROM concept_revisions
+      ),
+      db.all<{ concept_id: string }>(
+        `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
          AND json_extract(snapshot, '$.status') = 'draft'`,
-    ),
-    db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
-  ]);
+      ),
+      db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
+      acl !== null
+        ? db.all<{ concept_id: string }>("SELECT DISTINCT concept_id FROM concept_revisions")
+        : Promise.resolve([] as { concept_id: string }[]),
+      acl !== null
+        ? db.all<{ concept_id: string; project_id: string | null }>(
+            // Project of the latest non-draft revision: the state anonymous readers are shown
+            // (live published state, published fallback behind a pending draft, or last state
+            // of a deleted task).
+            `SELECT r.concept_id AS concept_id, json_extract(r.snapshot, '$.task.project') AS project_id
+           FROM concept_revisions r
+           WHERE r.snapshot IS NOT NULL
+             AND json_extract(r.snapshot, '$.task') IS NOT NULL
+             AND COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft'
+             AND r.version = (
+               SELECT MAX(r2.version) FROM concept_revisions r2
+               WHERE r2.concept_id = r.concept_id
+                 AND r2.snapshot IS NOT NULL
+                 AND COALESCE(json_extract(r2.snapshot, '$.status'), 'published') <> 'draft'
+             )`,
+          )
+        : Promise.resolve([] as { concept_id: string; project_id: string | null }[]),
+    ]);
 
-  const publicConceptIds = new Set(publicIdRows.map((r) => r.concept_id));
+  const rawPublicIds = new Set(publicIdRows.map((r) => r.concept_id));
   const draftOnlyIds = new Set<string>();
   for (const row of draftIdRows) {
-    if (!publicConceptIds.has(row.concept_id)) draftOnlyIds.add(row.concept_id);
+    if (!rawPublicIds.has(row.concept_id)) draftOnlyIds.add(row.concept_id);
   }
+  const publicConceptIds =
+    acl === null ? rawPublicIds : new Set([...rawPublicIds].filter((id) => acl.canRead(id)));
+
+  const redactedIds = new Set<string>(draftOnlyIds);
+  // D3: tasks hidden only through their project are hidden as concepts for anonymous
+  // readers, so their ids are redacted from content and links exactly like prefix-hidden ids.
+  const d3HiddenTaskIds = new Set<string>();
+  if (acl !== null) {
+    for (const row of allRevIdRows) {
+      if (!acl.canRead(row.concept_id)) {
+        redactedIds.add(row.concept_id);
+      }
+    }
+    for (const row of exposedTaskRows) {
+      if (row.project_id !== null && !canReadTask(acl, row.concept_id, row.project_id)) {
+        d3HiddenTaskIds.add(row.concept_id.toLowerCase());
+        redactedIds.add(row.concept_id);
+      }
+    }
+  }
+
   const tokenHashes = tokenHashRows
     .map((r) => r.token_hash)
     .filter((h) => typeof h === "string" && h.length > 0);
 
+  const isHiddenTargetRef = (id: string): boolean =>
+    draftOnlyIds.has(id) ||
+    (acl !== null && !acl.canRead(id)) ||
+    d3HiddenTaskIds.has(id.toLowerCase());
+
   const draftCtx: DraftResolutionContext = {
-    isDraft: (id) => draftOnlyIds.has(id),
+    isDraft: isHiddenTargetRef,
     isPublic: (id) => publicConceptIds.has(id),
   };
-  const textRedactor = buildTextRedactor({ draftOnlyIds, tokenHashes });
+  const textRedactor = buildTextRedactor({ draftOnlyIds: redactedIds, tokenHashes });
   const redactText = textRedactor.redact;
+  const hasHiddenLinkTargets = redactedIds.size > 0 || acl !== null;
   const redactMarkdown = (body: string, fromId: string): string =>
-    redactText(redactDraftLinks(body, fromId, draftOnlyIds, draftCtx));
+    redactText(redactDraftLinks(body, fromId, hasHiddenLinkTargets, draftCtx));
 
   const redactUnknown = (value: unknown): unknown => {
     if (typeof value === "string") return redactText(value);
@@ -640,9 +1007,11 @@ async function loadRedactionContext(db: Storage): Promise<RedactionContext> {
   };
 
   return {
+    acl,
     publicConceptIds,
     draftOnlyIds,
     draftCtx,
+    isHiddenTargetRef,
     redactText,
     redactMarkdown,
     sanitizeTaskRefs,
@@ -666,6 +1035,207 @@ function collectBacklinks(
     }
   }
   return map;
+}
+
+interface ClassifiedPublicChange {
+  visible: boolean;
+  hasHidden: boolean;
+  summary: string;
+}
+
+/**
+ * Creates a memoized ACL visibility checker for concept ids as exposed to anonymous
+ * `public-read` callers (checking published fallback state when the live revision is a draft,
+ * and the latest non-draft revision for deleted concepts).
+ */
+function createPublicConceptAclChecker(
+  db: Storage,
+  acl: AclView,
+  currentVisibility: AclVisibility,
+): (id: string) => Promise<boolean> {
+  const cache = new Map<string, boolean>();
+  return async (id: string): Promise<boolean> => {
+    if (!acl.canRead(id)) return false;
+    const cached = cache.get(id);
+    if (cached !== undefined) return cached;
+    const live = await db.get<{ status: ConceptStatus }>(
+      "SELECT status FROM concepts WHERE id = ?",
+      [id],
+    );
+    let visible: boolean;
+    if (live !== undefined) {
+      if (live.status === "draft") {
+        const fb = await publicConceptAt(db, id);
+        visible = fb !== undefined && canReadConceptState(acl, id, fb.state);
+      } else {
+        visible = currentVisibility.canReadId(id);
+      }
+    } else {
+      const rev = await db.get<{ snapshot: string }>(
+        `SELECT snapshot FROM concept_revisions
+         WHERE concept_id = ? AND snapshot IS NOT NULL
+           AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+         ORDER BY version DESC LIMIT 1`,
+        [id],
+      );
+      visible = rev === undefined ? true : canReadConceptState(acl, id, decodeMeta(rev.snapshot));
+    }
+    cache.set(id, visible);
+    return visible;
+  };
+}
+
+/**
+ * Classifies a batch of change ids for anonymous `public-read` + ACL visibility and
+ * mixed-change detection (draft OR ACL-hidden revisions/metadata).
+ */
+async function classifyPublicChangesForAcl(
+  db: Storage,
+  changeIds: readonly number[],
+  acl: AclView,
+  ctx: RedactionContext,
+  currentVisibility: AclVisibility,
+  canReadPublicConcept: (id: string) => Promise<boolean>,
+): Promise<Map<number, ClassifiedPublicChange>> {
+  const result = new Map<number, ClassifiedPublicChange>();
+  if (changeIds.length === 0) return result;
+
+  const placeholders = changeIds.map(() => "?").join(", ");
+  const [revRows, metaRows] = await Promise.all([
+    db.all<{
+      change_id: number;
+      concept_id: string;
+      version: number;
+      snapshot: string | null;
+      is_public: number;
+      current_title: string | null;
+      current_status: ConceptStatus | null;
+    }>(
+      `SELECT r.change_id, r.concept_id, r.version, r.snapshot,
+              CASE WHEN ${publicRevisionSql("r")} THEN 1 ELSE 0 END AS is_public,
+              c.title AS current_title, c.status AS current_status
+       FROM concept_revisions r
+       LEFT JOIN concepts c ON c.id = r.concept_id
+       WHERE r.change_id IN (${placeholders})
+       ORDER BY r.change_id DESC, r.concept_id ASC, r.version DESC`,
+      [...changeIds],
+    ),
+    db.all<{
+      change_id: number;
+      kind: "link" | "salience" | "section";
+      src: string;
+      dst: string;
+    }>(`SELECT change_id, kind, src, dst FROM change_meta WHERE change_id IN (${placeholders})`, [
+      ...changeIds,
+    ]),
+  ]);
+
+  const revsByChange = new Map<number, typeof revRows>();
+  for (const row of revRows) {
+    let list = revsByChange.get(row.change_id);
+    if (!list) {
+      list = [];
+      revsByChange.set(row.change_id, list);
+    }
+    list.push(row);
+  }
+  const metaByChange = new Map<number, typeof metaRows>();
+  for (const row of metaRows) {
+    let list = metaByChange.get(row.change_id);
+    if (!list) {
+      list = [];
+      metaByChange.set(row.change_id, list);
+    }
+    list.push(row);
+  }
+
+  const prevSnapshotCache = new Map<string, string | null>();
+  for (const changeId of changeIds) {
+    const revs = revsByChange.get(changeId) ?? [];
+    const metas = metaByChange.get(changeId) ?? [];
+    const seenConcepts = new Set<string>();
+    const visibleNames: string[] = [];
+    let hasHidden = false;
+
+    for (const rev of revs) {
+      if (seenConcepts.has(rev.concept_id)) continue;
+      seenConcepts.add(rev.concept_id);
+
+      if (rev.is_public === 0) {
+        hasHidden = true;
+        continue;
+      }
+
+      let aclVisible = acl.canRead(rev.concept_id);
+      if (aclVisible) {
+        if (rev.snapshot !== null) {
+          aclVisible = canReadConceptState(acl, rev.concept_id, decodeMeta(rev.snapshot));
+        } else {
+          const cacheKey = `${rev.concept_id}@${rev.version}`;
+          let prevSnapshot = prevSnapshotCache.get(cacheKey);
+          if (prevSnapshot === undefined) {
+            const prev = await db.get<{ snapshot: string | null }>(
+              `SELECT snapshot FROM concept_revisions
+               WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
+                 AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+               ORDER BY version DESC LIMIT 1`,
+              [rev.concept_id, rev.version],
+            );
+            prevSnapshot = prev?.snapshot ?? null;
+            prevSnapshotCache.set(cacheKey, prevSnapshot);
+          }
+          if (prevSnapshot !== null) {
+            aclVisible = canReadConceptState(acl, rev.concept_id, decodeMeta(prevSnapshot));
+          }
+        }
+      }
+
+      if (!aclVisible) {
+        hasHidden = true;
+        continue;
+      }
+
+      if (
+        rev.current_status !== null &&
+        rev.current_status !== "draft" &&
+        rev.current_title !== null &&
+        currentVisibility.canReadId(rev.concept_id)
+      ) {
+        visibleNames.push(ctx.redactMarkdown(rev.current_title, ""));
+      } else if (rev.snapshot !== null) {
+        visibleNames.push(ctx.redactMarkdown(decodeMeta(rev.snapshot).title ?? rev.concept_id, ""));
+      } else {
+        visibleNames.push(rev.concept_id);
+      }
+    }
+
+    if (!hasHidden) {
+      for (const meta of metas) {
+        let metaVisible: boolean;
+        if (meta.kind === "section") {
+          metaVisible = canReadSectionPath(acl, meta.src);
+        } else if (meta.kind === "link") {
+          metaVisible =
+            (await canReadPublicConcept(meta.src)) && (await canReadPublicConcept(meta.dst));
+        } else {
+          metaVisible = await canReadPublicConcept(meta.src);
+        }
+        if (!metaVisible) {
+          hasHidden = true;
+          break;
+        }
+      }
+    }
+
+    const summary = visibleNames.slice(0, 3).join(", ") + (visibleNames.length > 3 ? ", …" : "");
+    result.set(changeId, {
+      visible: visibleNames.length > 0,
+      hasHidden,
+      summary,
+    });
+  }
+
+  return result;
 }
 
 async function summarizePublicChange(
@@ -762,9 +1332,9 @@ async function loadPublicTaskIndex(
   fallbacks?: readonly HistoricalConcept[],
   hiddenCurrentDraftIds?: ReadonlySet<string>,
 ): Promise<PublicTaskIndex> {
+  const acl = ctx.acl;
   const fbList = fallbacks ?? (await fallbackPublicConcepts(db));
   const hiddenCurrent = hiddenCurrentDraftIds ?? (await loadHiddenCurrentDraftIds(db, fbList));
-  const isHiddenDraft = (id: string): boolean => ctx.draftOnlyIds.has(id) || hiddenCurrent.has(id);
 
   const [nonDraftRows, nonDraftDepRows] = await Promise.all([
     db.all<TaskRow & { title: string | null; body: string; updated_at: string }>(
@@ -797,9 +1367,31 @@ async function loadPublicTaskIndex(
       fb.state.task !== undefined,
   );
 
+  // Pre-compute all ACL-hidden tasks (including D3 task-project inheritance on the exposed
+  // state) before building records so parent/blocks references to D3-hidden tasks are stripped.
+  const hiddenAclTaskIds = new Set<string>();
+  if (acl !== null) {
+    for (const row of nonDraftRows) {
+      if (!canReadTask(acl, row.concept_id, row.project_id)) {
+        hiddenAclTaskIds.add(row.concept_id);
+      }
+    }
+    for (const fb of fallbackTasks) {
+      if (!canReadTask(acl, fb.id, fb.state.task.project)) {
+        hiddenAclTaskIds.add(fb.id);
+      }
+    }
+  }
+
+  const isHiddenDraft = (id: string): boolean =>
+    ctx.isHiddenTargetRef(id) || hiddenCurrent.has(id) || hiddenAclTaskIds.has(id);
+
+  const visibleFallbackTasks =
+    acl !== null ? fallbackTasks.filter((fb) => !hiddenAclTaskIds.has(fb.id)) : fallbackTasks;
+
   // Leases are operational (not stored in revisions); check live lease only when the
   // last published revision itself was claimed.
-  const claimedFallbackIds = fallbackTasks
+  const claimedFallbackIds = visibleFallbackTasks
     .filter((fb) => fb.state.task.state === "claimed")
     .map((fb) => fb.id);
   const fallbackLeaseById = new Map<
@@ -824,6 +1416,7 @@ async function loadPublicTaskIndex(
   const tasks: PublicTaskRecord[] = [];
 
   for (const row of nonDraftRows) {
+    if (hiddenAclTaskIds.has(row.concept_id)) continue;
     const live = leaseLive(row, now);
     const effectiveState: TaskStateName = row.state === "claimed" && !live ? "open" : row.state;
     const record: PublicTaskRecord = {
@@ -849,7 +1442,7 @@ async function loadPublicTaskIndex(
     tasks.push(record);
   }
 
-  for (const fb of fallbackTasks) {
+  for (const fb of visibleFallbackTasks) {
     const task = fb.state.task;
     let effectiveState: TaskStateName = task.state;
     let leaseOwner: string | undefined;
@@ -907,6 +1500,9 @@ async function loadPublicTaskIndex(
 
   for (const t of tasks) {
     t.depends_on = t.depends_on.filter((dep) => stateById.has(dep));
+    // For anonymous public-read callers, `ready` is computed over visible `depends_on`
+    // (anonymous callers cannot claim tasks, so deriving `ready` from visible deps avoids
+    // leaking the existence or unfinished state of hidden draft or ACL-restricted deps).
     t.ready = t.depends_on.every((dep) => {
       const state = stateById.get(dep);
       return state === undefined || isFinished(state);
@@ -1058,20 +1654,89 @@ export class PublicReadService {
 
   async orient(): Promise<OrientResult> {
     const db = this.#storage;
-    const ctx = await loadRedactionContext(db);
+    const acl = await loadAnonymousAcl(db);
+    const ctx = await loadRedactionContext(db, acl);
     const counts = new Map<string, number>();
-    const sectionRows = await db.all<{ path: string; concepts: number }>(
-      `SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
-       FROM concepts
-       WHERE instr(id, '/') > 0 AND status = 'published'
-       GROUP BY path ORDER BY path`,
-    );
-    for (const row of sectionRows) {
-      counts.set(row.path, row.concepts);
+
+    if (acl === null) {
+      const sectionRows = await db.all<{ path: string; concepts: number }>(
+        `SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
+         FROM concepts
+         WHERE instr(id, '/') > 0 AND status = 'published'
+         GROUP BY path ORDER BY path`,
+      );
+      for (const row of sectionRows) {
+        counts.set(row.path, row.concepts);
+      }
+      const fallbacks = await fallbackPublicConcepts(db);
+      for (const fb of fallbacks) {
+        if (fb.state.status !== "published") continue;
+        const folder = folderOf(fb.id);
+        if (folder !== "") {
+          counts.set(folder, (counts.get(folder) ?? 0) + 1);
+        }
+      }
+      const sections = [...counts.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .map(([path, concepts]) => ({ path, concepts }));
+
+      const changes = await db.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        message: string | null;
+        has_hidden: number;
+      }>(
+        `SELECT ch.id, ch.at, ch.actor, ch.message,
+                CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
+         FROM changes ch
+         WHERE ${PUBLIC_CHANGE_EXISTS_SQL}
+         ORDER BY ch.id DESC LIMIT ?`,
+        [RECENT_CHANGES],
+      );
+      const recent_changes: OrientResult["recent_changes"] = [];
+      for (const change of changes) {
+        let title: string;
+        if (change.has_hidden === 1 || change.message === null || change.message === "") {
+          title = await summarizePublicChange(db, change.id, ctx);
+        } else {
+          title = ctx.redactMarkdown(change.message, "");
+        }
+        recent_changes.push({
+          id: formatChangeId(change.id),
+          title,
+          at: change.at,
+          author: change.actor ?? "system",
+        });
+      }
+
+      return {
+        actor: "anonymous",
+        sections,
+        my_open_tasks: [],
+        inbox_cursor: 0,
+        recent_changes,
+      };
     }
-    const fallbacks = await fallbackPublicConcepts(db);
+
+    const visibility = await loadCurrentAclVisibility(db, acl);
+    const canReadPublicConcept = createPublicConceptAclChecker(db, acl, visibility);
+    const [publishedRows, fallbacks] = await Promise.all([
+      db.all<{ id: string }>(
+        "SELECT id FROM concepts WHERE instr(id, '/') > 0 AND status = 'published'",
+      ),
+      fallbackPublicConcepts(db),
+    ]);
+    for (const row of publishedRows) {
+      if (!visibility.canReadId(row.id)) continue;
+      const folder = folderOf(row.id);
+      if (folder !== "") {
+        counts.set(folder, (counts.get(folder) ?? 0) + 1);
+      }
+    }
     for (const fb of fallbacks) {
       if (fb.state.status !== "published") continue;
+      if (!canReadConceptState(acl, fb.id, fb.state)) continue;
       const folder = folderOf(fb.id);
       if (folder !== "") {
         counts.set(folder, (counts.get(folder) ?? 0) + 1);
@@ -1081,34 +1746,57 @@ export class PublicReadService {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([path, concepts]) => ({ path, concepts }));
 
-    const changes = await db.all<{
-      id: number;
-      at: string;
-      actor: string | null;
-      message: string | null;
-      has_hidden: number;
-    }>(
-      `SELECT ch.id, ch.at, ch.actor, ch.message,
-              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
-       FROM changes ch
-       WHERE ${PUBLIC_CHANGE_EXISTS_SQL}
-       ORDER BY ch.id DESC LIMIT ?`,
-      [RECENT_CHANGES],
-    );
+    const batchSize = Math.max(RECENT_CHANGES * 2, 50);
+    let cursorId: number | undefined;
     const recent_changes: OrientResult["recent_changes"] = [];
-    for (const change of changes) {
-      let title: string;
-      if (change.has_hidden === 1 || change.message === null || change.message === "") {
-        title = await summarizePublicChange(db, change.id, ctx);
-      } else {
-        title = ctx.redactMarkdown(change.message, "");
+    while (recent_changes.length < RECENT_CHANGES) {
+      const clauses = [PUBLIC_CHANGE_EXISTS_SQL];
+      const params: number[] = [];
+      if (cursorId !== undefined) {
+        clauses.push("ch.id < ?");
+        params.push(cursorId);
       }
-      recent_changes.push({
-        id: formatChangeId(change.id),
-        title,
-        at: change.at,
-        author: change.actor ?? "system",
-      });
+      params.push(batchSize);
+      const batch = await db.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        message: string | null;
+      }>(
+        `SELECT ch.id, ch.at, ch.actor, ch.message
+         FROM changes ch
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY ch.id DESC LIMIT ?`,
+        params,
+      );
+      if (batch.length === 0) break;
+      const classified = await classifyPublicChangesForAcl(
+        db,
+        batch.map((r) => r.id),
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
+      );
+      for (const change of batch) {
+        const info = classified.get(change.id);
+        if (!info?.visible) continue;
+        const title =
+          info.hasHidden || change.message === null || change.message === ""
+            ? info.summary
+            : ctx.redactMarkdown(change.message, "");
+        recent_changes.push({
+          id: formatChangeId(change.id),
+          title,
+          at: change.at,
+          author: change.actor ?? "system",
+        });
+        if (recent_changes.length >= RECENT_CHANGES) break;
+      }
+      if (batch.length < batchSize) break;
+      const last = batch[batch.length - 1];
+      if (!last) break;
+      cursorId = last.id;
     }
 
     return {
@@ -1121,11 +1809,13 @@ export class PublicReadService {
   }
 
   async search(input: SearchInput): Promise<SearchResult> {
-    const ctx = await loadRedactionContext(this.#storage);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
     return this.#search.search(
       { ...input, include_drafts: false },
       {
         excludeDrafts: true,
+        acl,
         sanitizeDoc: (id: string, doc: SearchDocSnapshot): SearchDocSnapshot => {
           const clean: SearchDocSnapshot = {
             type: doc.type,
@@ -1141,9 +1831,14 @@ export class PublicReadService {
   }
 
   async read(input: ReadInput): Promise<ReadResult> {
+    const acl = await loadAnonymousAcl(this.#storage);
+    return this.#readWithAcl(input, acl);
+  }
+
+  async #readWithAcl(input: ReadInput, acl: AclView | null): Promise<ReadResult> {
     const db = this.#storage;
     const now = this.#clock.now();
-    const ctx = await loadRedactionContext(db);
+    const ctx = await loadRedactionContext(db, acl);
     const ids = uniqueInOrder(input.ids);
     const concepts: Concept[] = [];
     const missing: string[] = [];
@@ -1153,7 +1848,10 @@ export class PublicReadService {
       let snapshot: HistoricalConcept[] | undefined;
       let asOfDraftCtx: DraftResolutionContext | undefined;
       const allAt = async () => {
-        snapshot ??= await publicConceptsAt(db, changeId);
+        if (snapshot === undefined) {
+          const raw = await publicConceptsAt(db, changeId);
+          snapshot = acl ? raw.filter((c) => canReadConceptState(acl, c.id, c.state)) : raw;
+        }
         return snapshot;
       };
       const getAsOfDraftCtx = async (): Promise<DraftResolutionContext> => {
@@ -1172,7 +1870,7 @@ export class PublicReadService {
         const draftAtChangeIds = new Set(draftRows.map((r) => r.concept_id));
         asOfDraftCtx = {
           isDraft: (targetId) =>
-            ctx.draftOnlyIds.has(targetId) ||
+            ctx.isHiddenTargetRef(targetId) ||
             (draftAtChangeIds.has(targetId) && !visibleAtChange.has(targetId)),
           isPublic: (targetId) => visibleAtChange.has(targetId),
         };
@@ -1182,8 +1880,12 @@ export class PublicReadService {
         ? collectBacklinks(await allAt(), await getAsOfDraftCtx())
         : undefined;
       for (const id of ids) {
+        if (acl && !acl.canRead(id)) {
+          missing.push(id);
+          continue;
+        }
         const found = await publicConceptAt(db, id, changeId);
-        if (!found) {
+        if (!found || (acl && !canReadConceptState(acl, id, found.state))) {
           missing.push(id);
           continue;
         }
@@ -1210,7 +1912,7 @@ export class PublicReadService {
         }
         if (backlinks) {
           concept.backlinks = [...(backlinks.get(id) ?? [])]
-            .filter((src) => !ctx.draftOnlyIds.has(src))
+            .filter((src) => !ctx.isHiddenTargetRef(src))
             .sort();
         }
         concepts.push(concept);
@@ -1218,24 +1920,35 @@ export class PublicReadService {
       return { concepts, missing };
     }
 
-    let fallbacksCache: HistoricalConcept[] | undefined;
+    const visibility = acl ? await loadCurrentAclVisibility(db, acl) : null;
+    let rawFallbacksCache: HistoricalConcept[] | undefined;
+    let visibleFallbacksCache: HistoricalConcept[] | undefined;
     let hiddenCurrentDraftIdsCache: Set<string> | undefined;
     let currentDraftCtxCache: DraftResolutionContext | undefined;
     let taskIndexCache: PublicTaskIndex | undefined;
     let fallbackBacklinks: Map<string, Set<string>> | undefined;
-    const getFallbacks = async () => {
-      fallbacksCache ??= await fallbackPublicConcepts(db);
-      return fallbacksCache;
+    const getRawFallbacks = async () => {
+      rawFallbacksCache ??= await fallbackPublicConcepts(db);
+      return rawFallbacksCache;
+    };
+    const getVisibleFallbacks = async () => {
+      if (visibleFallbacksCache === undefined) {
+        const raw = await getRawFallbacks();
+        visibleFallbacksCache = acl
+          ? raw.filter((fb) => canReadConceptState(acl, fb.id, fb.state))
+          : raw;
+      }
+      return visibleFallbacksCache;
     };
     const getHiddenCurrentDraftIds = async () => {
-      hiddenCurrentDraftIdsCache ??= await loadHiddenCurrentDraftIds(db, await getFallbacks());
+      hiddenCurrentDraftIdsCache ??= await loadHiddenCurrentDraftIds(db, await getRawFallbacks());
       return hiddenCurrentDraftIdsCache;
     };
     const getCurrentDraftCtx = async (): Promise<DraftResolutionContext> => {
       if (currentDraftCtxCache !== undefined) return currentDraftCtxCache;
       const hiddenCurrent = await getHiddenCurrentDraftIds();
       currentDraftCtxCache = {
-        isDraft: (targetId) => ctx.draftOnlyIds.has(targetId) || hiddenCurrent.has(targetId),
+        isDraft: (targetId) => ctx.isHiddenTargetRef(targetId) || hiddenCurrent.has(targetId),
         isPublic: (targetId) => ctx.publicConceptIds.has(targetId) && !hiddenCurrent.has(targetId),
       };
       return currentDraftCtxCache;
@@ -1245,13 +1958,16 @@ export class PublicReadService {
         db,
         now,
         ctx,
-        await getFallbacks(),
+        await getRawFallbacks(),
         await getHiddenCurrentDraftIds(),
       );
       return taskIndexCache;
     };
     const getFallbackBacklinks = async () => {
-      fallbackBacklinks ??= collectBacklinks(await getFallbacks(), await getCurrentDraftCtx());
+      fallbackBacklinks ??= collectBacklinks(
+        await getVisibleFallbacks(),
+        await getCurrentDraftCtx(),
+      );
       return fallbackBacklinks;
     };
 
@@ -1269,6 +1985,7 @@ export class PublicReadService {
       const targetLooksLikeDraftRoute = resolvesToDraft(`/${targetId}`, targetId, currentDraftCtx);
       const weightBySrc = new Map<string, number>();
       for (const r of rows) {
+        if (visibility && !visibility.canReadId(r.src)) continue;
         if (targetLooksLikeDraftRoute) {
           const publicDsts = extractPublicLinks(r.body, r.src, currentDraftCtx).map((l) => l.dst);
           if (!publicDsts.includes(targetId)) continue;
@@ -1278,12 +1995,12 @@ export class PublicReadService {
       const hiddenCurrent = await getHiddenCurrentDraftIds();
       const fallbackSrcs: string[] = [];
       for (const src of (await getFallbackBacklinks()).get(targetId) ?? []) {
-        if (ctx.draftOnlyIds.has(src) || hiddenCurrent.has(src) || weightBySrc.has(src)) continue;
+        if (ctx.isHiddenTargetRef(src) || hiddenCurrent.has(src) || weightBySrc.has(src)) continue;
         fallbackSrcs.push(src);
       }
       if (fallbackSrcs.length > 0) {
         const placeholders = fallbackSrcs.map(() => "?").join(", ");
-        const fallbackBySrc = new Map((await getFallbacks()).map((fb) => [fb.id, fb]));
+        const fallbackBySrc = new Map((await getVisibleFallbacks()).map((fb) => [fb.id, fb]));
         const [liveWeights, metaWeights, changeMetaRows, draftStartEntries] = await Promise.all([
           db.all<{ src: string; weight: number }>(
             `SELECT src, MAX(COALESCE(weight, ?)) AS weight
@@ -1343,7 +2060,7 @@ export class PublicReadService {
         }
       }
       return [...weightBySrc.keys()]
-        .filter((src) => !ctx.draftOnlyIds.has(src) && !hiddenCurrent.has(src))
+        .filter((src) => !ctx.isHiddenTargetRef(src) && !hiddenCurrent.has(src))
         .sort((a, b) => {
           const wa = weightBySrc.get(a) ?? DEFAULT_LINK_WEIGHT;
           const wb = weightBySrc.get(b) ?? DEFAULT_LINK_WEIGHT;
@@ -1353,6 +2070,10 @@ export class PublicReadService {
     };
 
     for (const id of ids) {
+      if (acl && !acl.canRead(id)) {
+        missing.push(id);
+        continue;
+      }
       const row = await db.get<ConceptRow>("SELECT * FROM concepts WHERE id = ?", [id]);
       if (!row) {
         missing.push(id);
@@ -1363,7 +2084,7 @@ export class PublicReadService {
       let publicLinks: string[];
       if (row.status === "draft") {
         const fb = await publicConceptAt(db, id);
-        if (!fb) {
+        if (!fb || (acl && !canReadConceptState(acl, id, fb.state))) {
           missing.push(id);
           continue;
         }
@@ -1374,6 +2095,10 @@ export class PublicReadService {
           extractPublicLinks(fb.state.body, id, currentDraftCtx).map((l) => l.dst),
         );
       } else {
+        if (visibility && !visibility.canReadId(id)) {
+          missing.push(id);
+          continue;
+        }
         state = await loadState(db, row);
         const author = await readAuthorOfRevision(db, id, row.version, row.author);
         meta = { author, version: row.version, updated_at: row.updated_at };
@@ -1419,7 +2144,8 @@ export class PublicReadService {
   async listConcepts(query: ListConceptsQuery = {}): Promise<ConceptListItem[]> {
     if (query.status === "draft") return [];
 
-    const ctx = await loadRedactionContext(this.#storage);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
     const clauses: string[] = ["c.status <> 'draft'"];
     const params: (string | number)[] = [];
     if (query.status !== undefined) {
@@ -1439,9 +2165,8 @@ export class PublicReadService {
     }
     const where = `WHERE ${clauses.join(" AND ")}`;
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
-    params.push(limit);
 
-    const rows = await this.#storage.all<{
+    type ConceptListRow = {
       id: string;
       type: string;
       title: string | null;
@@ -1451,19 +2176,41 @@ export class PublicReadService {
       author: string | null;
       version: number;
       updated_at: string;
-    }>(
-      `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
-              CASE
-                WHEN ch.kind = 'revert' THEN ch.actor
-                ELSE COALESCE(r.content_author, ch.actor, c.author)
-              END AS author,
-              c.version, c.updated_at
-       FROM concepts c
-       LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
-       LEFT JOIN changes ch ON ch.id = r.change_id
-       ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
-      params,
-    );
+    };
+
+    let rows: ConceptListRow[];
+    if (acl === null) {
+      params.push(limit);
+      rows = await this.#storage.all<ConceptListRow>(
+        `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+                CASE
+                  WHEN ch.kind = 'revert' THEN ch.actor
+                  ELSE COALESCE(r.content_author, ch.actor, c.author)
+                END AS author,
+                c.version, c.updated_at
+         FROM concepts c
+         LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+         LEFT JOIN changes ch ON ch.id = r.change_id
+         ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
+        params,
+      );
+    } else {
+      const visibility = await loadCurrentAclVisibility(this.#storage, acl);
+      const allRows = await this.#storage.all<ConceptListRow>(
+        `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+                CASE
+                  WHEN ch.kind = 'revert' THEN ch.actor
+                  ELSE COALESCE(r.content_author, ch.actor, c.author)
+                END AS author,
+                c.version, c.updated_at
+         FROM concepts c
+         LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+         LEFT JOIN changes ch ON ch.id = r.change_id
+         ${where} ORDER BY c.updated_at DESC, c.id ASC`,
+        params,
+      );
+      rows = allRows.filter((row) => visibility.canReadId(row.id)).slice(0, limit);
+    }
 
     const items: ConceptListItem[] = rows.map((row) => {
       const item: ConceptListItem = {
@@ -1483,6 +2230,7 @@ export class PublicReadService {
     const fallbacks = await fallbackPublicConcepts(this.#storage);
     let addedFallback = false;
     for (const fb of fallbacks) {
+      if (acl && !canReadConceptState(acl, fb.id, fb.state)) continue;
       if (query.status !== undefined && fb.state.status !== query.status) continue;
       if (query.status === undefined && !query.include_archived && fb.state.status === "archived") {
         continue;
@@ -1520,9 +2268,21 @@ export class PublicReadService {
   }
 
   async history(id: string): Promise<HistoryEntry[]> {
-    const ctx = await loadRedactionContext(this.#storage);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    return this.#historyWithContext(id, acl, ctx);
+  }
+
+  async #historyWithContext(
+    id: string,
+    acl: AclView | null,
+    ctx: RedactionContext,
+  ): Promise<HistoryEntry[]> {
+    if (acl && !acl.canRead(id)) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    }
     // Walk ascending so tombstones of drafts (before any publish, or after a prior
-    // delete) are never exposed.
+    // delete) and tombstones of ACL-hidden revisions are never exposed.
     const rows = await this.#storage.all<{
       version: number;
       change_id: number;
@@ -1542,15 +2302,53 @@ export class PublicReadService {
       [id],
     );
 
-    const visible: HistoryEntry[] = [];
+    const visibleRows: {
+      row: (typeof rows)[number];
+      meta: ReturnType<typeof decodeMeta> | undefined;
+    }[] = [];
     let hasPublishedOrArchived = false;
     let currentlyPublic = false;
     for (const row of rows) {
       if (row.snapshot !== null) {
         const meta = decodeMeta(row.snapshot);
         if (meta.status === "draft") continue;
+        if (acl && !canReadConceptState(acl, id, meta)) {
+          currentlyPublic = false;
+          continue;
+        }
         hasPublishedOrArchived = true;
         currentlyPublic = true;
+        visibleRows.push({ row, meta });
+      } else if (currentlyPublic) {
+        currentlyPublic = false;
+        visibleRows.push({ row, meta: undefined });
+      }
+    }
+
+    if (!hasPublishedOrArchived || visibleRows.length === 0) {
+      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+    }
+
+    let classified: Map<number, ClassifiedPublicChange> | undefined;
+    if (acl !== null) {
+      const visibility = await loadCurrentAclVisibility(this.#storage, acl);
+      const canReadPublicConcept = createPublicConceptAclChecker(this.#storage, acl, visibility);
+      const changeIds = uniqueInOrder(visibleRows.map((v) => String(v.row.change_id))).map((n) =>
+        Number(n),
+      );
+      classified = await classifyPublicChangesForAcl(
+        this.#storage,
+        changeIds,
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
+      );
+    }
+
+    const visible: HistoryEntry[] = visibleRows.map(({ row, meta }) => {
+      const isMixed = row.has_hidden === 1 || (classified?.get(row.change_id)?.hasHidden ?? false);
+      if (meta !== undefined) {
         const entry: HistoryEntry = {
           version: row.version,
           change: formatChangeId(row.change_id),
@@ -1560,37 +2358,34 @@ export class PublicReadService {
           status: meta.status,
         };
         if (row.actor !== null) entry.actor = row.actor;
-        if (row.has_hidden === 0 && row.message !== null) {
+        if (!isMixed && row.message !== null) {
           entry.message = ctx.redactMarkdown(row.message, "");
         }
         if (meta.title !== undefined) entry.title = ctx.redactText(meta.title);
-        visible.push(entry);
-      } else if (currentlyPublic) {
-        currentlyPublic = false;
-        const entry: HistoryEntry = {
-          version: row.version,
-          change: formatChangeId(row.change_id),
-          at: row.at,
-          kind: row.kind,
-          deleted: true,
-        };
-        if (row.actor !== null) entry.actor = row.actor;
-        if (row.has_hidden === 0 && row.message !== null) {
-          entry.message = ctx.redactMarkdown(row.message, "");
-        }
-        visible.push(entry);
+        return entry;
       }
-    }
+      const entry: HistoryEntry = {
+        version: row.version,
+        change: formatChangeId(row.change_id),
+        at: row.at,
+        kind: row.kind,
+        deleted: true,
+      };
+      if (row.actor !== null) entry.actor = row.actor;
+      if (!isMixed && row.message !== null) {
+        entry.message = ctx.redactMarkdown(row.message, "");
+      }
+      return entry;
+    });
 
-    if (!hasPublishedOrArchived || visible.length === 0) {
-      throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
-    }
     return visible.reverse();
   }
 
   async diff(id: string, from: number, to: number): Promise<DiffResult> {
-    // Verify the concept has at least one non-draft revision and neither target version is a draft.
-    const visibleHistory = await this.history(id);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    // Verify the concept has at least one visible non-draft revision and neither target version is hidden.
+    const visibleHistory = await this.#historyWithContext(id, acl, ctx);
     const visibleVersions = new Set(visibleHistory.map((h) => h.version));
     if (!visibleVersions.has(from) || !visibleVersions.has(to)) {
       const missingVersion = !visibleVersions.has(from) ? from : to;
@@ -1600,7 +2395,6 @@ export class PublicReadService {
         to,
       });
     }
-    const ctx = await loadRedactionContext(this.#storage);
     const [rawA, rawB] = await Promise.all([
       loadRevisionState(this.#storage, id, from),
       loadRevisionState(this.#storage, id, to),
@@ -1632,8 +2426,9 @@ export class PublicReadService {
 
   async listProjects(): Promise<ProjectSummary[]> {
     return this.#changes.readOnly(async (db, now) => {
+      const acl = await loadAnonymousAcl(db);
       const [ctx, fallbacks, rows] = await Promise.all([
-        loadRedactionContext(db),
+        loadRedactionContext(db, acl),
         fallbackPublicConcepts(db),
         db.all<{
           concept_id: string;
@@ -1674,7 +2469,9 @@ export class PublicReadService {
         updated_at: string;
       }
 
-      const projects: PublicProjectRecord[] = rows.map((row) => {
+      const projects: PublicProjectRecord[] = [];
+      for (const row of rows) {
+        if (acl && !acl.canRead(row.concept_id)) continue;
         const entry: PublicProjectRecord = {
           id: row.concept_id,
           state: row.state,
@@ -1684,11 +2481,12 @@ export class PublicReadService {
         if (row.title !== null) entry.title = ctx.redactText(row.title);
         if (row.description !== null) entry.description = ctx.redactText(row.description);
         if (row.owner !== null) entry.owner = row.owner;
-        return entry;
-      });
+        projects.push(entry);
+      }
 
       for (const fb of fallbacks) {
         if (!fb.state.project) continue;
+        if (acl && !canReadConceptState(acl, fb.id, fb.state)) continue;
         const entry: PublicProjectRecord = {
           id: fb.id,
           state: fb.state.project.state,
@@ -1735,7 +2533,8 @@ export class PublicReadService {
 
   async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
     return this.#changes.readOnly(async (db, now) => {
-      const ctx = await loadRedactionContext(db);
+      const acl = await loadAnonymousAcl(db);
+      const ctx = await loadRedactionContext(db, acl);
       const taskIndex = await loadPublicTaskIndex(db, now, ctx);
       if (
         (query.project !== undefined && taskIndex.isHiddenDraft(query.project)) ||
@@ -1802,17 +2601,20 @@ export class PublicReadService {
   async listChangesPage(
     query: ListChangesQuery = {},
   ): Promise<{ changes: ChangeSummary[]; next_cursor?: string }> {
-    const ctx = await loadRedactionContext(this.#storage);
-    const clauses: string[] = [PUBLIC_CHANGE_EXISTS_SQL];
-    const params: (string | number)[] = [];
+    const db = this.#storage;
+    const acl = await loadAnonymousAcl(db);
+    const ctx = await loadRedactionContext(db, acl);
+    const baseClauses: string[] = [PUBLIC_CHANGE_EXISTS_SQL];
+    const baseParams: (string | number)[] = [];
     if (query.actor !== undefined) {
-      clauses.push("ch.actor = ?");
-      params.push(query.actor);
+      baseClauses.push("ch.actor = ?");
+      baseParams.push(query.actor);
     }
     if (query.kind !== undefined) {
-      clauses.push("ch.kind = ?");
-      params.push(query.kind);
+      baseClauses.push("ch.kind = ?");
+      baseParams.push(query.kind);
     }
+    let beforeId: number | undefined;
     if (query.before !== undefined) {
       const trimmed = query.before.trim();
       const parsed =
@@ -1825,51 +2627,156 @@ export class PublicReadService {
           { before: query.before },
         );
       }
-      clauses.push("ch.id < ?");
-      params.push(parsed);
+      beforeId = parsed;
     }
-    const where = `WHERE ${clauses.join(" AND ")}`;
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
-    params.push(limit + 1);
-    const rows = await this.#storage.all<{
-      id: number;
-      at: string;
-      actor: string | null;
-      kind: ChangeKind;
-      message: string | null;
-      reverts: number | null;
-      has_hidden: number;
-      reverts_public: number;
-    }>(
-      `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
-              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden,
-              CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
-                SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
-              ) THEN 1 ELSE 0 END AS reverts_public
-       FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
-      params,
-    );
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const changes: ChangeSummary[] = [];
-    for (const row of pageRows) {
-      const summary: ChangeSummary = {
-        id: formatChangeId(row.id),
-        at: row.at,
-        kind: row.kind,
-      };
-      if (row.actor !== null) summary.actor = row.actor;
-      if (row.has_hidden === 1) {
-        const publicSummary = await summarizePublicChange(this.#storage, row.id, ctx);
-        if (publicSummary !== "") summary.message = publicSummary;
-      } else if (row.message !== null) {
-        summary.message = ctx.redactMarkdown(row.message, "");
+
+    if (acl === null) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (beforeId !== undefined) {
+        clauses.push("ch.id < ?");
+        params.push(beforeId);
       }
-      if (row.reverts !== null && row.reverts_public === 1) {
-        summary.reverts = formatChangeId(row.reverts);
+      const where = `WHERE ${clauses.join(" AND ")}`;
+      params.push(limit + 1);
+      const rows = await db.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        kind: ChangeKind;
+        message: string | null;
+        reverts: number | null;
+        has_hidden: number;
+        reverts_public: number;
+      }>(
+        `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
+                CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden,
+                CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
+                ) THEN 1 ELSE 0 END AS reverts_public
+         FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
+        params,
+      );
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const changes: ChangeSummary[] = [];
+      for (const row of pageRows) {
+        const summary: ChangeSummary = {
+          id: formatChangeId(row.id),
+          at: row.at,
+          kind: row.kind,
+        };
+        if (row.actor !== null) summary.actor = row.actor;
+        if (row.has_hidden === 1) {
+          const publicSummary = await summarizePublicChange(db, row.id, ctx);
+          if (publicSummary !== "") summary.message = publicSummary;
+        } else if (row.message !== null) {
+          summary.message = ctx.redactMarkdown(row.message, "");
+        }
+        if (row.reverts !== null && row.reverts_public === 1) {
+          summary.reverts = formatChangeId(row.reverts);
+        }
+        changes.push(summary);
       }
-      changes.push(summary);
+      const last = changes[changes.length - 1];
+      if (hasMore && last !== undefined) {
+        return { changes, next_cursor: last.id };
+      }
+      return { changes };
     }
+
+    const visibility = await loadCurrentAclVisibility(db, acl);
+    const canReadPublicConcept = createPublicConceptAclChecker(db, acl, visibility);
+    const revertVisibilityCache = new Map<number, boolean>();
+    const isRevertedChangeVisible = async (revertedId: number): Promise<boolean> => {
+      const cached = revertVisibilityCache.get(revertedId);
+      if (cached !== undefined) return cached;
+      const classified = await classifyPublicChangesForAcl(
+        db,
+        [revertedId],
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
+      );
+      const ok = classified.get(revertedId)?.visible ?? false;
+      revertVisibilityCache.set(revertedId, ok);
+      return ok;
+    };
+
+    const batchSize = Math.max(limit * 2, 50);
+    let cursorId = beforeId;
+    const collected: ChangeSummary[] = [];
+
+    while (collected.length <= limit) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (cursorId !== undefined) {
+        clauses.push("ch.id < ?");
+        params.push(cursorId);
+      }
+      const where = `WHERE ${clauses.join(" AND ")}`;
+      params.push(batchSize);
+      const batch = await db.all<{
+        id: number;
+        at: string;
+        actor: string | null;
+        kind: ChangeKind;
+        message: string | null;
+        reverts: number | null;
+        reverts_public: number;
+      }>(
+        `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
+                CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
+                ) THEN 1 ELSE 0 END AS reverts_public
+         FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
+        params,
+      );
+      if (batch.length === 0) break;
+
+      const classified = await classifyPublicChangesForAcl(
+        db,
+        batch.map((r) => r.id),
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
+      );
+      for (const row of batch) {
+        const info = classified.get(row.id);
+        if (!info?.visible) continue;
+        const summary: ChangeSummary = {
+          id: formatChangeId(row.id),
+          at: row.at,
+          kind: row.kind,
+        };
+        if (row.actor !== null) summary.actor = row.actor;
+        if (info.hasHidden) {
+          if (info.summary !== "") summary.message = info.summary;
+        } else if (row.message !== null) {
+          summary.message = ctx.redactMarkdown(row.message, "");
+        }
+        if (
+          row.reverts !== null &&
+          row.reverts_public === 1 &&
+          (await isRevertedChangeVisible(row.reverts))
+        ) {
+          summary.reverts = formatChangeId(row.reverts);
+        }
+        collected.push(summary);
+        if (collected.length > limit) break;
+      }
+
+      if (batch.length < batchSize) break;
+      const lastInBatch = batch[batch.length - 1];
+      if (!lastInBatch) break;
+      cursorId = lastInBatch.id;
+    }
+
+    const hasMore = collected.length > limit;
+    const changes = hasMore ? collected.slice(0, limit) : collected;
     const last = changes[changes.length - 1];
     if (hasMore && last !== undefined) {
       return { changes, next_cursor: last.id };
@@ -1881,55 +2788,143 @@ export class PublicReadService {
     if (query.kind !== undefined && !PUBLIC_EVENT_KIND_SET.has(query.kind)) {
       return [];
     }
-    const ctx = await loadRedactionContext(this.#storage);
+    const db = this.#storage;
+    const acl = await loadAnonymousAcl(db);
+    const ctx = await loadRedactionContext(db, acl);
     if (query.concept_id !== undefined && ctx.draftOnlyIds.has(query.concept_id)) {
       return [];
     }
 
-    const clauses: string[] = [
+    const baseClauses: string[] = [
       `e.kind IN (${PUBLIC_EVENT_KINDS_SQL})`,
       "NOT (e.kind = 'concept.written' AND json_extract(e.payload, '$.status') = 'draft')",
       "NOT (e.kind = 'concept.status_changed' AND (json_extract(e.payload, '$.from') = 'draft' OR json_extract(e.payload, '$.to') = 'draft'))",
       `(e.concept_id IS NULL OR ${CONCEPT_HAS_PUBLIC_REVISION_SQL})`,
     ];
-    const params: (string | number)[] = [];
+    const baseParams: (string | number)[] = [];
     if (query.concept_id !== undefined) {
-      clauses.push("e.concept_id = ?");
-      params.push(query.concept_id);
+      baseClauses.push("e.concept_id = ?");
+      baseParams.push(query.concept_id);
     }
     if (query.kind !== undefined) {
-      clauses.push("e.kind = ?");
-      params.push(query.kind);
+      baseClauses.push("e.kind = ?");
+      baseParams.push(query.kind);
     }
-    const where = `WHERE ${clauses.join(" AND ")}`;
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 200);
-    // Over-fetch so per-event checks (draft tombstones, draft-only reverts/blockers) still fill `limit`.
-    params.push(Math.min(limit * 3, 600));
-    const rows = await this.#storage.all<{
-      seq: number;
-      at: string;
-      actor: string | null;
-      kind: string;
-      concept_id: string | null;
-      payload: string;
-    }>(
-      `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload
-       FROM events e ${where} ORDER BY e.seq DESC LIMIT ?`,
-      params,
-    );
+
+    if (acl === null) {
+      const where = `WHERE ${baseClauses.join(" AND ")}`;
+      // Over-fetch so per-event checks (draft tombstones, draft-only reverts/blockers) still fill `limit`.
+      const params = [...baseParams, Math.min(limit * 3, 600)];
+      const rows = await db.all<{
+        seq: number;
+        at: string;
+        actor: string | null;
+        kind: string;
+        concept_id: string | null;
+        payload: string;
+      }>(
+        `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload
+         FROM events e ${where} ORDER BY e.seq DESC LIMIT ?`,
+        params,
+      );
+
+      const publicVersionCache = new Map<string, boolean>();
+      const isPublicRevision = async (conceptId: string, version: number): Promise<boolean> => {
+        const key = `${conceptId}@${version}`;
+        const cached = publicVersionCache.get(key);
+        if (cached !== undefined) return cached;
+        const hit = await db.get<{ x: number }>(
+          `SELECT 1 AS x FROM concept_revisions r
+           WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql("r")}
+           LIMIT 1`,
+          [conceptId, version],
+        );
+        const ok = hit !== undefined;
+        publicVersionCache.set(key, ok);
+        return ok;
+      };
+
+      const publicChangeCache = new Map<number, boolean>();
+      const isPublicChangeId = async (changeId: number): Promise<boolean> => {
+        const cached = publicChangeCache.get(changeId);
+        if (cached !== undefined) return cached;
+        const hit = await db.get<{ x: number }>(
+          `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${PUBLIC_CHANGE_EXISTS_SQL} LIMIT 1`,
+          [changeId],
+        );
+        const ok = hit !== undefined;
+        publicChangeCache.set(changeId, ok);
+        return ok;
+      };
+
+      const out: EventItem[] = [];
+      for (const row of rows) {
+        if (out.length >= limit) break;
+        if (!PUBLIC_EVENT_KIND_SET.has(row.kind)) continue;
+        if (row.concept_id !== null && ctx.draftOnlyIds.has(row.concept_id)) continue;
+
+        const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+        const cleanPayload = await sanitizePublicEventPayload({
+          kind: row.kind,
+          conceptId: row.concept_id,
+          payload: rawPayload,
+          ctx,
+          isPublicRevision,
+          isPublicChangeId,
+        });
+        if (cleanPayload === undefined) continue;
+
+        const item: EventItem = {
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          payload: cleanPayload,
+        };
+        if (row.actor !== null) item.actor = row.actor;
+        if (row.concept_id !== null) item.concept_id = row.concept_id;
+        out.push(item);
+      }
+      return out;
+    }
+
+    const visibility = await loadCurrentAclVisibility(db, acl);
+    const canReadPublicConcept = createPublicConceptAclChecker(db, acl, visibility);
+    if (query.concept_id !== undefined && !(await canReadPublicConcept(query.concept_id))) {
+      return [];
+    }
 
     const publicVersionCache = new Map<string, boolean>();
     const isPublicRevision = async (conceptId: string, version: number): Promise<boolean> => {
+      if (!acl.canRead(conceptId)) return false;
       const key = `${conceptId}@${version}`;
       const cached = publicVersionCache.get(key);
       if (cached !== undefined) return cached;
-      const hit = await this.#storage.get<{ x: number }>(
-        `SELECT 1 AS x FROM concept_revisions r
+      const rev = await db.get<{ snapshot: string | null }>(
+        `SELECT r.snapshot FROM concept_revisions r
          WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql("r")}
          LIMIT 1`,
         [conceptId, version],
       );
-      const ok = hit !== undefined;
+      if (!rev) {
+        publicVersionCache.set(key, false);
+        return false;
+      }
+      let ok = true;
+      if (rev.snapshot !== null) {
+        ok = canReadConceptState(acl, conceptId, decodeMeta(rev.snapshot));
+      } else {
+        const prev = await db.get<{ snapshot: string }>(
+          `SELECT snapshot FROM concept_revisions
+           WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
+             AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+           ORDER BY version DESC LIMIT 1`,
+          [conceptId, version],
+        );
+        if (prev) {
+          ok = canReadConceptState(acl, conceptId, decodeMeta(prev.snapshot));
+        }
+      }
       publicVersionCache.set(key, ok);
       return ok;
     };
@@ -1938,49 +2933,91 @@ export class PublicReadService {
     const isPublicChangeId = async (changeId: number): Promise<boolean> => {
       const cached = publicChangeCache.get(changeId);
       if (cached !== undefined) return cached;
-      const hit = await this.#storage.get<{ x: number }>(
-        `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${PUBLIC_CHANGE_EXISTS_SQL} LIMIT 1`,
+      const classified = await classifyPublicChangesForAcl(
+        db,
         [changeId],
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
       );
-      const ok = hit !== undefined;
+      const ok = classified.get(changeId)?.visible ?? false;
       publicChangeCache.set(changeId, ok);
       return ok;
     };
 
+    const batchSize = Math.max(limit * 2, 50);
+    let cursorSeq: number | undefined;
     const out: EventItem[] = [];
-    for (const row of rows) {
-      if (out.length >= limit) break;
-      if (!PUBLIC_EVENT_KIND_SET.has(row.kind)) continue;
-      if (row.concept_id !== null && ctx.draftOnlyIds.has(row.concept_id)) continue;
 
-      const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
-      const cleanPayload = await sanitizePublicEventPayload({
-        kind: row.kind,
-        conceptId: row.concept_id,
-        payload: rawPayload,
-        ctx,
-        isPublicRevision,
-        isPublicChangeId,
-      });
-      if (cleanPayload === undefined) continue;
+    while (out.length < limit) {
+      const clauses = [...baseClauses];
+      const params = [...baseParams];
+      if (cursorSeq !== undefined) {
+        clauses.push("e.seq < ?");
+        params.push(cursorSeq);
+      }
+      const where = `WHERE ${clauses.join(" AND ")}`;
+      params.push(batchSize);
+      const batch = await db.all<{
+        seq: number;
+        at: string;
+        actor: string | null;
+        kind: string;
+        concept_id: string | null;
+        payload: string;
+      }>(
+        `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload
+         FROM events e ${where} ORDER BY e.seq DESC LIMIT ?`,
+        params,
+      );
+      if (batch.length === 0) break;
 
-      const item: EventItem = {
-        seq: row.seq,
-        at: row.at,
-        kind: row.kind,
-        payload: cleanPayload,
-      };
-      if (row.actor !== null) item.actor = row.actor;
-      if (row.concept_id !== null) item.concept_id = row.concept_id;
-      out.push(item);
+      for (const row of batch) {
+        if (out.length >= limit) break;
+        if (!PUBLIC_EVENT_KIND_SET.has(row.kind)) continue;
+        if (row.concept_id !== null) {
+          if (ctx.draftOnlyIds.has(row.concept_id)) continue;
+          if (!(await canReadPublicConcept(row.concept_id))) continue;
+        }
+
+        const rawPayload = JSON.parse(row.payload) as Record<string, unknown>;
+        const cleanPayload = await sanitizePublicEventPayload({
+          kind: row.kind,
+          conceptId: row.concept_id,
+          payload: rawPayload,
+          ctx,
+          isPublicRevision,
+          isPublicChangeId,
+          canReadConcept: canReadPublicConcept,
+        });
+        if (cleanPayload === undefined) continue;
+
+        const item: EventItem = {
+          seq: row.seq,
+          at: row.at,
+          kind: row.kind,
+          payload: cleanPayload,
+        };
+        if (row.actor !== null) item.actor = row.actor;
+        if (row.concept_id !== null) item.concept_id = row.concept_id;
+        out.push(item);
+      }
+
+      if (batch.length < batchSize) break;
+      const lastInBatch = batch[batch.length - 1];
+      if (!lastInBatch) break;
+      cursorSeq = lastInBatch.seq;
     }
     return out;
   }
 
   async listActors(): Promise<PublicActorSummary[]> {
-    const ctx = await loadRedactionContext(this.#storage);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
     const rows = await this.#storage.all<PublicActorSummary>(
-      "SELECT id, name FROM actors ORDER BY id",
+      "SELECT id, name FROM actors WHERE id <> ? ORDER BY id",
+      [ANONYMOUS_ACL_ACTOR],
     );
     return rows.map((row) => ({
       id: row.id,
@@ -1989,9 +3026,11 @@ export class PublicReadService {
   }
 
   async getGraph(query: GraphQuery = {}): Promise<GraphResult> {
-    const ctx = await loadRedactionContext(this.#storage);
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
     const result = await this.#graph.getGraph(query, {
       excludeDrafts: true,
+      acl,
       isHiddenLink: (url, fromId) => resolvesToDraft(url, fromId, ctx.draftCtx),
     });
     return {
@@ -2007,10 +3046,11 @@ export class PublicReadService {
     };
   }
 
-  async #loadAllPublicPageEntries(): Promise<PublicPageEntry[]> {
+  async #loadAllPublicPageEntries(preloadedAcl?: AclView | null): Promise<PublicPageEntry[]> {
     const db = this.#storage;
+    const acl = preloadedAcl !== undefined ? preloadedAcl : await loadAnonymousAcl(db);
     const [ctx, rows, fallbacks] = await Promise.all([
-      loadRedactionContext(db),
+      loadRedactionContext(db, acl),
       db.all<{
         id: string;
         type: string;
@@ -2035,6 +3075,7 @@ export class PublicReadService {
     const byId = new Map<string, PublicPageEntry>();
     for (const row of rows) {
       if (!isPublicPageConceptId(row.id)) continue;
+      if (acl && !acl.canRead(row.id)) continue;
       const entry: PublicPageEntry = {
         id: row.id,
         type: row.type,
@@ -2049,6 +3090,7 @@ export class PublicReadService {
       if (fb.state.status !== "published") continue;
       if (fb.state.task !== undefined || fb.state.project !== undefined) continue;
       if (!isPublicPageConceptId(fb.id)) continue;
+      if (acl && !acl.canRead(fb.id)) continue;
       const entry: PublicPageEntry = {
         id: fb.id,
         type: fb.state.type,
@@ -2103,9 +3145,11 @@ export class PublicReadService {
    */
   async readPublicPage(id: string): Promise<PublicPageData | undefined> {
     if (!isPublicPageConceptId(id)) return undefined;
+    const acl = await loadAnonymousAcl(this.#storage);
+    if (acl && !acl.canRead(id)) return undefined;
     const [readResult, allEntries] = await Promise.all([
-      this.read({ ids: [id], with_backlinks: true }),
-      this.#loadAllPublicPageEntries(),
+      this.#readWithAcl({ ids: [id], with_backlinks: true }, acl),
+      this.#loadAllPublicPageEntries(acl),
     ]);
     const concept = readResult.concepts[0];
     if (
@@ -2140,8 +3184,12 @@ async function sanitizePublicEventPayload(options: {
   ctx: RedactionContext;
   isPublicRevision: (conceptId: string, version: number) => Promise<boolean>;
   isPublicChangeId: (changeId: number) => Promise<boolean>;
+  canReadConcept?: (id: string) => Promise<boolean>;
 }): Promise<Record<string, unknown> | undefined> {
-  const { kind, conceptId, payload, ctx, isPublicRevision, isPublicChangeId } = options;
+  const { kind, conceptId, payload, ctx, isPublicRevision, isPublicChangeId, canReadConcept } =
+    options;
+  const aclVisible = async (id: string): Promise<boolean> =>
+    canReadConcept ? canReadConcept(id) : true;
 
   switch (kind) {
     case "concept.written": {
@@ -2172,9 +3220,12 @@ async function sanitizePublicEventPayload(options: {
 
     case "change.reverted": {
       if (!Array.isArray(payload.concepts)) return undefined;
-      const publicIds = payload.concepts.filter(
-        (cid): cid is string => typeof cid === "string" && ctx.publicConceptIds.has(cid),
-      );
+      const publicIds: string[] = [];
+      for (const cid of payload.concepts) {
+        if (typeof cid === "string" && ctx.publicConceptIds.has(cid) && (await aclVisible(cid))) {
+          publicIds.push(cid);
+        }
+      }
       if (publicIds.length === 0) return undefined;
 
       const clean: Record<string, unknown> = { concepts: publicIds };
@@ -2189,7 +3240,9 @@ async function sanitizePublicEventPayload(options: {
           const targetId = atMatch[1];
           const targetVer = Number.parseInt(atMatch[2], 10);
           clean.target =
-            ctx.publicConceptIds.has(targetId) && (await isPublicRevision(targetId, targetVer))
+            ctx.publicConceptIds.has(targetId) &&
+            (await aclVisible(targetId)) &&
+            (await isPublicRevision(targetId, targetVer))
               ? target
               : REDACTED;
         } else {
@@ -2222,8 +3275,12 @@ async function sanitizePublicEventPayload(options: {
       const clean: Record<string, unknown> = {};
       if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
       if (typeof payload.assignee === "string") clean.assignee = payload.assignee;
-      if (payload.previous === null || typeof payload.previous === "string") {
-        clean.previous = payload.previous;
+      if (payload.previous === null) {
+        clean.previous = null;
+      } else if (typeof payload.previous === "string") {
+        if (!isValidConceptId(payload.previous) || (await aclVisible(payload.previous))) {
+          clean.previous = payload.previous;
+        }
       }
       return clean;
     }
@@ -2249,14 +3306,20 @@ async function sanitizePublicEventPayload(options: {
       }
       const clean: Record<string, unknown> = {};
       if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
-      if (typeof payload.by === "string") clean.by = payload.by;
+      if (typeof payload.by === "string" && (await aclVisible(payload.by))) {
+        clean.by = payload.by;
+      }
       return clean;
     }
 
     case "task.ready": {
       const clean: Record<string, unknown> = {};
       if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
-      if (typeof payload.by === "string" && !ctx.draftOnlyIds.has(payload.by)) {
+      if (
+        typeof payload.by === "string" &&
+        !ctx.draftOnlyIds.has(payload.by) &&
+        (await aclVisible(payload.by))
+      ) {
         clean.by = payload.by;
       }
       return clean;

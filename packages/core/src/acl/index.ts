@@ -4,6 +4,7 @@ export {
   type AclAccess,
   type AclRule,
   type AclView,
+  ANONYMOUS_ACL_ACTOR,
   aclAccessRank,
   aclAllowsRead,
   aclAllowsWrite,

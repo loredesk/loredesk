@@ -1,6 +1,9 @@
 import { LoredeskError } from "../errors.js";
 import { MAX_CONCEPT_ID_LENGTH, validateConceptId } from "../ids.js";
 
+/** Reserved actor id representing anonymous visitors in `public-read` mode. */
+export const ANONYMOUS_ACL_ACTOR = "agent:anonymous";
+
 /** Access levels in ascending privilege order (`none < read < write`). */
 export const ACL_ACCESS_LEVELS = ["none", "read", "write"] as const;
 export type AclAccess = (typeof ACL_ACCESS_LEVELS)[number];

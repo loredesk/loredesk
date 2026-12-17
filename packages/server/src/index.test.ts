@@ -1,7 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDesk, createFakeClock, openDatabase, openDesk } from "@loredesk/core";
+import {
+  ANONYMOUS_ACL_ACTOR,
+  createDesk,
+  createFakeClock,
+  openDatabase,
+  openDesk,
+} from "@loredesk/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
@@ -288,10 +294,19 @@ describe("scheduler integration in node server and embedded stdio MCP", () => {
     expect(await runWith({ authMode: "token" })).toBe("");
     expect(await runWith({ authMode: "local" })).toBe("");
 
-    // 5. public-read with 'none' ACL row -> warning on stderr
+    // 5. public-read with 'none' ACL row on another actor (none on agent:anonymous) -> warning mentioning loredesk acl set agent:anonymous
     await desk.acl.unset("agent:bot", "internal/");
     await desk.acl.set("agent:bot", "finance/", "none");
     const noneWarn = await runWith({ publicRead: true });
     expect(noneWarn).toMatch(/warning:.*public-read.*ACL/i);
+    expect(noneWarn).toContain("loredesk acl set agent:anonymous");
+
+    // 6. public-read with read-restrictive ACL on agent:anonymous -> informational line (not a warning)
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "finance/", "none");
+    const anonInfo = await runWith({ publicRead: true });
+    expect(anonInfo).toBe(
+      "public-read: anonymous visitors are restricted by ACL rules of 'agent:anonymous'.\n",
+    );
+    expect(anonInfo).not.toMatch(/warning:/i);
   });
 });
