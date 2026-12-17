@@ -175,16 +175,20 @@ const ACTOR_REFERENCE_CHECKS: readonly { table: string; column: string }[] = [
   { table: "acl", column: "actor" },
 ];
 
+export type RollbackConnectTokenResult = "rolled_back" | "skipped_concurrent_change";
+export type RollbackConnectTokenStatus = RollbackConnectTokenResult | "failed";
+
 /**
  * Conditionally rolls back a token write performed by `connect --url` after HTTP 401
  * verification failure, inside a single `BEGIN IMMEDIATE` transaction.
  *
- * - Compares the actor's current `token_hash` against `issuedTokenHash`; if another
- *   process already rotated or replaced it, leaves the row untouched.
+ * - Compares the actor's current `token_hash` against `issuedTokenHash`; if the actor row
+ *   is missing or another process already rotated or replaced it, leaves the row untouched
+ *   and returns `"skipped_concurrent_change"`.
  * - If the actor existed before this run, restores only `token_hash` (never touching
- *   `name`, roles, or other columns).
+ *   `name`, roles, or other columns) and returns `"rolled_back"`.
  * - If this run created the actor row, deletes it only when nothing references it;
- *   otherwise keeps the row and clears `token_hash` to `NULL`.
+ *   otherwise keeps the row and clears `token_hash` to `NULL`, returning `"rolled_back"`.
  */
 export async function rollbackConnectToken(
   storage: Storage,
@@ -193,16 +197,16 @@ export async function rollbackConnectToken(
     issuedTokenHash: string;
     previousActor: { token_hash: string | null } | undefined;
   },
-): Promise<void> {
+): Promise<RollbackConnectTokenResult> {
   const { actorId, issuedTokenHash, previousActor } = options;
 
-  await storage.transaction(async (tx) => {
+  return await storage.transaction(async (tx): Promise<RollbackConnectTokenResult> => {
     const current = await tx.get<{ token_hash: string | null }>(
       "SELECT token_hash FROM actors WHERE id = ?",
       [actorId],
     );
     if (!current || current.token_hash !== issuedTokenHash) {
-      return;
+      return "skipped_concurrent_change";
     }
 
     if (previousActor !== undefined) {
@@ -211,7 +215,7 @@ export async function rollbackConnectToken(
         actorId,
         issuedTokenHash,
       ]);
-      return;
+      return "rolled_back";
     }
 
     let referenced = false;
@@ -237,6 +241,7 @@ export async function rollbackConnectToken(
         issuedTokenHash,
       ]);
     }
+    return "rolled_back";
   });
 }
 
@@ -247,19 +252,33 @@ export function formatRejectedTokenError(options: {
   rotate?: boolean;
   role?: string;
   createdDbFile?: boolean;
-  rolledBack?: boolean;
+  rollbackStatus?: RollbackConnectTokenStatus;
 }): string {
   const flags: string[] = ["--url", quoteShellArg(options.baseUrl), "--db", "<desk-db-path>"];
   if (options.rotate) flags.push("--rotate");
   if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
-  const rolledBack = options.rolledBack ?? true;
-  const rollbackNote = rolledBack
-    ? options.createdDbFile
-      ? `the local change was rolled back; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
-      : `the local change in ${options.localDbPath} was rolled back`
-    : options.createdDbFile
-      ? `the local rollback failed; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
-      : `the local rollback in ${options.localDbPath} failed`;
+  const rollbackStatus = options.rollbackStatus ?? "rolled_back";
+  let rollbackSummary: string;
+  switch (rollbackStatus) {
+    case "rolled_back":
+      rollbackSummary = options.createdDbFile
+        ? "the local change was rolled back"
+        : `the local change in ${options.localDbPath} was rolled back`;
+      break;
+    case "skipped_concurrent_change":
+      rollbackSummary = options.createdDbFile
+        ? "the local rollback was skipped because the actor's token was changed concurrently and was left as is"
+        : `the local rollback in ${options.localDbPath} was skipped because the actor's token was changed concurrently and was left as is`;
+      break;
+    case "failed":
+      rollbackSummary = options.createdDbFile
+        ? "the local rollback failed"
+        : `the local rollback in ${options.localDbPath} failed`;
+      break;
+  }
+  const rollbackNote = options.createdDbFile
+    ? `${rollbackSummary}; this run created the local database at ${options.localDbPath} (you may remove it if unused)`
+    : rollbackSummary;
   return `Token issued in ${options.localDbPath} was rejected by ${options.baseUrl} (HTTP 401), so it was issued in a different database than the running desk (${rollbackNote}). Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's --db.`;
 }
 

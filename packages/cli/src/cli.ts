@@ -36,6 +36,7 @@ import {
   formatUnverifiedDbNote,
   isSameDatabasePath,
   normalizeBaseUrl,
+  type RollbackConnectTokenStatus,
   resolveCustomDbPath,
   rollbackConnectToken,
   verifyConnectToken,
@@ -618,15 +619,15 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             if (verification === "ok") {
               dbConfirmed = true;
             } else if (verification === "unauthorized") {
-              let rolledBack = true;
+              let rollbackStatus: RollbackConnectTokenStatus = "failed";
               try {
-                await rollbackConnectToken(desk.storage, {
+                rollbackStatus = await rollbackConnectToken(desk.storage, {
                   actorId: normalizedActor,
                   issuedTokenHash: hashActorToken(issued.token),
                   previousActor,
                 });
               } catch (rollbackError) {
-                rolledBack = false;
+                rollbackStatus = "failed";
                 const reason =
                   rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
                 io.stderr(
@@ -641,7 +642,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
                   rotate: flags.rotate,
                   ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
                   createdDbFile,
-                  rolledBack,
+                  rollbackStatus,
                 }),
               );
             }

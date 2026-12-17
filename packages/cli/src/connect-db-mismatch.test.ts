@@ -324,7 +324,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(mismatchNewDb.stderr).toContain(server.url);
     expect(mismatchNewDb.stderr).toContain("401");
     expect(mismatchNewDb.stderr).toContain("--db");
-    expect(mismatchNewDb.stderr).toMatch(/rolled back/i);
+    expect(mismatchNewDb.stderr).toContain("was rolled back");
     expect(mismatchNewDb.stderr).toMatch(/created the local database/i);
     expect(mismatchNewDb.stderr).not.toMatch(/was removed/i);
     expect(mismatchNewDb.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
@@ -369,7 +369,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(mismatchCreatedActor.code).toBe(1);
     expect(mismatchCreatedActor.stdout).toBe("");
-    expect(mismatchCreatedActor.stderr).toMatch(/rolled back/i);
+    expect(mismatchCreatedActor.stderr).toContain("was rolled back");
     expect(mismatchCreatedActor.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     expect(existsSync(dbBExisting)).toBe(true);
 
@@ -380,6 +380,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(mismatchNoTok.code).toBe(1);
     expect(mismatchNoTok.stdout).toBe("");
+    expect(mismatchNoTok.stderr).toContain("was rolled back");
     expect(mismatchNoTok.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     expect(existsSync(dbBExisting)).toBe(true);
 
@@ -390,7 +391,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(mismatchRotate.code).toBe(1);
     expect(mismatchRotate.stdout).toBe("");
-    expect(mismatchRotate.stderr).toMatch(/rolled back/i);
+    expect(mismatchRotate.stderr).toContain("was rolled back");
     expect(mismatchRotate.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     expect(existsSync(dbBExisting)).toBe(true);
 
@@ -736,6 +737,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(resNew.code).toBe(1);
     expect(resNew.stdout).toBe("");
     expect(resNew.stderr).toContain("401");
+    expect(resNew.stderr).toMatch(/rollback.*skipped.*changed concurrently.*left as is/i);
+    expect(resNew.stderr).not.toContain("was rolled back");
     expect(resNew.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
 
     // Case 2: pre-existing actor with --rotate, concurrently rotated during /orient
@@ -747,7 +750,56 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(resExisting.code).toBe(1);
     expect(resExisting.stdout).toBe("");
     expect(resExisting.stderr).toContain("401");
+    expect(resExisting.stderr).toMatch(/rollback.*skipped.*changed concurrently.*left as is/i);
+    expect(resExisting.stderr).not.toContain("was rolled back");
     expect(resExisting.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    // Case 3: DB file created by this run, concurrently rotated during /orient — keeps created-DB note too
+    const dirFresh = await mkdtemp(join(tmpdir(), "loredesk-c8-conc-rotate-fresh-"));
+    cleanups.push(() => rm(dirFresh, { recursive: true, force: true }));
+    const dbFresh = join(dirFresh, "lore.db");
+    let freshRotatedToken = "";
+    const freshStubUrl = await startStubHttpServer(async (req, res) => {
+      if (req.url === "/api/v1/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, auth: "public-read" }));
+        return;
+      }
+      if (req.url === "/api/v1/orient") {
+        const concurrentDesk = await openDesk({ path: dbFresh });
+        try {
+          const rotated = await concurrentDesk.actors.rotateToken("agent:fresh-y");
+          freshRotatedToken = rotated.token ?? "";
+        } finally {
+          await concurrentDesk.close();
+        }
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Invalid token" } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const resFresh = await captureCli(
+      ["connect", "agent:fresh-y", "--url", freshStubUrl, "--db", dbFresh, "--json"],
+      { env: {} },
+    );
+    expect(resFresh.code).toBe(1);
+    expect(resFresh.stdout).toBe("");
+    expect(resFresh.stderr).toContain("401");
+    expect(resFresh.stderr).toMatch(/rollback.*skipped.*changed concurrently.*left as is/i);
+    expect(resFresh.stderr).not.toContain("was rolled back");
+    expect(resFresh.stderr).toContain(`this run created the local database at ${resolve(dbFresh)}`);
+    expect(resFresh.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    const freshDeskCheck = await openDesk({ path: dbFresh });
+    try {
+      expect(freshRotatedToken).toMatch(/^ld_/);
+      expect(await freshDeskCheck.actors.resolveToken(freshRotatedToken)).toBe("agent:fresh-y");
+    } finally {
+      await freshDeskCheck.close();
+    }
 
     const deskCheck = await openDesk({ path: dbB });
     try {
@@ -903,6 +955,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(result.stderr).toContain("simulated rollback failure");
     expect(result.stderr).toContain("401");
+    expect(result.stderr).toContain("the local rollback failed");
+    expect(result.stderr).toContain(`this run created the local database at ${resolve(dbB)}`);
     expect(result.stderr).toContain(stubUrl);
     expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
   });
