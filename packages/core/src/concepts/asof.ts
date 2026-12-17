@@ -52,6 +52,41 @@ export interface HistoricalConcept {
   author: string | null;
 }
 
+/**
+ * Effective author returned on read for a revision: uses `content_author` (falling back
+ * to `changes.actor`), except for revert changes (`kind = 'revert'`) which keep the reverter
+ * (`changes.actor`) as the displayed author.
+ */
+export function effectiveReadAuthor(row: {
+  content_author: string | null;
+  actor: string | null;
+  kind: string;
+}): string | null {
+  return row.kind === "revert" ? row.actor : (row.content_author ?? row.actor);
+}
+
+/** Resolves the read author for a specific `(concept_id, version)` revision. */
+export async function readAuthorOfRevision(
+  db: Storage,
+  id: string,
+  version: number,
+  fallbackAuthor: string | null,
+): Promise<string | null> {
+  const rev = await db.get<{
+    content_author: string | null;
+    actor: string | null;
+    kind: string;
+  }>(
+    `SELECT r.content_author, c.actor, c.kind
+     FROM concept_revisions r
+     JOIN changes c ON c.id = r.change_id
+     WHERE r.concept_id = ? AND r.version = ?`,
+    [id, version],
+  );
+  if (!rev) return fallbackAuthor;
+  return effectiveReadAuthor(rev);
+}
+
 /** One concept as of a change; undefined when it did not exist or was deleted. */
 export async function conceptAt(
   db: Storage,
@@ -63,8 +98,10 @@ export async function conceptAt(
     change_id: number;
     at: string;
     actor: string | null;
+    content_author: string | null;
+    kind: string;
   }>(
-    `SELECT r.version, r.change_id, c.at, c.actor FROM concept_revisions r
+    `SELECT r.version, r.change_id, c.at, c.actor, r.content_author, c.kind FROM concept_revisions r
      JOIN changes c ON c.id = r.change_id
      WHERE r.concept_id = ? AND r.change_id <= ? ORDER BY r.version DESC LIMIT 1`,
     [id, changeId],
@@ -78,7 +115,7 @@ export async function conceptAt(
     version: row.version,
     change_id: row.change_id,
     at: row.at,
-    author: row.actor,
+    author: effectiveReadAuthor(row),
   };
 }
 
@@ -114,8 +151,10 @@ export async function publicConceptAt(
           snapshot: string | null;
           at: string;
           actor: string | null;
+          content_author: string | null;
+          kind: string;
         }>(
-          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor
+          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, r.content_author, c.kind
            FROM concept_revisions r
            JOIN changes c ON c.id = r.change_id
            WHERE r.concept_id = ?
@@ -130,8 +169,10 @@ export async function publicConceptAt(
           snapshot: string | null;
           at: string;
           actor: string | null;
+          content_author: string | null;
+          kind: string;
         }>(
-          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor
+          `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, r.content_author, c.kind
            FROM concept_revisions r
            JOIN changes c ON c.id = r.change_id
            WHERE r.concept_id = ?
@@ -148,7 +189,7 @@ export async function publicConceptAt(
     version: row.version,
     change_id: row.change_id,
     at: row.at,
-    author: row.actor,
+    author: effectiveReadAuthor(row),
   };
 }
 

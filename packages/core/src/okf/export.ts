@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { stringify } from "yaml";
 import { systemClock } from "../clock.js";
-import { conceptsAt, resolveAsOf } from "../concepts/asof.js";
+import { conceptsAt, readAuthorOfRevision, resolveAsOf } from "../concepts/asof.js";
 import {
   type ConceptRow,
   conceptFromState,
@@ -284,7 +284,13 @@ export async function renderBundle(
         continue;
       }
       const state = await loadState(storage, row);
-      const concept = conceptFromState(row.id, state, row, []);
+      const author = await readAuthorOfRevision(storage, row.id, row.version, row.author);
+      const concept = conceptFromState(
+        row.id,
+        state,
+        { author, version: row.version, updated_at: row.updated_at },
+        [],
+      );
       if (state.task !== undefined) {
         concept.task = await currentTaskFields(storage, row.id, state.task, now);
       }

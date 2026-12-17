@@ -162,10 +162,14 @@ export function areBaseScoresTied(a: number, b: number): boolean {
 }
 
 /**
- * Engine-agnostic comparator enforcing lexical dominance:
+ * Pairwise comparator enforcing lexical dominance:
  * 1. Base RRF score descending whenever scores differ beyond `RANK_SCORE_TIE_EPSILON`.
  * 2. Tie-breaker boost descending within equal base scores.
  * 3. Concept id ascending as the final deterministic tie-break.
+ *
+ * Note: Because relative epsilon tie detection is not transitive across chains of near-ties,
+ * `compareRanked` is NOT a strict weak ordering and must not be passed to `Array.prototype.sort`.
+ * Always use `sortRanked` for sorting.
  */
 export function compareRanked(a: RankedEntry, b: RankedEntry): number {
   if (!areBaseScoresTied(a.baseScore, b.baseScore)) {

@@ -13,6 +13,12 @@ import type { Storage } from "./storage/types.js";
 import { InboxService } from "./tasks/inbox-service.js";
 import { ProjectService } from "./tasks/project-service.js";
 import { TaskService } from "./tasks/task-service.js";
+import { WebhookService, type WebhookServiceOptions } from "./webhooks/index.js";
+
+export type WebhookDeskOptions = Pick<
+  WebhookServiceOptions,
+  "allowPrivate" | "lookup" | "backoffMs" | "maxAttempts" | "maxConsecutiveFailures"
+>;
 
 export interface DeskOptions {
   storage: Storage;
@@ -24,6 +30,8 @@ export interface DeskOptions {
   sleep?: SleepConfig;
   /** Optional scheduler tick interval override in milliseconds (default 30_000). */
   schedulerTickMs?: number;
+  /** Optional webhook SSRF / retry configuration. */
+  webhooks?: WebhookDeskOptions;
 }
 
 export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
@@ -46,6 +54,7 @@ export interface Desk {
   readonly scheduler: Scheduler;
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
+  readonly webhooks: WebhookService;
   flushReadStats(): Promise<void>;
   close(): Promise<void>;
 }
@@ -104,6 +113,12 @@ export function createDesk(options: DeskOptions): Desk {
     search,
     graph,
   });
+  const webhooks = new WebhookService({
+    storage: options.storage,
+    clock,
+    ...(options.random !== undefined ? { random: options.random } : {}),
+    ...options.webhooks,
+  });
 
   return {
     storage: options.storage,
@@ -120,6 +135,7 @@ export function createDesk(options: DeskOptions): Desk {
     scheduler,
     graph,
     publicRead,
+    webhooks,
     flushReadStats: () => changes.flushReadStats(),
     close: async () => {
       scheduler.stop();
@@ -141,5 +157,6 @@ export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
   if (options.scratch !== undefined) deskOptions.scratch = options.scratch;
   if (options.sleep !== undefined) deskOptions.sleep = options.sleep;
   if (options.schedulerTickMs !== undefined) deskOptions.schedulerTickMs = options.schedulerTickMs;
+  if (options.webhooks !== undefined) deskOptions.webhooks = options.webhooks;
   return createDesk(deskOptions);
 }

@@ -177,6 +177,10 @@ interface SleepRow {
   reads_scratch: number;
 }
 
+interface OwnedSleepRow extends SleepRow {
+  packet: string;
+}
+
 interface SleepStatusRow extends SleepRow {
   change_id: number | null;
   report_id: string | null;
@@ -236,6 +240,18 @@ function parseStagedOps(raw: string): StagedSleepOp[] {
   return Array.isArray(parsed) ? (parsed as StagedSleepOp[]) : [];
 }
 
+function parseStoredDraftOnly(rawPacket: string, fallback: AgentWriteMode): boolean {
+  try {
+    const parsed = JSON.parse(rawPacket) as unknown;
+    if (isPlainObject(parsed) && typeof parsed._draft_only === "boolean") {
+      return parsed._draft_only;
+    }
+  } catch {
+    // Fall back to current desk setting if stored packet JSON is malformed.
+  }
+  return fallback === "draft";
+}
+
 async function isDraftedByDraftOnly(tx: Storage, op: SleepOp): Promise<boolean> {
   let targetIds: string[];
   switch (op.op) {
@@ -274,8 +290,15 @@ async function allocateReportId(
 ): Promise<{ id: string; title: string }> {
   const date = isoNow.slice(0, 10);
   const baseId = `sleep/${date}`;
+  // Treat an id as used if any historical revision exists (history is never deleted),
+  // so reverting a sleep never causes the next same-day sleep to reuse its journal id.
   const exists = async (id: string): Promise<boolean> =>
-    (await tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ?", [id])) !== undefined;
+    (await tx.get<{ x: number }>(
+      "SELECT 1 AS x FROM concept_revisions WHERE concept_id = ? LIMIT 1",
+      [id],
+    )) !== undefined ||
+    (await tx.get<{ x: number }>("SELECT 1 AS x FROM concepts WHERE id = ? LIMIT 1", [id])) !==
+      undefined;
 
   if (!(await exists(baseId))) {
     return { id: baseId, title: `Dream Journal ${date}` };
@@ -301,9 +324,13 @@ async function assertSleeperRole(tx: Storage, actorId: string): Promise<void> {
   }
 }
 
-async function loadOwnedSleep(tx: Storage, actorId: string, sleepId: number): Promise<SleepRow> {
-  const row = await tx.get<SleepRow>(
-    "SELECT id, actor, state, since_change, head_change, lease_until, ops, max_ops, protect, reads_scratch FROM sleeps WHERE id = ?",
+async function loadOwnedSleep(
+  tx: Storage,
+  actorId: string,
+  sleepId: number,
+): Promise<OwnedSleepRow> {
+  const row = await tx.get<OwnedSleepRow>(
+    "SELECT id, actor, state, since_change, head_change, lease_until, packet, ops, max_ops, protect, reads_scratch FROM sleeps WHERE id = ?",
     [sleepId],
   );
   if (!row) {
@@ -476,6 +503,7 @@ export class SleepService {
       });
 
       const leaseUntil = new Date(Date.parse(now) + leaseSeconds * 1000).toISOString();
+      const storedPacket = { ...packet, _draft_only: this.#agentWrites === "draft" };
       const inserted = await tx.get<{ id: number; reads_scratch: number }>(
         `INSERT INTO sleeps (
            actor, state, since_change, head_change, lease_until, packet, ops,
@@ -488,7 +516,7 @@ export class SleepService {
           sinceChange,
           headChange,
           leaseUntil,
-          JSON.stringify(packet),
+          JSON.stringify(storedPacket),
           this.#maxOps,
           this.#protect,
           this.#readsScratch ? 1 : 0,
@@ -553,6 +581,7 @@ export class SleepService {
         const sleepMaxOps = sleepRow.max_ops;
         const sleepProtect = sleepRow.protect;
         const sleepReadsScratch = sleepRow.reads_scratch === 1;
+        const draftOnly = parseStoredDraftOnly(sleepRow.packet, this.#agentWrites);
         const stagedPromoteIds = new Set<string>();
         const stagedPromoteNotes = new Set<string>();
         for (const item of existingStaged) {
@@ -607,9 +636,7 @@ export class SleepService {
           }
 
           const staged =
-            this.#agentWrites === "draft" &&
-            !check.staged.drafted &&
-            (await isDraftedByDraftOnly(tx, check.staged.op))
+            draftOnly && !check.staged.drafted && (await isDraftedByDraftOnly(tx, check.staged.op))
               ? { ...check.staged, drafted: true }
               : check.staged;
 
@@ -724,7 +751,7 @@ export class SleepService {
         }
 
         const stagedOps = parseStagedOps(sleepRow.ops);
-        const draftOnly = this.#agentWrites === "draft";
+        const draftOnly = parseStoredDraftOnly(sleepRow.packet, this.#agentWrites);
 
         // Snapshot current concept versions before applying any staged op so intra-sleep
         // mutations on the same concept do not falsely conflict with later ops in this batch,

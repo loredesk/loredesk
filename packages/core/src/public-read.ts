@@ -7,6 +7,7 @@ import {
   type HistoricalConcept,
   publicConceptAt,
   publicConceptsAt,
+  readAuthorOfRevision,
   resolveAsOf,
 } from "./concepts/asof.js";
 import type { ChangeKind, ChangeService, ConceptRow } from "./concepts/change-service.js";
@@ -1273,7 +1274,8 @@ export class PublicReadService {
       }
       if (fallbackSrcs.length > 0) {
         const placeholders = fallbackSrcs.map(() => "?").join(", ");
-        const [liveWeights, metaWeights] = await Promise.all([
+        const fallbackBySrc = new Map((await getFallbacks()).map((fb) => [fb.id, fb]));
+        const [liveWeights, metaWeights, changeMetaRows, draftStartEntries] = await Promise.all([
           db.all<{ src: string; weight: number }>(
             `SELECT src, MAX(COALESCE(weight, ?)) AS weight
              FROM links
@@ -1287,12 +1289,48 @@ export class PublicReadService {
              WHERE dst = ? AND src IN (${placeholders})`,
             [targetId, ...fallbackSrcs],
           ),
+          db.all<{ src: string; change_id: number; before_weight: number | null }>(
+            `SELECT src, change_id, before_weight
+             FROM change_meta
+             WHERE kind = 'link' AND dst = ? AND src IN (${placeholders})
+             ORDER BY change_id ASC, id ASC`,
+            [targetId, ...fallbackSrcs],
+          ),
+          Promise.all(
+            fallbackSrcs.map(async (src): Promise<readonly [string, number | undefined]> => {
+              const fb = fallbackBySrc.get(src);
+              if (!fb) return [src, undefined];
+              // First revision after the published fallback is when the source entered draft state;
+              // link metadata changes before that change occurred while the concept was still published.
+              const nextRev = await db.get<{ change_id: number }>(
+                "SELECT change_id FROM concept_revisions WHERE concept_id = ? AND version = ?",
+                [src, fb.version + 1],
+              );
+              return [src, nextRev?.change_id ?? fb.change_id + 1];
+            }),
+          ),
         ]);
         const liveBySrc = new Map(liveWeights.map((r) => [r.src, r.weight]));
         const metaBySrc = new Map(metaWeights.map((r) => [r.src, r.weight]));
+        const draftStartChangeBySrc = new Map(draftStartEntries);
+        // Reconstruct each fallback source's link weight before any draft-time link metadata edits:
+        // the earliest link change_meta row at or after entering draft state holds the pre-draft weight.
+        const historicalWeightBySrc = new Map<string, number>();
+        for (const r of changeMetaRows) {
+          if (historicalWeightBySrc.has(r.src)) continue;
+          const draftStartChangeId = draftStartChangeBySrc.get(r.src);
+          if (draftStartChangeId !== undefined && r.change_id >= draftStartChangeId) {
+            historicalWeightBySrc.set(r.src, r.before_weight ?? DEFAULT_LINK_WEIGHT);
+          }
+        }
         for (const src of fallbackSrcs) {
-          // Prefer the published revision's preserved link_meta weight over live draft links.
-          weightBySrc.set(src, metaBySrc.get(src) ?? liveBySrc.get(src) ?? DEFAULT_LINK_WEIGHT);
+          weightBySrc.set(
+            src,
+            historicalWeightBySrc.get(src) ??
+              metaBySrc.get(src) ??
+              liveBySrc.get(src) ??
+              DEFAULT_LINK_WEIGHT,
+          );
         }
       }
       return [...weightBySrc.keys()]
@@ -1328,7 +1366,8 @@ export class PublicReadService {
         );
       } else {
         state = await loadState(db, row);
-        meta = row;
+        const author = await readAuthorOfRevision(db, id, row.version, row.author);
+        meta = { author, version: row.version, updated_at: row.updated_at };
         const currentDraftCtx = await getCurrentDraftCtx();
         const bodyLinks = extractLinksWithUrls(state.body, id);
         const bodyAllDsts = new Set(bodyLinks.map((l) => l.dst));
@@ -1372,21 +1411,21 @@ export class PublicReadService {
     if (query.status === "draft") return [];
 
     const ctx = await loadRedactionContext(this.#storage);
-    const clauses: string[] = ["status <> 'draft'"];
+    const clauses: string[] = ["c.status <> 'draft'"];
     const params: (string | number)[] = [];
     if (query.status !== undefined) {
-      clauses.push("status = ?");
+      clauses.push("c.status = ?");
       params.push(query.status);
     } else if (!query.include_archived) {
-      clauses.push("status <> 'archived'");
+      clauses.push("c.status <> 'archived'");
     }
     if (query.type !== undefined) {
-      clauses.push("type = ?");
+      clauses.push("c.type = ?");
       params.push(query.type);
     }
     const normalizedUnder = query.under?.replace(/\/+$/, "");
     if (normalizedUnder !== undefined && normalizedUnder !== "") {
-      clauses.push("(id = ? OR substr(id, 1, ?) = ?)");
+      clauses.push("(c.id = ? OR substr(c.id, 1, ?) = ?)");
       params.push(normalizedUnder, normalizedUnder.length + 1, `${normalizedUnder}/`);
     }
     const where = `WHERE ${clauses.join(" AND ")}`;
@@ -1404,8 +1443,16 @@ export class PublicReadService {
       version: number;
       updated_at: string;
     }>(
-      `SELECT id, type, title, description, tags, status, author, version, updated_at
-       FROM concepts ${where} ORDER BY updated_at DESC, id ASC LIMIT ?`,
+      `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+              CASE
+                WHEN ch.kind = 'revert' THEN ch.actor
+                ELSE COALESCE(r.content_author, ch.actor, c.author)
+              END AS author,
+              c.version, c.updated_at
+       FROM concepts c
+       LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+       LEFT JOIN changes ch ON ch.id = r.change_id
+       ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
       params,
     );
 

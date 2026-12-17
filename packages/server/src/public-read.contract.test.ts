@@ -290,6 +290,10 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/changes/c-1/revert", {}],
       ["POST", "/api/v1/tags", { name: "v1" }],
       ["POST", "/api/v1/sleeps", {}],
+      ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
+      ["GET", "/api/v1/webhooks"],
+      ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
+      ["DELETE", "/api/v1/webhooks/wh_missing"],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],
     ];
@@ -826,6 +830,7 @@ describe("public-read auth mode contract tests", () => {
       publicRateLimit: 0,
       uiDir: false,
       writeDiscovery: false,
+      webhooks: { enabled: false },
     });
     cleanups.push(() => server.close());
 
@@ -860,6 +865,8 @@ describe("public-read auth mode contract tests", () => {
     const SCRATCH_TASK_KEY = "task-scratch-key-marker105";
     const SCRATCH_TASK_VAL = "TaskScratchValueMarker106";
     const INBOX_COMMENT = "InboxCommentMarker107 handoff to owner";
+    const WEBHOOK_URL_MARKER = "webhook-target-marker108";
+    const WEBHOOK_SECRET_MARKER = "whsec_WebhookSecretMarker109";
 
     // 1. Seed published concepts via token-authenticated REST API
     expect(
@@ -1053,6 +1060,19 @@ describe("public-read auth mode contract tests", () => {
       ).status,
     ).toBe(200);
 
+    // Seed a webhook registration via human token (must never be exposed anonymously)
+    expect(
+      (
+        await authedFetch(ownerToken, "/api/v1/webhooks", {
+          method: "POST",
+          body: JSON.stringify({
+            url: `https://93.184.216.34/${WEBHOOK_URL_MARKER}`,
+            secret: WEBHOOK_SECRET_MARKER,
+          }),
+        })
+      ).status,
+    ).toBe(201);
+
     // 6b. Seed a published concept under a separate folder containing UI-route, folder-relative,
     // image, autolink, titled, and code-block references to DRAFT_ID for table-driven audit.
     const refMatrixBody = [
@@ -1180,6 +1200,8 @@ describe("public-read auth mode contract tests", () => {
       SCRATCH_TASK_KEY,
       SCRATCH_TASK_VAL,
       INBOX_COMMENT,
+      WEBHOOK_URL_MARKER,
+      WEBHOOK_SECRET_MARKER,
       writerToken,
       ownerToken,
       writerTokenHash,
@@ -1215,6 +1237,7 @@ describe("public-read auth mode contract tests", () => {
       "graph",
       "inbox",
       "export",
+      "webhooks",
     ] as const;
     type RestGetRouteKey = (typeof ALL_REST_GET_ROUTE_KEYS)[number];
 
@@ -1452,6 +1475,7 @@ describe("public-read auth mode contract tests", () => {
       { route: "inbox", path: "/api/v1/inbox", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
+      { route: "webhooks", path: "/api/v1/webhooks", expectedStatus: 403 },
     ];
 
     // Sanity check: table must cover every REST GET route in the canonical list
@@ -4078,6 +4102,94 @@ describe("public-read auth mode contract tests", () => {
       })) as ToolCallResult,
     ) as { concepts: { id: string; backlinks?: string[] }[] };
     expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/beta", "guides/mid", "guides/alpha"]);
+  });
+
+  it("uses the pre-draft published link weight from change_meta when a fallback source's link weight changes while draft", async () => {
+    const clock = createFakeClock("2026-10-01T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
+    await desk.changes.writeBatch("agent:writer", [
+      {
+        id: "company/target",
+        type: "Policy",
+        title: "Target",
+        body: "Target hub.",
+      },
+      {
+        id: "guides/source-a",
+        type: "Guide",
+        title: "Source A",
+        body: "Published A links to [Target](../company/target.md).",
+      },
+      {
+        id: "guides/source-c",
+        type: "Guide",
+        title: "Source C",
+        body: "Published C links to [Target](../company/target.md).",
+      },
+    ]);
+
+    // While both are published: set source-a -> target weight to w1 = 0.9, source-c -> target to 0.6.
+    await desk.changes.transact("agent:writer", "sleep", "set published weights", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.9, null);
+      await scope.setLinkMetadata("guides/source-c", "company/target", 0.6, null);
+    });
+
+    // Source A becomes a draft (still linking to target).
+    clock.set("2026-11-01T09:00:00.000Z");
+    await desk.changes.write("agent:writer", {
+      id: "guides/source-a",
+      type: "Guide",
+      title: "Source A Draft",
+      status: "draft",
+      body: "Draft A still links to [Target](../company/target.md).",
+      expected_version: 1,
+    });
+
+    // While Source A is a draft, link weight is changed via setLinkMetadata (updates links, link_meta,
+    // and records change_meta with before_weight = 0.9, after_weight = 0.1) — and even a second time (0.1 -> 0.05).
+    clock.set("2026-11-02T09:00:00.000Z");
+    await desk.changes.transact("agent:writer", "sleep", "draft weight change 1", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.1, null);
+    });
+    clock.set("2026-11-03T09:00:00.000Z");
+    await desk.changes.transact("agent:writer", "sleep", "draft weight change 2", async (scope) => {
+      await scope.setLinkMetadata("guides/source-a", "company/target", 0.05, null);
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous backlinks for company/target MUST use source-a's published weight w1 (0.9),
+    // NOT its draft-modified link_meta weight (0.05), so source-a stays ahead of source-c (0.6).
+    const readRes = await fetch(`${server.url}/api/v1/concepts/company/target?with_backlinks=true`);
+    expect(readRes.status).toBe(200);
+    const readJson = (await readRes.json()) as { backlinks?: string[] };
+    expect(readJson.backlinks).toEqual(["guides/source-a", "guides/source-c"]);
+
+    // Verify anonymous MCP matches REST
+    const anonClient = new Client({ name: "anon-backlink-meta-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/target"], with_backlinks: true },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; backlinks?: string[] }[] };
+    expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/source-a", "guides/source-c"]);
   });
 
   it("hides task.remind, task.due, and task.recurred from anonymous events and denies anonymous inbox", async () => {
