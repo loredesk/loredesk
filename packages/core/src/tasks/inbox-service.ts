@@ -108,11 +108,12 @@ export function summarizeEvent(
       const reason =
         payload.reason === "every" || payload.reason === "after" ? payload.reason : "trigger";
       const changesSince = typeof payload.changes_since === "number" ? payload.changes_since : 0;
-      const lastSleep =
+      const changeWord = changesSince === 1 ? "change" : "changes";
+      const sinceText =
         typeof payload.last_sleep_at === "string"
-          ? `last sleep ${payload.last_sleep_at}`
-          : "no previous sleep";
-      return `Sleep is due (${reason}: ${changesSince} change${changesSince === 1 ? "" : "s"} since ${lastSleep})`;
+          ? `since the last sleep at ${payload.last_sleep_at}`
+          : "since the desk was created, with no sleep yet";
+      return `Sleep is due (${reason}: ${changesSince} ${changeWord} ${sinceText})`;
     }
     default:
       return `${row.kind} on "${title}"`;

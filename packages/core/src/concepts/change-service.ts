@@ -17,7 +17,13 @@ import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
 import { isFinished } from "../tasks/state.js";
 import type { TaskFields, TaskStateName } from "../tasks/types.js";
-import { conceptAt, conceptsAt, type HistoricalConcept, resolveAsOf } from "./asof.js";
+import {
+  conceptAt,
+  conceptsAt,
+  type HistoricalConcept,
+  readAuthorOfRevision,
+  resolveAsOf,
+} from "./asof.js";
 import { appendRevision, decodeMeta, loadRevisionState, sameState } from "./revisions.js";
 import {
   computeTaskRollup,
@@ -1146,19 +1152,19 @@ export class ChangeService {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (query.status !== undefined) {
-      clauses.push("status = ?");
+      clauses.push("c.status = ?");
       params.push(query.status);
     } else if (!query.include_archived) {
-      clauses.push("status <> 'archived'");
+      clauses.push("c.status <> 'archived'");
     }
     if (query.type !== undefined) {
-      clauses.push("type = ?");
+      clauses.push("c.type = ?");
       params.push(query.type);
     }
     if (query.under !== undefined) {
       const prefix = query.under.replace(/\/+$/, "");
       if (prefix !== "") {
-        clauses.push("(id = ? OR substr(id, 1, ?) = ?)");
+        clauses.push("(c.id = ? OR substr(c.id, 1, ?) = ?)");
         params.push(prefix, prefix.length + 1, `${prefix}/`);
       }
     }
@@ -1176,8 +1182,16 @@ export class ChangeService {
       version: number;
       updated_at: string;
     }>(
-      `SELECT id, type, title, description, tags, status, author, version, updated_at
-       FROM concepts ${where} ORDER BY updated_at DESC, id ASC LIMIT ?`,
+      `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+              CASE
+                WHEN ch.kind = 'revert' THEN ch.actor
+                ELSE COALESCE(r.content_author, ch.actor, c.author)
+              END AS author,
+              c.version, c.updated_at
+       FROM concepts c
+       LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+       LEFT JOIN changes ch ON ch.id = r.change_id
+       ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
       params,
     );
     return rows.map((row) => {
@@ -1291,6 +1305,13 @@ async function planWrite(
     throw new LoredeskError(
       "FORBIDDEN",
       "Agents may not archive a published concept in draft-only mode",
+      { id: input.id, status },
+    );
+  }
+  if (draftOnly && status === "archived" && previous === undefined) {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      "Agents may not create an archived concept in draft-only mode",
       { id: input.id, status },
     );
   }
@@ -1443,7 +1464,13 @@ export async function readConcepts(
       "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
       [id],
     );
-    const concept = conceptFromState(id, state, row, uniqueInOrder(links.map((l) => l.dst)));
+    const author = await readAuthorOfRevision(db, id, row.version, row.author);
+    const concept = conceptFromState(
+      id,
+      state,
+      { author, version: row.version, updated_at: row.updated_at },
+      uniqueInOrder(links.map((l) => l.dst)),
+    );
     if (state.task) concept.task = await currentTaskFields(db, id, state.task, now);
     if (input.with_backlinks) {
       const back = await db.all<{ src: string }>(

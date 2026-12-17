@@ -1275,4 +1275,226 @@ describe("draft-only mode (--agent-writes draft) across v0.2 paths", () => {
     });
     expect(published.status).toBe("published");
   });
+
+  it("forbids agents from creating a new concept with status 'archived' in draft-only mode while allowing humans and default mode", async () => {
+    const { desk: draftDesk } = await openTestDesk({ agentWrites: "draft" });
+
+    // Agent creating a new concept with status 'archived' -> FORBIDDEN
+    await expect(
+      draftDesk.changes.write("agent:writer", {
+        id: "company/new-archived",
+        type: "Note",
+        body: "Should not be created archived by agent.",
+        status: "archived",
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" } satisfies Partial<LoredeskError>);
+    expect((await draftDesk.changes.read({ ids: ["company/new-archived"] })).missing).toEqual([
+      "company/new-archived",
+    ]);
+
+    // Human can create a new concept with status 'archived' even in draft-only mode
+    const humanCreated = await draftDesk.changes.write("human:patryk", {
+      id: "company/human-archived",
+      type: "Note",
+      body: "Created archived by human.",
+      status: "archived",
+    });
+    expect(humanCreated.status).toBe("archived");
+
+    // Default mode (agentWrites='published') is unaffected
+    const { desk: pubDesk } = await openTestDesk({ agentWrites: "published" });
+    const agentCreated = await pubDesk.changes.write("agent:writer", {
+      id: "company/agent-archived",
+      type: "Note",
+      body: "Created archived by agent in default mode.",
+      status: "archived",
+    });
+    expect(agentCreated.status).toBe("archived");
+  });
+
+  it("captures draft-only mode once at sleep_begin and honours it across desk restarts with different agentWrites", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+
+    // Direction 1: begin sleep with agentWrites="published", continue/commit on desk with agentWrites="draft"
+    const pubDesk1 = createDesk({ storage, clock, agentWrites: "published" });
+    await pubDesk1.actors.grantRole("agent:night", "sleeper");
+    await pubDesk1.changes.write("agent:writer", {
+      id: "company/policy-a",
+      type: "Policy",
+      body: "Original policy A.",
+      status: "published",
+    });
+    const sleep1 = await pubDesk1.sleep.begin("agent:night");
+    // Internal _draft_only key must NOT leak in the returned packet
+    expect("_draft_only" in sleep1.packet).toBe(false);
+    const rawPacket1 = await storage.get<{ packet: string }>(
+      "SELECT packet FROM sleeps WHERE id = ?",
+      [sleep1.sleep_id],
+    );
+    expect(JSON.parse(rawPacket1?.packet ?? "{}")._draft_only).toBe(false);
+    await pubDesk1.changes.close();
+
+    // Reopen desk on the same storage with agentWrites="draft"
+    const draftDesk1 = createDesk({ storage, clock, agentWrites: "draft" });
+    const apply1 = await draftDesk1.sleep.apply("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/policy-a",
+          expected_version: 1,
+          body: "Polished policy A during published-mode sleep.",
+          why: "clarify",
+        },
+      ],
+    });
+    expect(apply1.staged).toBe(1);
+    expect(apply1.drafted).toBeUndefined();
+    const end1 = await draftDesk1.sleep.end("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      commit: true,
+      summary: "Published-mode sleep committed on draft-mode desk.",
+    });
+    expect(end1.state).toBe("committed");
+    const after1 = (await draftDesk1.changes.read({ ids: ["company/policy-a"] })).concepts[0];
+    expect(after1).toMatchObject({
+      status: "published",
+      body: "Polished policy A during published-mode sleep.",
+    });
+
+    // Direction 2: begin sleep with agentWrites="draft", continue/commit on desk with agentWrites="published"
+    await draftDesk1.changes.write("human:patryk", {
+      id: "company/policy-b",
+      type: "Policy",
+      body: "Original policy B.",
+      status: "published",
+    });
+    const sleep2 = await draftDesk1.sleep.begin("agent:night");
+    expect("_draft_only" in sleep2.packet).toBe(false);
+    const rawPacket2 = await storage.get<{ packet: string }>(
+      "SELECT packet FROM sleeps WHERE id = ?",
+      [sleep2.sleep_id],
+    );
+    expect(JSON.parse(rawPacket2?.packet ?? "{}")._draft_only).toBe(true);
+    await draftDesk1.changes.close();
+
+    // Reopen desk on the same storage with agentWrites="published" and protect="none"
+    // so only draft-only mode can cause the rewrite to become a draft.
+    const pubDesk2 = createDesk({
+      storage,
+      clock,
+      agentWrites: "published",
+      sleep: { protect: "none" },
+    });
+    desks.push(pubDesk2);
+    // Note: sleep2 was begun with protect="human" on policy-b (human) so let's also test an agent-authored concept
+    await pubDesk2.sleep.end("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      commit: false,
+      summary: "abort before testing agent-authored concept",
+    });
+    await pubDesk2.changes.write("agent:writer", {
+      id: "company/agent-policy-c",
+      type: "Policy",
+      body: "Original agent policy C.",
+      status: "published",
+    });
+    await pubDesk2.changes.close();
+    // Remove pubDesk2 from desks array since we will close storage via final desk
+    desks.pop();
+
+    const draftDesk2 = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      sleep: { protect: "none" },
+    });
+    const sleep3 = await draftDesk2.sleep.begin("agent:night");
+    expect("_draft_only" in sleep3.packet).toBe(false);
+    await draftDesk2.changes.close();
+
+    const pubDesk3 = createDesk({
+      storage,
+      clock,
+      agentWrites: "published",
+      sleep: { protect: "none" },
+    });
+    desks.push(pubDesk3);
+    const apply3 = await pubDesk3.sleep.apply("agent:night", {
+      sleep_id: sleep3.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/agent-policy-c",
+          expected_version: 1,
+          body: "Polished policy C during draft-mode sleep.",
+          why: "clarify",
+        },
+      ],
+    });
+    expect(apply3.staged).toBe(1);
+    expect(apply3.drafted).toEqual([0]);
+    const end3 = await pubDesk3.sleep.end("agent:night", {
+      sleep_id: sleep3.sleep_id,
+      commit: true,
+      summary: "Draft-mode sleep committed on published-mode desk.",
+    });
+    expect(end3.state).toBe("committed");
+    const after3 = (await pubDesk3.changes.read({ ids: ["company/agent-policy-c"] })).concepts[0];
+    expect(after3).toMatchObject({
+      status: "draft",
+      body: "Polished policy C during draft-mode sleep.",
+    });
+
+    // Legacy fallback: a sleep row whose packet JSON lacks _draft_only falls back to current desk setting
+    await pubDesk3.changes.write("agent:writer", {
+      id: "company/legacy-sleep-doc",
+      type: "Policy",
+      body: "Legacy doc.",
+      status: "published",
+    });
+    const sleep4 = await pubDesk3.sleep.begin("agent:night");
+    const stored4 = await storage.get<{ packet: string }>(
+      "SELECT packet FROM sleeps WHERE id = ?",
+      [sleep4.sleep_id],
+    );
+    const stripped = JSON.parse(stored4?.packet ?? "{}") as Record<string, unknown>;
+    delete stripped._draft_only;
+    await storage.run("UPDATE sleeps SET packet = ? WHERE id = ?", [
+      JSON.stringify(stripped),
+      sleep4.sleep_id,
+    ]);
+    await pubDesk3.changes.close();
+    desks.pop();
+
+    const draftFallbackDesk = createDesk({
+      storage,
+      clock,
+      agentWrites: "draft",
+      sleep: { protect: "none" },
+    });
+    desks.push(draftFallbackDesk);
+    const apply4 = await draftFallbackDesk.sleep.apply("agent:night", {
+      sleep_id: sleep4.sleep_id,
+      ops: [
+        {
+          op: "rewrite",
+          id: "company/legacy-sleep-doc",
+          expected_version: 1,
+          body: "Legacy sleep fallback rewrite.",
+          why: "clarify",
+        },
+      ],
+    });
+    expect(apply4.drafted).toEqual([0]);
+    await draftFallbackDesk.sleep.end("agent:night", {
+      sleep_id: sleep4.sleep_id,
+      commit: true,
+      summary: "Legacy fallback sleep",
+    });
+    const after4 = (await draftFallbackDesk.changes.read({ ids: ["company/legacy-sleep-doc"] }))
+      .concepts[0];
+    expect(after4?.status).toBe("draft");
+  });
 });
