@@ -1,6 +1,6 @@
 {
   "name": "@loredesk/core",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "description": "Domain logic, services, storage interface and contracts",
   "private": true,
   "license": "MIT",

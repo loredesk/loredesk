@@ -552,7 +552,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(await page.locator("#explore-size-by").inputValue()).toBe("reads");
 
     // Inspector tiles of a selected node
-    await page.goto(`${server.url}/graph?select=` + encodeURIComponent("company/pricing-policy"), {
+    await page.goto(`${server.url}/graph?select=${encodeURIComponent("company/pricing-policy")}`, {
       waitUntil: "domcontentloaded",
     });
     await page.locator(".inspector-tile-label", { hasText: "Reads" }).waitFor({ state: "visible" });

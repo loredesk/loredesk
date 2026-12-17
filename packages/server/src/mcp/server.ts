@@ -10,7 +10,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { callPublicReadTool, callTool } from "./dispatch.js";
 
 export const MCP_SERVER_NAME = "loredesk";
-export const MCP_SERVER_VERSION = "0.1.1";
+export const MCP_SERVER_VERSION = "0.2.0";
 
 export type CreateMcpServerOptions =
   | {

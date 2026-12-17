@@ -1759,7 +1759,7 @@ export class ChangeService {
     const normalized = normalizeSectionPath(path);
     let changed = false;
     // Goes through transact so a real change opens the change row, like any other mutation.
-    await this.transact(actor, "write", "describe section " + normalized, async (scope) => {
+    await this.transact(actor, "write", `describe section ${normalized}`, async (scope) => {
       changed = await scope.setSectionDescription(normalized, description);
     });
     return changed;

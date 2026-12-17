@@ -1,6 +1,6 @@
 {
   "name": "@loredesk/ui",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "description": "Preact web UI",
   "private": true,
   "license": "MIT",

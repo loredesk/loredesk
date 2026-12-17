@@ -4,7 +4,7 @@ All notable changes to Loredesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - TBD
 
 ### Added
 
@@ -60,11 +60,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Anonymous `public-read` backlinks for fallback sources (concepts with a pending draft over a published revision) now use the link weight as of the source's published fallback revision (reconstructed from `change_meta` when link metadata changed after that revision) instead of the draft's updated `link_meta` weight.
 - Webhook SSRF IPv6 classification now decodes 6to4 (`2002::/16`) and Teredo (`2001:0000::/32`) embedded IPv4 addresses so loopback, private, and link-local/metadata targets encoded in those ranges are rejected.
 - `PATCH /api/v1/webhooks/{id}` with `{ "enabled": true }` on an already-enabled webhook is now a strict no-op for delivery state (preserving `attempts`, retry backoff `next_attempt_at`, and `consecutive_failures`).
-
-## [0.1.2] - Unreleased
-
-### Fixed
-
 - npm package bin path normalized (`"dist/bin.js"`), removing the "bin script name was invalid" warning on publish/pack.
 - Web UI: counters on the Projects and Tasks pages show an unknown marker instead of 0 when the list could not be loaded (e.g. after HTTP 429).
 - `server.json`: the `--as` argument description presents `agent:assistant` as an example value the user can change.

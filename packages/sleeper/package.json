@@ -1,6 +1,6 @@
 {
   "name": "loredesk-sleeper",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "description": "Reference sleeper agent for Loredesk (empty placeholder)",
   "license": "MIT",
   "type": "module",

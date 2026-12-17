@@ -1,6 +1,6 @@
 {
   "name": "@loredesk/server",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "description": "Hono app: REST, MCP over HTTP, static UI",
   "private": true,
   "license": "MIT",

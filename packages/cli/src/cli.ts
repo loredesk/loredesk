@@ -38,7 +38,7 @@ import {
   loadTemplate,
 } from "./templates.js";
 
-export const CLI_VERSION = "0.1.1";
+export const CLI_VERSION = "0.2.0";
 
 export interface CliIo {
   stdout: (text: string) => void;
