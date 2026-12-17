@@ -3842,83 +3842,12 @@ describe("public-read auth mode contract tests", () => {
     }
   });
 
-  it("hides task.remind, task.due, and task.recurred from anonymous events and denies anonymous inbox", async () => {
-    const clock = createFakeClock("2026-12-16T08:00:00.000Z");
   it("orders anonymous search by salience and read(with_backlinks) by link weight while excluding drafts", async () => {
     const clock = createFakeClock("2026-12-16T10:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });
     const desk = createDesk({ storage, clock });
     cleanups.push(() => desk.close());
 
-    const worker = await desk.actors.addActor("agent:worker", {
-      name: "Worker",
-      withToken: true,
-    });
-    const workerToken = worker.token as string;
-
-    const recurring = await desk.tasks.taskCreate("agent:worker", {
-      title: "Public recurring task",
-      body: "Check service status.",
-      assignee: "agent:worker",
-      remind_at: "2026-12-16T09:00:00Z",
-      due: "2026-12-16T10:00:00Z",
-      recur: "FREQ=DAILY",
-    });
-
-    clock.advance(2 * 60 * 60_000);
-    await desk.scheduler.tick();
-    await desk.tasks.taskClaim("agent:worker", { id: recurring.id });
-    await desk.tasks.taskUpdate("agent:worker", {
-      id: recurring.id,
-      state: "done",
-      result: "All green",
-    });
-
-    const app = createApp({ desk, dbPath: ":memory:", authMode: "public-read" });
-
-    // Authenticated caller sees task.remind, task.due, task.recurred on /events and /inbox
-    const authedEventsRes = await app.request("/api/v1/events", {
-      headers: { authorization: `Bearer ${workerToken}` },
-    });
-    expect(authedEventsRes.status).toBe(200);
-    const authedKinds = (
-      (await authedEventsRes.json()) as { events: { kind: string }[] }
-    ).events.map((e) => e.kind);
-    expect(authedKinds).toContain("task.remind");
-    expect(authedKinds).toContain("task.due");
-    expect(authedKinds).toContain("task.recurred");
-
-    const authedInboxRes = await app.request("/api/v1/inbox", {
-      headers: { authorization: `Bearer ${workerToken}` },
-    });
-    expect(authedInboxRes.status).toBe(200);
-    const inboxKinds = ((await authedInboxRes.json()) as { events: { kind: string }[] }).events.map(
-      (e) => e.kind,
-    );
-    expect(inboxKinds).toEqual(["task.remind", "task.due", "task.recurred"]);
-
-    // Anonymous GET /api/v1/events never exposes task.remind, task.due, or task.recurred
-    const anonEventsRes = await app.request("/api/v1/events");
-    expect(anonEventsRes.status).toBe(200);
-    const anonKinds = ((await anonEventsRes.json()) as { events: { kind: string }[] }).events.map(
-      (e) => e.kind,
-    );
-    expect(anonKinds).not.toContain("task.remind");
-    expect(anonKinds).not.toContain("task.due");
-    expect(anonKinds).not.toContain("task.recurred");
-
-    for (const hiddenKind of ["task.remind", "task.due", "task.recurred"]) {
-      const filteredRes = await app.request(`/api/v1/events?kind=${hiddenKind}`);
-      expect(filteredRes.status).toBe(200);
-      expect((await filteredRes.json()) as { events: unknown[] }).toEqual({ events: [] });
-    }
-
-    // Anonymous GET /api/v1/inbox is denied with 403 PUBLIC_READ_ONLY
-    const anonInboxRes = await app.request("/api/v1/inbox");
-    expect(anonInboxRes.status).toBe(403);
-    expect(ErrorEnvelopeSchema.parse(await anonInboxRes.json()).error.code).toBe(
-      "PUBLIC_READ_ONLY",
-    );
     await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
     await desk.changes.writeBatch("agent:writer", [
       {
@@ -4149,5 +4078,82 @@ describe("public-read auth mode contract tests", () => {
       })) as ToolCallResult,
     ) as { concepts: { id: string; backlinks?: string[] }[] };
     expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/beta", "guides/mid", "guides/alpha"]);
+  });
+
+  it("hides task.remind, task.due, and task.recurred from anonymous events and denies anonymous inbox", async () => {
+    const clock = createFakeClock("2026-12-16T08:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const worker = await desk.actors.addActor("agent:worker", {
+      name: "Worker",
+      withToken: true,
+    });
+    const workerToken = worker.token as string;
+
+    const recurring = await desk.tasks.taskCreate("agent:worker", {
+      title: "Public recurring task",
+      body: "Check service status.",
+      assignee: "agent:worker",
+      remind_at: "2026-12-16T09:00:00Z",
+      due: "2026-12-16T10:00:00Z",
+      recur: "FREQ=DAILY",
+    });
+
+    clock.advance(2 * 60 * 60_000);
+    await desk.scheduler.tick();
+    await desk.tasks.taskClaim("agent:worker", { id: recurring.id });
+    await desk.tasks.taskUpdate("agent:worker", {
+      id: recurring.id,
+      state: "done",
+      result: "All green",
+    });
+
+    const app = createApp({ desk, dbPath: ":memory:", authMode: "public-read" });
+
+    // Authenticated caller sees task.remind, task.due, task.recurred on /events and /inbox
+    const authedEventsRes = await app.request("/api/v1/events", {
+      headers: { authorization: `Bearer ${workerToken}` },
+    });
+    expect(authedEventsRes.status).toBe(200);
+    const authedKinds = (
+      (await authedEventsRes.json()) as { events: { kind: string }[] }
+    ).events.map((e) => e.kind);
+    expect(authedKinds).toContain("task.remind");
+    expect(authedKinds).toContain("task.due");
+    expect(authedKinds).toContain("task.recurred");
+
+    const authedInboxRes = await app.request("/api/v1/inbox", {
+      headers: { authorization: `Bearer ${workerToken}` },
+    });
+    expect(authedInboxRes.status).toBe(200);
+    const inboxKinds = ((await authedInboxRes.json()) as { events: { kind: string }[] }).events.map(
+      (e) => e.kind,
+    );
+    expect(inboxKinds).toEqual(["task.remind", "task.due", "task.recurred"]);
+
+    // Anonymous GET /api/v1/events never exposes task.remind, task.due, or task.recurred
+    const anonEventsRes = await app.request("/api/v1/events");
+    expect(anonEventsRes.status).toBe(200);
+    const anonKinds = ((await anonEventsRes.json()) as { events: { kind: string }[] }).events.map(
+      (e) => e.kind,
+    );
+    expect(anonKinds).not.toContain("task.remind");
+    expect(anonKinds).not.toContain("task.due");
+    expect(anonKinds).not.toContain("task.recurred");
+
+    for (const hiddenKind of ["task.remind", "task.due", "task.recurred"]) {
+      const filteredRes = await app.request(`/api/v1/events?kind=${hiddenKind}`);
+      expect(filteredRes.status).toBe(200);
+      expect((await filteredRes.json()) as { events: unknown[] }).toEqual({ events: [] });
+    }
+
+    // Anonymous GET /api/v1/inbox is denied with 403 PUBLIC_READ_ONLY
+    const anonInboxRes = await app.request("/api/v1/inbox");
+    expect(anonInboxRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await anonInboxRes.json()).error.code).toBe(
+      "PUBLIC_READ_ONLY",
+    );
   });
 });
