@@ -26,7 +26,7 @@
           "type": "named",
           "name": "--as",
           "value": "agent:assistant",
-          "description": "Actor id the MCP session acts as, e.g. agent:assistant or human:patryk.",
+          "description": "Actor id the MCP session acts as. Example value: agent:assistant; change it to your own actor, such as human:patryk.",
           "isRequired": false
         }
       ],

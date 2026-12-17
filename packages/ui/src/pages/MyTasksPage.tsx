@@ -519,6 +519,7 @@ export function MyTasksPage({
 
   const blockedTask = selectedTask?.blocks ? taskMap.get(selectedTask.blocks) : undefined;
   const projectRecord = selectedTask?.project ? projectMap.get(selectedTask.project) : undefined;
+  const tabCountsUnknown = loadError !== null || (loading && allTasks.length === 0);
 
   return (
     <div class="tasks-page">
@@ -550,7 +551,10 @@ export function MyTasksPage({
                 class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
                 onClick={() => setTab("needs_you")}
               >
-                Needs you <span class="underline-tab-count">{needsYouTasks.length}</span>
+                Needs you{" "}
+                <span class="underline-tab-count">
+                  {tabCountsUnknown ? "–" : needsYouTasks.length}
+                </span>
               </button>
               <button
                 type="button"
@@ -560,7 +564,9 @@ export function MyTasksPage({
                 onClick={() => setTab("waiting_on_agents")}
               >
                 Waiting on agents{" "}
-                <span class="underline-tab-count">{waitingOnAgentsTasks.length}</span>
+                <span class="underline-tab-count">
+                  {tabCountsUnknown ? "–" : waitingOnAgentsTasks.length}
+                </span>
               </button>
               <button
                 type="button"
@@ -569,7 +575,10 @@ export function MyTasksPage({
                 class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
                 onClick={() => setTab("created_by_me")}
               >
-                Created by me <span class="underline-tab-count">{createdByMeTasks.length}</span>
+                Created by me{" "}
+                <span class="underline-tab-count">
+                  {tabCountsUnknown ? "–" : createdByMeTasks.length}
+                </span>
               </button>
             </>
           )}
@@ -589,7 +598,7 @@ export function MyTasksPage({
             class={`underline-tab${tab === "all" ? " active" : ""}`}
             onClick={() => setTab("all")}
           >
-            All <span class="underline-tab-count">{allTasks.length}</span>
+            All <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTasks.length}</span>
           </button>
         </div>
       </div>

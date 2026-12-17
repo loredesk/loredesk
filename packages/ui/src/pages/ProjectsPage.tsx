@@ -68,6 +68,8 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
     }
   };
 
+  const projectsCountUnknown = projects.length === 0 && (loading || error !== null);
+
   return (
     <div class="page-body-flush">
       <TopBar
@@ -85,8 +87,10 @@ export function ProjectsPage({ api, deskName = "Loredesk", readOnly = false }: P
         <div class="stack" style={{ gap: "18px", maxWidth: "1100px" }}>
           <div class="project-header-line" style={{ marginBottom: 0 }}>
             <h1 class="page-title">Projects</h1>
-            <span class="muted" style={{ fontSize: "13px" }}>
-              {projects.length} {projects.length === 1 ? "project" : "projects"}
+            <span class="muted" style={{ fontSize: "13px" }} data-testid="projects-count">
+              {projectsCountUnknown
+                ? "– projects"
+                : `${projects.length} ${projects.length === 1 ? "project" : "projects"}`}
             </span>
           </div>
 

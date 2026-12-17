@@ -31,7 +31,7 @@
     "dist"
   ],
   "bin": {
-    "loredesk": "./dist/bin.js"
+    "loredesk": "dist/bin.js"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
