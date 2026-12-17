@@ -1,0 +1,28 @@
+{
+  "name": "research",
+  "title": "Research Desk",
+  "description": "Research knowledge base with hypotheses, cited sources, literature notes, study methodology, synthesis findings, open questions, and a project/question/task workflow.",
+  "project_kinds": ["project", "question", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-r00001", "title": "Urban Cooling Literature Review" },
+    {
+      "id": "tasks/t-r00002",
+      "title": "RQ1: Minimum canopy density for measurable pedestrian cooling"
+    },
+    { "id": "tasks/t-r00003", "title": "Collect 2022-2025 semi-arid city canopy studies" },
+    {
+      "id": "tasks/t-r00004",
+      "title": "Extract effect sizes and update intervention evidence matrix"
+    },
+    {
+      "id": "tasks/t-r00005",
+      "title": "Review synthesis draft and resolve open methodology questions"
+    }
+  ],
+  "suggested_actors": [
+    { "id": "human:researcher", "name": "Lead Researcher" },
+    { "id": "agent:scout", "name": "Literature Scout" },
+    { "id": "agent:analyst", "name": "Synthesis Analyst" }
+  ],
+  "recommended_flags": {}
+}

@@ -16,6 +16,7 @@
     "test:contracts": "vitest run packages/server/src/**/*.contract.test.ts",
     "e2e": "vitest run --config vitest.e2e.config.ts",
     "check:deps": "node scripts/check-deps.mjs",
+    "templates:gallery": "node scripts/template-gallery.mjs",
     "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm check:deps && pnpm e2e"
   },
   "devDependencies": {

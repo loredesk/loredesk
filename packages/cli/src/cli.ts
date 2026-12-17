@@ -45,6 +45,7 @@ import {
   buildInitNextCommands,
   formatInitText,
   type InitOutput,
+  listAvailableTemplates,
   loadTemplate,
 } from "./templates.js";
 
@@ -64,12 +65,33 @@ const defaultIo: CliIo = {
   env: process.env,
 };
 
+const FALLBACK_TEMPLATES = [
+  "business",
+  "dev",
+  "maintainer",
+  "personal",
+  "research",
+  "sales",
+  "support",
+] as const;
+
+function helpTemplateNames(): readonly string[] {
+  try {
+    const names = listAvailableTemplates();
+    if (names.length > 0) return names;
+  } catch {
+    // Fall back to the static list if the templates directory cannot be read.
+  }
+  return FALLBACK_TEMPLATES;
+}
+
 export function formatHelp(): string {
+  const templates = helpTemplateNames();
   return [
     "Loredesk — shared brain and task desk for AI agents and humans.",
     "",
     "Usage:",
-    "  loredesk init [--template <name>]  Create a new desk (templates: business, dev, personal)",
+    `  loredesk init [--template <name>]  Create a new desk (templates: ${templates.join(", ")})`,
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
     "  loredesk connect <actor>      Print client setup snippets (pass --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
@@ -110,7 +132,7 @@ export function formatHelp(): string {
     "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
-    "  --template <name>             Starter template for `init` (business | dev | personal)",
+    `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
