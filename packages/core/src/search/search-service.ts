@@ -1,4 +1,5 @@
 import {
+  ACL_SQL_MAX_RULES,
   type AclView,
   aclReadableConceptSql,
   canReadConceptState,
@@ -153,6 +154,23 @@ export function ftsWordRetriever(storage: Storage): Retriever {
       const match = wordMatchExpression(terms);
       if (match === undefined) return [];
       const where = filterSql(filters);
+      if (isVisible && !aclSql) {
+        const rows = await storage.all<{ id: string }>(
+          `SELECT c.id FROM concepts_fts f
+           JOIN concept_search cs ON cs.rid = f.rowid
+           JOIN concepts c ON c.id = cs.concept_id
+           WHERE concepts_fts MATCH ? AND ${where.sql}
+           ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id`,
+          [match, ...where.params],
+        );
+        const out: string[] = [];
+        for (const row of rows) {
+          if (!isVisible(row.id)) continue;
+          out.push(row.id);
+          if (out.length >= limit) break;
+        }
+        return out;
+      }
       const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
       const params: SqlValue[] = [match, ...where.params, ...(aclSql ? aclSql.params : []), limit];
       const rows = await storage.all<{ id: string }>(
@@ -178,6 +196,30 @@ export function ftsTrigramRetriever(storage: Storage): Retriever {
       const match = trigramMatchExpression(long);
       if (match === undefined) return [];
       const where = filterSql(filters);
+      if (isVisible && !aclSql) {
+        const rows = await storage.all<Doc>(
+          `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f
+           JOIN concept_search cs ON cs.rid = f.rowid
+           JOIN concepts c ON c.id = cs.concept_id
+           WHERE concepts_fts_tri MATCH ? AND ${where.sql}
+           ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id`,
+          [match, ...where.params],
+        );
+        const out: string[] = [];
+        let visibleScanned = 0;
+        const scanCap = limit * 2;
+        for (const row of rows) {
+          if (!isVisible(row.id)) continue;
+          visibleScanned++;
+          const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
+          if (trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE) {
+            out.push(row.id);
+            if (out.length >= limit) break;
+          }
+          if (visibleScanned >= scanCap) break;
+        }
+        return out;
+      }
       const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
       const params: SqlValue[] = [
         match,
@@ -392,7 +434,9 @@ export class SearchService {
       if (acl) {
         const visibility = await loadCurrentAclVisibility(this.#storage, acl);
         isVisible = visibility.canReadId;
-        request.aclSql = aclReadableConceptSql(acl, "c.id");
+        if (acl.rules.length <= ACL_SQL_MAX_RULES) {
+          request.aclSql = aclReadableConceptSql(acl, "c.id");
+        }
         request.isVisible = isVisible;
       }
       if (excludeDrafts) {

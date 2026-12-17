@@ -2,11 +2,29 @@ import { LoredeskError } from "../errors.js";
 import type { SqlValue } from "../storage/types.js";
 import type { AclAccess, AclView } from "./matcher.js";
 
+export type SqlPredicateKind = "always" | "never" | "predicate";
+
 /** Portable SQL boolean expression with positional `?` parameters. */
 export interface SqlPredicate {
+  kind?: SqlPredicateKind;
   sql: string;
   params: SqlValue[];
 }
+
+/**
+ * Maximum ACL rule count for which compiled SQL ACL predicates are used in
+ * current-state search and `loadCurrentAclVisibility`.
+ *
+ * Chosen from benchmarks comparing compiled SQL predicates against the pre-#107
+ * JS filtering path: at <=32 rules the SQL predicate costs only a few ms more
+ * than the JS path while keeping hidden rows out of JS memory, whereas SQL
+ * evaluation cost and bound parameter count grow roughly linearly with rule
+ * count (hitting SQLite's bind-variable limit around ~5.5k-10.9k rules) while
+ * the JS path cost is independent of rule count. Above this threshold, callers
+ * fall back to the pre-#107 JS path so large rule sets behave and perform like
+ * `main` and never hit the SQLite variable limit.
+ */
+export const ACL_SQL_MAX_RULES = 32;
 
 const SQL_COLUMN_RE = /^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$/;
 
@@ -40,7 +58,7 @@ export function aclReadableIdSql(acl: AclView, column: string): SqlPredicate {
   assertTrustedColumn(column);
 
   if (!acl.rules.some((rule) => rule.access === "none")) {
-    return { sql: "1 = 1", params: [] };
+    return { kind: "always", sql: "1 = 1", params: [] };
   }
 
   let defaultAccess: AclAccess | undefined;
@@ -55,7 +73,9 @@ export function aclReadableIdSql(acl: AclView, column: string): SqlPredicate {
   const resolvedDefault: AclAccess = defaultAccess ?? "write";
 
   if (nonEmpty.length === 0) {
-    return { sql: resolvedDefault === "none" ? "1 = 0" : "1 = 1", params: [] };
+    return resolvedDefault === "none"
+      ? { kind: "never", sql: "1 = 0", params: [] }
+      : { kind: "always", sql: "1 = 1", params: [] };
   }
 
   nonEmpty.sort((a, b) => b.prefix.length - a.prefix.length);
@@ -75,6 +95,7 @@ export function aclReadableIdSql(acl: AclView, column: string): SqlPredicate {
   }
 
   return {
+    kind: "predicate",
     sql: `CASE ${whens.join(" ")} ELSE ${accessSqlLiteral(resolvedDefault)} END <> 'none'`,
     params,
   };
@@ -89,12 +110,13 @@ export function aclReadableConceptSql(acl: AclView, conceptIdColumn: string): Sq
   assertTrustedColumn(conceptIdColumn);
 
   const idPred = aclReadableIdSql(acl, conceptIdColumn);
-  if (idPred.sql === "1 = 1" || idPred.sql === "1 = 0") {
+  if (idPred.kind === "always" || idPred.kind === "never") {
     return idPred;
   }
 
   const projPred = aclReadableIdSql(acl, "acl_t.project_id");
   return {
+    kind: "predicate",
     sql: `(${idPred.sql}) AND NOT EXISTS (SELECT 1 FROM tasks acl_t WHERE acl_t.concept_id = ${conceptIdColumn} AND acl_t.project_id IS NOT NULL AND NOT (${projPred.sql}))`,
     params: [...idPred.params, ...projPred.params],
   };

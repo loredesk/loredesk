@@ -5,6 +5,7 @@ import { isLoredeskError } from "../errors.js";
 import { importFiles } from "../okf/import.js";
 import { openDatabase } from "../storage/open.js";
 import {
+  ACL_SQL_MAX_RULES,
   type AclAccess,
   type AclRule,
   aclReadableConceptSql,
@@ -157,6 +158,40 @@ describe("SQL ACL predicate compiler (aclReadableIdSql & aclReadableConceptSql)"
       const jsAllowed = [...candidateIds].filter((id) => acl.canRead(id)).sort();
       expect(sqlAllowed, `mismatch for rule set: ${tc.name}`).toEqual(jsAllowed);
     }
+  });
+
+  it("returns structured kind ('always' | 'never' | 'predicate') on SqlPredicate", () => {
+    const empty = createAclView("agent:test", []);
+    const readOnly = createAclView("agent:test", makeRules([["finance/", "read"]]));
+    const rootWrite = createAclView("agent:test", makeRules([["", "write"]]));
+    const allDeny = createAclView("agent:test", makeRules([["", "none"]]));
+    const scoped = createAclView(
+      "agent:test",
+      makeRules([
+        ["", "none"],
+        ["pub/", "read"],
+      ]),
+    );
+
+    for (const acl of [empty, readOnly, rootWrite]) {
+      const idPred = aclReadableIdSql(acl, "id");
+      const conceptPred = aclReadableConceptSql(acl, "c.id");
+      expect(idPred).toEqual({ kind: "always", sql: "1 = 1", params: [] });
+      expect(conceptPred).toEqual({ kind: "always", sql: "1 = 1", params: [] });
+    }
+
+    expect(aclReadableIdSql(allDeny, "id")).toEqual({ kind: "never", sql: "1 = 0", params: [] });
+    expect(aclReadableConceptSql(allDeny, "c.id")).toEqual({
+      kind: "never",
+      sql: "1 = 0",
+      params: [],
+    });
+
+    const scopedId = aclReadableIdSql(scoped, "id");
+    const scopedConcept = aclReadableConceptSql(scoped, "c.id");
+    expect(scopedId.kind).toBe("predicate");
+    expect(scopedConcept.kind).toBe("predicate");
+    expect(scopedConcept.sql).toContain("NOT EXISTS (SELECT 1 FROM tasks acl_t");
   });
 
   it("rejects untrusted SQL column identifiers", () => {
@@ -452,5 +487,136 @@ describe("loadCurrentAclVisibility optimization and fast path", () => {
 
     allSpy.mockRestore();
     getSpy.mockRestore();
+  });
+
+  it("falls back to JS visibility above ACL_SQL_MAX_RULES (including 12,000 rules) with D3 parity", async () => {
+    expect(ACL_SQL_MAX_RULES).toBe(32);
+
+    const clock = createFakeClock("2026-12-17T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open",
+      title: "Open",
+      goal: "Open",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "hidden",
+      title: "Hidden",
+      goal: "Hidden",
+    });
+    const tOpen = await desk.tasks.taskCreate("human:owner", {
+      title: "Open task",
+      body: "Visible",
+      project: "projects/open",
+    });
+    const tHiddenProj = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden project task",
+      body: "D3 hidden",
+      project: "projects/hidden",
+    });
+    const tOwnHidden = await desk.tasks.taskCreate("human:owner", {
+      title: "Own-id hidden task",
+      body: "Hidden by own id",
+      project: "projects/open",
+    });
+    await desk.tasks.taskCreate("human:owner", {
+      title: "Standalone task",
+      body: "No project",
+    });
+    await desk.changes.writeBatch("human:owner", [
+      { id: "pub/doc", type: "Note", title: "Public doc", body: "Visible" },
+      { id: "secret/doc", type: "Note", title: "Secret doc", body: "Hidden" },
+    ]);
+
+    const baseRules: [string, AclAccess][] = [
+      ["", "none"],
+      ["pub/", "read"],
+      ["projects/open", "read"],
+      ["tasks/", "read"],
+      [tOwnHidden.id, "none"],
+    ];
+
+    const buildPaddedAcl = (totalRules: number) => {
+      const entries: [string, AclAccess][] = [...baseRules];
+      const padCount = totalRules - baseRules.length;
+      for (let i = 0; i < padCount; i++) {
+        entries.push([`x/r${i}`, "read"]);
+      }
+      return createAclView("agent:bulk", makeRules(entries));
+    };
+
+    const allIds = (await storage.all<{ id: string }>("SELECT id FROM concepts ORDER BY id")).map(
+      (r) => r.id,
+    );
+    const taskProjectRows = await storage.all<{ concept_id: string; project_id: string | null }>(
+      "SELECT concept_id, project_id FROM tasks",
+    );
+    const taskProjects = new Map(taskProjectRows.map((r) => [r.concept_id, r.project_id]));
+
+    const referenceVisibility = (acl: ReturnType<typeof createAclView>) =>
+      allIds.map((id) => ({
+        id,
+        readable: taskProjects.has(id)
+          ? canReadTask(acl, id, taskProjects.get(id))
+          : acl.canRead(id),
+      }));
+
+    const allSpy = vi.spyOn(storage, "all");
+
+    // At threshold (32 rules): uses SQL predicate
+    const atThresholdAcl = buildPaddedAcl(ACL_SQL_MAX_RULES);
+    expect(atThresholdAcl.rules).toHaveLength(ACL_SQL_MAX_RULES);
+    allSpy.mockClear();
+    const atVis = await loadCurrentAclVisibility(storage, atThresholdAcl);
+    expect(allSpy).toHaveBeenCalledTimes(1);
+    expect(allSpy.mock.calls[0]?.[0]).toContain(
+      "FROM tasks WHERE project_id IS NOT NULL AND NOT (",
+    );
+    expect(allIds.map((id) => ({ id, readable: atVis.canReadId(id) }))).toEqual(
+      referenceVisibility(atThresholdAcl),
+    );
+    expect(atVis.canReadId(tOpen.id)).toBe(true);
+    expect(atVis.canReadId(tHiddenProj.id)).toBe(false);
+    expect(atVis.canReadId(tOwnHidden.id)).toBe(false);
+
+    // Above threshold (33, 200, and 12,000 rules): uses main's JS query without SQLite variable limit errors
+    for (const totalRules of [ACL_SQL_MAX_RULES + 1, 200, 12_000]) {
+      const largeAcl = buildPaddedAcl(totalRules);
+      expect(largeAcl.rules).toHaveLength(totalRules);
+      allSpy.mockClear();
+      const vis = await loadCurrentAclVisibility(storage, largeAcl);
+      expect(allSpy).toHaveBeenCalledTimes(1);
+      expect(allSpy.mock.calls[0]?.[0]).toBe(
+        "SELECT concept_id, project_id FROM tasks WHERE project_id IS NOT NULL",
+      );
+      expect(allSpy.mock.calls[0]?.[1]).toBeUndefined();
+      expect(
+        allIds.map((id) => ({ id, readable: vis.canReadId(id) })),
+        `parity mismatch for ${totalRules} rules`,
+      ).toEqual(referenceVisibility(largeAcl));
+      expect(vis.canReadId(tOpen.id)).toBe(true);
+      expect(vis.canReadId(tHiddenProj.id)).toBe(false);
+      expect(vis.canReadId(tOwnHidden.id)).toBe(false);
+      expect(vis.canReadId("pub/doc")).toBe(true);
+      expect(vis.canReadId("secret/doc")).toBe(false);
+    }
+
+    // Large rule set with NO 'none' rules still takes zero-query fast path
+    const largeReadOnly = createAclView(
+      "agent:ro-bulk",
+      makeRules(
+        Array.from({ length: 12_000 }, (_, i) => [`x/r${i}`, "read"] as [string, AclAccess]),
+      ),
+    );
+    allSpy.mockClear();
+    const roVis = await loadCurrentAclVisibility(storage, largeReadOnly);
+    expect(allSpy).not.toHaveBeenCalled();
+    expect(allIds.every((id) => roVis.canReadId(id))).toBe(true);
+
+    allSpy.mockRestore();
   });
 });

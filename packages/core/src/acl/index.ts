@@ -18,7 +18,13 @@ export {
   resolveAclAccess,
   validateAclAccess,
 } from "./matcher.js";
-export { aclReadableConceptSql, aclReadableIdSql, type SqlPredicate } from "./sql.js";
+export {
+  ACL_SQL_MAX_RULES,
+  aclReadableConceptSql,
+  aclReadableIdSql,
+  type SqlPredicate,
+  type SqlPredicateKind,
+} from "./sql.js";
 export {
   type AclVisibility,
   type ClassifiedChange,

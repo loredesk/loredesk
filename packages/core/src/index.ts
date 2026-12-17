@@ -1,5 +1,6 @@
 export {
   ACL_ACCESS_LEVELS,
+  ACL_SQL_MAX_RULES,
   type AclAccess,
   type AclRule,
   AclService,
@@ -34,6 +35,7 @@ export {
   normalizeAclPrefix,
   resolveAclAccess,
   type SqlPredicate,
+  type SqlPredicateKind,
   summarizeVisibleConcepts,
   validateAclAccess,
 } from "./acl/index.js";

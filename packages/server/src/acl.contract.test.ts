@@ -4090,9 +4090,14 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     });
     expect(restD3Upd.status).toBe(409);
     expect(restFreeUpd.status).toBe(409);
-    expect(normalizeIdInError(await parseErr(restD3Upd), hiddenD3Task.id)).toEqual(
-      normalizeIdInError(await parseErr(restFreeUpd), "tasks/t-new"),
+    expect(restD3Upd.status).toBe(restFreeUpd.status);
+    const restD3UpdRaw = await restD3Upd.text();
+    const restFreeUpdRaw = await restFreeUpd.text();
+    expect(restD3UpdRaw.split(hiddenD3Task.id).join("<ID>")).toBe(
+      restFreeUpdRaw.split("tasks/t-new").join("<ID>"),
     );
+    const restD3UpdErr = ErrorEnvelopeSchema.parse(JSON.parse(restD3UpdRaw));
+    expect(restD3UpdErr.error.code).toBe("VERSION_CONFLICT");
     const mcpD3Upd = await callErr(d3Mcp, "write", {
       id: hiddenD3Task.id,
       type: "Task",
@@ -4296,5 +4301,204 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     ).json()) as SearchResult;
     expect(publicRes.hits).toHaveLength(10);
     expect(publicRes.hits.some((h) => h.id.startsWith("secret/match-"))).toBe(true);
+  });
+
+  it("handles >11,000 ACL rules without SQLite variable-limit errors across REST and MCP (#93)", async () => {
+    const clock = createFakeClock("2026-12-17T12:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    const largeActor = await desk.actors.addActor("agent:large-acl", { withToken: true });
+    const smallActor = await desk.actors.addActor("agent:small-acl", { withToken: true });
+    const largeTok = requireToken(largeActor);
+    const smallTok = requireToken(smallActor);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Visible large-acl-needle",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "hidden-proj",
+      title: "Hidden Project",
+      goal: "Secret large-acl-needle",
+    });
+    const visibleTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Visible Task large-acl-needle",
+      body: "Visible task body.",
+      project: "projects/open-proj",
+    });
+    const hiddenD3Task = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task large-acl-needle",
+      body: "Hidden by D3 project.",
+      project: "projects/hidden-proj",
+    });
+    const hiddenOwnTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden Own-Id Task large-acl-needle",
+      body: "Hidden by own id.",
+      project: "projects/open-proj",
+    });
+    await desk.changes.writeBatch("human:owner", [
+      {
+        id: "pub/visible-doc",
+        type: "Note",
+        title: "Visible Doc",
+        body: "Contains large-acl-needle for search.",
+      },
+      {
+        id: "secret/hidden-doc",
+        type: "Note",
+        title: "Hidden Doc",
+        body: "Contains large-acl-needle confidential.",
+      },
+    ]);
+
+    // Small-rule control actor (5 rules <= ACL_SQL_MAX_RULES)
+    await desk.acl.set("agent:small-acl", "", "none");
+    await desk.acl.set("agent:small-acl", "pub/", "read");
+    await desk.acl.set("agent:small-acl", "projects/open-proj", "read");
+    await desk.acl.set("agent:small-acl", "tasks/", "read");
+    await desk.acl.set("agent:small-acl", hiddenOwnTask.id, "none");
+
+    // Large-rule actor (>11,000 rules: same 5 base rules + 11,002 x/rI read rules)
+    await desk.storage.transaction(async (tx) => {
+      const baseEntries: [string, string][] = [
+        ["", "none"],
+        ["pub/", "read"],
+        ["projects/open-proj", "read"],
+        ["tasks/", "read"],
+        [hiddenOwnTask.id, "none"],
+      ];
+      for (const [prefix, access] of baseEntries) {
+        await tx.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+          "agent:large-acl",
+          prefix,
+          access,
+        ]);
+      }
+      const totalExtra = 11_002;
+      const chunkSize = 500;
+      for (let start = 0; start < totalExtra; start += chunkSize) {
+        const end = Math.min(start + chunkSize, totalExtra);
+        const placeholders: string[] = [];
+        const params: string[] = [];
+        for (let i = start; i < end; i++) {
+          placeholders.push("(?, ?, ?)");
+          params.push("agent:large-acl", `x/r${i}`, "read");
+        }
+        await tx.run(
+          `INSERT INTO acl (actor, prefix, access) VALUES ${placeholders.join(", ")}`,
+          params,
+        );
+      }
+    });
+
+    const tokenApp = createApp({ desk, authMode: "token" });
+    const tokenServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      authMode: "token",
+    });
+    cleanups.push(() => tokenServer.close());
+
+    const connectMcp = async (name: string, token: string): Promise<Client> => {
+      const client = new Client({ name, version: "0.0.0" });
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`${tokenServer.url}/mcp`), {
+          requestInit: { headers: { authorization: `Bearer ${token}` } },
+        }),
+      );
+      cleanups.push(() => client.close());
+      return client;
+    };
+    const largeMcp = await connectMcp("acl-large-mcp", largeTok);
+    const smallMcp = await connectMcp("acl-small-mcp", smallTok);
+
+    // 1. REST GET /api/v1/tasks
+    const largeTasksRes = await req(tokenApp, "GET", "/api/v1/tasks", { token: largeTok });
+    const smallTasksRes = await req(tokenApp, "GET", "/api/v1/tasks", { token: smallTok });
+    expect(largeTasksRes.status).toBe(200);
+    expect(smallTasksRes.status).toBe(200);
+    const largeTasks = (await largeTasksRes.json()) as { tasks: { id: string }[] };
+    const smallTasks = (await smallTasksRes.json()) as { tasks: { id: string }[] };
+    expect(largeTasks.tasks.map((t) => t.id)).toEqual([visibleTask.id]);
+    expect(largeTasks.tasks.map((t) => t.id)).toEqual(smallTasks.tasks.map((t) => t.id));
+
+    // 2. REST GET /api/v1/search
+    const largeSearchRes = await req(
+      tokenApp,
+      "GET",
+      "/api/v1/search?q=large-acl-needle&limit=20",
+      {
+        token: largeTok,
+      },
+    );
+    const smallSearchRes = await req(
+      tokenApp,
+      "GET",
+      "/api/v1/search?q=large-acl-needle&limit=20",
+      {
+        token: smallTok,
+      },
+    );
+    expect(largeSearchRes.status).toBe(200);
+    expect(smallSearchRes.status).toBe(200);
+    const largeSearch = (await largeSearchRes.json()) as SearchResult;
+    const smallSearch = (await smallSearchRes.json()) as SearchResult;
+    expect(largeSearch).toEqual(smallSearch);
+    const searchIds = new Set(largeSearch.hits.map((h) => h.id));
+    expect(searchIds).toEqual(new Set(["pub/visible-doc", "projects/open-proj", visibleTask.id]));
+    expect(searchIds.has("secret/hidden-doc")).toBe(false);
+    expect(searchIds.has("projects/hidden-proj")).toBe(false);
+    expect(searchIds.has(hiddenD3Task.id)).toBe(false);
+    expect(searchIds.has(hiddenOwnTask.id)).toBe(false);
+
+    // 3. REST GET /api/v1/concepts/<visible id> (200) and hidden id (404)
+    const largeConceptRes = await req(tokenApp, "GET", "/api/v1/concepts/pub/visible-doc", {
+      token: largeTok,
+    });
+    const smallConceptRes = await req(tokenApp, "GET", "/api/v1/concepts/pub/visible-doc", {
+      token: smallTok,
+    });
+    expect(largeConceptRes.status).toBe(200);
+    expect(smallConceptRes.status).toBe(200);
+    expect(await largeConceptRes.json()).toEqual(await smallConceptRes.json());
+
+    const largeHiddenRes = await req(tokenApp, "GET", "/api/v1/concepts/secret/hidden-doc", {
+      token: largeTok,
+    });
+    expect(largeHiddenRes.status).toBe(404);
+
+    // 4. REST GET /api/v1/orient
+    const largeOrientRes = await req(tokenApp, "GET", "/api/v1/orient", { token: largeTok });
+    const smallOrientRes = await req(tokenApp, "GET", "/api/v1/orient", { token: smallTok });
+    expect(largeOrientRes.status).toBe(200);
+    expect(smallOrientRes.status).toBe(200);
+    const largeOrient = (await largeOrientRes.json()) as Record<string, unknown>;
+    const smallOrient = (await smallOrientRes.json()) as Record<string, unknown>;
+    const largeOrientJson = JSON.stringify(largeOrient);
+    expect(largeOrientJson).toContain("pub");
+    expect(largeOrientJson).not.toContain("secret/hidden-doc");
+    expect(largeOrientJson).not.toContain("projects/hidden-proj");
+    expect(largeOrientJson).not.toContain(hiddenD3Task.id);
+    expect(largeOrientJson).not.toContain(hiddenOwnTask.id);
+    expect(largeOrient.actor).toBe("agent:large-acl");
+    expect(smallOrient.actor).toBe("agent:small-acl");
+    expect({ ...largeOrient, actor: "<actor>" }).toEqual({ ...smallOrient, actor: "<actor>" });
+
+    // 5. MCP search
+    const largeMcpSearch = (await callOk(largeMcp, "search", {
+      query: "large-acl-needle",
+      limit: 20,
+    })) as SearchResult;
+    const smallMcpSearch = (await callOk(smallMcp, "search", {
+      query: "large-acl-needle",
+      limit: 20,
+    })) as SearchResult;
+    expect(largeMcpSearch).toEqual(smallMcpSearch);
+    expect(largeMcpSearch.hits.map((h) => h.id)).toEqual(largeSearch.hits.map((h) => h.id));
   });
 });

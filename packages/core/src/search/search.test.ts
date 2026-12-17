@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { aclReadableConceptSql, createAclView } from "../acl/index.js";
+import { ACL_SQL_MAX_RULES, aclReadableConceptSql, createAclView } from "../acl/index.js";
 import { createDesk } from "../desk.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import { createTestDesk, type TestDesk } from "../testing.js";
@@ -1060,5 +1060,165 @@ describe("SQL ACL filtering in SearchService", () => {
     const roRes = await spiedSearch.search({ query: "velvet-token" }, { acl: readOnlyAcl });
     expect(roRes).toEqual(noAcl);
     expect(spied.queries.some((q) => q.sql.includes("FROM tasks"))).toBe(false);
+  });
+
+  it("falls back to unbounded JS-filtered FTS queries above ACL_SQL_MAX_RULES (200 and 12,000 rules) with identical hits", async () => {
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    await fullDesk.actors.addActor("human:owner");
+    await fullDesk.projects.projectCreate("human:owner", {
+      slug: "hidden-proj",
+      title: "Hidden Project",
+      goal: "Secret threshold-beacon approval",
+    });
+    await fullDesk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Visible threshold-beacon approval",
+    });
+    const hiddenProjTask = await fullDesk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 task threshold-beacon",
+      body: "D3 approval secret task.",
+      project: "projects/hidden-proj",
+    });
+    const openProjTask = await fullDesk.tasks.taskCreate("human:owner", {
+      title: "Visible task threshold-beacon",
+      body: "Visible approval task.",
+      project: "projects/open-proj",
+    });
+
+    const hiddenDocs = Array.from({ length: 40 }, (_, i) => ({
+      id: `secret/doc-${String(i).padStart(2, "0")}`,
+      type: "Note",
+      title: `Secret threshold-beacon approval ${i}`,
+      description: `Confidential approval details ${i}`,
+      body: `Threshold-beacon threshold-beacon approval hidden-marker-${i}.`,
+    }));
+    await desk.changes.writeBatch(A, [
+      ...hiddenDocs,
+      {
+        id: "pub/strong",
+        type: "Note",
+        title: "Public threshold-beacon summary",
+        description: "Public approval overview",
+        body: "Visible threshold-beacon and approval notes.",
+      },
+      {
+        id: "pub/weak",
+        type: "Note",
+        title: "General memo",
+        body: "Mentions threshold-beacon and approval once.",
+      },
+    ]);
+
+    const makeScopedAcl = (actor: string, padRules: number, includeTasks = false) =>
+      createAclView(actor, [
+        { actor, prefix: "", access: "none" },
+        { actor, prefix: "pub/", access: "read" },
+        ...(includeTasks
+          ? [
+              { actor, prefix: "projects/open-proj", access: "read" as const },
+              { actor, prefix: "tasks/", access: "read" as const },
+            ]
+          : []),
+        ...Array.from({ length: padRules }, (_, i) => ({
+          actor,
+          prefix: `x/r${i}`,
+          access: "read" as const,
+        })),
+      ]);
+
+    const spied = spyStorage(desk.storage);
+    const spiedSearch = new SearchService({ storage: spied.storage, clock: desk.clock });
+
+    // Small-rule reference ACL (2 rules: '' none + pub/ read)
+    const smallAcl = makeScopedAcl("agent:small", 0);
+    const smallWord = await spiedSearch.search(
+      { query: "threshold-beacon", limit: 10 },
+      { acl: smallAcl },
+    );
+    const smallTri = await spiedSearch.search({ query: "approvel", limit: 10 }, { acl: smallAcl });
+    expect(smallWord.hits.map((h) => h.id)).toEqual(["pub/strong", "pub/weak"]);
+    expect(smallTri.hits.map((h) => h.id)).toEqual(["pub/strong", "pub/weak"]);
+
+    // At threshold (exact ACL_SQL_MAX_RULES = 32): SQL predicate + LIMIT in FTS, SQL filter in loadCurrentAclVisibility
+    const atThresholdAcl = makeScopedAcl("agent:at-32", ACL_SQL_MAX_RULES - 2);
+    expect(atThresholdAcl.rules).toHaveLength(ACL_SQL_MAX_RULES);
+    spied.queries.length = 0;
+    const atWord = await spiedSearch.search(
+      { query: "threshold-beacon", limit: 10 },
+      { acl: atThresholdAcl },
+    );
+    expect(atWord).toEqual(smallWord);
+    const atFts = spied.queries.filter(
+      (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
+    );
+    expect(atFts).toHaveLength(2);
+    for (const q of atFts) {
+      expect(q.sql).toContain("CASE WHEN");
+      expect(q.sql).toMatch(/\bLIMIT\s+\?/i);
+      expect(JSON.stringify(q.rows)).not.toContain("secret/doc-");
+    }
+    const atTasksQuery = spied.queries.find((q) => q.sql.includes("FROM tasks WHERE project_id"));
+    expect(atTasksQuery?.sql).toContain("AND NOT (");
+
+    // Above threshold: 33, 200, and 12,000 rules
+    for (const padCount of [ACL_SQL_MAX_RULES - 1, 200, 12_000]) {
+      const largeAcl = makeScopedAcl(`agent:large-${padCount}`, padCount);
+      expect(largeAcl.rules.length).toBeGreaterThan(ACL_SQL_MAX_RULES);
+
+      spied.queries.length = 0;
+      const largeWord = await spiedSearch.search(
+        { query: "threshold-beacon", limit: 10 },
+        { acl: largeAcl },
+      );
+      expect(largeWord, `word hits mismatch for pad=${padCount}`).toEqual(smallWord);
+      expect(largeWord.hits.some((h) => h.id.startsWith("secret/"))).toBe(false);
+
+      const wordFts = spied.queries.filter(
+        (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
+      );
+      expect(wordFts).toHaveLength(2);
+      for (const q of wordFts) {
+        expect(q.sql).not.toMatch(/\bLIMIT\b/i);
+        expect(q.sql).not.toContain("CASE WHEN");
+      }
+      const tasksQuery = spied.queries.find((q) => q.sql.includes("FROM tasks WHERE project_id"));
+      expect(tasksQuery?.sql).toBe(
+        "SELECT concept_id, project_id FROM tasks WHERE project_id IS NOT NULL",
+      );
+
+      // Typo/trigram query also matches small-rule ACL
+      spied.queries.length = 0;
+      const largeTri = await spiedSearch.search(
+        { query: "approvel", limit: 10 },
+        { acl: largeAcl },
+      );
+      expect(largeTri, `trigram hits mismatch for pad=${padCount}`).toEqual(smallTri);
+      const triFts = spied.queries.filter(
+        (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
+      );
+      for (const q of triFts) {
+        expect(q.sql).not.toMatch(/\bLIMIT\b/i);
+      }
+    }
+
+    // D3 parity above threshold (12,000 rules with tasks/ + projects/open-proj)
+    const smallD3 = makeScopedAcl("agent:d3-small", 0, true);
+    const largeD3 = makeScopedAcl("agent:d3-large", 12_000, true);
+    const smallD3Res = await spiedSearch.search(
+      { query: "threshold-beacon", limit: 20 },
+      { acl: smallD3 },
+    );
+    const largeD3Res = await spiedSearch.search(
+      { query: "threshold-beacon", limit: 20 },
+      { acl: largeD3 },
+    );
+    expect(largeD3Res).toEqual(smallD3Res);
+    const d3HitIds = new Set(largeD3Res.hits.map((h) => h.id));
+    expect(d3HitIds.has("pub/strong")).toBe(true);
+    expect(d3HitIds.has("projects/open-proj")).toBe(true);
+    expect(d3HitIds.has(openProjTask.id)).toBe(true);
+    expect(d3HitIds.has("projects/hidden-proj")).toBe(false);
+    expect(d3HitIds.has(hiddenProjTask.id)).toBe(false);
   });
 });
