@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ERROR_CODES, LoredeskError } from "../errors.js";
 import {
   ActorsInputSchema,
+  assertNoDueInTaskUpdate,
   ChangesInputSchema,
   ConceptListInputSchema,
   DiffInputSchema,
@@ -347,6 +348,9 @@ describe("MCP tool contracts", () => {
       result: "OK",
     });
     expect(RevertInputSchema.parse({ log: "undo" })).toEqual({ log: "undo" });
+    expect(() => assertNoDueInTaskUpdate({ state: "open" })).not.toThrow();
+    expect(() => assertNoDueInTaskUpdate({ due: "2026-12-20" })).toThrow(LoredeskError);
+    expect(() => assertNoDueInTaskUpdate({ due: null })).toThrow(LoredeskError);
   });
 
   it("stripUndefined removes undefined keys only", () => {

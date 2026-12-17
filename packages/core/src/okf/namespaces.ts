@@ -1,6 +1,7 @@
 import { type ConceptStatus, isConceptStatus } from "../frontmatter.js";
 import { isValidConceptId, parseActorId } from "../ids.js";
 import { validateKinds } from "../tasks/project-service.js";
+import { parseRrule } from "../tasks/rrule.js";
 import {
   DEFAULT_KINDS,
   PROJECT_STATES,
@@ -183,6 +184,14 @@ export function parseTaskNamespace(
     if (value === undefined) continue;
     if (typeof value === "string") task[key] = value;
     else warn(warnings, path, `Invalid task.${key}, expected string, ignored`);
+  }
+  if (task.recur !== undefined) {
+    try {
+      parseRrule(task.recur);
+    } catch (error) {
+      // Keep OKF import lenient: store the rule verbatim and report a warning.
+      warn(warnings, path, `Invalid task.recur (${(error as Error).message}), stored verbatim`);
+    }
   }
   return task;
 }

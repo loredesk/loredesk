@@ -394,7 +394,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur.",
+    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur (due cannot be changed via task_update).",
     "inputSchema": {
       "type": "object",
       "properties": {

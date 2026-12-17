@@ -6,6 +6,7 @@ import {
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import type { Concept, ConceptState } from "../concepts/types.js";
 import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
+import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
 import { loadTaskScratch } from "../scratch/scratch-service.js";
@@ -18,9 +19,10 @@ import {
   onTaskFinished,
   putTask,
 } from "./lifecycle.js";
+import { taskRemindMarkerKey, upsertTaskTimeMarker } from "./reminder-markers.js";
 import { nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
 import { isFinished, type TaskAction, transition } from "./state.js";
-import { formatTaskTime, isDateOnlyTaskTime, parseTaskTime } from "./time.js";
+import { formatTaskTime, isDateOnlyTaskTime, parseTaskTime, sameTaskTime } from "./time.js";
 import {
   canonicalTask,
   DEFAULT_KINDS,
@@ -341,6 +343,7 @@ export class TaskService {
 
   async taskUpdate(actor: string, input: TaskUpdateInput): Promise<TaskUpdateResult> {
     parseActorId(actor);
+    assertNoDueInTaskUpdate(input);
     if (input.reassign !== undefined) parseActorId(input.reassign);
     await this.expireLeases();
     return this.#changes.transact(actor, "task", `update task ${input.id}`, async (scope) => {
@@ -499,7 +502,12 @@ export class TaskService {
       }
 
       if (input.remind_at !== undefined || input.recur !== undefined) {
-        if (isFinished(next.state)) {
+        const clearingRecurOnFinish =
+          !isFinished(effective) &&
+          (input.state === "done" || input.state === "cancelled") &&
+          input.recur === null &&
+          input.remind_at === undefined;
+        if (isFinished(next.state) && !clearingRecurOnFinish) {
           throw new LoredeskError(
             "INVALID_TRANSITION",
             `Cannot update reminder or recurrence on a task that is ${next.state}`,
@@ -532,7 +540,11 @@ export class TaskService {
               { field: "remind_at" },
             );
           }
-          next.remind_at = input.remind_at;
+          // Keep the stored string as-is when the parsed instant is unchanged so notation-only
+          // differences do not create a new revision or reset the reminder marker.
+          if (!sameTaskTime(loaded.task.remind_at, input.remind_at)) {
+            next.remind_at = input.remind_at;
+          }
         }
         if (input.recur === null) {
           delete next.recur;
@@ -776,27 +788,35 @@ export class TaskService {
     if (!Number.isFinite(deltaMs)) return;
 
     let nextDue: string | undefined;
+    let nextDueMs: number | undefined;
     if (completedTask.due !== undefined) {
       if (dueMs !== undefined) {
         const formatted = formatTaskTime(
-          dueMs + deltaMs,
+          occ.at,
           isDateOnlyTaskTime(completedTask.due) ? "date" : "timestamp",
         );
         if (formatted === undefined) return;
         nextDue = formatted;
+        nextDueMs = parseTaskTime(nextDue);
       } else {
         nextDue = completedTask.due;
       }
     }
 
     let nextRemindAt: string | undefined;
+    let nextRemindMs: number | undefined;
     if (completedTask.remind_at !== undefined && remindMs !== undefined) {
+      const targetRemindMs =
+        dueMs !== undefined && nextDueMs !== undefined
+          ? nextDueMs + (remindMs - dueMs)
+          : remindMs + deltaMs;
       const formatted = formatTaskTime(
-        remindMs + deltaMs,
+        targetRemindMs,
         isDateOnlyTaskTime(completedTask.remind_at) ? "date" : "timestamp",
       );
       if (formatted === undefined) return;
       nextRemindAt = formatted;
+      nextRemindMs = parseTaskTime(nextRemindAt);
     }
 
     const nextId = await this.#newTaskId(scope);
@@ -825,6 +845,18 @@ export class TaskService {
     if (previousConcept.title !== undefined) nextState.title = previousConcept.title;
 
     await scope.put(nextId, nextState);
+    // When a shifted reminder is already in the past at completion time while the new due date
+    // is still in the future, treat task.remind as already sent so it does not fire immediately.
+    if (
+      Number.isFinite(nowMs) &&
+      nextRemindAt !== undefined &&
+      nextRemindMs !== undefined &&
+      nextDueMs !== undefined &&
+      nextRemindMs <= nowMs &&
+      nextDueMs > nowMs
+    ) {
+      await upsertTaskTimeMarker(scope.tx, taskRemindMarkerKey(nextId), nextRemindAt, scope.now);
+    }
     const payload: Record<string, unknown> = {
       title: previousConcept.title ?? null,
       previous: previousId,

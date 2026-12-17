@@ -1,4 +1,5 @@
 import {
+  assertNoDueInTaskUpdate,
   type Desk,
   GraphQuerySchema,
   InboxInputSchema,
@@ -488,7 +489,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const actor = await actorOf(c);
       const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
       const id = normalizeTaskIdParam(rawTail);
-      const body = RestTaskUpdateBodySchema.parse(await parseJsonBody(c.req.raw));
+      const rawBody = await parseJsonBody(c.req.raw);
+      assertNoDueInTaskUpdate(rawBody);
+      const body = RestTaskUpdateBodySchema.parse(rawBody);
       const { refs_add, ...rest } = body;
       const result = await desk.tasks.taskUpdate(actor, {
         id,

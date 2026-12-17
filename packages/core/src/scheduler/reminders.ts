@@ -8,7 +8,7 @@ import {
   taskRemindMarkerKey,
   upsertTaskTimeMarker,
 } from "../tasks/reminder-markers.js";
-import { parseTaskTime } from "../tasks/time.js";
+import { parseTaskTime, sameTaskTime } from "../tasks/time.js";
 
 export { TASK_DUE_SETTING_PREFIX, TASK_REMIND_SETTING_PREFIX };
 
@@ -27,7 +27,7 @@ interface CandidateTaskRow {
 
 /**
  * Evaluates unfinished tasks with parsable `remind_at` / `due_at` values inside a `ChangeService`
- * transaction scope, emitting `task.remind` and `task.due` once per `(task, value)` using durable
+ * transaction scope, emitting `task.remind` and `task.due` once per `(task, instant)` using durable
  * markers in `desk_settings`, and pruning stale markers for finished, missing, or changed tasks.
  */
 export async function processTaskRemindersInScope(
@@ -75,7 +75,7 @@ export async function processTaskRemindersInScope(
       const remindMs = parseTaskTime(row.remind_at);
       if (remindMs !== undefined && remindMs <= nowMs) {
         const key = taskRemindMarkerKey(row.concept_id);
-        if (markers.get(key) !== row.remind_at) {
+        if (!sameTaskTime(markers.get(key), row.remind_at)) {
           const payload: Record<string, unknown> = {
             title: row.title,
             remind_at: row.remind_at,
@@ -93,7 +93,7 @@ export async function processTaskRemindersInScope(
       const dueMs = parseTaskTime(row.due_at);
       if (dueMs !== undefined && dueMs <= nowMs) {
         const key = taskDueMarkerKey(row.concept_id);
-        if (markers.get(key) !== row.due_at) {
+        if (!sameTaskTime(markers.get(key), row.due_at)) {
           const payload: Record<string, unknown> = {
             title: row.title,
             due: row.due_at,

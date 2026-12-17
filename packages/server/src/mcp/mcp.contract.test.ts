@@ -1717,6 +1717,18 @@ describe("MCP contract tests", () => {
     });
     expect(badRecur.error.code).toBe("INVALID_INPUT");
 
+    // Reject due on MCP task_update with INVALID_INPUT (both string and null)
+    for (const badDueArgs of [
+      { id: created.id, due: "2026-12-25" },
+      { id: created.id, due: null },
+      { id: created.id, due: "2026-12-25", comment: "should not apply" },
+    ]) {
+      const badDue = await callErr(conn.client, "task_update", badDueArgs);
+      expect(badDue.error.code).toBe("INVALID_INPUT");
+    }
+    const readAfterDueReject = await callOk(conn.client, "read", { ids: [created.id] });
+    expect(readAfterDueReject.concepts[0]?.task?.due).toBe("2026-12-17");
+
     // Clear both via null
     await callOk(conn.client, "task_update", {
       id: created.id,

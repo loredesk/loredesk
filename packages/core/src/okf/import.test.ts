@@ -461,4 +461,82 @@ Cycle B.
     await desk.changes.close();
     await desk.storage.close();
   });
+
+  it("warns on out-of-cap or invalid task.recur rules while storing them verbatim", async () => {
+    const desk = await createTestDesk();
+    const res = await importFiles(desk.changes, ACTOR, [
+      {
+        path: "tasks/t-capcnt.md",
+        content: `---
+type: Task
+title: Over-cap count
+task:
+  due: '2026-12-17'
+  recur: 'FREQ=DAILY;COUNT=99999'
+---
+`,
+      },
+      {
+        path: "tasks/t-capint.md",
+        content: `---
+type: Task
+title: Over-cap interval
+task:
+  due: '2026-12-17'
+  recur: 'FREQ=DAILY;INTERVAL=1001'
+---
+`,
+      },
+      {
+        path: "tasks/t-badrec.md",
+        content: `---
+type: Task
+title: Unsupported freq
+task:
+  due: '2026-12-17'
+  recur: 'FREQ=HOURLY'
+---
+`,
+      },
+      {
+        path: "tasks/t-okrec1.md",
+        content: `---
+type: Task
+title: Valid recurrence
+task:
+  due: '2026-12-17'
+  recur: 'FREQ=WEEKLY;BYDAY=MO,FR'
+---
+`,
+      },
+    ]);
+
+    expect(res.created).toBe(4);
+    expect(res.concepts).toEqual([
+      "tasks/t-badrec",
+      "tasks/t-capcnt",
+      "tasks/t-capint",
+      "tasks/t-okrec1",
+    ]);
+
+    const read = await desk.changes.read({ ids: res.concepts });
+    const byId = new Map(read.concepts.map((c) => [c.id, c]));
+    expect(byId.get("tasks/t-capcnt")?.task?.recur).toBe("FREQ=DAILY;COUNT=99999");
+    expect(byId.get("tasks/t-capint")?.task?.recur).toBe("FREQ=DAILY;INTERVAL=1001");
+    expect(byId.get("tasks/t-badrec")?.task?.recur).toBe("FREQ=HOURLY");
+    expect(byId.get("tasks/t-okrec1")?.task?.recur).toBe("FREQ=WEEKLY;BYDAY=MO,FR");
+
+    expect(res.warnings).toHaveLength(3);
+    expect(res.warnings.map((w) => [w.code, w.path])).toEqual([
+      ["INVALID_NAMESPACE", "tasks/t-badrec.md"],
+      ["INVALID_NAMESPACE", "tasks/t-capcnt.md"],
+      ["INVALID_NAMESPACE", "tasks/t-capint.md"],
+    ]);
+    expect(res.warnings[0]?.message).toContain("task.recur");
+    expect(res.warnings[1]?.message).toContain("COUNT");
+    expect(res.warnings[2]?.message).toContain("INTERVAL");
+
+    await desk.changes.close();
+    await desk.storage.close();
+  });
 });

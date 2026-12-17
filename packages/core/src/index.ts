@@ -363,6 +363,7 @@ export {
   MIN_TASK_TIME_MS,
   makeUtcMs,
   parseTaskTime,
+  sameTaskTime,
   shiftTaskTime,
 } from "./tasks/time.js";
 export {

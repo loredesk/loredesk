@@ -1830,6 +1830,27 @@ describe("REST API contract tests", () => {
     const badErr = ErrorEnvelopeSchema.parse(await badRes.json());
     expect(badErr.error.code).toBe("INVALID_INPUT");
 
+    // Reject due on PATCH /api/v1/tasks/{id} with 400 INVALID_INPUT (both string and null)
+    for (const badBody of [
+      { due: "2026-12-25" },
+      { due: null },
+      { due: "2026-12-25", comment: "should not apply" },
+    ]) {
+      const dueRes = await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+        actor: "human:patryk",
+        body: badBody,
+      });
+      expect(dueRes.status).toBe(400);
+      const dueErr = ErrorEnvelopeSchema.parse(await dueRes.json());
+      expect(dueErr.error.code).toBe("INVALID_INPUT");
+    }
+    const afterDueReject = ConceptSchema.parse(
+      await (
+        await req(app, "GET", `/api/v1/concepts/${created.id}`, { actor: "human:patryk" })
+      ).json(),
+    );
+    expect(afterDueReject.task?.due).toBe("2026-12-17");
+
     // Clear remind_at and recur with null
     const clearRes = await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
       actor: "human:patryk",

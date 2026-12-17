@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LoredeskError } from "../errors.js";
 import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
@@ -354,6 +355,18 @@ export const TaskUpdateOutputSchema = z.object({
   state: TaskStateNameSchema,
   unblocked_parent: z.string().optional(),
 });
+
+/**
+ * Rejects a `due` key on raw `task_update` / `PATCH /api/v1/tasks/{id}` payloads before zod strips
+ * unknown keys. `due` can only be set on `task_create` (or via OKF import / revert).
+ */
+export function assertNoDueInTaskUpdate(raw: unknown): void {
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw) && Object.hasOwn(raw, "due")) {
+    throw new LoredeskError("INVALID_INPUT", "due cannot be changed via task_update", {
+      field: "due",
+    });
+  }
+}
 
 // --- 12. inbox ---
 
@@ -927,7 +940,7 @@ export const TOOL_CONTRACTS = {
   task_update: {
     name: "task_update",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur.",
+      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur (due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
   },

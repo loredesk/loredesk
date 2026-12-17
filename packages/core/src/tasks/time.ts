@@ -154,3 +154,18 @@ export function shiftTaskTime(original: string, deltaMs: number): string | undef
   if (parsed === undefined) return undefined;
   return formatTaskTime(parsed + deltaMs, isDateOnlyTaskTime(original) ? "date" : "timestamp");
 }
+
+/**
+ * Compares two optional task time strings by their parsed UTC instant, falling back to raw
+ * string equality when either value is null/undefined or fails to parse.
+ */
+export function sameTaskTime(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = a ?? null;
+  const right = b ?? null;
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  const leftMs = parseTaskTime(left);
+  const rightMs = parseTaskTime(right);
+  if (leftMs !== undefined && rightMs !== undefined) return leftMs === rightMs;
+  return false;
+}

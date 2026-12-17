@@ -1,5 +1,6 @@
 import type { Storage } from "../storage/types.js";
 import { isFinished } from "./state.js";
+import { sameTaskTime } from "./time.js";
 import type { TaskState, TaskStateName } from "./types.js";
 
 /** `desk_settings` key prefix for emitted `task.remind` markers (`task_time:remind:<task_id>`). */
@@ -71,8 +72,10 @@ export async function clearTaskTimeMarkers(tx: Storage, taskId: string): Promise
  * Maintains `task_time:*` markers inside the same `ChangeService` transaction as any task write
  * (`task_update`, parent `maybeAutoComplete`, `revert`, `import`, or tombstone deletion):
  * - Deletes both markers when a task is removed or enters a finished state (`done` / `cancelled`).
- * - Deletes the remind marker when `remind_at` changes (including clearing or revert).
- * - Deletes the due marker when `due` changes (including clearing or revert).
+ * - Deletes the remind marker when `remind_at` changes its parsed instant (fallback to string
+ *   equality when unparsable or null, including clearing or revert).
+ * - Deletes the due marker when `due` changes its parsed instant (fallback to string equality
+ *   when unparsable or null, including clearing or revert).
  */
 export async function syncTaskTimeMarkers(
   tx: Storage,
@@ -85,8 +88,8 @@ export async function syncTaskTimeMarkers(
     return;
   }
   if (previous === undefined) return;
-  const remindChanged = previous.remind_at !== (next.remind_at ?? null);
-  const dueChanged = previous.due_at !== (next.due ?? null);
+  const remindChanged = !sameTaskTime(previous.remind_at, next.remind_at ?? null);
+  const dueChanged = !sameTaskTime(previous.due_at, next.due ?? null);
   if (remindChanged && dueChanged) {
     await clearTaskTimeMarkers(tx, taskId);
   } else if (remindChanged) {
@@ -98,7 +101,8 @@ export async function syncTaskTimeMarkers(
 
 /**
  * Deletes stale `task_time:remind:*` and `task_time:due:*` markers whose task is missing/finished
- * or whose stored value no longer equals the task's current `remind_at` / `due_at`.
+ * or whose stored value no longer matches the task's current `remind_at` / `due_at` (by parsed
+ * instant, falling back to string equality).
  * Returns a map containing only live markers matching current stored values.
  */
 export async function pruneStaleTaskTimeMarkers(
@@ -113,7 +117,7 @@ export async function pruneStaleTaskTimeMarkers(
       row.key.startsWith(TASK_REMIND_SETTING_PREFIX) || row.key.startsWith(TASK_DUE_SETTING_PREFIX);
     if (!isManaged) continue;
     const expected = activeValues.get(row.key);
-    if (expected !== undefined && expected === row.value) {
+    if (expected !== undefined && sameTaskTime(expected, row.value)) {
       live.set(row.key, row.value);
     } else {
       staleKeys.push(row.key);

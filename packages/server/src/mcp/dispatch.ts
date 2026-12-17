@@ -1,4 +1,5 @@
 import {
+  assertNoDueInTaskUpdate,
   type Desk,
   isPublicReadTool,
   LoredeskError,
@@ -181,6 +182,7 @@ export async function callTool(
       return desk.tasks.taskClaim(actor, stripUndefined(input));
     }
     case "task_update": {
+      assertNoDueInTaskUpdate(args);
       const input = TOOL_CONTRACTS.task_update.input.parse(args);
       const { refs_add, ...rest } = input;
       return desk.tasks.taskUpdate(actor, {

@@ -115,6 +115,7 @@ export {
 export {
   ActorsInputSchema,
   ActorsOutputSchema,
+  assertNoDueInTaskUpdate,
   BrokenLinkCandidateSchema,
   CandidateRefSchema,
   ChangesInputSchema,
