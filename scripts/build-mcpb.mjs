@@ -64,7 +64,7 @@ await rm(stageDir, { recursive: true, force: true });
 await mkdir(stageServerDir, { recursive: true });
 
 await copyFile(join(mcpbDir, "manifest.json"), join(stageDir, "manifest.json"));
-await copyFile(join(repoRoot, "docs", "logo.png"), join(stageDir, "icon.png"));
+await copyFile(join(mcpbDir, "icon.png"), join(stageDir, "icon.png"));
 await copyFile(join(repoRoot, "LICENSE"), join(stageDir, "LICENSE"));
 await copyFile(join(repoRoot, "README.md"), join(stageDir, "README.md"));
 await writeFile(

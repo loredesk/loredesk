@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOL_CONTRACTS } from "@loredesk/core";
@@ -243,5 +243,100 @@ describe("Claude Desktop .mcpb bundle e2e", () => {
     expect(orientOut.actor).toBe("agent:assistant");
     expect((await stat(expectedDb)).isFile()).toBe(true);
     expect(existsSync(join(workDir, literalHomeDir))).toBe(false);
+  });
+
+  it("packs a 512x512 icon.png and declares linux in manifest compatibility.platforms", async () => {
+    const iconBytes = await readFile(join(unpackRoot, "icon.png"));
+    expect(iconBytes.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    expect(iconBytes.subarray(12, 16).toString("ascii")).toBe("IHDR");
+    expect(iconBytes.readUInt32BE(16)).toBe(512);
+    expect(iconBytes.readUInt32BE(20)).toBe(512);
+
+    const manifest = JSON.parse(await readFile(join(unpackRoot, "manifest.json"), "utf8")) as {
+      compatibility?: { platforms?: string[] };
+    };
+    expect(manifest.compatibility?.platforms).toContain("linux");
+  });
+
+  for (const [label, prefix] of [
+    ["$HOME/...", "$HOME"],
+    ["%USERPROFILE%/...", "%USERPROFILE%"],
+  ] as const) {
+    it(`expands ${label} in LOREDESK_DB to the home directory`, async () => {
+      const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-expand-home-"));
+      cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+      const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-expand-cwd-"));
+      cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+      const expectedDb = join(tmpHome, ".loredesk", "lore.db");
+      expect(existsSync(expectedDb)).toBe(false);
+
+      const rawDbPath = `${prefix}/.loredesk/lore.db`;
+      const { client, close } = await connectMcpbServer(entryPath, {
+        cwd: workDir,
+        env: buildCleanEnv(tmpHome, {
+          LOREDESK_DB: rawDbPath,
+          LOREDESK_AS: "agent:assistant",
+        }),
+      });
+      cleanups.push(close);
+
+      expect(client.getServerVersion()?.version).toBe(cliVersion);
+      const orientOut = parseToolOutput(
+        "orient",
+        (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+      );
+      expect(orientOut.actor).toBe("agent:assistant");
+      expect((await stat(expectedDb)).isFile()).toBe(true);
+      expect(existsSync(join(workDir, prefix))).toBe(false);
+    });
+  }
+
+  it("exits with a friendly error when LOREDESK_DB starts with '-'", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-dash-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-dash-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const result = spawnSync(process.execPath, [entryPath], {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: "-bad.db",
+        LOREDESK_AS: "agent:assistant",
+      }),
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("database path '-bad.db' starts with '-'");
+    expect(result.stderr).toContain("use an absolute path instead");
+    expect(result.stderr.toLowerCase()).not.toContain("ambiguous");
+  });
+
+  it("exits with a friendly error without a stack trace when DB parent path is an existing file", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-file-parent-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-file-parent-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const blockingFile = join(workDir, "not-a-dir");
+    await writeFile(blockingFile, "occupied", "utf8");
+    const badDbPath = join(blockingFile, "lore.db");
+
+    const result = spawnSync(process.execPath, [entryPath], {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: badDbPath,
+        LOREDESK_AS: "agent:assistant",
+      }),
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("cannot create the parent directory of database");
+    expect(result.stderr).toContain("exists and is not a directory");
+    expect(result.stderr).not.toContain("at async");
   });
 });
