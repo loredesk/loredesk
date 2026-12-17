@@ -125,6 +125,7 @@ export {
   DEFAULT_SCHEDULER_TICK_MS,
   type PersistedSleepConfig,
   parseSleepDuration,
+  processTaskRemindersInScope,
   Scheduler,
   type SchedulerOptions,
   type SchedulerStartOptions,
@@ -135,6 +136,9 @@ export {
   type SleepConfig,
   type SleepDuePendingState,
   type SleepTriggerConfig,
+  TASK_DUE_SETTING_PREFIX,
+  TASK_REMIND_SETTING_PREFIX,
+  type TaskReminderTickResult,
   validateSleepAfter,
   validateSleepMaxOps,
   validateSleepProtect,
@@ -286,6 +290,15 @@ export {
 } from "./tasks/inbox-service.js";
 export { ProjectService, validateKinds } from "./tasks/project-service.js";
 export {
+  nextOccurrence,
+  parseRrule,
+  type Rrule,
+  type RruleFreq,
+  type RruleNextOccurrence,
+  tryParseRrule,
+  type WeekdayCode,
+} from "./tasks/rrule.js";
+export {
   canTransition,
   isFinished,
   TASK_TRANSITIONS,
@@ -299,6 +312,16 @@ export {
   type TaskClaimResult,
   TaskService,
 } from "./tasks/task-service.js";
+export {
+  daysInMonth,
+  formatTaskTime,
+  isDateOnlyTaskTime,
+  isLeapYear,
+  isValidCalendarDate,
+  makeUtcMs,
+  parseTaskTime,
+  shiftTaskTime,
+} from "./tasks/time.js";
 export {
   canonicalProject,
   canonicalTask,

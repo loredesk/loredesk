@@ -102,6 +102,19 @@ export function summarizeEvent(
         : `${who} finished "${title}": ${quote(payload.result)}`;
     case "task.cancelled":
       return `${who} cancelled "${title}"`;
+    case "task.remind":
+      return `Reminder for "${title}" (${String(payload.remind_at ?? "")})`;
+    case "task.due":
+      return `"${title}" is due (${String(payload.due ?? "")})`;
+    case "task.recurred": {
+      const when =
+        typeof payload.due === "string"
+          ? ` (due ${payload.due})`
+          : typeof payload.remind_at === "string"
+            ? ` (remind_at ${payload.remind_at})`
+            : "";
+      return `"${title}" recurred from ${String(payload.previous ?? "previous task")}${when}`;
+    }
     case "lease.expired":
       return `The lease of ${String(payload.owner)} on "${title}" expired`;
     case "sleep.due": {
@@ -159,8 +172,10 @@ export class InboxService {
         )) !== undefined;
       // ASSUMPTION: relevance is judged against the current tasks table plus the
       // event-time lease holder (e.lease_owner), your own actions are not echoed
-      // back, and events with no task (concept.written…) are left out — except
-      // `sleep.due`, which is delivered to actors holding the `sleeper` role.
+      // back (except `task.recurred`, which notifies the new occurrence's assignee/creator
+      // even when they completed the previous occurrence), and events with no task
+      // (concept.written…) are left out — except `sleep.due`, which is delivered to
+      // actors holding the `sleeper` role.
       const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
       const rows = await tx.all<EventRow>(
         `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
@@ -172,7 +187,7 @@ export class InboxService {
              (
                t.concept_id IS NOT NULL
                AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
-               AND (e.actor IS NULL OR e.actor <> ?)
+               AND (e.actor IS NULL OR e.actor <> ? OR e.kind = 'task.recurred')
                AND (t.assignee = ? OR t.created_by = ?
                     OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
                     OR e.lease_owner = ?

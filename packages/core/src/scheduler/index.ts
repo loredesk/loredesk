@@ -13,6 +13,12 @@ export {
   validateSleepProtect,
 } from "./config.js";
 export {
+  processTaskRemindersInScope,
+  TASK_DUE_SETTING_PREFIX,
+  TASK_REMIND_SETTING_PREFIX,
+  type TaskReminderTickResult,
+} from "./reminders.js";
+export {
   Scheduler,
   type SchedulerOptions,
   type SchedulerStartOptions,

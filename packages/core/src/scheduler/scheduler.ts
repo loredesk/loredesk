@@ -21,6 +21,7 @@ import {
   validateSleepMaxOps,
   validateSleepProtect,
 } from "./config.js";
+import { processTaskRemindersInScope } from "./reminders.js";
 
 export interface SchedulerOptions {
   storage: Storage;
@@ -51,6 +52,10 @@ export interface SchedulerTickResult {
   dueReason?: "every" | "after";
   changesSince?: number;
   lastSleepAt?: string | null;
+  /** Number of `task.remind` events emitted on this tick (omitted when 0). */
+  remindersEmitted?: number;
+  /** Number of `task.due` events emitted on this tick (omitted when 0). */
+  dueEmittedTasks?: number;
 }
 
 async function upsertSetting(tx: Storage, key: string, value: string, now: string): Promise<void> {
@@ -224,6 +229,20 @@ export class Scheduler {
   }
 
   async #runTick(): Promise<SchedulerTickResult> {
+    const sleepResult = await this.#runSleepTick();
+    const reminderResult = await this.#changes.transact(null, "task", "task reminders", (scope) =>
+      processTaskRemindersInScope(scope),
+    );
+    if (reminderResult.remindersEmitted > 0) {
+      sleepResult.remindersEmitted = reminderResult.remindersEmitted;
+    }
+    if (reminderResult.dueEmittedTasks > 0) {
+      sleepResult.dueEmittedTasks = reminderResult.dueEmittedTasks;
+    }
+    return sleepResult;
+  }
+
+  async #runSleepTick(): Promise<SchedulerTickResult> {
     return this.#changes.transact(null, "sleep", null, async (scope) => {
       const tx = scope.tx;
       const now = scope.now;
@@ -336,7 +355,7 @@ export class Scheduler {
     const onError = options.onError ?? this.#defaultOnError;
     let ticking = false;
 
-    const timer = setInterval(() => {
+    const runTick = () => {
       if (ticking || this.#stopped) return;
       ticking = true;
       void this.tick()
@@ -348,7 +367,11 @@ export class Scheduler {
         .finally(() => {
           ticking = false;
         });
-    }, intervalMs);
+    };
+
+    // Run one non-blocking tick on startup for immediate catch-up of missed reminders/due events.
+    runTick();
+    const timer = setInterval(runTick, intervalMs);
     timer.unref?.();
     this.#timer = timer;
 

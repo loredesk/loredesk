@@ -265,8 +265,16 @@ export const TaskCreateInputSchema = z.object({
     .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
   due: z.string().optional().describe("Due date (ISO 8601 date or timestamp)"),
   tags: z.array(z.string()).optional().describe("Task tags"),
-  remind_at: z.string().optional().describe("Reminder timestamp (v0.2)"),
-  recur: z.string().optional().describe("RRULE recurrence specification (v0.2)"),
+  remind_at: z
+    .string()
+    .optional()
+    .describe("Reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp)"),
+  recur: z
+    .string()
+    .optional()
+    .describe(
+      "RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at)",
+    ),
 });
 
 export const TaskCreateOutputSchema = z.object({

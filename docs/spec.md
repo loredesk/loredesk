@@ -225,6 +225,13 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 - **Claiming is atomic** and leased (default 15 min, extendable). Two agents never work the same task.
 - **Blocking subtasks** are how an agent asks for help: it creates a task for `human:patryk` with `blocks: <my task>`. Its own task goes to `blocked`. When all blocking tasks are done or cancelled, the waiting task returns to `open` and the original agent gets an event in its `inbox`.
 
+#### Reminders and recurrence
+
+- **Time parsing (UTC):** task times accept ISO 8601 dates (`YYYY-MM-DD`, interpreted as `00:00:00Z` UTC) and timestamps (`YYYY-MM-DDTHH:MM[:SS[.sss]]` with `Z`, numeric offset `±HH:MM`, or omitted zone treated as UTC). Invalid dates/formats are rejected on `task_create` (`INVALID_INPUT`) for `remind_at`; `due` keeps v0.1 backwards compatibility (arbitrary strings still accepted on `task_create` and OKF import remains lenient, while the scheduler silently skips unparsable stored values). Values are stored verbatim as given.
+- **Scheduler events (`task.remind`, `task.due`):** on every tick (and immediately on `Scheduler.start()` for restart catch-up, regardless of sleep triggers or whether a sleep is running), the in-process scheduler checks unfinished tasks (`state` not `done`/`cancelled`, treating expired claims as unfinished) in deterministic `concept_id` order inside a `ChangeService` transaction (`actor: null`). When a parsable `remind_at` or `due` instant is `<= now` and has not already been emitted for that `(task, value)`, it emits `task.remind` (`{ title, remind_at, assignee? }`) or `task.due` (`{ title, due, assignee? }`) once and persists the emitted marker in `desk_settings` (`task_time:remind:<task_id>`, `task_time:due:<task_id>`). Both events are delivered to the task's assignee and creator via `inbox` and excluded from anonymous `public-read` views.
+- **Recurrence (`recur`):** accepts a dependency-free RFC 5545 RRULE subset (optional `RRULE:` prefix, case-insensitive `;`-separated parts): `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY` (sub-daily rejected), `INTERVAL` (positive int, default `1`), `COUNT` (positive int, mutually exclusive with `UNTIL`), `UNTIL` (date as end of that UTC day `23:59:59.999Z` or UTC timestamp), `BYDAY` (`MO..SU` list without ordinals, `WEEKLY` only), `BYMONTHDAY` (`1..31` or `-31..-1`, `MONTHLY` only; months lacking the day are skipped per RFC 5545; `YEARLY` skips Feb 29 in non-leap years), and `WKST=MO` (any other value or unknown/duplicate parts are rejected with `INVALID_INPUT`). On `task_create`, `recur` also requires a valid `due` or `remind_at` anchor.
+- **Spawning the next occurrence:** when a recurring task newly transitions to `done` via `task_update` (never on `cancelled` or parent auto-completion), Loredesk creates exactly one new `open` task in the same `ChangeService` transaction carrying over `title`, `body`, `tags`, `extra`, `kind`, `project`, `assignee`, `priority`, `refs`, `depends_on`, `created_by` (the completing actor), and `recur` (with `COUNT` decremented by 1; series ends when `COUNT <= 1` or next time exceeds `UNTIL`), without carrying `parent`, `blocks`, `result`, or lease. Using `due` (if valid, else `remind_at`) as the series anchor, `due` and `remind_at` are shifted by the occurrence delta (date-only strings stay `YYYY-MM-DD`; timestamps become ISO UTC `...Z`). Emits `task.recurred` (`{ title, previous, due?, remind_at?, assignee? }`) on the new task id (delivered via `inbox`, hidden from anonymous `public-read`). `task_update` does not modify `remind_at` or `recur`.
+
 ### Versioning without pull requests
 
 Git-backed knowledge bases make every edit a branch and a PR. Loredesk versions everything automatically instead:
@@ -795,12 +802,13 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   blocks?: string;                        // my task that waits for this one
   refs?: { type: string; url?: string; name?: string }[];  // PR, branch, commit, doc…
   priority?: 0 | 1 | 2 | 3; due?: string; tags?: string[];
-  remind_at?: string; recur?: string }    // v0.2: reminders and RRULE recurrence
+  remind_at?: string;                     // ISO 8601 date (00:00 UTC) or timestamp
+  recur?: string }                        // RRULE subset; requires valid due or remind_at
 // output
 { id: string; state: "open"; ready: boolean; blocked_parent?: string }
 ```
 
-Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
+Errors: `INVALID_INPUT`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 **Hierarchy vs dependencies vs blocking** – three different relations, on purpose:
 

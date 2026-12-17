@@ -1,6 +1,6 @@
 import type { ChangeScope, ChangeService } from "../concepts/change-service.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
-import type { Concept } from "../concepts/types.js";
+import type { Concept, ConceptState } from "../concepts/types.js";
 import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
@@ -14,7 +14,9 @@ import {
   onTaskFinished,
   putTask,
 } from "./lifecycle.js";
+import { nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
 import { isFinished, type TaskAction, transition } from "./state.js";
+import { formatTaskTime, isDateOnlyTaskTime, parseTaskTime } from "./time.js";
 import {
   canonicalTask,
   DEFAULT_KINDS,
@@ -127,6 +129,26 @@ export class TaskService {
   async taskCreate(actor: string, input: TaskCreateInput): Promise<TaskCreateResult> {
     parseActorId(actor);
     if (input.assignee !== undefined) parseActorId(input.assignee);
+    const remindMs = input.remind_at !== undefined ? parseTaskTime(input.remind_at) : undefined;
+    if (input.remind_at !== undefined && remindMs === undefined) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Invalid remind_at value: '${input.remind_at}' (expected ISO 8601 date YYYY-MM-DD or timestamp)`,
+        { field: "remind_at" },
+      );
+    }
+    if (input.recur !== undefined) {
+      parseRrule(input.recur);
+      const dueMs = input.due !== undefined ? parseTaskTime(input.due) : undefined;
+      // ASSUMPTION: recurring tasks require a valid ISO 8601 due or remind_at anchor so completion can schedule the next occurrence.
+      if (dueMs === undefined && remindMs === undefined) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Recurring tasks require a valid ISO 8601 due or remind_at anchor",
+          { field: "recur" },
+        );
+      }
+    }
     await this.expireLeases();
     return this.#changes.transact(actor, "task", `create task: ${input.title}`, async (scope) => {
       let parent: LoadedTask | undefined;
@@ -488,6 +510,9 @@ export class TaskService {
       if (newlyFinished) {
         const unblocked = await onTaskFinished(scope, id, next);
         if (unblocked !== undefined) result.unblocked_parent = unblocked;
+        if (next.state === "done" && next.recur !== undefined) {
+          await this.#spawnNextRecurrence(scope, actor, id, loaded.current.state, next);
+        }
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
         await maybeAutoComplete(scope, next.parent);
       }
@@ -646,6 +671,74 @@ export class TaskService {
       params,
     );
     return row?.concept_id;
+  }
+
+  async #spawnNextRecurrence(
+    scope: ChangeScope,
+    actor: string,
+    previousId: string,
+    previousConcept: ConceptState,
+    completedTask: TaskState,
+  ): Promise<void> {
+    if (completedTask.recur === undefined) return;
+    const rule = tryParseRrule(completedTask.recur);
+    if (!rule) return;
+    const dueMs = completedTask.due !== undefined ? parseTaskTime(completedTask.due) : undefined;
+    const remindMs =
+      completedTask.remind_at !== undefined ? parseTaskTime(completedTask.remind_at) : undefined;
+    const anchorMs = dueMs ?? remindMs;
+    if (anchorMs === undefined) return;
+    const occ = nextOccurrence(rule, anchorMs);
+    if (!occ) return;
+
+    const deltaMs = occ.at - anchorMs;
+    const nextId = await this.#newTaskId(scope);
+    const nextTask: TaskState = {
+      kind: completedTask.kind,
+      state: "open",
+      created_by: actor,
+      depends_on: [...completedTask.depends_on],
+      priority: completedTask.priority,
+      refs: mergeRefs([], completedTask.refs),
+      recur: occ.nextRule,
+    };
+    if (completedTask.assignee !== undefined) nextTask.assignee = completedTask.assignee;
+    if (completedTask.project !== undefined) nextTask.project = completedTask.project;
+    if (completedTask.due !== undefined) {
+      nextTask.due =
+        dueMs !== undefined
+          ? formatTaskTime(
+              dueMs + deltaMs,
+              isDateOnlyTaskTime(completedTask.due) ? "date" : "timestamp",
+            )
+          : completedTask.due;
+    }
+    if (completedTask.remind_at !== undefined && remindMs !== undefined) {
+      nextTask.remind_at = formatTaskTime(
+        remindMs + deltaMs,
+        isDateOnlyTaskTime(completedTask.remind_at) ? "date" : "timestamp",
+      );
+    }
+
+    const nextState: ConceptState = {
+      type: "Task",
+      tags: [...previousConcept.tags],
+      extra: structuredClone(previousConcept.extra),
+      status: "published",
+      body: previousConcept.body,
+      task: nextTask,
+    };
+    if (previousConcept.title !== undefined) nextState.title = previousConcept.title;
+
+    await scope.put(nextId, nextState);
+    const payload: Record<string, unknown> = {
+      title: previousConcept.title ?? null,
+      previous: previousId,
+    };
+    if (nextTask.due !== undefined) payload.due = nextTask.due;
+    if (nextTask.remind_at !== undefined) payload.remind_at = nextTask.remind_at;
+    if (nextTask.assignee !== undefined) payload.assignee = nextTask.assignee;
+    await scope.event("task.recurred", nextId, payload);
   }
 
   async #newTaskId(scope: ChangeScope): Promise<string> {
