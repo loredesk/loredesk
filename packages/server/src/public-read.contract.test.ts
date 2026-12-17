@@ -294,6 +294,8 @@ describe("public-read auth mode contract tests", () => {
       ["GET", "/api/v1/webhooks"],
       ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
       ["DELETE", "/api/v1/webhooks/wh_missing"],
+      ["GET", "/api/v1/acl"],
+      ["POST", "/api/v1/acl", { actor: "agent:writer", prefix: "", access: "none" }],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],
     ];
@@ -440,10 +442,14 @@ describe("public-read auth mode contract tests", () => {
     expect(graphRoadmap?.title).toBe("Public Roadmap Q1");
     expect((await app.request("/api/v1/graph?center=internal/secret-draft")).status).toBe(404);
 
-    // actors redacted strictly to { id, name }
+    // actors redacted strictly to { id, name } without any acl field
     const actorsRes = await app.request("/api/v1/actors");
     expect(actorsRes.status).toBe(200);
-    const actorsBody = (await actorsRes.json()) as { actors: Record<string, unknown>[] };
+    const actorsBody = (await actorsRes.json()) as {
+      actors: Record<string, unknown>[];
+      acl?: unknown;
+    };
+    expect("acl" in actorsBody).toBe(false);
     expect(actorsBody.actors.length).toBeGreaterThanOrEqual(2);
     for (const actor of actorsBody.actors) {
       expect(Object.keys(actor).sort()).toEqual(["id", "name"]);
@@ -574,7 +580,8 @@ describe("public-read auth mode contract tests", () => {
 
     const actors = parseToolJson(
       (await anonClient.callTool({ name: "actors", arguments: {} })) as ToolCallResult,
-    ) as { actors: Record<string, unknown>[] };
+    ) as { actors: Record<string, unknown>[]; acl?: unknown };
+    expect("acl" in actors).toBe(false);
     for (const a of actors.actors) {
       expect(Object.keys(a).sort()).toEqual(["id", "name"]);
     }
@@ -867,6 +874,7 @@ describe("public-read auth mode contract tests", () => {
     const INBOX_COMMENT = "InboxCommentMarker107 handoff to owner";
     const WEBHOOK_URL_MARKER = "webhook-target-marker108";
     const WEBHOOK_SECRET_MARKER = "whsec_WebhookSecretMarker109";
+    const ACL_PREFIX_MARKER = "acl-secret-prefix-marker110/";
 
     // 1. Seed published concepts via token-authenticated REST API
     expect(
@@ -1073,6 +1081,9 @@ describe("public-read auth mode contract tests", () => {
       ).status,
     ).toBe(201);
 
+    // Seed an ACL rule (must never be exposed anonymously on GET /api/v1/acl or actors)
+    await desk.acl.set("agent:writer", ACL_PREFIX_MARKER, "none");
+
     // 6b. Seed a published concept under a separate folder containing UI-route, folder-relative,
     // image, autolink, titled, and code-block references to DRAFT_ID for table-driven audit.
     const refMatrixBody = [
@@ -1202,6 +1213,7 @@ describe("public-read auth mode contract tests", () => {
       INBOX_COMMENT,
       WEBHOOK_URL_MARKER,
       WEBHOOK_SECRET_MARKER,
+      ACL_PREFIX_MARKER,
       writerToken,
       ownerToken,
       writerTokenHash,
@@ -1238,6 +1250,7 @@ describe("public-read auth mode contract tests", () => {
       "inbox",
       "export",
       "webhooks",
+      "acl",
     ] as const;
     type RestGetRouteKey = (typeof ALL_REST_GET_ROUTE_KEYS)[number];
 
@@ -1476,6 +1489,7 @@ describe("public-read auth mode contract tests", () => {
       { route: "export", path: "/api/v1/export", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
       { route: "webhooks", path: "/api/v1/webhooks", expectedStatus: 403 },
+      { route: "acl", path: "/api/v1/acl", expectedStatus: 403 },
     ];
 
     // Sanity check: table must cover every REST GET route in the canonical list

@@ -13,6 +13,7 @@ import {
   openDesk,
   parseActorId,
   type SleepStatus,
+  validateAclAccess,
 } from "@loredesk/core";
 import {
   type AuthMode,
@@ -69,6 +70,9 @@ export function formatHelp(): string {
     "  loredesk actor role grant <actor> <role>   Grant a host-level role (e.g. sleeper)",
     "  loredesk actor role revoke <actor> <role>  Revoke a host-level role",
     "  loredesk actor role list [<actor>]         List granted actor roles",
+    "  loredesk acl set <actor> <prefix> <none|read|write>  Set path-prefix ACL (use '' for root, e.g. acl set agent:x '' none)",
+    "  loredesk acl unset <actor> <prefix>        Remove a path-prefix ACL rule",
+    "  loredesk acl list [<actor>]                List path-prefix ACL rules",
     "  loredesk tasks [--mine]       Show open and claimed tasks",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
@@ -338,6 +342,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     publicRateLimit: config.publicRateLimit,
     trustProxy: config.trustProxy,
     sleep: config.sleep,
+    stderr: io.stderr,
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
 
@@ -376,6 +381,7 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
     port: config.port,
     agentWrites: config.agentWrites,
     sleep: config.sleep,
+    stderr: io.stderr,
     ...(config.url !== undefined ? { url: config.url } : {}),
     ...(config.token !== undefined ? { token: config.token } : {}),
     ...(config.requireToken ? { requireToken: true } : {}),
@@ -793,6 +799,107 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         }
         throw new Error(
           "Usage: loredesk actor add <id> [--print-token] [--role <role>] | loredesk actor list | loredesk actor role grant|revoke|list",
+        );
+      }
+
+      case "acl": {
+        if (config.url !== undefined) {
+          throw new Error(
+            "ACL rules can only be managed on the desk host with --db; --url is not supported",
+          );
+        }
+        const action = positionals[0];
+        if (action === "set") {
+          const actorId = positionals[1];
+          const prefix = positionals[2];
+          const access = positionals[3];
+          if (
+            actorId === undefined ||
+            actorId === "" ||
+            prefix === undefined ||
+            access === undefined ||
+            access === "" ||
+            positionals.length > 4
+          ) {
+            throw new Error(
+              "Usage: loredesk acl set <actor> <prefix> <none|read|write> (use '' for root)",
+            );
+          }
+          const validAccess = validateAclAccess(access);
+          await runWithDesk(config, async (desk) => {
+            const rule = await desk.acl.set(actorId, prefix, validAccess);
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(rule, null, 2)}\n`);
+              return;
+            }
+            const prefixLabel = rule.prefix === "" ? "''" : rule.prefix;
+            io.stdout(`Set ACL ${rule.actor} ${prefixLabel} -> ${rule.access}\n`);
+          });
+          return 0;
+        }
+        if (action === "unset") {
+          const actorId = positionals[1];
+          const prefix = positionals[2];
+          if (
+            actorId === undefined ||
+            actorId === "" ||
+            prefix === undefined ||
+            positionals.length > 3
+          ) {
+            throw new Error("Usage: loredesk acl unset <actor> <prefix> (use '' for root)");
+          }
+          await runWithDesk(config, async (desk) => {
+            const removed = await desk.acl.unset(actorId, prefix);
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(removed, null, 2)}\n`);
+              return;
+            }
+            const prefixLabel = removed.prefix === "" ? "''" : removed.prefix;
+            io.stdout(`Removed ACL ${removed.actor} ${prefixLabel}\n`);
+          });
+          return 0;
+        }
+        if (action === "list") {
+          const actorId = positionals[1];
+          if (positionals.length > 2) {
+            throw new Error("Usage: loredesk acl list [<actor>]");
+          }
+          await runWithDesk(config, async (desk) => {
+            if (actorId !== undefined) {
+              const normalizedActor = parseActorId(actorId).id;
+              const rules = await desk.acl.list(normalizedActor);
+              if (flags.json) {
+                io.stdout(`${JSON.stringify({ actor: normalizedActor, rules }, null, 2)}\n`);
+                return;
+              }
+              if (rules.length === 0) {
+                io.stdout(`No ACL rules for ${normalizedActor}.\n`);
+                return;
+              }
+              for (const rule of rules) {
+                const prefixLabel = rule.prefix === "" ? "''" : rule.prefix;
+                io.stdout(`${rule.actor}\t${prefixLabel}\t${rule.access}\n`);
+              }
+              return;
+            }
+            const rules = await desk.acl.list();
+            if (flags.json) {
+              io.stdout(`${JSON.stringify({ rules }, null, 2)}\n`);
+              return;
+            }
+            if (rules.length === 0) {
+              io.stdout("No ACL rules configured.\n");
+              return;
+            }
+            for (const rule of rules) {
+              const prefixLabel = rule.prefix === "" ? "''" : rule.prefix;
+              io.stdout(`${rule.actor}\t${prefixLabel}\t${rule.access}\n`);
+            }
+          });
+          return 0;
+        }
+        throw new Error(
+          "Usage: loredesk acl set <actor> <prefix> <none|read|write> | unset <actor> <prefix> | list [<actor>]",
         );
       }
 

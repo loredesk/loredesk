@@ -1,3 +1,4 @@
+import { AclService } from "./acl/index.js";
 import { ActorService } from "./actors.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js";
@@ -44,6 +45,7 @@ export interface Desk {
   readonly clock: Clock;
   readonly agentWrites: AgentWriteMode;
   readonly actors: ActorService;
+  readonly acl: AclService;
   readonly changes: ChangeService;
   readonly search: SearchService;
   readonly projects: ProjectService;
@@ -64,6 +66,7 @@ export function createDesk(options: DeskOptions): Desk {
   const clock = options.clock ?? systemClock;
   const agentWrites: AgentWriteMode = options.agentWrites ?? "published";
   const actors = new ActorService({ storage: options.storage, clock });
+  const acl = new AclService({ storage: options.storage });
   const changes = new ChangeService({ storage: options.storage, clock, agentWrites });
   const search = new SearchService({ storage: options.storage, clock });
   const projects = new ProjectService({ changes });
@@ -125,6 +128,7 @@ export function createDesk(options: DeskOptions): Desk {
     clock,
     agentWrites,
     actors,
+    acl,
     changes,
     search,
     projects,

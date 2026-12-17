@@ -4,6 +4,7 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AclListOutputSchema,
   ConceptHistoryOutputSchema,
   ConceptSchema,
   createDesk,
@@ -1872,5 +1873,114 @@ describe("REST API contract tests", () => {
     const concept2 = ConceptSchema.parse(await getRes2.json());
     expect(concept2.task?.remind_at).toBeUndefined();
     expect(concept2.task?.recur).toBeUndefined();
+  });
+
+  it("exposes GET /api/v1/acl and actors.acl per D7 (agent sees own rules, human sees all; read-only over REST)", async () => {
+    const clock = createFakeClock("2026-12-17T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const owner = await desk.actors.addActor("human:owner", { withToken: true });
+    const shopper = await desk.actors.addActor("agent:shopper", { withToken: true });
+    const reader = await desk.actors.addActor("agent:reader", { withToken: true });
+    const unrestricted = await desk.actors.addActor("agent:unrestricted", { withToken: true });
+
+    await desk.acl.set("agent:shopper", "", "none");
+    await desk.acl.set("agent:shopper", "home/shopping/", "write");
+    await desk.acl.set("agent:reader", "finance/", "read");
+    await desk.acl.set("human:owner", "archive/", "read");
+
+    const tokenApp = createApp({ desk, authMode: "token", uiDir: false });
+
+    // Unauthenticated GET /api/v1/acl in token mode -> 401 UNAUTHORIZED
+    const unauthRes = await tokenApp.request("/api/v1/acl");
+    expect(unauthRes.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await unauthRes.json()).error.code).toBe("UNAUTHORIZED");
+
+    // Agent sees only its own rules on GET /api/v1/acl and GET /api/v1/actors
+    const shopperAcl = AclListOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/acl", {
+          headers: { authorization: `Bearer ${shopper.token}` },
+        })
+      ).json(),
+    );
+    expect(shopperAcl).toEqual({
+      rules: [
+        { actor: "agent:shopper", prefix: "", access: "none" },
+        { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+      ],
+    });
+
+    const shopperActors = ListActorsOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/actors", {
+          headers: { authorization: `Bearer ${shopper.token}` },
+        })
+      ).json(),
+    );
+    expect(shopperActors.acl).toEqual(shopperAcl.rules);
+
+    // Agent with no rules sees empty []
+    const unresAcl = AclListOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/acl", {
+          headers: { authorization: `Bearer ${unrestricted.token}` },
+        })
+      ).json(),
+    );
+    expect(unresAcl).toEqual({ rules: [] });
+
+    // Other agent sees only its own rules
+    const readerAcl = AclListOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/acl", {
+          headers: { authorization: `Bearer ${reader.token}` },
+        })
+      ).json(),
+    );
+    expect(readerAcl).toEqual({
+      rules: [{ actor: "agent:reader", prefix: "finance/", access: "read" }],
+    });
+
+    // Human sees all rules across all actors on both GET /api/v1/acl and GET /api/v1/actors
+    const ownerAcl = AclListOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/acl", {
+          headers: { authorization: `Bearer ${owner.token}` },
+        })
+      ).json(),
+    );
+    expect(ownerAcl).toEqual({
+      rules: [
+        { actor: "agent:reader", prefix: "finance/", access: "read" },
+        { actor: "agent:shopper", prefix: "", access: "none" },
+        { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+        { actor: "human:owner", prefix: "archive/", access: "read" },
+      ],
+    });
+
+    const ownerActors = ListActorsOutputSchema.parse(
+      await (
+        await tokenApp.request("/api/v1/actors", {
+          headers: { authorization: `Bearer ${owner.token}` },
+        })
+      ).json(),
+    );
+    expect(ownerActors.acl).toEqual(ownerAcl.rules);
+
+    // ACL cannot be mutated over REST
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      const res = await tokenApp.request("/api/v1/acl", {
+        method,
+        headers: {
+          authorization: `Bearer ${owner.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ actor: "agent:reader", prefix: "", access: "none" }),
+      });
+      expect(res.status, `${method} /api/v1/acl`).toBe(404);
+    }
   });
 });

@@ -13,6 +13,8 @@ import {
   isUnspecifiedHost,
   parseHostHeaderHostname,
   resolveAuthMode,
+  resolveHttpPrincipal,
+  resolvePrincipalAcl,
   startNodeServer,
   startStdioMcp,
 } from "./index.js";
@@ -187,5 +189,109 @@ describe("scheduler integration in node server and embedded stdio MCP", () => {
     const text = (inboxRes.content as { type: string; text: string }[])[0]?.text ?? "{}";
     const parsed = JSON.parse(text) as { events: { kind: string; summary: string }[] };
     expect(parsed.events.some((e) => e.kind === "sleep.due")).toBe(true);
+  });
+
+  it("resolves AclView strictly per D1 (Bearer token only; null for anonymous, local-header, or no rules)", async () => {
+    const desk = await openDesk({ path: ":memory:" });
+    cleanups.push(() => desk.close());
+
+    const restricted = await desk.actors.addActor("agent:restricted", { withToken: true });
+    const unrestricted = await desk.actors.addActor("agent:unrestricted", { withToken: true });
+    await desk.acl.set("agent:restricted", "finance/", "none");
+
+    // Anonymous principal -> null
+    expect(await resolvePrincipalAcl({ kind: "anonymous" }, desk)).toBeNull();
+
+    // Local mode without Bearer token (X-Loredesk-Actor) -> authenticated: false -> null
+    const localHeaderPrincipal = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/concepts", {
+        headers: { "x-loredesk-actor": "agent:restricted" },
+      }),
+      desk,
+      { authMode: "local" },
+    );
+    expect(localHeaderPrincipal).toEqual({
+      kind: "actor",
+      actor: "agent:restricted",
+      authenticated: false,
+    });
+    expect(await resolvePrincipalAcl(localHeaderPrincipal, desk)).toBeNull();
+
+    // Local mode WITH Bearer token -> authenticated: true -> AclView enforced (D1)
+    const localTokenPrincipal = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/concepts", {
+        headers: { authorization: `Bearer ${restricted.token}` },
+      }),
+      desk,
+      { authMode: "local" },
+    );
+    expect(localTokenPrincipal).toEqual({
+      kind: "actor",
+      actor: "agent:restricted",
+      authenticated: true,
+    });
+    const view = await resolvePrincipalAcl(localTokenPrincipal, desk);
+    expect(view).not.toBeNull();
+    expect(view?.canRead("finance/tax")).toBe(false);
+    expect(view?.canWrite("company/about")).toBe(true);
+
+    // Token mode WITH Bearer token for actor with no ACL rows -> null fast path
+    const fastPathPrincipal = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/concepts", {
+        headers: { authorization: `Bearer ${unrestricted.token}` },
+      }),
+      desk,
+      { authMode: "token" },
+    );
+    expect(await resolvePrincipalAcl(fastPathPrincipal, desk)).toBeNull();
+  });
+
+  it("emits a D6 stderr warning at server start only when public-read is on and none/read ACL rows exist", async () => {
+    const desk = await openDesk({ path: ":memory:" });
+    cleanups.push(() => desk.close());
+    await desk.actors.addActor("agent:bot");
+
+    const runWith = async (opts: {
+      publicRead?: boolean;
+      authMode?: "local" | "token" | "public-read";
+    }) => {
+      let stderr = "";
+      const srv = await startNodeServer({
+        desk,
+        host: "127.0.0.1",
+        port: 0,
+        uiDir: false,
+        writeDiscovery: false,
+        webhooks: { enabled: false },
+        stderr: (chunk) => {
+          stderr += chunk;
+        },
+        ...opts,
+      });
+      await srv.close();
+      return stderr;
+    };
+
+    // 1. public-read with no ACL rows -> no warning
+    expect(await runWith({ publicRead: true })).toBe("");
+
+    // 2. public-read with only 'write' ACL row -> no warning
+    await desk.acl.set("agent:bot", "public/", "write");
+    expect(await runWith({ publicRead: true })).toBe("");
+
+    // 3. public-read with 'read' ACL row -> warning on stderr
+    await desk.acl.set("agent:bot", "internal/", "read");
+    const readWarn = await runWith({ publicRead: true });
+    expect(readWarn).toMatch(/warning:.*public-read.*ACL/i);
+
+    // 4. token or local mode with restrictive ACL -> no warning
+    expect(await runWith({ authMode: "token" })).toBe("");
+    expect(await runWith({ authMode: "local" })).toBe("");
+
+    // 5. public-read with 'none' ACL row -> warning on stderr
+    await desk.acl.unset("agent:bot", "internal/");
+    await desk.acl.set("agent:bot", "finance/", "none");
+    const noneWarn = await runWith({ publicRead: true });
+    expect(noneWarn).toMatch(/warning:.*public-read.*ACL/i);
   });
 });

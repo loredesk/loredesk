@@ -91,6 +91,14 @@ export async function callPublicReadTool(
   }
 }
 
+export interface CallToolOptions {
+  /**
+   * True when the actor identity came from a validated Bearer token (HTTP or stdio `--token`).
+   * Controls whether path-prefix ACL is enforced per D1 (defaults to `false`).
+   */
+  authenticated?: boolean;
+}
+
 /**
  * Validates arguments against the shared zod contract and dispatches to core.
  * Kept strictly thin: no domain logic lives here.
@@ -100,7 +108,10 @@ export async function callTool(
   actor: string,
   name: string,
   rawArgs: unknown,
+  options: CallToolOptions = {},
 ): Promise<unknown> {
+  // Plumbed through from HTTP/stdio auth per D1; consumed by read/write enforcement in subsequent steps.
+  void options.authenticated;
   const args = rawArgs ?? {};
 
   if (isSleeperToolName(name)) {
@@ -227,8 +238,11 @@ export async function callTool(
     }
     case "actors": {
       TOOL_CONTRACTS.actors.input.parse(args);
-      const actors = await desk.actors.listActors();
-      return { actors };
+      const [actors, acl] = await Promise.all([
+        desk.actors.listActors(),
+        desk.acl.listVisibleTo(actor),
+      ]);
+      return { actors, acl };
     }
     case "export": {
       const input = TOOL_CONTRACTS.export.input.parse(args);

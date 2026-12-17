@@ -1,4 +1,11 @@
 export {
+  AclAccessSchema,
+  type AclListOutput,
+  AclListOutputSchema,
+  type AclRuleOutput,
+  AclRuleSchema,
+} from "./acl.js";
+export {
   ConceptSchema,
   ConceptStatusSchema,
   EVENT_KINDS,

@@ -43,8 +43,13 @@ export async function handleMcpHttpRequest(
         ? { desk: options.desk, anonymous: true }
         : { desk: options.desk, anonymous: true, version: options.version }
       : options.version === undefined
-        ? { desk: options.desk, actor: principal.actor }
-        : { desk: options.desk, actor: principal.actor, version: options.version },
+        ? { desk: options.desk, actor: principal.actor, authenticated: principal.authenticated }
+        : {
+            desk: options.desk,
+            actor: principal.actor,
+            authenticated: principal.authenticated,
+            version: options.version,
+          },
   );
 
   try {

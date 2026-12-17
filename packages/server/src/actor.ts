@@ -1,4 +1,10 @@
-import { type Desk, LoredeskError, PUBLIC_READ_ONLY_MESSAGE, parseActorId } from "@loredesk/core";
+import {
+  type AclView,
+  type Desk,
+  LoredeskError,
+  PUBLIC_READ_ONLY_MESSAGE,
+  parseActorId,
+} from "@loredesk/core";
 
 export const ACTOR_HEADER = "x-loredesk-actor";
 export const DEFAULT_LOCAL_ACTOR = "human:local";
@@ -155,4 +161,21 @@ export async function resolveHttpActor(
     throw new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE);
   }
   return principal.actor;
+}
+
+/**
+ * Resolves the effective `AclView` for an HTTP principal per D1:
+ * - `null` for anonymous callers (ACL does not apply to public-read anonymous visitors; D6).
+ * - `null` for unauthenticated local-mode principals (`X-Loredesk-Actor` / `human:local`).
+ * - `null` when the authenticated actor has no ACL rows (fast path).
+ * - Otherwise returns the authenticated actor's `AclView`.
+ */
+export async function resolvePrincipalAcl(
+  principal: HttpPrincipal,
+  desk: Desk,
+): Promise<AclView | null> {
+  if (principal.kind !== "actor" || !principal.authenticated) {
+    return null;
+  }
+  return desk.acl.viewFor(principal.actor);
 }

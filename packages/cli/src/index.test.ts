@@ -1105,4 +1105,176 @@ describe("loredesk CLI", () => {
     expect(textStatus.stdout).toContain("ops=1");
     expect(textStatus.stdout).toContain(`journal=${ended.report_id}`);
   });
+
+  it("manages path-prefix ACL on the desk host via acl set/unset/list including '' root prefix", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-acl-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    expect(formatHelp()).toContain("acl set <actor> <prefix> <none|read|write>");
+    expect(formatHelp()).toContain("acl set agent:x '' none");
+    expect(formatHelp()).toContain("acl unset");
+    expect(formatHelp()).toContain("acl list");
+
+    // Register actors first
+    expect(
+      (await captureCli(["actor", "add", "agent:shopper", "--db", dbPath], { env: {} })).code,
+    ).toBe(0);
+    expect(
+      (await captureCli(["actor", "add", "agent:reader", "--db", dbPath], { env: {} })).code,
+    ).toBe(0);
+
+    // 1. Empty list before setting rules
+    const emptyList = await captureCli(["acl", "list", "--db", dbPath], { env: {} });
+    expect(emptyList.code).toBe(0);
+    expect(emptyList.stdout).toContain("No ACL rules configured");
+
+    // 2. Set empty-string '' root rule, folder prefix, and upsert
+    const setRoot = await captureCli(
+      ["acl", "set", "agent:shopper", "", "none", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(setRoot.code).toBe(0);
+    expect(JSON.parse(setRoot.stdout)).toEqual({
+      actor: "agent:shopper",
+      prefix: "",
+      access: "none",
+    });
+
+    const setFolder = await captureCli(
+      ["acl", "set", "agent:shopper", "home/shopping/", "read", "--db", dbPath],
+      { env: {} },
+    );
+    expect(setFolder.code).toBe(0);
+    expect(setFolder.stdout).toContain("Set ACL agent:shopper home/shopping/ -> read");
+
+    // Upsert same prefix to write
+    const upsertFolder = await captureCli(
+      ["acl", "set", "agent:shopper", "home/shopping/", "write", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(upsertFolder.code).toBe(0);
+    expect(JSON.parse(upsertFolder.stdout)).toEqual({
+      actor: "agent:shopper",
+      prefix: "home/shopping/",
+      access: "write",
+    });
+
+    expect(
+      (
+        await captureCli(["acl", "set", "agent:reader", "finance/", "read", "--db", dbPath], {
+          env: {},
+        })
+      ).code,
+    ).toBe(0);
+
+    // 3. List all and list for specific actor (text + json)
+    const listAllJson = await captureCli(["acl", "list", "--db", dbPath, "--json"], { env: {} });
+    expect(listAllJson.code).toBe(0);
+    expect(JSON.parse(listAllJson.stdout)).toEqual({
+      rules: [
+        { actor: "agent:reader", prefix: "finance/", access: "read" },
+        { actor: "agent:shopper", prefix: "", access: "none" },
+        { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+      ],
+    });
+
+    const listActorJson = await captureCli(
+      ["acl", "list", "agent:shopper", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(listActorJson.code).toBe(0);
+    expect(JSON.parse(listActorJson.stdout)).toEqual({
+      actor: "agent:shopper",
+      rules: [
+        { actor: "agent:shopper", prefix: "", access: "none" },
+        { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+      ],
+    });
+
+    const listText = await captureCli(["acl", "list", "agent:shopper", "--db", dbPath], {
+      env: {},
+    });
+    expect(listText.code).toBe(0);
+    expect(listText.stdout).toContain("agent:shopper\t''\tnone");
+    expect(listText.stdout).toContain("agent:shopper\thome/shopping/\twrite");
+
+    // 4. Unset root '' rule and verify NOT_FOUND on second unset
+    const unsetRoot = await captureCli(
+      ["acl", "unset", "agent:shopper", "", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(unsetRoot.code).toBe(0);
+    expect(JSON.parse(unsetRoot.stdout)).toEqual({
+      actor: "agent:shopper",
+      prefix: "",
+      removed: true,
+    });
+
+    const unsetMissing = await captureCli(["acl", "unset", "agent:shopper", "", "--db", dbPath], {
+      env: {},
+    });
+    expect(unsetMissing.code).toBe(1);
+    expect(unsetMissing.stderr).toContain("NOT_FOUND");
+
+    // 5. Validation errors: unknown actor, invalid access, invalid prefix
+    const unknownActor = await captureCli(
+      ["acl", "set", "agent:missing", "finance/", "none", "--db", dbPath],
+      { env: {} },
+    );
+    expect(unknownActor.code).toBe(1);
+    expect(unknownActor.stderr).toContain("NOT_FOUND");
+
+    const badAccess = await captureCli(
+      ["acl", "set", "agent:shopper", "finance/", "admin", "--db", dbPath],
+      { env: {} },
+    );
+    expect(badAccess.code).toBe(1);
+    expect(badAccess.stderr).toContain("INVALID_ARGUMENT");
+
+    const badPrefix = await captureCli(
+      ["acl", "set", "agent:shopper", "/finance", "none", "--db", dbPath],
+      { env: {} },
+    );
+    expect(badPrefix.code).toBe(1);
+    expect(badPrefix.stderr).toContain("INVALID_ID");
+  });
+
+  it("refuses --url and LOREDESK_URL on acl commands without touching any local DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-acl-url-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "must-not-exist.db");
+
+    const cases: string[][] = [
+      [
+        "acl",
+        "set",
+        "agent:x",
+        "finance/",
+        "none",
+        "--url",
+        "http://127.0.0.1:4747",
+        "--db",
+        dbPath,
+      ],
+      ["acl", "set", "agent:x", "", "none", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "unset", "agent:x", "finance/", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "list", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "list", "agent:x", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+    ];
+
+    for (const argv of cases) {
+      const res = await captureCli(argv, { env: {} });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/--db.*--url is not supported/i);
+    }
+
+    const envUrlRes = await captureCli(["acl", "list", "--db", dbPath], {
+      env: { LOREDESK_URL: "http://127.0.0.1:4747" },
+    });
+    expect(envUrlRes.code).toBe(1);
+    expect(envUrlRes.stderr).toMatch(/--db.*--url is not supported/i);
+
+    await expect(readFile(dbPath)).rejects.toThrow();
+  });
 });

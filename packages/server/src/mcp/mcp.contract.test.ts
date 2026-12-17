@@ -1739,4 +1739,35 @@ describe("MCP contract tests", () => {
     expect(read2.concepts[0]?.task?.remind_at).toBeUndefined();
     expect(read2.concepts[0]?.task?.recur).toBeUndefined();
   });
+
+  it("exposes visible ACL rules on the MCP actors tool per D7 (agent sees own, human sees all)", async () => {
+    const clock = createFakeClock("2026-12-17T09:00:00.000Z");
+    const desk = await openDesk({ path: ":memory:", clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    await desk.actors.addActor("agent:shopper", { withToken: true });
+    await desk.actors.addActor("agent:reader", { withToken: true });
+    await desk.acl.set("agent:shopper", "", "none");
+    await desk.acl.set("agent:shopper", "home/shopping/", "write");
+    await desk.acl.set("agent:reader", "finance/", "read");
+
+    const shopperConn = await connectInMemory(desk, "agent:shopper");
+    cleanups.push(() => shopperConn.close());
+    const ownerConn = await connectInMemory(desk, "human:owner");
+    cleanups.push(() => ownerConn.close());
+
+    const shopperActors = await callOk(shopperConn.client, "actors", {});
+    expect(shopperActors.acl).toEqual([
+      { actor: "agent:shopper", prefix: "", access: "none" },
+      { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+    ]);
+
+    const ownerActors = await callOk(ownerConn.client, "actors", {});
+    expect(ownerActors.acl).toEqual([
+      { actor: "agent:reader", prefix: "finance/", access: "read" },
+      { actor: "agent:shopper", prefix: "", access: "none" },
+      { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
+    ]);
+  });
 });

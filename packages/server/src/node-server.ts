@@ -67,6 +67,8 @@ export interface StartNodeServerOptions {
   schedulerTickMs?: number;
   /** Optional webhook SSRF / dispatcher settings. */
   webhooks?: StartNodeServerWebhookOptions;
+  /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
+  stderr?: (text: string) => void;
 }
 
 export interface RunningNodeServer {
@@ -233,6 +235,13 @@ export async function startNodeServer(
       await desk.close();
     }
   };
+
+  const writeStderr = options.stderr ?? ((text: string) => process.stderr.write(text));
+  if (authMode === "public-read" && (await desk.acl.hasRestrictiveRules())) {
+    writeStderr(
+      "warning: --public-read is enabled on a desk with restrictive ACL rules (none/read). Anonymous visitors bypass ACL and can read all published concepts.\n",
+    );
+  }
 
   return { url, host, port: actualPort, dbPath, authMode, desk, app, webhookDispatcher, close };
 }

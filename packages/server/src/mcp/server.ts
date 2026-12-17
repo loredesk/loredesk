@@ -16,6 +16,11 @@ export type CreateMcpServerOptions =
   | {
       desk: Desk;
       actor: string;
+      /**
+       * True when the actor identity came from a validated Bearer token (HTTP or stdio `--token`).
+       * Controls whether path-prefix ACL is enforced per D1 (defaults to `false`).
+       */
+      authenticated?: boolean;
       anonymous?: false;
       version?: string;
     }
@@ -23,6 +28,7 @@ export type CreateMcpServerOptions =
       desk: Desk;
       anonymous: true;
       actor?: undefined;
+      authenticated?: undefined;
       version?: string;
     };
 
@@ -32,6 +38,7 @@ export type CreateMcpServerOptions =
  */
 export function createMcpServer(options: CreateMcpServerOptions): Server {
   const actor = options.anonymous ? null : parseActorId(options.actor).id;
+  const authenticated = options.anonymous ? false : (options.authenticated ?? false);
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
     { capabilities: { tools: {} } },
@@ -52,7 +59,9 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
       const result =
         actor === null
           ? await callPublicReadTool(options.desk, request.params.name, request.params.arguments)
-          : await callTool(options.desk, actor, request.params.name, request.params.arguments);
+          : await callTool(options.desk, actor, request.params.name, request.params.arguments, {
+              authenticated,
+            });
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],
       };

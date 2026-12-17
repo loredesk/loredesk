@@ -9,6 +9,7 @@ export {
   resolveAuthMode,
   resolveHttpActor,
   resolveHttpPrincipal,
+  resolvePrincipalAcl,
   tryResolveBearerActor,
 } from "./actor.js";
 export { type CreateAppOptions, createApp } from "./app.js";
@@ -25,7 +26,7 @@ export {
   type ServerHealthInfo,
   writeServerDiscovery,
 } from "./discovery.js";
-export { callPublicReadTool, callTool } from "./mcp/dispatch.js";
+export { type CallToolOptions, callPublicReadTool, callTool } from "./mcp/dispatch.js";
 export { handleMcpHttpRequest, type McpHttpOptions } from "./mcp/http.js";
 export {
   type CreateMcpServerOptions,

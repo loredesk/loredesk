@@ -605,8 +605,22 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         const actors = await desk.publicRead.listActors();
         return c.json({ actors });
       }
-      const actors = await desk.actors.listActors();
-      return c.json({ actors });
+      const [actors, acl] = await Promise.all([
+        desk.actors.listActors(),
+        desk.acl.listVisibleTo(principal.actor),
+      ]);
+      return c.json({ actors, acl });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/acl (read-only inspection per D7; denied anonymously with PUBLIC_READ_ONLY)
+  app.get("/api/v1/acl", async (c) => {
+    try {
+      const actor = await actorOf(c);
+      const rules = await desk.acl.listVisibleTo(actor);
+      return c.json({ rules });
     } catch (error) {
       return errorResponse(c, error);
     }

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ERROR_CODES, LoredeskError } from "../errors.js";
 import {
+  AclAccessSchema,
+  AclListOutputSchema,
+  AclRuleSchema,
   ActorsInputSchema,
+  ActorsOutputSchema,
   assertNoDueInTaskUpdate,
   ChangesInputSchema,
   ConceptListInputSchema,
@@ -330,6 +334,27 @@ describe("MCP tool contracts", () => {
     });
     expect(() => EventsInputSchema.parse({ limit: 201 })).toThrow(z.ZodError);
     expect(ActorsInputSchema.parse({})).toEqual({});
+    expect(
+      ActorsOutputSchema.parse({
+        actors: [
+          {
+            id: "agent:bot",
+            kind: "agent",
+            name: "bot",
+            has_token: true,
+            created_at: "2026-12-17T09:00:00.000Z",
+          },
+        ],
+        acl: [{ actor: "agent:bot", prefix: "finance/", access: "none" }],
+      }),
+    ).toMatchObject({ acl: [{ actor: "agent:bot", prefix: "finance/", access: "none" }] });
+    expect(AclAccessSchema.parse("read")).toBe("read");
+    expect(() => AclAccessSchema.parse("admin")).toThrow(z.ZodError);
+    expect(
+      AclListOutputSchema.parse({
+        rules: [AclRuleSchema.parse({ actor: "agent:bot", prefix: "", access: "none" })],
+      }),
+    ).toEqual({ rules: [{ actor: "agent:bot", prefix: "", access: "none" }] });
     expect(ExportInputSchema.parse({})).toEqual({});
     expect(ExportInputSchema.parse({ as_of: "before-q1", include_drafts: true })).toEqual({
       as_of: "before-q1",

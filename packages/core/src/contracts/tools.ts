@@ -4,6 +4,7 @@ import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
+import { AclRuleSchema } from "./acl.js";
 import {
   ConceptSchema,
   ConceptStatusSchema,
@@ -576,6 +577,7 @@ export const ActorSummarySchema = z.object({
 
 export const ActorsOutputSchema = z.object({
   actors: z.array(ActorSummarySchema),
+  acl: z.array(AclRuleSchema).optional(),
 });
 
 // --- 21. export ---

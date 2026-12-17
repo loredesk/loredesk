@@ -1,0 +1,20 @@
+export { AclService, type AclUnsetResult } from "./acl-service.js";
+export {
+  ACL_ACCESS_LEVELS,
+  type AclAccess,
+  type AclRule,
+  type AclView,
+  aclAccessRank,
+  aclAllowsRead,
+  aclAllowsWrite,
+  canReadTask,
+  canWriteTask,
+  createAclView,
+  effectiveTaskAccess,
+  isAclAccess,
+  matchesAclPrefix,
+  minAclAccess,
+  normalizeAclPrefix,
+  resolveAclAccess,
+  validateAclAccess,
+} from "./matcher.js";

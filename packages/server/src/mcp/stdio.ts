@@ -153,6 +153,8 @@ export interface StartStdioMcpOptions {
   schedulerTickMs?: number;
   /** Override transport (for in-memory tests). Defaults to StdioServerTransport. */
   transport?: Transport;
+  /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
+  stderr?: (text: string) => void;
 }
 
 export interface StdioMcpHandle {
@@ -233,6 +235,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     ...(options.clock !== undefined ? { clock: options.clock } : {}),
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
     ...(options.schedulerTickMs !== undefined ? { schedulerTickMs: options.schedulerTickMs } : {}),
+    ...(options.stderr !== undefined ? { stderr: options.stderr } : {}),
   });
 
   let effectiveActor: string;
@@ -256,7 +259,11 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
       effectiveActor = actor;
     }
 
-    server = createMcpServer({ desk: embedded.desk, actor: effectiveActor });
+    server = createMcpServer({
+      desk: embedded.desk,
+      actor: effectiveActor,
+      authenticated: token !== undefined,
+    });
     await server.connect(transport);
   } catch (error) {
     await embedded.close();
