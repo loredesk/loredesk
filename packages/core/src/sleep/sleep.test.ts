@@ -15,6 +15,7 @@ import {
   computeDreamPacket,
   computeNearDuplicateSimilarity,
   DEFAULT_SLEEP_MAX_OPS,
+  loadScratchCandidates,
   NEAR_DUPLICATE_THRESHOLD,
   SCRATCH_CANDIDATE_LIMIT,
   SCRATCH_CANDIDATE_MAX_VALUE_CHARS,
@@ -2097,6 +2098,7 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
 
     executedSql.length = 0;
     const begun = await spyingSleep.begin("agent:night");
+    expect(begun.reads_scratch).toBe(false);
     expect("scratch_candidates" in begun.packet).toBe(false);
     expect(begun.packet.scratch_candidates).toBeUndefined();
     expect(executedSql.some((sql) => /\bscratch\b|\bscratch_promotions\b/i.test(sql))).toBe(false);
@@ -2271,6 +2273,7 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     });
 
     const sleep1 = await desk.sleep.begin("agent:night");
+    expect(sleep1.reads_scratch).toBe(true);
     const cands = sleep1.packet.scratch_candidates ?? [];
     expect(cands).toHaveLength(2);
     const agentCand = cands.find((c) => c.key === "backoff-rule");
@@ -2494,6 +2497,8 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     await desk.scratch.scratch("agent:worker", { op: "set", key: "k1", value: "Val 1" });
     await desk.scratch.scratch("agent:worker", { op: "set", key: "k2", value: "Val 2" });
     await desk.scratch.scratch("agent:worker", { op: "set", key: "k3", value: "Val 3" });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k4", value: "Val 4" });
+    await desk.scratch.scratch("agent:worker", { op: "set", key: "k5", value: "Val 5" });
     await desk.scratch.scratch("agent:worker", {
       op: "set",
       key: "expiring",
@@ -2506,8 +2511,12 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     const ref1 = byKey.get("k1")?.ref;
     const ref2 = byKey.get("k2")?.ref;
     const ref3 = byKey.get("k3")?.ref;
+    const ref4 = byKey.get("k4")?.ref;
+    const ref5 = byKey.get("k5")?.ref;
     const refExp = byKey.get("expiring")?.ref;
-    if (!ref1 || !ref2 || !ref3 || !refExp) throw new Error("Expected scratch refs");
+    if (!ref1 || !ref2 || !ref3 || !ref4 || !ref5 || !refExp) {
+      throw new Error("Expected scratch refs");
+    }
 
     // Modify k3 BEFORE staging -> staging detects hash mismatch (VERSION_CONFLICT)
     await desk.scratch.scratch("agent:worker", { op: "set", key: "k3", value: "Val 3 changed" });
@@ -2550,10 +2559,10 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
       sleep_id: sleep.sleep_id,
       ops: [
         { op: "promote", scratch_ref: ref1, id: "kb/promoted-1", why: "will change before commit" },
-        { op: "promote", scratch_ref: ref1, id: "kb/promoted-1", why: "dup target id" },
+        { op: "promote", scratch_ref: ref4, id: "kb/promoted-1", why: "dup target id" },
         { op: "promote", scratch_ref: ref2, id: "kb/promoted-2", why: "id taken before commit" },
-        { op: "promote", scratch_ref: ref2, id: "kb/promoted-3", why: "will succeed" },
-        { op: "promote", scratch_ref: ref2, id: "kb/promoted-4", why: "over OP_LIMIT" },
+        { op: "promote", scratch_ref: ref4, id: "kb/promoted-3", why: "will succeed" },
+        { op: "promote", scratch_ref: ref5, id: "kb/promoted-4", why: "over OP_LIMIT" },
       ],
     });
     expect(goodBatch.staged).toBe(3);
@@ -2595,7 +2604,7 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     );
     expect(readAfter.concepts.find((c) => c.id === "kb/promoted-3")).toMatchObject({
       status: "draft",
-      body: "Val 2",
+      body: "Val 4",
     });
   });
 
@@ -2644,5 +2653,299 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
     ).toEqual({
       state: "running",
     });
+  });
+
+  it("rejects promoting the same scratch note twice under different ids at apply time (same call and across calls) and guards at commit time", async () => {
+    const { desk, storage } = await openScratchDesk({ readsScratch: true });
+
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "shared-note",
+      value: "Use idempotency keys on retries.",
+    });
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "other-note",
+      value: "Pin container digests.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/taken",
+      type: "Note",
+      body: "Already exists.",
+    });
+
+    const sleep1 = await desk.sleep.begin("agent:night");
+    const byKey = new Map((sleep1.packet.scratch_candidates ?? []).map((c) => [c.key, c]));
+    const sharedCand = byKey.get("shared-note");
+    const otherCand = byKey.get("other-note");
+    if (!sharedCand || !otherCand) throw new Error("Expected scratch candidates");
+
+    // 1. Apply-time within the SAME sleep_apply call:
+    //    - op 0 fails because kb/taken already exists -> must NOT block op 1 for the same note
+    //    - op 1 stages shared-note -> kb/idempotency-1
+    //    - op 2 tries to stage shared-note again under kb/idempotency-2 -> VERSION_CONFLICT
+    const batch1 = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      ops: [
+        { op: "promote", scratch_ref: sharedCand.ref, id: "kb/taken", why: "fails on id" },
+        { op: "promote", scratch_ref: sharedCand.ref, id: "kb/idempotency-1", why: "first valid" },
+        {
+          op: "promote",
+          scratch_ref: sharedCand.ref,
+          id: "kb/idempotency-2",
+          why: "dup scratch note same batch",
+        },
+      ],
+    });
+    expect(batch1.staged).toBe(1);
+    expect(batch1.ops_left).toBe(DEFAULT_SLEEP_MAX_OPS - 1);
+    expect(batch1.rejected.map((r) => [r.index, r.code])).toEqual([
+      [0, "VERSION_CONFLICT"],
+      [2, "VERSION_CONFLICT"],
+    ]);
+
+    // 2. Apply-time in a SUBSEQUENT sleep_apply call of the same sleep:
+    //    - op 0 tries to stage shared-note again under kb/idempotency-3 -> VERSION_CONFLICT
+    //    - op 1 stages other-note -> kb/digests -> succeeds
+    const batch2 = await desk.sleep.apply("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: sharedCand.ref,
+          id: "kb/idempotency-3",
+          why: "dup scratch note later call",
+        },
+        { op: "promote", scratch_ref: otherCand.ref, id: "kb/digests", why: "distinct note" },
+      ],
+    });
+    expect(batch2.staged).toBe(1);
+    expect(batch2.ops_left).toBe(DEFAULT_SLEEP_MAX_OPS - 2);
+    expect(batch2.rejected.map((r) => [r.index, r.code])).toEqual([[0, "VERSION_CONFLICT"]]);
+
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep1.sleep_id,
+      commit: false,
+      summary: "abort apply-time check",
+    });
+
+    // 3. Commit-time guard: inject two staged promote ops for the same scratch note under
+    //    different ids directly into sleeps.ops (simulating bypassed/pre-existing staged ops).
+    const sleep2 = await desk.sleep.begin("agent:night");
+    const dupStagedOps = [
+      {
+        op: {
+          op: "promote",
+          scratch_ref: sharedCand.ref,
+          id: "kb/commit-first",
+          why: "first promote",
+        },
+        expected_versions: {},
+        drafted: false,
+        promote: {
+          actor: "agent:worker",
+          scope: "agent",
+          task_id: "",
+          key: "shared-note",
+          value_hash: hashScratchValue(JSON.stringify("Use idempotency keys on retries.")),
+        },
+      },
+      {
+        op: {
+          op: "promote",
+          scratch_ref: sharedCand.ref,
+          id: "kb/commit-second",
+          why: "duplicate note at commit",
+        },
+        expected_versions: {},
+        drafted: false,
+        promote: {
+          actor: "agent:worker",
+          scope: "agent",
+          task_id: "",
+          key: "shared-note",
+          value_hash: hashScratchValue(JSON.stringify("Use idempotency keys on retries.")),
+        },
+      },
+    ];
+    await storage.run("UPDATE sleeps SET ops = ? WHERE id = ?", [
+      JSON.stringify(dupStagedOps),
+      sleep2.sleep_id,
+    ]);
+
+    const ended = await desk.sleep.end("agent:night", {
+      sleep_id: sleep2.sleep_id,
+      commit: true,
+      summary: "Commit duplicate promote guard test",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(1);
+    expect(ended.conflicts).toEqual([{ op_index: 1, id: "kb/commit-second" }]);
+
+    const readAfter = await desk.changes.read({ ids: ["kb/commit-first", "kb/commit-second"] });
+    expect(readAfter.concepts.map((c) => c.id)).toEqual(["kb/commit-first"]);
+    expect(readAfter.missing).toEqual(["kb/commit-second"]);
+
+    const promoRows = await storage.all<{ concept_id: string; concept_version: number | null }>(
+      "SELECT concept_id, concept_version FROM scratch_promotions ORDER BY id ASC",
+    );
+    expect(promoRows).toEqual([{ concept_id: "kb/commit-first", concept_version: 1 }]);
+  });
+
+  it("ties promotion markers to the promoted incarnation across edits, revert + human recreate, and revert-of-revert", async () => {
+    const { desk, storage } = await openScratchDesk({ readsScratch: true });
+
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "retry-pattern",
+      value: "Use bounded exponential backoff with jitter.",
+    });
+
+    // 1. Promote scratch note into guides/retry-pattern (v1)
+    const s1 = await desk.sleep.begin("agent:night");
+    const cand = s1.packet.scratch_candidates?.[0];
+    if (!cand) throw new Error("Expected scratch candidate");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s1.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: cand.ref,
+          id: "guides/retry-pattern",
+          title: "Retry Pattern",
+          why: "Promote retry note",
+        },
+      ],
+    });
+    const c1 = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Promoted retry pattern",
+    });
+    if (!c1.change_id) throw new Error("Expected change_id");
+
+    // Verify concept_version=1 recorded on scratch_promotions
+    expect(
+      await storage.get<{ concept_version: number | null }>(
+        "SELECT concept_version FROM scratch_promotions WHERE concept_id = 'guides/retry-pattern'",
+      ),
+    ).toEqual({ concept_version: 1 });
+
+    // 2. Unchanged-hidden case: hidden while promoted draft is live AND after human edits/publishes it (v2)
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+    await desk.changes.write("human:patryk", {
+      id: "guides/retry-pattern",
+      type: "Concept",
+      title: "Retry Pattern",
+      body: "Use bounded exponential backoff with jitter (reviewed).",
+      status: "published",
+      expected_version: 1,
+    });
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    // 3. Revert the sleep change (tombstones guides/retry-pattern at v3) -> candidate reappears
+    const revert1 = await desk.changes.revert("human:patryk", c1.change_id);
+    if (!revert1.change) throw new Error("Expected revert change id");
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "retry-pattern",
+    ]);
+
+    // 4. Revert-of-revert (`revert c-<revert1>`): restores v2 (from the promotion incarnation) at v4 ->
+    //    unchanged note is hidden again!
+    const revertOfRevert = await desk.changes.revert("human:patryk", revert1.change);
+    if (!revertOfRevert.change) throw new Error("Expected revert-of-revert change id");
+    expect((await desk.changes.read({ ids: ["guides/retry-pattern"] })).concepts).toHaveLength(1);
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    // 5. Revert again (tombstones at v5), then human creates an UNRELATED new concept under the
+    //    EXACT SAME id (v6) -> scratch note MUST stay a candidate (not hidden by old promotion)!
+    await desk.changes.revert("human:patryk", revertOfRevert.change);
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "retry-pattern",
+    ]);
+
+    await desk.changes.write("human:patryk", {
+      id: "guides/retry-pattern",
+      type: "Guide",
+      title: "Human Retry Guide",
+      body: "Completely independent human-authored guide.",
+      status: "published",
+    });
+    const candidatesAfterHumanCreate = await loadScratchCandidates(storage, desk.clock.now());
+    expect(candidatesAfterHumanCreate.map((c) => c.key)).toEqual(["retry-pattern"]);
+
+    // Even after human deletes and reverts their own delete (restoring v6, not the promotion),
+    // the scratch note remains a candidate!
+    const delHuman = await desk.changes.delete("human:patryk", { id: "guides/retry-pattern" });
+    await desk.changes.revert("human:patryk", delHuman.change);
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toEqual([
+      "retry-pattern",
+    ]);
+
+    // 6. Version-targeted revert (`revert guides/retry-pattern@1`) restores the promoted draft ->
+    //    hidden again (both default log and custom --log)!
+    await desk.changes.delete("human:patryk", { id: "guides/retry-pattern" });
+    await desk.changes.revert("human:patryk", "guides/retry-pattern@1");
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    await desk.changes.delete("human:patryk", { id: "guides/retry-pattern" });
+    await desk.changes.revert("human:patryk", "guides/retry-pattern@1", {
+      log: "bring back promoted draft",
+    });
+    expect(await loadScratchCandidates(storage, desk.clock.now())).toEqual([]);
+
+    // 7. Re-promotion into a concept id that previously existed and was deleted (concept_version > 1):
+    await desk.scratch.scratch("agent:worker", {
+      op: "set",
+      key: "reused-id-note",
+      value: "Fresh note for previously deleted id.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "guides/reused",
+      type: "Note",
+      body: "Old concept",
+    });
+    await desk.changes.delete("human:patryk", { id: "guides/reused" });
+
+    const s2 = await desk.sleep.begin("agent:night");
+    const reusedCand = s2.packet.scratch_candidates?.find((c) => c.key === "reused-id-note");
+    if (!reusedCand) throw new Error("Expected reused-id-note candidate");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: s2.sleep_id,
+      ops: [
+        {
+          op: "promote",
+          scratch_ref: reusedCand.ref,
+          id: "guides/reused",
+          why: "Promote into freed id",
+        },
+      ],
+    });
+    const c2 = await desk.sleep.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: true,
+      summary: "Promoted into freed id",
+    });
+    if (!c2.change_id) throw new Error("Expected change_id");
+
+    expect(
+      await storage.get<{ concept_version: number | null }>(
+        "SELECT concept_version FROM scratch_promotions WHERE concept_id = 'guides/reused'",
+      ),
+    ).toEqual({ concept_version: 3 });
+    expect(
+      (await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key),
+    ).not.toContain("reused-id-note");
+
+    // Revert sleep 2 -> human creates guides/reused (v5) -> reused-id-note is a candidate again
+    await desk.changes.revert("human:patryk", c2.change_id);
+    await desk.changes.write("human:patryk", {
+      id: "guides/reused",
+      type: "Note",
+      body: "Human replacement",
+    });
+    expect((await loadScratchCandidates(storage, desk.clock.now())).map((c) => c.key)).toContain(
+      "reused-id-note",
+    );
   });
 });

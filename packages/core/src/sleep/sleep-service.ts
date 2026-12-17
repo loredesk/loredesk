@@ -18,6 +18,7 @@ import {
   formatScratchValueText,
   getAgentScratchEntryForSleep,
   hashScratchValue,
+  scratchNoteKey,
 } from "../scratch/scratch-service.js";
 import type { Storage } from "../storage/types.js";
 import {
@@ -68,6 +69,7 @@ export interface SleepBeginResult {
   since_change: string;
   packet: DreamPacket;
   limits: SleepLimits;
+  reads_scratch: boolean;
 }
 
 export interface SleepApplyInput {
@@ -444,13 +446,13 @@ export class SleepService {
       });
 
       const leaseUntil = new Date(Date.parse(now) + leaseSeconds * 1000).toISOString();
-      const inserted = await tx.get<{ id: number }>(
+      const inserted = await tx.get<{ id: number; reads_scratch: number }>(
         `INSERT INTO sleeps (
            actor, state, since_change, head_change, lease_until, packet, ops,
            max_ops, protect, reads_scratch, started_at
          )
          VALUES (?, 'running', ?, ?, ?, ?, '[]', ?, ?, ?, ?)
-         RETURNING id`,
+         RETURNING id, reads_scratch`,
         [
           ref.id,
           sinceChange,
@@ -477,6 +479,7 @@ export class SleepService {
           max_ops: this.#maxOps,
           protect: this.#protect,
         },
+        reads_scratch: inserted.reads_scratch === 1,
       };
     });
   }
@@ -521,8 +524,13 @@ export class SleepService {
         const sleepProtect = sleepRow.protect;
         const sleepReadsScratch = sleepRow.reads_scratch === 1;
         const stagedPromoteIds = new Set<string>();
+        const stagedPromoteNotes = new Set<string>();
         for (const item of existingStaged) {
-          if (item.op.op === "promote") stagedPromoteIds.add(item.op.id);
+          if (item.op.op === "promote") {
+            stagedPromoteIds.add(item.op.id);
+            const meta = item.promote ?? decodeScratchRef(item.op.scratch_ref);
+            if (meta) stagedPromoteNotes.add(scratchNoteKey(meta));
+          }
         }
         const newlyStaged: StagedSleepOp[] = [];
         const rejected: SleepRejectedOp[] = [];
@@ -552,6 +560,7 @@ export class SleepService {
             readsScratch: sleepReadsScratch,
             now: scope.now,
             stagedPromoteIds,
+            stagedPromoteNotes,
           });
           if (!check.ok) {
             rejected.push({
@@ -565,6 +574,9 @@ export class SleepService {
           newlyStaged.push(check.staged);
           if (check.staged.op.op === "promote") {
             stagedPromoteIds.add(check.staged.op.id);
+            if (check.staged.promote) {
+              stagedPromoteNotes.add(scratchNoteKey(check.staged.promote));
+            }
           }
           if (check.staged.drafted) {
             drafted.push(i);
@@ -692,6 +704,7 @@ export class SleepService {
         const applied: StagedSleepOp[] = [];
         const draftedApplied: StagedSleepOp[] = [];
         const promotedApplied: StagedSleepOp[] = [];
+        const committedPromoteNotes = new Set<string>();
         const conflicts: SleepConflict[] = [];
         const journalConflicts: { op_index: number; id: string; staged: StagedSleepOp }[] = [];
 
@@ -899,6 +912,11 @@ export class SleepService {
                 recordConflict(i, op.id, staged);
                 continue;
               }
+              const noteKey = scratchNoteKey(meta);
+              if (committedPromoteNotes.has(noteKey)) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
               const existingConcept = await tx.get<{ id: string }>(
                 "SELECT id FROM concepts WHERE id = ?",
                 [op.id],
@@ -923,15 +941,15 @@ export class SleepService {
               if (op.title !== undefined) next.title = op.title;
               if (op.description !== undefined) next.description = op.description;
 
-              await scope.put(op.id, next, { contentAuthor: meta.actor });
+              const conceptVersion = await scope.put(op.id, next, { contentAuthor: meta.actor });
               const promoteChangeId = scope.changeId();
               if (promoteChangeId === undefined) {
                 throw new Error("Promote op did not open a change");
               }
               await tx.run(
                 `INSERT INTO scratch_promotions (
-                   change_id, actor, scope, task_id, key, value_hash, concept_id, promoted_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                   change_id, actor, scope, task_id, key, value_hash, concept_id, concept_version, promoted_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                   promoteChangeId,
                   meta.actor,
@@ -940,9 +958,11 @@ export class SleepService {
                   meta.key,
                   meta.value_hash,
                   op.id,
+                  conceptVersion,
                   scope.now,
                 ],
               );
+              committedPromoteNotes.add(noteKey);
               applied.push(staged);
               promotedApplied.push(staged);
               break;

@@ -638,6 +638,7 @@ export const SleepBeginOutputSchema = z.object({
   since_change: z.string(),
   packet: DreamPacketSchema,
   limits: SleepLimitsSchema,
+  reads_scratch: z.boolean(),
 });
 
 export const SleepRewriteOpSchema = z.object({
