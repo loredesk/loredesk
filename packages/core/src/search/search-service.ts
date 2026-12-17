@@ -1,3 +1,4 @@
+import { type Clock, systemClock } from "../clock.js";
 import {
   conceptsAt,
   fallbackPublicConcepts,
@@ -18,11 +19,14 @@ import {
   trigramMatchExpression,
   wordMatchExpression,
 } from "./query.js";
+import { rankBoost } from "./ranking.js";
 
 export const DEFAULT_SEARCH_LIMIT = 10;
 export const MAX_SEARCH_LIMIT = 50;
 /** Candidates each retriever contributes to the fusion. */
 const CANDIDATES = 100;
+/** Chunk size for SQL `IN (...)` lookups so normal fused candidate sets run in a single query. */
+const SIGNAL_QUERY_CHUNK_SIZE = 500;
 /** Title and description weigh more than body (id, title, description, tags, body). */
 const FIELD_WEIGHTS = [2, 10, 5, 3, 1] as const;
 const BM25_WEIGHTS = FIELD_WEIGHTS.join(", ");
@@ -263,6 +267,19 @@ export interface SearchOptions {
    * snippet generation (used by `PublicReadService` to strip draft references).
    */
   sanitizeDoc?: (id: string, doc: SearchDocSnapshot) => SearchDocSnapshot;
+  /**
+   * Apply salience × recency × usage ranking boost after RRF fusion (default `true`).
+   * Always ignored for `as_of` searches, which use neutral boost (`1.0`).
+   */
+  applyRankingBoost?: boolean;
+}
+
+interface RankingSignalRow {
+  id: string;
+  updated_at: string;
+  salience: number | null;
+  reads: number | null;
+  last_read_at: string | null;
 }
 
 function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly string[]): boolean {
@@ -292,14 +309,17 @@ function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly str
 
 /**
  * Lexical search over two indexes (whole words and trigrams) fused with
- * Reciprocal Rank Fusion. Read-only, so it is not part of ChangeService.
+ * Reciprocal Rank Fusion and re-ranked by bounded salience × recency × usage boost.
+ * Read-only, so it is not part of ChangeService.
  */
 export class SearchService {
   readonly #storage: Storage;
+  readonly #clock: Clock;
   readonly #retrievers: Retriever[];
 
-  constructor(options: { storage: Storage; extraRetrievers?: Retriever[] }) {
+  constructor(options: { storage: Storage; clock?: Clock; extraRetrievers?: Retriever[] }) {
     this.#storage = options.storage;
+    this.#clock = options.clock ?? systemClock;
     this.#retrievers = [
       ftsWordRetriever(options.storage),
       ftsTrigramRetriever(options.storage),
@@ -310,6 +330,7 @@ export class SearchService {
   async search(input: SearchInput, options: SearchOptions = {}): Promise<SearchResult> {
     const excludeDrafts = options.excludeDrafts ?? false;
     const sanitizeDoc = options.sanitizeDoc;
+    const applyRankingBoost = options.applyRankingBoost ?? true;
     const terms = parseQuery(input.query);
     if (terms.length === 0) return { hits: [] };
     const limit = Math.min(
@@ -330,6 +351,7 @@ export class SearchService {
 
     let retrievers = this.#retrievers;
     let lookup: (ids: string[]) => Promise<Map<string, SearchDocSnapshot>>;
+    let fallbackUpdatedAt: Map<string, string> | undefined;
     if (input.as_of !== undefined) {
       const changeId = await resolveAsOf(this.#storage, input.as_of);
       const past = excludeDrafts
@@ -345,6 +367,7 @@ export class SearchService {
       if (fallbacks.length > 0) {
         retrievers = [...this.#retrievers, ...memoryRetrievers(fallbacks)];
         const fallbackById = new Map(fallbacks.map((c) => [c.id, c.state]));
+        fallbackUpdatedAt = new Map(fallbacks.map((c) => [c.id, c.at]));
         lookup = async (ids) => {
           const currentIds = ids.filter((id) => !fallbackById.has(id));
           const map = await this.#currentDocs(currentIds);
@@ -362,9 +385,28 @@ export class SearchService {
     }
 
     const lists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
-    const allFused = [...reciprocalRankFusion(lists)].sort(
-      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
-    );
+    const fusedMap = reciprocalRankFusion(lists);
+    let scoredEntries: [string, number][];
+    // Historical `as_of` searches use neutral boost (1.0) because `concept_stats` are not versioned.
+    if (input.as_of === undefined && applyRankingBoost && fusedMap.size > 0) {
+      const now = this.#clock.now();
+      const signals = await this.#loadRankingSignals([...fusedMap.keys()]);
+      scoredEntries = [...fusedMap.entries()].map(([id, rrfScore]) => {
+        const signal = signals.get(id);
+        const updatedAt = fallbackUpdatedAt?.get(id) ?? signal?.updated_at ?? null;
+        const boost = rankBoost({
+          salience: signal?.salience ?? null,
+          reads: signal?.reads ?? null,
+          lastReadAt: signal?.last_read_at ?? null,
+          updatedAt,
+          now,
+        });
+        return [id, rrfScore * boost];
+      });
+    } else {
+      scoredEntries = [...fusedMap.entries()];
+    }
+    const allFused = scoredEntries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
     const candidates = sanitizeDoc ? allFused : allFused.slice(0, limit);
     const docs = await lookup(candidates.map(([id]) => id));
     const hits: SearchHit[] = [];
@@ -385,6 +427,26 @@ export class SearchService {
       hits.push(hit);
     }
     return { hits };
+  }
+
+  async #loadRankingSignals(ids: readonly string[]): Promise<Map<string, RankingSignalRow>> {
+    const out = new Map<string, RankingSignalRow>();
+    if (ids.length === 0) return out;
+    for (let i = 0; i < ids.length; i += SIGNAL_QUERY_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SIGNAL_QUERY_CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = await this.#storage.all<RankingSignalRow>(
+        `SELECT c.id, c.updated_at, s.salience, s.reads, s.last_read_at
+         FROM concepts c
+         LEFT JOIN concept_stats s ON s.concept_id = c.id
+         WHERE c.id IN (${placeholders})`,
+        chunk,
+      );
+      for (const row of rows) {
+        out.set(row.id, row);
+      }
+    }
+    return out;
   }
 
   async #currentDocs(ids: string[]): Promise<Map<string, SearchDocSnapshot>> {

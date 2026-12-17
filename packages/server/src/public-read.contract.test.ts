@@ -3841,4 +3841,129 @@ describe("public-read auth mode contract tests", () => {
       }
     }
   });
+
+  it("orders anonymous search by salience and read(with_backlinks) by link weight while excluding drafts", async () => {
+    const clock = createFakeClock("2026-12-16T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
+    await desk.changes.writeBatch("agent:writer", [
+      {
+        id: "company/hub",
+        type: "Policy",
+        title: "Hub Policy",
+        body: "Central policy hub.",
+      },
+      {
+        id: "guides/alpha",
+        type: "Guide",
+        title: "Onboarding overview",
+        body: "Standard onboarding checklist. Links to [Hub](../company/hub.md).",
+      },
+      {
+        id: "guides/beta",
+        type: "Guide",
+        title: "Onboarding overview",
+        body: "Standard onboarding checklist. Links to [Hub](../company/hub.md).",
+      },
+      {
+        id: "guides/gamma",
+        type: "Guide",
+        title: "Secondary reference",
+        body: "Points to [Hub](../company/hub.md).",
+      },
+      {
+        id: "guides/delta-fallback",
+        type: "Guide",
+        title: "Published guide with pending draft",
+        body: "Published revision links to [Hub](../company/hub.md).",
+      },
+      {
+        id: "internal/secret-linker",
+        type: "Note",
+        title: "Onboarding overview secret",
+        status: "draft",
+        body: "Confidential draft onboarding checklist linking to [Hub](../company/hub.md).",
+      },
+    ]);
+
+    // Boost salience on guides/beta and draft internal/secret-linker; weight backlinks to company/hub
+    await desk.changes.transact("agent:writer", "sleep", "weights and salience", async (scope) => {
+      await scope.setSalience("guides/alpha", 0.1);
+      await scope.setSalience("guides/beta", 0.95);
+      await scope.setSalience("internal/secret-linker", 1.0);
+      await scope.setLinkMetadata("guides/alpha", "company/hub", 0.2, null);
+      await scope.setLinkMetadata("guides/gamma", "company/hub", 0.9, null);
+      await scope.setLinkMetadata("guides/delta-fallback", "company/hub", 0.8, null);
+      await scope.setLinkMetadata("internal/secret-linker", "company/hub", 1.0, null);
+    });
+
+    // Write a pending draft revision on guides/delta-fallback that removes the link (snapshot in link_meta);
+    // anonymous readers still see its published revision's backlink with preserved weight 0.8
+    await desk.changes.write("agent:writer", {
+      id: "guides/delta-fallback",
+      type: "Guide",
+      title: "Draft rewrite without hub link",
+      status: "draft",
+      body: "Pending draft secret text.",
+      expected_version: 1,
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous REST search: beta lifts above alpha by salience; draft is excluded
+    const searchRes = await fetch(`${server.url}/api/v1/search?q=onboarding&include_drafts=true`);
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as { hits: { id: string }[] };
+    expect(searchJson.hits.map((h) => h.id)).toEqual(["guides/beta", "guides/alpha"]);
+
+    // Anonymous REST read(with_backlinks): gamma (0.9) > delta-fallback (0.8 from link_meta) >
+    // beta (default 0.5) > alpha (0.2); high-weight draft source (1.0) is excluded completely
+    const readRes = await fetch(`${server.url}/api/v1/concepts/company/hub?with_backlinks=true`);
+    expect(readRes.status).toBe(200);
+    const readJson = (await readRes.json()) as { backlinks?: string[] };
+    expect(readJson.backlinks).toEqual([
+      "guides/gamma",
+      "guides/delta-fallback",
+      "guides/beta",
+      "guides/alpha",
+    ]);
+
+    // Anonymous MCP search & read(with_backlinks) match REST ordering and redaction
+    const anonClient = new Client({ name: "anon-ranking-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const mcpSearch = parseToolJson(
+      (await anonClient.callTool({
+        name: "search",
+        arguments: { query: "onboarding", include_drafts: true },
+      })) as ToolCallResult,
+    ) as { hits: { id: string }[] };
+    expect(mcpSearch.hits.map((h) => h.id)).toEqual(["guides/beta", "guides/alpha"]);
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/hub"], with_backlinks: true },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; backlinks?: string[] }[] };
+    expect(mcpRead.concepts[0]?.backlinks).toEqual([
+      "guides/gamma",
+      "guides/delta-fallback",
+      "guides/beta",
+      "guides/alpha",
+    ]);
+  });
 });

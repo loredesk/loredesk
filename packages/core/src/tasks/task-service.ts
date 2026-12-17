@@ -1,4 +1,8 @@
-import type { ChangeScope, ChangeService } from "../concepts/change-service.js";
+import {
+  type ChangeScope,
+  type ChangeService,
+  DEFAULT_LINK_WEIGHT,
+} from "../concepts/change-service.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import type { Concept } from "../concepts/types.js";
 import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
@@ -279,9 +283,31 @@ export class TaskService {
       });
       const [concept] = (await scope.read({ ids: [id] })).concepts;
       if (!concept?.task) throw new Error(`Task ${id} vanished during claim`);
-      // Linked concepts in link order; broken links and the task itself are skipped.
+      // Linked concepts ordered by link weight desc, then existing body link order;
+      // broken links and self-links are skipped.
       const linked = concept.links.filter((dst) => dst !== id);
-      const context = (await scope.read({ ids: linked })).concepts.slice(0, MAX_CLAIM_CONTEXT);
+      let orderedLinked = linked;
+      if (linked.length > 1) {
+        const weightRows = await scope.tx.all<{ dst: string; weight: number }>(
+          `SELECT dst, MAX(COALESCE(weight, ?)) AS weight
+           FROM links
+           WHERE src = ? AND dst <> ?
+           GROUP BY dst`,
+          [DEFAULT_LINK_WEIGHT, id, id],
+        );
+        const weightByDst = new Map(weightRows.map((r) => [r.dst, r.weight]));
+        const orderByDst = new Map(linked.map((dst, index) => [dst, index]));
+        orderedLinked = [...linked].sort((a, b) => {
+          const wa = weightByDst.get(a) ?? DEFAULT_LINK_WEIGHT;
+          const wb = weightByDst.get(b) ?? DEFAULT_LINK_WEIGHT;
+          if (wb !== wa) return wb - wa;
+          return (orderByDst.get(a) ?? 0) - (orderByDst.get(b) ?? 0);
+        });
+      }
+      const context = (await scope.read({ ids: orderedLinked })).concepts.slice(
+        0,
+        MAX_CLAIM_CONTEXT,
+      );
       const scratch = await loadTaskScratch(scope.tx, actor, id, scope.now);
       return {
         task: concept as Concept & { task: TaskFields },

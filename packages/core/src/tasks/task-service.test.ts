@@ -231,6 +231,43 @@ describe("task_claim context", () => {
       Array.from({ length: 10 }, (_, i) => `notes/n${i}`),
     );
   });
+
+  it("orders claim context by link weight desc, then body link order, preserving the 10-concept cap", async () => {
+    const links: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      await desk.changes.write(HUMAN, { id: `notes/w${i}`, type: "Note", body: `Body ${i}` });
+      links.push(`[w${i}](../notes/w${i}.md)`);
+    }
+    const { id } = await tasks.taskCreate(HUMAN, {
+      title: "Weighted context",
+      body: links.join(" "),
+    });
+
+    await desk.changes.transact(HUMAN, "sleep", "weight task links", async (scope) => {
+      await scope.setLinkMetadata(id, "notes/w11", 0.95, null);
+      await scope.setLinkMetadata(id, "notes/w10", 0.85, null);
+      await scope.setLinkMetadata(id, "notes/w3", 0.85, null);
+      await scope.setLinkMetadata(id, "notes/w0", 0.1, null);
+    });
+
+    const claim = await tasks.taskClaim(AGENT, { id });
+    // w11 (0.95), then tie at 0.85 preserving body order (w3 before w10), then remaining 0.5 in body order
+    expect(claim.context).toHaveLength(10);
+    expect(claim.context.map((c) => c.id)).toEqual([
+      "notes/w11",
+      "notes/w3",
+      "notes/w10",
+      "notes/w1",
+      "notes/w2",
+      "notes/w4",
+      "notes/w5",
+      "notes/w6",
+      "notes/w7",
+      "notes/w8",
+    ]);
+    // task.links itself retains original body link order
+    expect(claim.task.links[0]).toBe("notes/w0");
+  });
 });
 
 describe("leases", () => {

@@ -297,7 +297,13 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 - Op limits per sleep (`--sleep-max-ops`, default `200`, recorded on each `sleeps` row when the sleep begins); the sleep lease expires and auto-aborts (`sleep.aborted`, `SLEEP_NOT_RUNNING`) if the agent dies mid-way — both lazily on the next sleep call and actively on every scheduler tick.
 - Normal writes during sleep are allowed. If a staged op touches a concept that changed meanwhile, that op is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal), and the rest commits together in that same single change.
 
-**How weights are used.** Search ranking is BM25 × salience × recency × usage, plus link weights when expanding context in `task_claim` and `read(with_backlinks)` *(ranking integration is planned)*. Agents see better knowledge first, without anyone hand-curating it.
+**How weights are used.** Current-state search re-ranks the Reciprocal Rank Fusion (`k = 60`) score by a tightly bounded multiplicative boost (`score_final = rrf_score × boost`, deterministic tie-break by `id` asc) computed in pure TypeScript (`packages/core/src/search/ranking.ts`) from `concept_stats` and `concepts.updated_at` so lexical relevance stays dominant:
+- **Salience factor:** `1 + SALIENCE_WEIGHT × (clamp01(salience) - 0.5) × 2` (`SALIENCE_WEIGHT = 0.08`, range `[0.92, 1.08]`, neutral `1.0` at default `salience = 0.5`).
+- **Recency factor:** exponential decay over age of `max(updated_at, last_read_at)` with half-life `RECENCY_HALF_LIFE_DAYS = 30`, mapped to `1 + RECENCY_WEIGHT × (decay - 0.5) × 2` (`RECENCY_WEIGHT = 0.05`, range `[0.95, 1.05]`, neutral `1.0` at 30 days or when timestamps are absent; anonymous `public-read` fallback concepts use their last published revision's timestamp).
+- **Usage factor:** `1 + USAGE_WEIGHT × min(1, log1p(reads) / log1p(USAGE_SATURATION_READS))` (`USAGE_WEIGHT = 0.06`, `USAGE_SATURATION_READS = 50`, range `[1.00, 1.06]`, neutral `1.0` when `reads = 0`).
+- **Combined boost:** `clamp(salienceFactor × recencyFactor × usageFactor, RANK_BOOST_MIN, RANK_BOOST_MAX)` with `RANK_BOOST_MIN = 0.85` and `RANK_BOOST_MAX = 1.15`. With all concepts at default `salience = 0.5` and `reads = 0`, ordering stays identical (for uniform ages) or very close to v0.1 lexical order.
+- **`as_of` searches:** use neutral boost (`1.0`) because `concept_stats` are operational and not historically versioned, keeping historical `as_of` search ordering unchanged from v0.1.
+- **Link weights in expansion:** current-state `read(with_backlinks)` (including anonymous `public-read`, which continues to exclude drafts) orders `backlinks` by link weight descending (using `MAX(weight)` per source, default `0.5`, and `link_meta` for published fallback revisions) then source `id` ascending (`as_of` backlinks remain alphabetical). `task_claim` orders expanded `context` concepts (capped at 10) by outgoing link weight descending (default `0.5`) then body link order. Agents see better knowledge first, without anyone hand-curating it.
 
 **OKF stays clean.** Relationships are still plain Markdown links in the body, as OKF requires. `merged_into` is exported in the `loredesk:` frontmatter namespace that other OKF tools ignore (OKF export of salience and link weights/kinds in `loredesk:` arrives in a later PR).
 
@@ -671,7 +677,7 @@ Start here. Progressive disclosure, like OKF `index.md`.
 
 ### `search`
 
-The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion, so inflected languages like Polish and typos still match. Title and description weigh more than body. Optional vector retrieval (v0.2) joins the same fusion: `sqlite-vec` locally, embeddings from a local model or your own API key, computed in the background. No separate vector database.
+The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion (`k = 60`), so inflected languages like Polish and typos still match. Title and description weigh more than body. Current-state search multiplies the fused RRF score by the bounded salience × recency × usage boost (`[0.85, 1.15]`, see *How weights are used* above); `as_of` searches use a neutral boost (`1.0`). Optional vector retrieval (v0.2) joins the same fusion: `sqlite-vec` locally, embeddings from a local model or your own API key, computed in the background. No separate vector database.
 
 ```ts
 // input
@@ -701,7 +707,7 @@ type Concept = {
 }
 ```
 
-Tasks with children include a `task.children` roll-up: `{ total, by_state, percent_done }`.
+Tasks with children include a `task.children` roll-up: `{ total, by_state, percent_done }`. For current-state reads with `with_backlinks: true`, `backlinks` are ordered by link weight descending (default `0.5`), then source `id` ascending; `as_of` backlinks are ordered by source `id` ascending.
 
 ### `write`
 
@@ -819,7 +825,7 @@ Errors: `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
   lease_seconds?: number }     // default 900, max 7200
 // output
 { task: Concept & { task: TaskFields };
-  context: Concept[];          // concepts linked from the task body, read for you
+  context: Concept[];          // up to 10 concepts linked from the task body, ordered by link weight desc then link order
   scratch: Record<string, unknown> }  // task-scoped notes, e.g. state saved before blocking
 ```
 

@@ -133,7 +133,7 @@ export interface ChangeScope {
 }
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
-const DEFAULT_LINK_WEIGHT = 0.5;
+export const DEFAULT_LINK_WEIGHT = 0.5;
 const DEFAULT_CONCEPT_SALIENCE = 0.5;
 export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
 const READ_STATS_BATCH_SIZE = 200;
@@ -1432,8 +1432,12 @@ export async function readConcepts(
     if (state.task) concept.task = await currentTaskFields(db, id, state.task, now);
     if (input.with_backlinks) {
       const back = await db.all<{ src: string }>(
-        "SELECT DISTINCT src FROM links WHERE dst = ? ORDER BY src",
-        [id],
+        `SELECT src
+         FROM links
+         WHERE dst = ?
+         GROUP BY src
+         ORDER BY MAX(COALESCE(weight, ?)) DESC, src ASC`,
+        [id, DEFAULT_LINK_WEIGHT],
       );
       concept.backlinks = back.map((b) => b.src);
     }

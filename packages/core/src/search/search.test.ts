@@ -15,7 +15,7 @@ let search: SearchService;
 
 beforeEach(async () => {
   desk = await createTestDesk();
-  search = new SearchService({ storage: desk.storage });
+  search = new SearchService({ storage: desk.storage, clock: desk.clock });
 });
 afterEach(async () => {
   await desk.storage.close();
@@ -254,5 +254,198 @@ describe("Polish fixture", () => {
 
   it("does not match unrelated documents", async () => {
     expect(await ids({ query: "kawa" })).toEqual(["biuro/kawa"]);
+  });
+
+  it("preserves Polish diacritics and typo matches with ranking enabled", async () => {
+    await desk.changes.transact(A, "sleep", "set salience", async (scope) => {
+      await scope.setSalience("finanse/fakturowanie", 0.9);
+    });
+    expect(await ids({ query: "lodzi" })).toEqual(["finanse/fakturowanie"]);
+    expect(await ids({ query: "ksiegowsc" })).toEqual(["finanse/fakturowanie"]);
+    expect(await ids({ query: "rabatow" })).toEqual(["sprzedaz/rabaty"]);
+  });
+});
+
+describe("salience-aware ranking", () => {
+  it("matches v0.1 boost-disabled lexical order when all salience is 0.5 and reads are 0", async () => {
+    await desk.changes.writeBatch(A, [
+      {
+        id: "company/pricing",
+        type: "Policy",
+        title: "Pricing policy",
+        description: "How we price enterprise deals",
+        body: "Discounts above 10% require approval.",
+      },
+      {
+        id: "customers/acme",
+        type: "Customer",
+        title: "ACME Corp",
+        description: "Pricing negotiations in progress",
+        body: "Key account with custom tier.",
+      },
+      {
+        id: "company/handbook",
+        type: "Guide",
+        title: "Employee handbook",
+        body: "General handbook that mentions pricing once in passing.",
+      },
+      {
+        id: "sales/faq",
+        type: "Note",
+        title: "Sales FAQ",
+        body: "Common questions about pricing and quotes.",
+      },
+    ]);
+
+    for (const query of ["pricing", "pricing approval", "pricng"]) {
+      const boosted = await search.search({ query });
+      const lexical = await search.search({ query }, { applyRankingBoost: false });
+      expect(boosted.hits.map((h) => h.id)).toEqual(lexical.hits.map((h) => h.id));
+    }
+  });
+
+  it("lifts high-salience over equally relevant low-salience without overtaking a clearly stronger lexical match", async () => {
+    // Concrete fixture:
+    // - `guides/discount-policy` is the clear lexical match (title + description + body for both terms).
+    // - 10 intermediate docs match `discount` in title/body so weak body-only mentions sit meaningfully lower in RRF.
+    // - `notes/alpha-ref` and `notes/beta-ref` have identical weak body-only mentions of `discount`
+    //   (lexically `notes/alpha-ref` wins by deterministic id tie-break).
+    const filler = Array.from({ length: 10 }, (_, i) => ({
+      id: `guides/discount-${String(i).padStart(2, "0")}`,
+      type: "Guide",
+      title: `Discount guide ${i}`,
+      body: `Standard discount details for tier ${i}.`,
+    }));
+    await desk.changes.writeBatch(A, [
+      {
+        id: "guides/discount-policy",
+        type: "Policy",
+        title: "Discount approval policy",
+        description: "Official discount approval rules",
+        body: "Every discount approval request above 10% goes to Patryk.",
+      },
+      ...filler,
+      {
+        id: "notes/alpha-ref",
+        type: "Note",
+        title: "Misc memo",
+        body: "Unrelated update mentioning discount once.",
+      },
+      {
+        id: "notes/beta-ref",
+        type: "Note",
+        title: "Misc memo",
+        body: "Unrelated update mentioning discount once.",
+      },
+    ]);
+
+    const lexical = await search.search({ query: "discount approval", limit: 20 });
+    const lexicalIds = lexical.hits.map((h) => h.id);
+    expect(lexicalIds[0]).toBe("guides/discount-policy");
+    expect(lexicalIds.indexOf("notes/alpha-ref")).toBeLessThan(
+      lexicalIds.indexOf("notes/beta-ref"),
+    );
+
+    // Raise salience of beta-ref to 1.0 and lower alpha-ref to 0.1; keep strong match at default 0.5
+    await desk.changes.transact(A, "sleep", "adjust salience", async (scope) => {
+      await scope.setSalience("notes/alpha-ref", 0.1);
+      await scope.setSalience("notes/beta-ref", 1.0);
+    });
+
+    const ranked = await search.search({ query: "discount approval", limit: 20 });
+    const rankedIds = ranked.hits.map((h) => h.id);
+    // High-salience beta-ref moves above equally relevant low-salience alpha-ref
+    expect(rankedIds.indexOf("notes/beta-ref")).toBeLessThan(rankedIds.indexOf("notes/alpha-ref"));
+    // Strong lexical match stays #1 even against max-salience weak match
+    expect(rankedIds[0]).toBe("guides/discount-policy");
+  });
+
+  it("gives a small lift to heavily read concepts", async () => {
+    await desk.changes.writeBatch(A, [
+      {
+        id: "notes/alpha-read",
+        type: "Note",
+        title: "Quarterly checklist",
+        body: "Steps for quarterly reconciliation.",
+      },
+      {
+        id: "notes/beta-read",
+        type: "Note",
+        title: "Quarterly checklist",
+        body: "Steps for quarterly reconciliation.",
+      },
+    ]);
+
+    expect(await ids({ query: "reconciliation" })).toEqual(["notes/alpha-read", "notes/beta-read"]);
+
+    for (let i = 0; i < 25; i++) {
+      await desk.changes.read({ ids: ["notes/beta-read"] });
+    }
+    await desk.changes.flushReadStats();
+
+    const { hits } = await search.search({ query: "reconciliation" });
+    expect(hits.map((h) => h.id)).toEqual(["notes/beta-read", "notes/alpha-read"]);
+    const top = hits[0]?.score ?? 0;
+    const second = hits[1]?.score ?? 1;
+    expect(top / second).toBeGreaterThan(1);
+    expect(top / second).toBeLessThanOrEqual(1.15);
+  });
+
+  it("gives a bounded recency lift to more recently updated concepts", async () => {
+    await desk.changes.write(A, {
+      id: "notes/alpha-old",
+      type: "Note",
+      title: "Deployment runbook",
+      body: "Standard deployment procedure.",
+    });
+    desk.clock.advance(60 * 86_400_000);
+    await desk.changes.write(A, {
+      id: "notes/beta-new",
+      type: "Note",
+      title: "Deployment runbook",
+      body: "Standard deployment procedure.",
+    });
+
+    const { hits } = await search.search({ query: "deployment" });
+    expect(hits.map((h) => h.id)).toEqual(["notes/beta-new", "notes/alpha-old"]);
+  });
+
+  it("keeps as_of search neutral and unchanged regardless of later salience and reads", async () => {
+    await desk.changes.writeBatch(A, [
+      {
+        id: "notes/alpha-hist",
+        type: "Note",
+        title: "Vendor checklist",
+        body: "Vendor onboarding requirements.",
+      },
+      {
+        id: "notes/beta-hist",
+        type: "Note",
+        title: "Vendor checklist",
+        body: "Vendor onboarding requirements.",
+      },
+    ]);
+
+    // Mutate current salience & reads heavily in favor of beta-hist
+    await desk.changes.transact(A, "sleep", "salience shift", async (scope) => {
+      await scope.setSalience("notes/alpha-hist", 0.05);
+      await scope.setSalience("notes/beta-hist", 1.0);
+    });
+    for (let i = 0; i < 40; i++) {
+      await desk.changes.read({ ids: ["notes/beta-hist"] });
+    }
+    await desk.changes.flushReadStats();
+
+    // Current search flips to beta-hist first
+    expect(await ids({ query: "onboarding" })).toEqual(["notes/beta-hist", "notes/alpha-hist"]);
+
+    // Historical as_of search stays neutral (identical to boost-disabled ordering & scores)
+    const asOfRanked = await search.search({ query: "onboarding", as_of: "c-1" });
+    const asOfUnboosted = await search.search(
+      { query: "onboarding", as_of: "c-1" },
+      { applyRankingBoost: false },
+    );
+    expect(asOfRanked).toEqual(asOfUnboosted);
+    expect(asOfRanked.hits.map((h) => h.id)).toEqual(["notes/alpha-hist", "notes/beta-hist"]);
   });
 });
