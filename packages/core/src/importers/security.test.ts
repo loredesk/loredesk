@@ -11,12 +11,26 @@ import {
   convertObsidian,
   decodeHtmlEntities,
   importFrom,
+  MAX_HTML_SANITIZE_PASSES,
   rewriteMarkdownLinksLinear,
+  sanitizeCsvTableCell,
   stripDangerousHtmlInMarkdown,
   transformOutsideCode,
 } from "./index.js";
 
 const enc = new TextEncoder();
+
+function collectHtmlNodes(markdown: string): string[] {
+  const htmlValues: string[] = [];
+  const visit = (n: Nodes): void => {
+    if (n.type === "html") htmlValues.push(n.value);
+    if ("children" in n) {
+      for (const child of n.children) visit(child as Nodes);
+    }
+  };
+  visit(fromMarkdown(markdown));
+  return htmlValues;
+}
 
 function medianMs(fn: () => void, runs = 5): number {
   // Warm up JIT once before sampling.
@@ -94,6 +108,228 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
     it("drops an unclosed dangerous element to end of text cleanly", () => {
       const out = stripDangerousHtmlInMarkdown("Before\n<script>alert(1)\nstill script");
       expect(out).toBe("Before\n");
+    });
+
+    it("eliminates nested reassembly bypasses across all dangerous tags, attributes, and CSV mode (R2-B1)", () => {
+      const nestedCases = [
+        "<scr<script>x</script>ipt>alert(1)</script>",
+        "<scr<script></script>ipt src=//e.example/x.js></script>",
+        "<<script>script>alert(2)<</script>/script>",
+        "<sty<style>x</style>le>body{}</style>",
+        "<ifr<iframe></iframe>ame src=https://e.example></iframe>",
+        "<obj<object>x</object>ect data=x.swf>y</object>",
+        "<emb<embed>ed src=x.swf>",
+        "<sv<svg></svg>g onload=alert(1)></svg>",
+        "<for<form></form>m action=https://e.example></form>",
+        "<noscr<noscript></noscript>ipt>x</noscript>",
+        "<temp<template></template>late>x</template>",
+        '<scr<a href="javascript:alert(1)"></a>ipt>alert(1)</script>',
+        '<img src="javascript:alert(1)" alt="&lt;script&gt;alert(1)&lt;/script&gt;">',
+      ];
+
+      for (const payload of nestedCases) {
+        const mdOut = stripDangerousHtmlInMarkdown(payload);
+        expect(mdOut, `markdown mode for ${payload}`).toBe("");
+        expect(collectHtmlNodes(mdOut)).toEqual([]);
+
+        const csvOut = stripDangerousHtmlInMarkdown(payload, { escapeRemainingTags: true });
+        expect(csvOut, `csv mode for ${payload}`).toBe("");
+        expect(collectHtmlNodes(csvOut)).toEqual([]);
+      }
+
+      // Nested attribute reassembly on benign tags still strips event handlers and preserves safe markup.
+      expect(
+        stripDangerousHtmlInMarkdown(
+          '<img src="https://example.com/a.png" on<script></script>error="alert(1)">',
+        ),
+      ).toBe('<img src="https://example.com/a.png">');
+      expect(stripDangerousHtmlInMarkdown('<div on<style></style>click="alert(1)">ok</div>')).toBe(
+        "<div>ok</div>",
+      );
+
+      // CSV comment stripping cannot reassemble a split tag.
+      expect(
+        stripDangerousHtmlInMarkdown("<scr<!-- -->ipt>alert(1)</script>", {
+          escapeRemainingTags: true,
+        }),
+      ).toBe("");
+      // Normal Markdown preserves comments, safe tags, autolinks, and generics across fixpoint passes.
+      const normal =
+        "<!-- keep comment --> <b>bold</b> <div>box</div> <https://example.com> Map<string, number> a < b && c > d";
+      expect(stripDangerousHtmlInMarkdown(normal)).toBe(normal);
+    });
+
+    it("escapes remaining '<' to literal CommonMark text when nesting exceeds the fixpoint cap", () => {
+      const depth = MAX_HTML_SANITIZE_PASSES + 4; // 12 > 8
+      // Each pass peels one `<embed>` void tag, forcing the loop to hit MAX_HTML_SANITIZE_PASSES.
+      const deepEmbed = `<scr${"<emb".repeat(depth)}<embed>${"ed>".repeat(depth)}ipt>alert(1)</script>`;
+
+      const mdOut = stripDangerousHtmlInMarkdown(deepEmbed);
+      expect(mdOut).not.toContain("<");
+      expect(mdOut.toLowerCase()).not.toContain("<script");
+      expect(mdOut.toLowerCase()).not.toContain("<embed");
+      expect(mdOut).toContain("&lt;");
+      expect(collectHtmlNodes(mdOut)).toEqual([]);
+
+      // Also verify through CSV cell sanitization (which escapes `\` afterward — `&lt;` must stay intact).
+      const csvCell = sanitizeCsvTableCell(deepEmbed);
+      expect(csvCell).not.toContain("<");
+      expect(csvCell.toLowerCase()).not.toContain("<script");
+      expect(csvCell).toContain("&lt;");
+      expect(collectHtmlNodes(`| H |\n| --- |\n| ${csvCell} |\n`)).toEqual([]);
+
+      // Deeply nested `<scr<scr...<script></script>...ipt>ipt>` also leaves zero HTML nodes.
+      const deepScript = `${"<scr".repeat(depth)}<script></script>${"ipt>".repeat(depth)}alert(1)`;
+      const deepScriptOut = stripDangerousHtmlInMarkdown(deepScript);
+      expect(deepScriptOut.toLowerCase()).not.toContain("<script");
+      expect(deepScriptOut).not.toContain("alert(1)");
+      expect(collectHtmlNodes(deepScriptOut)).toEqual([]);
+    });
+
+    it("neutralizes nested tag bypasses end-to-end across Obsidian, Notion .md, and Notion CSV", async () => {
+      const deepCapPayload = `<scr${"<emb".repeat(12)}<embed>${"ed>".repeat(12)}ipt>deep</script>`;
+      const nestedReproMd = [
+        "Safe <b>bold</b> <!-- comment --> <https://example.com>",
+        "",
+        "<scr<script>x</script>ipt>alert(1)</script>",
+        "<scr<script></script>ipt src=//e.example/x.js></script>",
+        "<<script>script>alert(2)<</script>/script>",
+        "<sty<style>x</style>le>body{}</style>",
+        "<ifr<iframe></iframe>ame src=https://e.example></iframe>",
+        "<obj<object>x</object>ect data=x.swf>y</object>",
+        "<sv<svg></svg>g onload=alert(3)></svg>",
+        "",
+        "Inline code stays verbatim: `<scr<script>x</script>ipt>alert(1)</script>`",
+        "",
+        "```html",
+        "<scr<script>x</script>ipt>alert(1)</script>",
+        "```",
+      ].join("\n");
+
+      const makeDir = async (files: Record<string, string>): Promise<string> => {
+        const dir = await mkdtemp(join(tmpdir(), "loredesk-r2-b1-"));
+        cleanups.push(() => rm(dir, { recursive: true, force: true }));
+        for (const [name, content] of Object.entries(files)) {
+          await writeFile(join(dir, name), content);
+        }
+        return dir;
+      };
+
+      const obsDir = await makeDir({
+        "Nested.md": nestedReproMd,
+        "DeepCap.md": deepCapPayload,
+      });
+      const notionDir = await makeDir({
+        "Bypass dddddddddddddddddddddddddddddddd.md": `# Bypass\n\n${nestedReproMd}`,
+        "DeepCap ffffffffffffffffffffffffffffffff.md": `# DeepCap\n\n${deepCapPayload}`,
+        "Board eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.csv": [
+          "Name,V,Deep,Benign",
+          `"<scr<script>x</script>ipt src=//e.example/x.js></script>","<sty<style></style>le>","${deepCapPayload}","<b>ok</b>"`,
+        ].join("\n"),
+      });
+
+      const obsDesk = await createTestDesk();
+      await importFrom(obsDesk.changes, "human:test", { source: "obsidian", path: obsDir });
+      const obsBody = (await obsDesk.changes.read({ ids: ["nested"] })).concepts[0]?.body ?? "";
+      const obsDeepBody =
+        (await obsDesk.changes.read({ ids: ["deepcap"] })).concepts[0]?.body ?? "";
+
+      const notionDesk = await createTestDesk();
+      await importFrom(notionDesk.changes, "human:test", { source: "notion", path: notionDir });
+      const notionMdBody =
+        (await notionDesk.changes.read({ ids: ["bypass"] })).concepts[0]?.body ?? "";
+      const notionDeepBody =
+        (await notionDesk.changes.read({ ids: ["deepcap"] })).concepts[0]?.body ?? "";
+      const notionCsvBody =
+        (await notionDesk.changes.read({ ids: ["board"] })).concepts[0]?.body ?? "";
+
+      const dangerousTagRe =
+        /<\s*\/?\s*(script|style|iframe|object|embed|svg|form|noscript|template)\b/i;
+
+      for (const [label, body] of [
+        ["obsidian", obsBody],
+        ["notion-md", notionMdBody],
+      ] as const) {
+        // Code span and fenced block are preserved verbatim.
+        expect(body, label).toContain("`<scr<script>x</script>ipt>alert(1)</script>`");
+        expect(body, label).toContain("```html\n<scr<script>x</script>ipt>alert(1)</script>\n```");
+        // Safe markup outside code is preserved.
+        expect(body, label).toContain("Safe <b>bold</b> <!-- comment --> <https://example.com>");
+        // No HTML node in the parsed AST may contain a dangerous tag.
+        const htmlNodes = collectHtmlNodes(body);
+        for (const html of htmlNodes) {
+          expect(html, `${label} html node: ${html}`).not.toMatch(dangerousTagRe);
+        }
+        // Outside code blocks/spans, no live dangerous tags or attacker host survive.
+        const nonCodeParts: string[] = [];
+        transformOutsideCode(body, (seg) => {
+          nonCodeParts.push(seg);
+          return seg;
+        });
+        const nonCode = nonCodeParts.join("\n");
+        expect(nonCode, label).not.toMatch(dangerousTagRe);
+        expect(nonCode, label).not.toContain("e.example");
+      }
+
+      // Cap-hit deep nesting notes in both Obsidian and Notion .md: zero `<`, zero HTML nodes.
+      for (const [label, body] of [
+        ["obsidian-deepcap", obsDeepBody],
+        ["notion-deepcap", notionDeepBody],
+      ] as const) {
+        expect(body, label).not.toContain("<");
+        expect(body, label).toContain("&lt;");
+        expect(collectHtmlNodes(body), label).toEqual([]);
+      }
+
+      // Notion CSV table: zero HTML nodes anywhere, no live dangerous tags, benign tag escaped.
+      expect(collectHtmlNodes(notionCsvBody)).toEqual([]);
+      expect(notionCsvBody).not.toMatch(dangerousTagRe);
+      expect(notionCsvBody).not.toContain("e.example");
+      expect(notionCsvBody).toContain("&lt;b&gt;ok&lt;/b&gt;");
+      expect(notionCsvBody).toContain("&lt;scr");
+    });
+
+    it("handles 840 KB and 2 MB deeply nested '<scr<scr...' and cap-hitting inputs linearly in well under 5 s", async () => {
+      // 840 KB and 2 MB deeply nested `<scr<scr...<script></script>...ipt>ipt>`
+      const nestedScr840k = `${"<scr".repeat(105_000)}<script></script>${"ipt>".repeat(105_000)}`;
+      const nestedScr2m = `${"<scr".repeat(250_000)}<script></script>${"ipt>".repeat(250_000)}`;
+      // 840 KB and 2 MB cap-hitting `<emb<emb...<embed>...ed>ed>` (runs all 8 passes + fallback escape)
+      const nestedEmb840k = `<scr${"<emb".repeat(120_000)}<embed>${"ed>".repeat(120_000)}ipt>alert(1)`;
+      const nestedEmb2m = `<scr${"<emb".repeat(285_000)}<embed>${"ed>".repeat(285_000)}ipt>alert(1)`;
+
+      const t0 = performance.now();
+      const outScr840k = stripDangerousHtmlInMarkdown(nestedScr840k);
+      const outScr2m = stripDangerousHtmlInMarkdown(nestedScr2m);
+      const outEmb840k = stripDangerousHtmlInMarkdown(nestedEmb840k);
+      const outEmb2m = stripDangerousHtmlInMarkdown(nestedEmb2m);
+      expect(performance.now() - t0).toBeLessThan(5_000);
+
+      expect(outScr840k.toLowerCase()).not.toContain("<script");
+      expect(outScr2m.toLowerCase()).not.toContain("<script");
+      expect(outEmb840k).not.toContain("<");
+      expect(outEmb2m).not.toContain("<");
+
+      // Linearity check on cap-hitting nested input (4x size -> well under 10x time).
+      const small = `<scr${"<emb".repeat(30_000)}<embed>${"ed>".repeat(30_000)}ipt>`;
+      const large = `<scr${"<emb".repeat(120_000)}<embed>${"ed>".repeat(120_000)}ipt>`;
+      const tSmall = Math.max(
+        medianMs(() => stripDangerousHtmlInMarkdown(small)),
+        0.5,
+      );
+      const tLarge = medianMs(() => stripDangerousHtmlInMarkdown(large));
+      expect(tLarge / tSmall).toBeLessThan(10);
+
+      // End-to-end 840 KB deeply nested Obsidian import under 5 s.
+      const dir = await mkdtemp(join(tmpdir(), "loredesk-nested-840k-"));
+      cleanups.push(() => rm(dir, { recursive: true, force: true }));
+      await writeFile(join(dir, "Deep.md"), nestedEmb840k);
+      const tImp = performance.now();
+      const desk = await createTestDesk();
+      await importFrom(desk.changes, "human:test", { source: "obsidian", path: dir });
+      expect(performance.now() - tImp).toBeLessThan(5_000);
+      const body = (await desk.changes.read({ ids: ["deep"] })).concepts[0]?.body ?? "";
+      expect(body).not.toContain("<");
+      expect(body).toContain("&lt;");
     });
 
     it("handles 1-2 MB of unclosed tags in well under 5 s with linear scaling", () => {

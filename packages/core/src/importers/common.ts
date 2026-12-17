@@ -7,6 +7,17 @@ const SCHEME_PREFIX_RE = /^([a-z][a-z0-9+.-]*):/i;
 const ENCODED_BACKSLASH_RE = /%(?:25)*5c/i;
 const MAX_URL_DECODE_ROUNDS = 8;
 const MAX_LINK_PAREN_DEPTH = 32;
+/**
+ * Maximum fixpoint passes for `stripDangerousHtmlInMarkdown`.
+ *
+ * Normal Markdown reaches a fixpoint in 1 pass (unchanged) or 2 passes (after stripping
+ * or escaping once); nested tag/attribute reassembly (e.g. `<scr<script>x</script>ipt>`)
+ * converges in 2-3 passes. Capping at 8 matches `MAX_URL_DECODE_ROUNDS`, bounds worst-case
+ * work to O(8 * n) = O(n) even on adversarial inputs that peel one tag per pass, and if
+ * the 8th pass still mutates the output we escape every remaining `<` to `&lt;` so deeper
+ * nesting can never reassemble a live HTML tag or unsafe autolink.
+ */
+export const MAX_HTML_SANITIZE_PASSES = 8;
 
 /** Elements dropped completely (along with their content) when sanitizing raw HTML. */
 export const DANGEROUS_HTML_TAGS: ReadonlySet<string> = new Set([
@@ -863,20 +874,7 @@ function looksLikeAutolinkInner(inner: string): boolean {
   );
 }
 
-/**
- * Strips raw dangerous HTML elements (`<script>`, `<style>`, `<iframe>`, `<object>`,
- * `<embed>`, `<noscript>`, `<template>`, `<svg>`, `<form>`), inline `on*` event-handler
- * attributes, `srcdoc`, raw `<a href="unsafe">`/`<img src="unsafe">`, and unsafe Markdown
- * autolinks (`<javascript:...>`, `<//...>`, `</\...>`) in a single strictly O(n) pass.
- *
- * Unclosed dangerous elements (e.g. repeated `<script>x\n` with no closing tag) drop to
- * the end of the text, matching HTML5 raw-text element semantics and guaranteeing O(n) time.
- */
-export function stripDangerousHtmlInMarkdown(
-  text: string,
-  options: StripDangerousHtmlOptions = {},
-): string {
-  const escapeRemaining = options.escapeRemainingTags === true;
+function stripDangerousHtmlPass(text: string, escapeRemaining: boolean): string {
   if (!text.includes("<")) return text;
 
   const lastGt = text.lastIndexOf(">");
@@ -898,17 +896,25 @@ export function stripDangerousHtmlInMarkdown(
   };
 
   let out = "";
+  let emittedUntil = 0;
   let i = 0;
   let unwrappedAnchors = 0;
+
+  const replaceSpan = (start: number, end: number, replacement: string): void => {
+    if (start > emittedUntil) {
+      out += text.slice(emittedUntil, start);
+    }
+    if (replacement !== "") {
+      out += replacement;
+    }
+    emittedUntil = end;
+    i = end;
+  };
 
   while (i < len) {
     const lt = text.indexOf("<", i);
     if (lt === -1 || lt >= lastGt) {
-      out += text.slice(i);
       break;
-    }
-    if (lt > i) {
-      out += text.slice(i, lt);
     }
 
     // HTML comment: <!-- ... -->
@@ -917,14 +923,14 @@ export function stripDangerousHtmlInMarkdown(
       if (lt + 4 <= lastCommentEnd) {
         const end = text.indexOf("-->", lt + 4);
         if (end !== -1) {
-          if (!escapeRemaining) {
-            out += text.slice(lt, end + 3);
+          if (escapeRemaining) {
+            replaceSpan(lt, end + 3, "");
+          } else {
+            i = end + 3;
           }
-          i = end + 3;
           continue;
         }
       }
-      out += "<";
       i = lt + 1;
       continue;
     }
@@ -935,11 +941,12 @@ export function stripDangerousHtmlInMarkdown(
       let pos = lt + 2;
       while (pos < len && text[pos] !== ">" && text[pos] !== "<") pos++;
       if (pos < len && text[pos] === ">") {
-        const raw = text.slice(lt, pos + 1);
-        out += escapeRemaining ? escapeAngleBrackets(raw) : raw;
-        i = pos + 1;
+        if (escapeRemaining) {
+          replaceSpan(lt, pos + 1, escapeAngleBrackets(text.slice(lt, pos + 1)));
+        } else {
+          i = pos + 1;
+        }
       } else {
-        out += text.slice(lt, pos);
         i = pos;
       }
       continue;
@@ -956,17 +963,19 @@ export function stripDangerousHtmlInMarkdown(
         if (pos < len && text[pos] === ">") {
           const tagEnd = pos + 1;
           if (DANGEROUS_HTML_TAGS.has(closeTag)) {
-            i = tagEnd;
+            replaceSpan(lt, tagEnd, "");
             continue;
           }
           if (closeTag === "a" && unwrappedAnchors > 0) {
             unwrappedAnchors--;
-            i = tagEnd;
+            replaceSpan(lt, tagEnd, "");
             continue;
           }
-          const raw = text.slice(lt, tagEnd);
-          out += escapeRemaining ? escapeAngleBrackets(raw) : raw;
-          i = tagEnd;
+          if (escapeRemaining) {
+            replaceSpan(lt, tagEnd, escapeAngleBrackets(text.slice(lt, tagEnd)));
+          } else {
+            i = tagEnd;
+          }
           continue;
         }
       }
@@ -983,11 +992,10 @@ export function stripDangerousHtmlInMarkdown(
       if (autoPos < len && text[autoPos] === ">") {
         const inner = text.slice(lt + 1, autoPos);
         if (looksLikeAutolinkInner(inner) && classifyUrlScheme(inner) === "unsafe") {
-          i = autoPos + 1;
+          replaceSpan(lt, autoPos + 1, "");
           continue;
         }
       }
-      out += "<";
       i = lt + 1;
       continue;
     }
@@ -1007,11 +1015,10 @@ export function stripDangerousHtmlInMarkdown(
       if (autoPos < len && text[autoPos] === ">") {
         const inner = text.slice(lt + 1, autoPos);
         if (looksLikeAutolinkInner(inner) && classifyUrlScheme(inner) === "unsafe") {
-          i = autoPos + 1;
+          replaceSpan(lt, autoPos + 1, "");
           continue;
         }
       }
-      out += "<";
       i = lt + 1;
       continue;
     }
@@ -1038,23 +1045,20 @@ export function stripDangerousHtmlInMarkdown(
         if (looksLikeAutolinkInner(inner)) {
           const kind = classifyUrlScheme(inner);
           if (kind === "unsafe") {
-            i = autoPos + 1;
+            replaceSpan(lt, autoPos + 1, "");
             continue;
           }
           // Safe external autolink (<https://...>, <mailto:...>) stays intact.
-          out += text.slice(lt, autoPos + 1);
           i = autoPos + 1;
           continue;
         }
       }
-      out += text.slice(lt, pos);
       i = pos;
       continue;
     }
 
     // Valid HTML tag name must be followed by whitespace, `>`, or `/`.
     if (delim !== ">" && delim !== "/" && !isAsciiWhitespace(delim)) {
-      out += text.slice(lt, pos);
       i = pos;
       continue;
     }
@@ -1179,29 +1183,26 @@ export function stripDangerousHtmlInMarkdown(
     }
 
     if (abortedUnclosedQuote) {
-      out += "<";
       i = lt + 1;
       continue;
     }
     if (tagEnd === -1) {
-      const stop = abortedAt === -1 ? len : abortedAt;
-      out += text.slice(lt, stop);
-      i = stop;
+      i = abortedAt === -1 ? len : abortedAt;
       continue;
     }
 
     if (DANGEROUS_HTML_TAGS.has(tag)) {
-      if (!selfClosing && !DANGEROUS_VOID_TAGS.has(tag)) {
-        i = skipDangerousHtmlSubtree(text, tag, tagEnd);
-      } else {
-        i = tagEnd;
-      }
+      const end =
+        !selfClosing && !DANGEROUS_VOID_TAGS.has(tag)
+          ? skipDangerousHtmlSubtree(text, tag, tagEnd)
+          : tagEnd;
+      replaceSpan(lt, end, "");
       continue;
     }
 
     if (tag === "a" && hrefValue !== undefined && classifyUrlScheme(hrefValue) === "unsafe") {
       if (!selfClosing) unwrappedAnchors++;
-      i = tagEnd;
+      replaceSpan(lt, tagEnd, "");
       continue;
     }
 
@@ -1210,7 +1211,11 @@ export function stripDangerousHtmlInMarkdown(
       srcValue !== undefined &&
       classifyUrlScheme(srcValue, { isImage: true }) === "unsafe"
     ) {
-      out += altValue !== undefined ? decodeHtmlEntities(altValue) : "";
+      replaceSpan(lt, tagEnd, altValue !== undefined ? decodeHtmlEntities(altValue) : "");
+      continue;
+    }
+
+    if (dropSpans.length === 0 && !escapeRemaining) {
       i = tagEnd;
       continue;
     }
@@ -1228,11 +1233,50 @@ export function stripDangerousHtmlInMarkdown(
       reconstructed += text.slice(pieceStart, tagEnd);
     }
 
-    out += escapeRemaining ? escapeAngleBrackets(reconstructed) : reconstructed;
-    i = tagEnd;
+    replaceSpan(lt, tagEnd, escapeRemaining ? escapeAngleBrackets(reconstructed) : reconstructed);
   }
 
+  if (emittedUntil === 0) return text;
+  if (emittedUntil < len) out += text.slice(emittedUntil);
   return out;
+}
+
+/**
+ * Strips raw dangerous HTML elements (`<script>`, `<style>`, `<iframe>`, `<object>`,
+ * `<embed>`, `<noscript>`, `<template>`, `<svg>`, `<form>`), inline `on*` event-handler
+ * attributes, `srcdoc`, raw `<a href="unsafe">`/`<img src="unsafe">`, and unsafe Markdown
+ * autolinks (`<javascript:...>`, `<//...>`, `</\...>`) by repeating a strictly O(n) pass
+ * until a fixpoint is reached (capped at `MAX_HTML_SANITIZE_PASSES = 8` passes, O(n) total).
+ *
+ * Unclosed dangerous elements (e.g. repeated `<script>x\n` with no closing tag) drop to
+ * the end of the text, matching HTML5 raw-text element semantics. If the iteration cap is
+ * reached while the final pass still changed the output and `<` remains, every remaining
+ * `<` is escaped to `&lt;` so deeply nested tags (e.g. `<scr<scr...`) become literal
+ * CommonMark text and cannot reassemble into a live tag or unsafe autolink.
+ */
+export function stripDangerousHtmlInMarkdown(
+  text: string,
+  options: StripDangerousHtmlOptions = {},
+): string {
+  const escapeRemaining = options.escapeRemainingTags === true;
+  if (!text.includes("<")) return text;
+
+  let current = text;
+  for (let pass = 0; pass < MAX_HTML_SANITIZE_PASSES; pass++) {
+    const next = stripDangerousHtmlPass(current, escapeRemaining);
+    if (next === current) {
+      return current;
+    }
+    current = next;
+    if (!current.includes("<")) {
+      return current;
+    }
+  }
+
+  // Iteration cap reached while the last pass still changed the output: escape every
+  // remaining `<` to `&lt;` (safe in both Markdown and CSV cells, which backslash-escape
+  // `\` afterward) so CommonMark parses it as literal text with zero HTML nodes.
+  return current.replaceAll("<", "&lt;");
 }
 
 export interface ParsedMarkdownLink {

@@ -30,6 +30,7 @@ export {
   formatMarkdownLink,
   type IdAllocationInput,
   type IdAllocationResult,
+  MAX_HTML_SANITIZE_PASSES,
   type ParsedMarkdownLink,
   relativeConceptLink,
   resolveRelativePosixPath,
