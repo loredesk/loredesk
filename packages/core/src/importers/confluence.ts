@@ -17,12 +17,12 @@ import {
 } from "./common.js";
 import {
   elementText,
-  findAllElements,
   findElement,
   type HtmlElementNode,
   hasClass,
   htmlNodeToMarkdown,
   parseHtml,
+  sanitizeHtmlTextForMarkdown,
 } from "./html.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
@@ -117,6 +117,35 @@ function extractTitleAndSpace(
   return spaceLabel !== undefined ? { title, spaceLabel } : { title };
 }
 
+/**
+ * Collects outermost elements matching `predicate` under `root` in document order
+ * without descending into already-matched subtrees (iterative, O(N) total work).
+ */
+function findOutermostElements(
+  root: HtmlElementNode,
+  predicate: (el: HtmlElementNode) => boolean,
+): HtmlElementNode[] {
+  const out: HtmlElementNode[] = [];
+  const stack: HtmlElementNode[] = [];
+  for (let idx = root.children.length - 1; idx >= 0; idx--) {
+    const child = root.children[idx];
+    if (child && child.kind === "element") stack.push(child);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop();
+    if (!el) continue;
+    if (predicate(el)) {
+      out.push(el);
+      continue;
+    }
+    for (let idx = el.children.length - 1; idx >= 0; idx--) {
+      const child = el.children[idx];
+      if (child && child.kind === "element") stack.push(child);
+    }
+  }
+  return out;
+}
+
 function extractBreadcrumbs(doc: HtmlElementNode): BreadcrumbItem[] {
   const list =
     findElement(doc, (el) => el.tag === "ol" && el.attrs.id === "breadcrumbs") ??
@@ -124,7 +153,7 @@ function extractBreadcrumbs(doc: HtmlElementNode): BreadcrumbItem[] {
   if (!list) return [];
 
   const items: BreadcrumbItem[] = [];
-  for (const li of findAllElements(list, (el) => el.tag === "li")) {
+  for (const li of findOutermostElements(list, (el) => el.tag === "li")) {
     const link = findElement(li, (el) => el.tag === "a");
     const text = elementText(link ?? li)
       .replace(/\s+/g, " ")
@@ -142,55 +171,112 @@ function extractLabels(doc: HtmlElementNode): string[] {
     findElement(doc, (el) => hasClass(el, "page-labels"));
   if (!labelSection) return [];
   const tags: string[] = [];
-  for (const el of findAllElements(
+  const seen = new Set<string>();
+  for (const el of findOutermostElements(
     labelSection,
     (node) => hasClass(node, "aui-label") || hasClass(node, "label"),
   )) {
     const text = elementText(el).replace(/\s+/g, " ").trim();
-    if (text !== "" && !tags.includes(text)) tags.push(text);
+    if (text !== "" && !seen.has(text)) {
+      seen.add(text);
+      tags.push(text);
+    }
   }
   return tags;
 }
 
-function isConfluenceAttachmentsSection(el: HtmlElementNode): boolean {
-  if (el.attrs.id === "attachments") return true;
-  if (!hasClass(el, "pageSection")) return false;
-  if (findElement(el, (child) => child.attrs.id === "attachments")) return true;
-  const heading = findElement(
-    el,
-    (child) =>
-      child.tag === "h1" ||
-      child.tag === "h2" ||
-      child.tag === "h3" ||
-      hasClass(child, "pageSectionTitle"),
-  );
-  if (heading && /^attachments\b/i.test(elementText(heading).trim())) {
-    return true;
-  }
-  return false;
+function isConfluenceSectionHeading(el: HtmlElementNode): boolean {
+  return el.tag === "h1" || el.tag === "h2" || el.tag === "h3" || hasClass(el, "pageSectionTitle");
 }
 
-function shouldSkipConfluenceElement(el: HtmlElementNode): boolean {
-  const id = el.attrs.id ?? "";
-  if (
-    id.startsWith("page-metadata") ||
-    id === "breadcrumbs" ||
-    id === "title-heading" ||
-    id === "footer" ||
-    id === "footer-logo" ||
-    id === "likes-and-labels-container" ||
-    id === "labels-section"
-  ) {
-    return true;
+/**
+ * Precomputes all Confluence `pageSection` elements that represent an Attachments section
+ * in a single iterative post-order pass (O(N)) so nested `.pageSection` elements never
+ * trigger quadratic subtree rescans during rendering.
+ */
+function findConfluenceAttachmentsSections(root: HtmlElementNode): Set<HtmlElementNode> {
+  const result = new Set<HtmlElementNode>();
+  const postOrder: HtmlElementNode[] = [];
+  const walkStack: HtmlElementNode[] = [root];
+  while (walkStack.length > 0) {
+    const node = walkStack.pop();
+    if (!node) continue;
+    postOrder.push(node);
+    for (const child of node.children) {
+      if (child.kind === "element") walkStack.push(child);
+    }
   }
-  if (
-    hasClass(el, "page-metadata") ||
-    hasClass(el, "page-metadata-modification-info") ||
-    hasClass(el, "breadcrumbs")
-  ) {
-    return true;
+
+  const hasAttachmentsDesc = new Map<HtmlElementNode, boolean>();
+  const firstHeadingDesc = new Map<HtmlElementNode, HtmlElementNode | undefined>();
+  const headingIsAttachments = new Map<HtmlElementNode, boolean>();
+
+  for (let i = postOrder.length - 1; i >= 0; i--) {
+    const node = postOrder[i];
+    if (!node) continue;
+
+    let descHasAttachments = false;
+    let descFirstHeading: HtmlElementNode | undefined;
+
+    for (const child of node.children) {
+      if (child.kind !== "element") continue;
+      if (child.attrs.id === "attachments" || hasAttachmentsDesc.get(child)) {
+        descHasAttachments = true;
+      }
+      if (descFirstHeading === undefined) {
+        if (isConfluenceSectionHeading(child)) {
+          descFirstHeading = child;
+        } else {
+          descFirstHeading = firstHeadingDesc.get(child);
+        }
+      }
+    }
+
+    if (hasClass(node, "pageSection")) {
+      if (descHasAttachments) {
+        result.add(node);
+      } else if (descFirstHeading !== undefined) {
+        let isAttHeading = headingIsAttachments.get(descFirstHeading);
+        if (isAttHeading === undefined) {
+          isAttHeading = /^attachments\b/i.test(elementText(descFirstHeading).trim());
+          headingIsAttachments.set(descFirstHeading, isAttHeading);
+        }
+        if (isAttHeading) result.add(node);
+      }
+    }
+
+    if (descHasAttachments) hasAttachmentsDesc.set(node, true);
+    if (descFirstHeading !== undefined) firstHeadingDesc.set(node, descFirstHeading);
   }
-  return isConfluenceAttachmentsSection(el);
+
+  return result;
+}
+
+function createConfluenceSkipPredicate(root: HtmlElementNode): (el: HtmlElementNode) => boolean {
+  const attachmentSections = findConfluenceAttachmentsSections(root);
+  return (el: HtmlElementNode): boolean => {
+    const id = el.attrs.id ?? "";
+    if (
+      id === "attachments" ||
+      id.startsWith("page-metadata") ||
+      id === "breadcrumbs" ||
+      id === "title-heading" ||
+      id === "footer" ||
+      id === "footer-logo" ||
+      id === "likes-and-labels-container" ||
+      id === "labels-section"
+    ) {
+      return true;
+    }
+    if (
+      hasClass(el, "page-metadata") ||
+      hasClass(el, "page-metadata-modification-info") ||
+      hasClass(el, "breadcrumbs")
+    ) {
+      return true;
+    }
+    return attachmentSections.has(el);
+  };
 }
 
 /**
@@ -323,7 +409,7 @@ export function convertConfluence(
   });
 
   const allocated = allocateConceptIds(allocationInputs);
-  warnings.push(...allocated.warnings);
+  for (const w of allocated.warnings) warnings.push(w);
 
   const conceptByRelLower = new Map<string, string>();
   const conceptByBasenameLower = new Map<string, string>();
@@ -355,15 +441,19 @@ export function convertConfluence(
       page.doc;
 
     const body = htmlNodeToMarkdown(mainContent, {
-      shouldSkipElement: shouldSkipConfluenceElement,
+      shouldSkipElement: createConfluenceSkipPredicate(mainContent),
       resolveLink: (rawHref, label) => {
         const href = rawHref.trim();
         if (href === "") return label;
 
         const schemeKind = classifyUrlScheme(href);
         if (schemeKind === "unsafe") return label;
-        if (href.startsWith("#")) return formatMarkdownLink(label || href, href);
-        if (schemeKind === "safe-external") return formatMarkdownLink(label || href, href);
+        if (href.startsWith("#")) {
+          return formatMarkdownLink(label || sanitizeHtmlTextForMarkdown(href), href);
+        }
+        if (schemeKind === "safe-external") {
+          return formatMarkdownLink(label || sanitizeHtmlTextForMarkdown(href), href);
+        }
 
         const hashIdx = href.indexOf("#");
         const pathOnly = stripQuery(hashIdx === -1 ? href : href.slice(0, hashIdx));
@@ -388,7 +478,8 @@ export function convertConfluence(
         }
 
         if (targetId) {
-          const targetLabel = label || titleByConceptId.get(targetId) || decoded;
+          const fallbackLabel = titleByConceptId.get(targetId) || decoded;
+          const targetLabel = label || sanitizeHtmlTextForMarkdown(fallbackLabel);
           return formatMarkdownLink(targetLabel, relativeConceptLink(conceptId, targetId, anchor));
         }
 

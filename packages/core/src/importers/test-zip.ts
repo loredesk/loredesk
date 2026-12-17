@@ -14,6 +14,10 @@ export interface TestZipEntry {
   overrideUncompressedSize?: number;
   /** Override CRC-32 in headers (for corrupt CRC tests). */
   overrideCrc?: number;
+  /** Point this central-directory entry at an existing local header offset (for overlap tests). */
+  overrideLocalHeaderOffset?: number;
+  /** Pre-compressed payload bytes (skips `deflateRawSync` when set). */
+  compressedData?: Uint8Array;
 }
 
 /**
@@ -33,23 +37,33 @@ export function buildTestZip(entries: readonly TestZipEntry[], comment = ""): Ui
     const flags = entry.flags ?? 0;
     const externalAttrs = entry.externalAttrs ?? 0o100644 << 16;
 
-    const compressed = method === 8 ? deflateRawSync(rawData) : rawData;
+    const compressed =
+      entry.compressedData !== undefined
+        ? Buffer.from(entry.compressedData)
+        : method === 8
+          ? deflateRawSync(rawData)
+          : rawData;
     const crc = entry.overrideCrc ?? crc32(rawData) >>> 0;
     const uncompressedSize = entry.overrideUncompressedSize ?? rawData.byteLength;
     const compressedSize = compressed.byteLength;
+    const entryOffset = entry.overrideLocalHeaderOffset ?? offset;
 
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0);
-    lh.writeUInt16LE(20, 4); // version needed
-    lh.writeUInt16LE(flags, 6);
-    lh.writeUInt16LE(method, 8);
-    lh.writeUInt16LE(0, 10); // mod time
-    lh.writeUInt16LE(0, 12); // mod date
-    lh.writeUInt32LE(crc, 14);
-    lh.writeUInt32LE(compressedSize, 18);
-    lh.writeUInt32LE(uncompressedSize, 22);
-    lh.writeUInt16LE(nameBuf.byteLength, 26);
-    lh.writeUInt16LE(0, 28); // extra len
+    if (entry.overrideLocalHeaderOffset === undefined) {
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(20, 4); // version needed
+      lh.writeUInt16LE(flags, 6);
+      lh.writeUInt16LE(method, 8);
+      lh.writeUInt16LE(0, 10); // mod time
+      lh.writeUInt16LE(0, 12); // mod date
+      lh.writeUInt32LE(crc, 14);
+      lh.writeUInt32LE(compressedSize, 18);
+      lh.writeUInt32LE(uncompressedSize, 22);
+      lh.writeUInt16LE(nameBuf.byteLength, 26);
+      lh.writeUInt16LE(0, 28); // extra len
+      localParts.push(lh, nameBuf, compressed);
+      offset += lh.byteLength + nameBuf.byteLength + compressed.byteLength;
+    }
 
     const cd = Buffer.alloc(46);
     cd.writeUInt32LE(0x02014b50, 0);
@@ -68,11 +82,9 @@ export function buildTestZip(entries: readonly TestZipEntry[], comment = ""): Ui
     cd.writeUInt16LE(0, 34); // disk start
     cd.writeUInt16LE(0, 36); // internal attrs
     cd.writeUInt32LE(externalAttrs >>> 0, 38);
-    cd.writeUInt32LE(offset, 42);
+    cd.writeUInt32LE(entryOffset, 42);
 
-    localParts.push(lh, nameBuf, compressed);
     cdParts.push(cd, nameBuf);
-    offset += lh.byteLength + nameBuf.byteLength + compressed.byteLength;
   }
 
   const cdBuf = Buffer.concat(cdParts);

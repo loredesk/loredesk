@@ -1,6 +1,8 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Nodes } from "mdast";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTestDesk } from "../testing.js";
 import {
@@ -296,6 +298,38 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
       expect(body).not.toContain("x)");
       expect(body).not.toContain("javascript:");
       expect(body).not.toContain("evil.example");
+    });
+
+    it("keeps entity-encoded HTML as literal text while stripping raw <script> in Obsidian and Notion", () => {
+      const md = [
+        "# Page",
+        "&lt;script&gt;alert(1)&lt;/script&gt;",
+        "<script>alert(2)</script>",
+        "&lt;b&gt;literal&lt;/b&gt;",
+      ].join("\n\n");
+
+      const obs = convertObsidian([{ path: "Page.md", bytes: enc.encode(md) }]);
+      const notion = convertNotion([
+        { path: "Page 0123456789abcdef0123456789abcdef.md", bytes: enc.encode(md) },
+      ]);
+
+      for (const content of [obs.files[0]?.content ?? "", notion.files[0]?.content ?? ""]) {
+        const body = content.split("---\n").slice(2).join("---\n");
+        expect(body).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+        expect(body).toContain("&lt;b&gt;literal&lt;/b&gt;");
+        expect(body).not.toContain("alert(2)");
+        expect(body).not.toContain("<script>");
+
+        const htmlNodes: Nodes[] = [];
+        const visit = (n: Nodes): void => {
+          if (n.type === "html") htmlNodes.push(n);
+          if ("children" in n) {
+            for (const child of n.children) visit(child as Nodes);
+          }
+        };
+        visit(fromMarkdown(body));
+        expect(htmlNodes).toEqual([]);
+      }
     });
   });
 });

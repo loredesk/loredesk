@@ -26,6 +26,7 @@ export {
   type DecodeHtmlEntitiesOptions,
   decodeHtmlEntities,
   decodeUtf8,
+  escapeLtForMarkdown,
   formatMarkdownLink,
   type IdAllocationInput,
   type IdAllocationResult,
@@ -43,7 +44,17 @@ export {
   type UrlClassification,
 } from "./common.js";
 export { convertConfluence } from "./confluence.js";
-export { escapeMarkdownTableCell, parseCsv, sanitizeCsvTableCell } from "./csv.js";
+export {
+  type CsvParseLimits,
+  type CsvParseResult,
+  escapeMarkdownTableCell,
+  MAX_CSV_CELLS,
+  MAX_CSV_COLUMNS,
+  MAX_CSV_ROWS,
+  parseCsv,
+  parseCsvBounded,
+  sanitizeCsvTableCell,
+} from "./csv.js";
 export {
   elementText,
   findAllElements,
@@ -57,6 +68,7 @@ export {
   htmlToMarkdown,
   MAX_HTML_NESTING_DEPTH,
   parseHtml,
+  sanitizeHtmlTextForMarkdown,
 } from "./html.js";
 export { convertNotion, stripNotionIdSuffix } from "./notion.js";
 export { convertObsidian } from "./obsidian.js";
@@ -70,6 +82,7 @@ export {
   type ImportFromOptions,
   type ImportFromResult,
   type ImportSourceFormat,
+  MAX_SOURCE_ENTRIES,
   MAX_SOURCE_FILE_BYTES,
   MAX_SOURCE_FILES,
   MAX_SOURCE_TOTAL_BYTES,

@@ -17,7 +17,7 @@ import {
   stripUnsafeMarkdownLinks,
   transformOutsideCode,
 } from "./common.js";
-import { parseCsv, sanitizeCsvTableCell } from "./csv.js";
+import { MAX_CSV_CELLS, parseCsvBounded, sanitizeCsvTableCell } from "./csv.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
 const ATTACHMENT_REASON = "attachment (binary files are not imported)";
@@ -155,6 +155,7 @@ function extractNotionTitleAndProperties(
   }
 
   const tags: string[] = [];
+  const seenTags = new Set<string>();
   const notionProps: Record<string, string> = {};
 
   if (allLookLikeProps && candidateProps.length > 0 && h1Title !== undefined) {
@@ -162,7 +163,10 @@ function extractNotionTitleAndProperties(
       if (key.toLowerCase() === "tags" || key.toLowerCase() === "tag") {
         for (const part of value.split(",")) {
           const clean = part.trim().replace(/^#+/, "").trim();
-          if (clean !== "" && !tags.includes(clean)) tags.push(clean);
+          if (clean !== "" && !seenTags.has(clean)) {
+            seenTags.add(clean);
+            tags.push(clean);
+          }
         }
       } else {
         notionProps[key] = value;
@@ -229,8 +233,11 @@ export function convertNotion(
     relPath: string;
     baseStem: string;
     bytes: Uint8Array;
+    rows: string[][];
+    maxColumns: number;
   }[] = [];
   const supersededCsvToAll = new Map<string, string>();
+  const maxCells = options.csvLimits?.maxCells ?? MAX_CSV_CELLS;
 
   for (const entry of rawCsvEntries) {
     const { baseStem, isAll } = stripCsvStem(entry.relPath.slice(0, -4));
@@ -239,7 +246,40 @@ export function convertNotion(
       supersededCsvToAll.set(entry.relPath.toLowerCase(), `${baseStem}_all.csv`.toLowerCase());
       continue;
     }
-    csvEntries.push({ ...entry, baseStem });
+
+    const parsed = parseCsvBounded(decodeUtf8(entry.bytes), options.csvLimits);
+    if (!parsed.ok) {
+      skipped.push({ path: entry.origPath, reason: parsed.reason });
+      continue;
+    }
+
+    // Also guard against header-width padding amplification (e.g. wide header + many 1-cell rows).
+    if (parsed.rows.length > 0) {
+      const headerWidth = parsed.rows[0]?.length ?? 0;
+      let emittedCells = parsed.maxColumns;
+      let exceedsCells = emittedCells > maxCells;
+      if (!exceedsCells) {
+        for (let r = 1; r < parsed.rows.length; r++) {
+          const rowLen = parsed.rows[r]?.length ?? 0;
+          emittedCells += Math.max(rowLen, headerWidth);
+          if (emittedCells > maxCells) {
+            exceedsCells = true;
+            break;
+          }
+        }
+      }
+      if (exceedsCells) {
+        skipped.push({ path: entry.origPath, reason: `CSV exceeds cell limit (${maxCells})` });
+        continue;
+      }
+    }
+
+    csvEntries.push({
+      ...entry,
+      baseStem,
+      rows: parsed.rows,
+      maxColumns: parsed.maxColumns,
+    });
   }
 
   const allocationInputs = [
@@ -254,7 +294,7 @@ export function convertNotion(
   ];
 
   const allocated = allocateConceptIds(allocationInputs);
-  warnings.push(...allocated.warnings);
+  for (const w of allocated.warnings) warnings.push(w);
 
   // Build case-insensitive link lookup map (including superseded CSV aliases and Notion 32-hex ids).
   const idByRelPathLower = new Map<string, string>();
@@ -399,16 +439,26 @@ export function convertNotion(
     if (!conceptId) continue;
     const leaf = entry.baseStem.split("/").pop() ?? entry.baseStem;
     const title = stripNotionIdSuffix(leaf).clean;
-    const rows = parseCsv(decodeUtf8(entry.bytes));
+    const rows = entry.rows;
     const rowLookup = rowLookupByFolder.get(entry.baseStem.toLowerCase());
 
     let body = "";
     if (rows.length > 0) {
-      const colCount = Math.max(...rows.map((r) => r.length));
+      let colCount = 0;
+      for (const r of rows) {
+        if (r.length > colCount) colCount = r.length;
+      }
       if (colCount > 0) {
-        const formatRow = (cells: readonly string[], isDataRow: boolean): string => {
+        const headerRow = rows[0] ?? [];
+        const headerWidth = headerRow.length;
+
+        const formatRow = (
+          cells: readonly string[],
+          targetWidth: number,
+          isDataRow: boolean,
+        ): string => {
           const out: string[] = [];
-          for (let c = 0; c < colCount; c++) {
+          for (let c = 0; c < targetWidth; c++) {
             const rawCell = cells[c] ?? "";
             const sanitized = sanitizeCsvTableCell(rawCell);
             if (isDataRow && c === 0 && rowLookup) {
@@ -428,10 +478,18 @@ export function convertNotion(
           return `| ${out.join(" | ")} |`;
         };
 
-        const header = formatRow(rows[0] ?? [], false);
-        const separator = `| ${Array<string>(colCount).fill("---").join(" | ")} |`;
-        const dataLines = rows.slice(1).map((r) => formatRow(r, true));
-        body = `${[header, separator, ...dataLines].join("\n")}\n`;
+        // Header and separator span the widest row so GFM preserves extra columns on wider rows,
+        // while shorter data rows only pad to the header width to avoid quadratic amplification.
+        const lines: string[] = [
+          formatRow(headerRow, colCount, false),
+          `| ${Array<string>(colCount).fill("---").join(" | ")} |`,
+        ];
+        for (let r = 1; r < rows.length; r++) {
+          const dataRow = rows[r] ?? [];
+          const targetWidth = Math.max(dataRow.length, headerWidth);
+          lines.push(formatRow(dataRow, targetWidth, true));
+        }
+        body = `${lines.join("\n")}\n`;
       }
     }
 

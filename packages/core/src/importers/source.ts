@@ -10,7 +10,7 @@ import {
   type SourceFile,
   type SourceLimits,
 } from "./types.js";
-import { readZipBytes } from "./zip.js";
+import { readZipBytes, type ZipReadState } from "./zip.js";
 
 function comparePaths(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -64,7 +64,12 @@ export async function readSource(
     }
     const raw = await readFile(sourcePath);
     const label = stripZipExtension(basename(sourcePath)) || sourcePath;
-    return readZipWithOneNestedLevel(raw, label, { maxFiles, maxFileBytes, maxTotalBytes });
+    return readZipWithOneNestedLevel(raw, label, {
+      ...limits,
+      maxFiles,
+      maxFileBytes,
+      maxTotalBytes,
+    });
   }
 
   if (!rootStat.isDirectory()) {
@@ -171,7 +176,15 @@ export function readZipWithOneNestedLevel(
   label: string,
   limits: SourceLimits = {},
 ): ReadSourceResult {
-  const outer = readZipBytes(bytes, limits);
+  // Share ONE cumulative budget (file count, total bytes, processed entries) across the
+  // outer archive and any nested Notion part archives so nesting cannot double the caps.
+  const sharedState: ZipReadState = {
+    fileCount: 0,
+    totalBytes: 0,
+    processedEntries: 0,
+    seenPaths: new Map<string, string>(),
+  };
+  const outer = readZipBytes(bytes, limits, sharedState);
   const isNestedZipContainer =
     outer.files.length > 0 &&
     outer.files.every((f) => !f.path.includes("/") && f.path.toLowerCase().endsWith(".zip"));
@@ -181,15 +194,16 @@ export function readZipWithOneNestedLevel(
     return { files: outer.files, skipped: outer.skipped, label };
   }
 
-  // Share one cumulative budget and deduplication map across all nested part archives.
-  const sharedState = { fileCount: 0, totalBytes: 0, seenPaths: new Map<string, string>() };
+  // Outer `.zip` part filenames don't collide with inner file paths; reset only `seenPaths`
+  // while keeping cumulative `fileCount`, `totalBytes`, and `processedEntries`.
+  sharedState.seenPaths = new Map<string, string>();
   const mergedFiles: SourceFile[] = [];
   const mergedSkipped: SkippedSourceItem[] = [...outer.skipped];
 
   for (const part of outer.files) {
     const inner = readZipBytes(part.bytes, limits, sharedState);
-    mergedFiles.push(...inner.files);
-    mergedSkipped.push(...inner.skipped);
+    for (const f of inner.files) mergedFiles.push(f);
+    for (const s of inner.skipped) mergedSkipped.push(s);
   }
 
   mergedFiles.sort((a, b) => comparePaths(a.path, b.path));

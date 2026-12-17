@@ -459,7 +459,39 @@ export function formatMarkdownLink(label: string, target: string): string {
   return `[${safeLabel}](${safeTarget})`;
 }
 
-/** Extracts the clean filename for an attachment placeholder (no newlines or brackets). */
+/**
+ * Escapes every `<` in text with a backslash (`\<`) so CommonMark treats it as literal
+ * text rather than raw HTML or a Markdown autolink. Any immediately preceding run of `k`
+ * backslashes is doubled (`2k + 1` backslashes before `<`) so `\<` can never pair with a
+ * preceding backslash into `\\<` (which CommonMark would parse as an escaped `\` followed
+ * by an active `<`). Strictly O(n) time.
+ */
+export function escapeLtForMarkdown(text: string): string {
+  if (!text.includes("<")) return text;
+  let out = "";
+  let cursor = 0;
+  const len = text.length;
+  while (cursor < len) {
+    const lt = text.indexOf("<", cursor);
+    if (lt === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    let bsStart = lt;
+    while (bsStart > cursor && text.charCodeAt(bsStart - 1) === 92 /* \ */) {
+      bsStart--;
+    }
+    const bsCount = lt - bsStart;
+    if (bsStart > cursor) {
+      out += text.slice(cursor, bsStart);
+    }
+    out += `${"\\".repeat(bsCount * 2 + 1)}<`;
+    cursor = lt + 1;
+  }
+  return out;
+}
+
+/** Extracts the clean filename for an attachment placeholder (no newlines, brackets, or raw `<`). */
 export function attachmentPlaceholder(rawPath: string): string {
   let decoded = rawPath;
   try {
@@ -469,7 +501,9 @@ export function attachmentPlaceholder(rawPath: string): string {
   }
   const withoutQuery = stripQueryAndHash(decoded);
   const normalized = trimTrailingChar(withoutQuery.replaceAll("\\", "/"), "/");
-  const name = (normalized.split("/").pop() ?? normalized).replace(/[\r\n[\]]+/g, " ").trim();
+  const name = escapeLtForMarkdown(
+    (normalized.split("/").pop() ?? normalized).replace(/[\r\n[\]]+/g, " ").trim(),
+  );
   return `[attachment: ${name || "file"}]`;
 }
 

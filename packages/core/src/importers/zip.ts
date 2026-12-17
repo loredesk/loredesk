@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { crc32, inflateRawSync } from "node:zlib";
+import { crc32, inflateRawSync, constants as zlibConstants } from "node:zlib";
 import { LoredeskError } from "../errors.js";
 import { trimTrailingChar } from "./common.js";
 import {
@@ -37,8 +37,17 @@ export interface ZipReadResult {
 export interface ZipReadState {
   fileCount: number;
   totalBytes: number;
+  /** Total central-directory entries processed across this archive (and any nested parts). */
+  processedEntries?: number;
   /** Maps normalized archive path -> first raw ZIP entry name (for deduplication). */
   seenPaths?: Map<string, string>;
+}
+
+function formatByteLimit(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${Math.round(bytes / (1024 * 1024))} MiB`;
+  }
+  return `${bytes} bytes`;
 }
 
 /**
@@ -101,10 +110,14 @@ export function readZipBytes(
   state: ZipReadState = { fileCount: 0, totalBytes: 0 },
 ): ZipReadResult {
   const maxFiles = limits.maxFiles ?? MAX_SOURCE_FILES;
+  const maxEntries = limits.maxEntries ?? Math.max(maxFiles * 2, maxFiles);
   const maxFileBytes = limits.maxFileBytes ?? MAX_SOURCE_FILE_BYTES;
   const maxTotalBytes = limits.maxTotalBytes ?? MAX_SOURCE_TOTAL_BYTES;
   const seenPaths = state.seenPaths ?? new Map<string, string>();
   state.seenPaths = seenPaths;
+  state.processedEntries = state.processedEntries ?? 0;
+  // Local header offsets are relative to the current ZIP archive (not shared across nested parts).
+  const seenLocalHeaderOffsets = new Map<number, string>();
 
   const buf = Buffer.isBuffer(input)
     ? input
@@ -151,8 +164,19 @@ export function readZipBytes(
   let offset = cdOffset;
   const cdEnd = cdOffset + cdSize;
   let parsedEntries = 0;
+  let stoppedOnEntryLimit = false;
 
   while (parsedEntries < totalEntries && offset < cdEnd) {
+    if (state.processedEntries >= maxEntries) {
+      stoppedOnEntryLimit = true;
+      const remaining = totalEntries - parsedEntries;
+      skipped.push({
+        path: "<archive>",
+        reason: `archive entry limit exceeded (max ${maxEntries} processed entries; ${remaining} remaining ${remaining === 1 ? "entry" : "entries"} skipped)`,
+      });
+      break;
+    }
+
     if (offset + CENTRAL_DIR_FIXED_SIZE > cdEnd) {
       throw new LoredeskError(
         "INVALID_INPUT",
@@ -191,6 +215,7 @@ export function readZipBytes(
 
     offset = entryEnd;
     parsedEntries++;
+    state.processedEntries++;
 
     // Reject unsafe paths first so zip-slip payloads are always caught and reported.
     const sanitized = sanitizeArchivePath(rawName);
@@ -236,6 +261,18 @@ export function readZipBytes(
       continue;
     }
 
+    // Reject overlapping central-directory entries pointing at the same local header offset
+    // (classic CPU/byte amplification bomb): keep the first entry even if it fails inflation.
+    const firstAtOffset = seenLocalHeaderOffsets.get(localHeaderOffset);
+    if (firstAtOffset !== undefined) {
+      skipped.push({
+        path: sanitized.path,
+        reason: `duplicate local header offset (same as "${firstAtOffset}")`,
+      });
+      continue;
+    }
+    seenLocalHeaderOffsets.set(localHeaderOffset, rawName);
+
     if ((flags & FLAG_ENCRYPTED) !== 0) {
       skipped.push({ path: sanitized.path, reason: "encrypted entry is not supported" });
       continue;
@@ -257,10 +294,18 @@ export function readZipBytes(
       continue;
     }
 
+    if (state.totalBytes >= maxTotalBytes) {
+      skipped.push({
+        path: sanitized.path,
+        reason: `source exceeds max total size (${formatByteLimit(maxTotalBytes)})`,
+      });
+      continue;
+    }
+
     if (uncompressedSize > maxFileBytes) {
       skipped.push({
         path: sanitized.path,
-        reason: `file exceeds max size (${Math.round(maxFileBytes / (1024 * 1024))} MiB)`,
+        reason: `file exceeds max size (${formatByteLimit(maxFileBytes)})`,
       });
       continue;
     }
@@ -268,7 +313,7 @@ export function readZipBytes(
     if (state.totalBytes + uncompressedSize > maxTotalBytes) {
       skipped.push({
         path: sanitized.path,
-        reason: `source exceeds max total size (${Math.round(maxTotalBytes / (1024 * 1024))} MiB)`,
+        reason: `source exceeds max total size (${formatByteLimit(maxTotalBytes)})`,
       });
       continue;
     }
@@ -301,38 +346,83 @@ export function readZipBytes(
     let data: Buffer;
 
     if (method === METHOD_STORED) {
+      if (compressed.byteLength !== uncompressedSize) {
+        skipped.push({
+          path: sanitized.path,
+          reason: `declared size mismatch (expected ${uncompressedSize} bytes, got ${compressed.byteLength})`,
+        });
+        continue;
+      }
       if (compressed.byteLength > maxFileBytes) {
         skipped.push({
           path: sanitized.path,
-          reason: `file exceeds max size (${Math.round(maxFileBytes / (1024 * 1024))} MiB)`,
+          reason: `file exceeds max size (${formatByteLimit(maxFileBytes)})`,
         });
         continue;
       }
       if (state.totalBytes + compressed.byteLength > maxTotalBytes) {
         skipped.push({
           path: sanitized.path,
-          reason: `source exceeds max total size (${Math.round(maxTotalBytes / (1024 * 1024))} MiB)`,
+          reason: `source exceeds max total size (${formatByteLimit(maxTotalBytes)})`,
         });
         continue;
       }
       data = Buffer.from(compressed);
+      state.totalBytes += data.byteLength;
     } else {
-      const remainingBudget = Math.min(maxFileBytes, maxTotalBytes - state.totalBytes);
+      const remainingTotal = maxTotalBytes - state.totalBytes;
+      const effectiveMax = Math.min(maxFileBytes, remainingTotal);
+      if (effectiveMax <= 0) {
+        skipped.push({
+          path: sanitized.path,
+          reason:
+            remainingTotal <= 0
+              ? `source exceeds max total size (${formatByteLimit(maxTotalBytes)})`
+              : `file exceeds max size (${formatByteLimit(maxFileBytes)})`,
+        });
+        continue;
+      }
+      // Enforce both the remaining budget and the declared uncompressedSize (+1 so 0-byte files
+      // satisfy Node's `maxOutputLength >= 1` requirement and 1-byte overflows are still detected).
+      const inflateCap = Math.min(effectiveMax, uncompressedSize + 1);
+      const chunkSize = Math.max(
+        zlibConstants.Z_MIN_CHUNK,
+        Math.min(zlibConstants.Z_DEFAULT_CHUNK, inflateCap),
+      );
       try {
-        // maxOutputLength stops zip bombs before they can exhaust memory.
-        data = inflateRawSync(compressed, { maxOutputLength: remainingBudget });
+        data = inflateRawSync(compressed, { maxOutputLength: inflateCap, chunkSize });
       } catch (error) {
         if (isMaxOutputError(error)) {
-          skipped.push({
-            path: sanitized.path,
-            reason: "file exceeds max uncompressed size (possible zip bomb)",
-          });
+          // Charge aborted inflation bytes against the global budget so repeated bombs exhaust it.
+          const charged = Math.min(remainingTotal, Math.max(inflateCap + 1, chunkSize));
+          state.totalBytes += charged;
+          const reason =
+            uncompressedSize < effectiveMax
+              ? "declared size mismatch (exceeds declared uncompressed size, possible zip bomb)"
+              : remainingTotal < maxFileBytes
+                ? `source exceeds max total size (${formatByteLimit(maxTotalBytes)})`
+                : "file exceeds max uncompressed size (possible zip bomb)";
+          skipped.push({ path: sanitized.path, reason });
           continue;
         }
         throw new LoredeskError(
           "INVALID_INPUT",
           `Corrupt ZIP archive: failed to decompress '${sanitized.path}'`,
         );
+      }
+
+      // Count every inflated byte against the global budget, even if the entry is skipped below.
+      state.totalBytes += data.byteLength;
+
+      if (data.byteLength !== uncompressedSize) {
+        skipped.push({
+          path: sanitized.path,
+          reason:
+            data.byteLength > uncompressedSize
+              ? "declared size mismatch (exceeds declared uncompressed size, possible zip bomb)"
+              : `declared size mismatch (expected ${uncompressedSize} bytes, got ${data.byteLength})`,
+        });
+        continue;
       }
     }
 
@@ -345,7 +435,6 @@ export function readZipBytes(
     }
 
     state.fileCount++;
-    state.totalBytes += data.byteLength;
     seenPaths.set(sanitized.path, rawName);
     files.push({
       path: sanitized.path,
@@ -353,7 +442,7 @@ export function readZipBytes(
     });
   }
 
-  if (parsedEntries !== totalEntries) {
+  if (!stoppedOnEntryLimit && parsedEntries !== totalEntries) {
     throw new LoredeskError(
       "INVALID_INPUT",
       "Corrupt ZIP archive: central directory entry count mismatch",

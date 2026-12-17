@@ -182,9 +182,9 @@ function parseObsidianNoteFrontmatter(
     } else if (key === "timestamp" && typeof value === "string") {
       doc.timestamp = value;
     } else if (key === "tags" || key === "tag") {
-      tags.push(...parseTagValue(value));
+      for (const t of parseTagValue(value)) tags.push(t);
     } else if (key === "aliases" || key === "alias") {
-      aliases.push(...parseAliasValue(value));
+      for (const a of parseAliasValue(value)) aliases.push(a);
       extra[key] = value;
     } else if (key === "loredesk" && isPlainObject(value)) {
       doc.loredesk = value;
@@ -267,7 +267,7 @@ export function convertObsidian(
     };
   });
   const allocated = allocateConceptIds(desired);
-  warnings.push(...allocated.warnings);
+  for (const w of allocated.warnings) warnings.push(w);
 
   const notes: ObsidianNote[] = [];
   for (const file of [...mdFiles].sort((a, b) => compareStrings(a.path, b.path))) {

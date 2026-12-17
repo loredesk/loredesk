@@ -8,11 +8,13 @@ export type ImportFromFormat = (typeof IMPORT_FROM_FORMATS)[number];
 
 /** Resource caps enforced uniformly across folder walks and zip archives. */
 export const MAX_SOURCE_FILES = 20_000;
+export const MAX_SOURCE_ENTRIES = MAX_SOURCE_FILES * 2;
 export const MAX_SOURCE_TOTAL_BYTES = 256 * 1024 * 1024;
 export const MAX_SOURCE_FILE_BYTES = 32 * 1024 * 1024;
 
 export interface SourceLimits {
   maxFiles?: number;
+  maxEntries?: number;
   maxTotalBytes?: number;
   maxFileBytes?: number;
 }
@@ -38,6 +40,12 @@ export interface ReadSourceResult {
 export interface ConvertOptions {
   /** Concept type assigned when the source does not specify one. Default: "Concept". */
   defaultType?: string;
+  /** Optional CSV resource caps (column, row, and total cell limits) for Notion CSV imports. */
+  csvLimits?: {
+    maxColumns?: number;
+    maxRows?: number;
+    maxCells?: number;
+  };
 }
 
 export interface ConverterResult {
