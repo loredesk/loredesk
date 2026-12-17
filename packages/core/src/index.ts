@@ -247,7 +247,12 @@ export {
   type SleepState,
   type SleepStatus,
 } from "./sleep/sleep-service.js";
-export { loadBundledMigrations, type Migration, migrate } from "./storage/migrate.js";
+export {
+  loadBundledMigrations,
+  type Migration,
+  type MigrationStep,
+  migrate,
+} from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
 export type { RunResult, SqlValue, Storage } from "./storage/types.js";

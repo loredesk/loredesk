@@ -174,6 +174,71 @@ interface RevisionRow {
   body_delta: Uint8Array | null;
 }
 
+async function applyRevisionBodyStep(
+  db: Storage,
+  conceptId: string,
+  row: RevisionRow,
+  previousBody: string,
+  blobCache?: Map<string, string>,
+): Promise<string> {
+  if (row.snapshot === null) return previousBody;
+  if (row.body_hash !== null) {
+    const cached = blobCache?.get(row.body_hash);
+    if (cached !== undefined) return cached;
+    const blob = await db.get<{ data: Uint8Array }>("SELECT data FROM blobs WHERE hash = ?", [
+      row.body_hash,
+    ]);
+    if (!blob) throw new Error(`Missing blob ${row.body_hash} for ${conceptId}@${row.version}`);
+    const body = gunzipSync(blob.data).toString("utf8");
+    blobCache?.set(row.body_hash, body);
+    return body;
+  }
+  if (row.body_delta !== null) {
+    const ops = JSON.parse(inflateRawSync(row.body_delta).toString("utf8")) as EditOp[];
+    return applyEdit(previousBody, ops);
+  }
+  return decodeMeta(row.snapshot).body ?? "";
+}
+
+/**
+ * Computes a deterministic digest of a reconstructed revision state (`null` for tombstones),
+ * allowing revision states to be compared without keeping every historical body in memory.
+ */
+export function revisionStateKey(state: ConceptState | null): string | null {
+  if (state === null) return null;
+  return sha256(JSON.stringify(canonicalState(state)));
+}
+
+/**
+ * Reconstructs canonical state keys for all revisions of a single concept up to `maxVersion`
+ * in one forward pass, decoding each revision at most once.
+ */
+export async function loadRevisionStateKeysUpTo(
+  db: Storage,
+  conceptId: string,
+  maxVersion: number,
+): Promise<Map<number, string | null>> {
+  const rows = await db.all<RevisionRow>(
+    `SELECT version, snapshot, body_hash, body_delta FROM concept_revisions
+     WHERE concept_id = ? AND version <= ?
+     ORDER BY version ASC`,
+    [conceptId, maxVersion],
+  );
+  const blobCache = new Map<string, string>();
+  const keys = new Map<number, string | null>();
+  let body = "";
+  for (const row of rows) {
+    if (row.snapshot === null) {
+      keys.set(row.version, null);
+      continue;
+    }
+    body = await applyRevisionBodyStep(db, conceptId, row, body, blobCache);
+    const { body: _legacyBody, ...meta } = decodeMeta(row.snapshot);
+    keys.set(row.version, revisionStateKey({ ...meta, body }));
+  }
+  return keys;
+}
+
 /** Reconstructs a revision. undefined: no such revision; null: tombstone. */
 export async function loadRevisionState(
   db: Storage,
@@ -197,19 +262,7 @@ export async function loadRevisionState(
 
   let body = "";
   for (const row of rows) {
-    if (row.snapshot === null) continue;
-    if (row.body_hash !== null) {
-      const blob = await db.get<{ data: Uint8Array }>("SELECT data FROM blobs WHERE hash = ?", [
-        row.body_hash,
-      ]);
-      if (!blob) throw new Error(`Missing blob ${row.body_hash} for ${conceptId}@${row.version}`);
-      body = gunzipSync(blob.data).toString("utf8");
-    } else if (row.body_delta !== null) {
-      const ops = JSON.parse(inflateRawSync(row.body_delta).toString("utf8")) as EditOp[];
-      body = applyEdit(body, ops);
-    } else {
-      body = decodeMeta(row.snapshot).body ?? "";
-    }
+    body = await applyRevisionBodyStep(db, conceptId, row, body);
   }
   const { body: _legacyBody, ...meta } = decodeMeta(last.snapshot);
   return { ...meta, body };

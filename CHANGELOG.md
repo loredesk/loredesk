@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - Drafts are now strictly read-only during sleep: `rewrite`, `retag`, `salience`, and `link` ops whose source or target is a draft are rejected with `DRAFT_PROTECTED` (alongside `merge`, `archive`, and publish), and `merge` inbound link rewiring skips drafts.
-- Sleep human-edit protection now follows the effective content author across reverts (`migration 010_content_author.sql`, `concept_revisions.content_author`, `contentAuthorOf`): audit actors on revert changes stay attributed to the reverter, while repeated sleep + human-revert cycles no longer lock agent-authored content and agent reverts never strip human protection.
+- Sleep human-edit protection uses the effective content author (`concept_revisions.content_author`, `contentAuthorOf`): a revert keeps the reverter as the audit actor while carrying over the content author of the restored revision across revert chains, including revert revisions written before the upgrade (backfilled by migration `010_content_author`, falling back to the revert actor when a revert deletes a concept or no restored revision can be matched). So restoring an earlier revision preserves whether its content counts as human-authored: repeated sleep + human-revert cycles no longer lock agent-authored content, and reverting back to human-authored content keeps it protected.
 - Sleep `merge` now also rewires inbound wikilinks (`[[slug]]` and `[[slug|label]]`) outside code blocks and inline code, in addition to Markdown links.
 
 ### Fixed

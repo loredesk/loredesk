@@ -556,6 +556,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
           );
         }
+        const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
         await runWithDesk(config, async (desk) => {
           const issued = await desk.actors.issueToken(actorId, {
             rotate: flags.rotate,
@@ -563,6 +564,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           });
           if (roleToGrant !== undefined) {
             await desk.actors.grantRole(issued.id, roleToGrant);
+            io.stderr(
+              `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
+            );
           }
           const output = buildRemoteConnectOutput({
             actor: issued.id,

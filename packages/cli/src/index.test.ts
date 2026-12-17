@@ -755,6 +755,7 @@ describe("loredesk CLI", () => {
       { env: {} },
     );
     expect(connectLocal.code).toBe(0);
+    expect(connectLocal.stderr).toBe("");
     expect(JSON.parse(connectLocal.stdout)).toMatchObject({
       actor: "agent:local-sleeper",
       mode: "local",
@@ -776,6 +777,9 @@ describe("loredesk CLI", () => {
       { env: {} },
     );
     expect(connectRemote.code).toBe(0);
+    expect(connectRemote.stderr).toContain(
+      `warning: role sleeper granted to agent:remote-sleeper on the local desk at ${resolve(dbPath)}; --url only sets the server address in the printed client snippets`,
+    );
     expect(JSON.parse(connectRemote.stdout)).toMatchObject({
       actor: "agent:remote-sleeper",
       mode: "remote",
@@ -783,12 +787,40 @@ describe("loredesk CLI", () => {
       role: "sleeper",
     });
 
-    // Verify all three roles are persisted in SQLite
+    // Text mode connect --url --role sleeper also warns on stderr; connect --url without --role does not
+    const connectRemoteText = await captureCli(
+      [
+        "connect",
+        "agent:remote-sleeper-text",
+        "--url",
+        "https://desk.example.com",
+        "--role",
+        "sleeper",
+        "--db",
+        dbPath,
+      ],
+      { env: {} },
+    );
+    expect(connectRemoteText.code).toBe(0);
+    expect(connectRemoteText.stderr).toContain(
+      `warning: role sleeper granted to agent:remote-sleeper-text on the local desk at ${resolve(dbPath)}; --url only sets the server address in the printed client snippets`,
+    );
+
+    const connectRemoteNoRole = await captureCli(
+      ["connect", "agent:remote-regular", "--url", "https://desk.example.com", "--db", dbPath],
+      { env: {} },
+    );
+    expect(connectRemoteNoRole.code).toBe(0);
+    expect(connectRemoteNoRole.stderr).toBe("");
+
+    // Verify granted roles are persisted in SQLite
     const desk = await openDesk({ path: dbPath });
     try {
       expect(await desk.actors.hasRole("agent:added-sleeper", "sleeper")).toBe(true);
       expect(await desk.actors.hasRole("agent:local-sleeper", "sleeper")).toBe(true);
       expect(await desk.actors.hasRole("agent:remote-sleeper", "sleeper")).toBe(true);
+      expect(await desk.actors.hasRole("agent:remote-sleeper-text", "sleeper")).toBe(true);
+      expect(await desk.actors.hasRole("agent:remote-regular", "sleeper")).toBe(false);
     } finally {
       await desk.close();
     }
