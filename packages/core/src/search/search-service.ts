@@ -19,7 +19,7 @@ import {
   trigramMatchExpression,
   wordMatchExpression,
 } from "./query.js";
-import { rankBoost } from "./ranking.js";
+import { DEFAULT_RANK_SALIENCE, type RankedEntry, rankBoost, sortRanked } from "./ranking.js";
 
 export const DEFAULT_SEARCH_LIMIT = 10;
 export const MAX_SEARCH_LIMIT = 50;
@@ -268,8 +268,8 @@ export interface SearchOptions {
    */
   sanitizeDoc?: (id: string, doc: SearchDocSnapshot) => SearchDocSnapshot;
   /**
-   * Apply salience × recency × usage ranking boost after RRF fusion (default `true`).
-   * Always ignored for `as_of` searches, which use neutral boost (`1.0`).
+   * Apply salience × recency × usage tie-breaker between equal base RRF scores (default `true`).
+   * Always ignored for `as_of` searches, which use neutral ordering (`boost = 1.0`).
    */
   applyRankingBoost?: boolean;
 }
@@ -309,8 +309,8 @@ function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly str
 
 /**
  * Lexical search over two indexes (whole words and trigrams) fused with
- * Reciprocal Rank Fusion and re-ranked by bounded salience × recency × usage boost.
- * Read-only, so it is not part of ChangeService.
+ * Reciprocal Rank Fusion, using salience × recency × usage strictly as a
+ * tie-breaker among equal base RRF scores. Read-only, so it is not part of ChangeService.
  */
 export class SearchService {
   readonly #storage: Storage;
@@ -386,31 +386,58 @@ export class SearchService {
 
     const lists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
     const fusedMap = reciprocalRankFusion(lists);
-    let scoredEntries: [string, number][];
+    let rankedEntries: RankedEntry[];
     // Historical `as_of` searches use neutral boost (1.0) because `concept_stats` are not versioned.
     if (input.as_of === undefined && applyRankingBoost && fusedMap.size > 0) {
       const now = this.#clock.now();
-      const signals = await this.#loadRankingSignals([...fusedMap.keys()]);
-      scoredEntries = [...fusedMap.entries()].map(([id, rrfScore]) => {
+      const signalIds = fallbackUpdatedAt
+        ? [...fusedMap.keys()].filter((id) => !fallbackUpdatedAt.has(id))
+        : [...fusedMap.keys()];
+      const signals = await this.#loadRankingSignals(signalIds);
+      rankedEntries = [...fusedMap.entries()].map(([id, baseScore]) => {
+        const fallbackAt = fallbackUpdatedAt?.get(id);
+        if (fallbackAt !== undefined) {
+          // Public-read fallback concepts (live revision is a draft) never read current
+          // `concept_stats`: private draft reads and unversioned salience must not shift
+          // public order. Use neutral salience (0.5), neutral usage (reads 0, no last_read_at),
+          // and recency from the published revision's timestamp (`fallbackAt`).
+          return {
+            id,
+            baseScore,
+            boost: rankBoost({
+              salience: DEFAULT_RANK_SALIENCE,
+              reads: 0,
+              lastReadAt: null,
+              updatedAt: fallbackAt,
+              now,
+            }),
+          };
+        }
         const signal = signals.get(id);
-        const updatedAt = fallbackUpdatedAt?.get(id) ?? signal?.updated_at ?? null;
-        const boost = rankBoost({
-          salience: signal?.salience ?? null,
-          reads: signal?.reads ?? null,
-          lastReadAt: signal?.last_read_at ?? null,
-          updatedAt,
-          now,
-        });
-        return [id, rrfScore * boost];
+        return {
+          id,
+          baseScore,
+          boost: rankBoost({
+            salience: signal?.salience ?? null,
+            reads: signal?.reads ?? null,
+            lastReadAt: signal?.last_read_at ?? null,
+            updatedAt: signal?.updated_at ?? null,
+            now,
+          }),
+        };
       });
     } else {
-      scoredEntries = [...fusedMap.entries()];
+      rankedEntries = [...fusedMap.entries()].map(([id, baseScore]) => ({
+        id,
+        baseScore,
+        boost: 1,
+      }));
     }
-    const allFused = scoredEntries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const allFused = sortRanked(rankedEntries);
     const candidates = sanitizeDoc ? allFused : allFused.slice(0, limit);
-    const docs = await lookup(candidates.map(([id]) => id));
+    const docs = await lookup(candidates.map((entry) => entry.id));
     const hits: SearchHit[] = [];
-    for (const [id, score] of candidates) {
+    for (const { id, baseScore } of candidates) {
       if (hits.length >= limit) break;
       const rawDoc = docs.get(id);
       if (!rawDoc) continue;
@@ -420,7 +447,7 @@ export class SearchService {
         id,
         type: doc.type,
         snippet: makeSnippet(terms, doc.body, doc.description),
-        score: Math.round(score * 1e6) / 1e6,
+        score: Math.round(baseScore * 1e6) / 1e6,
       };
       if (doc.title !== undefined) hit.title = doc.title;
       if (doc.description !== undefined) hit.description = doc.description;

@@ -1291,7 +1291,8 @@ export class PublicReadService {
         const liveBySrc = new Map(liveWeights.map((r) => [r.src, r.weight]));
         const metaBySrc = new Map(metaWeights.map((r) => [r.src, r.weight]));
         for (const src of fallbackSrcs) {
-          weightBySrc.set(src, liveBySrc.get(src) ?? metaBySrc.get(src) ?? DEFAULT_LINK_WEIGHT);
+          // Prefer the published revision's preserved link_meta weight over live draft links.
+          weightBySrc.set(src, metaBySrc.get(src) ?? liveBySrc.get(src) ?? DEFAULT_LINK_WEIGHT);
         }
       }
       return [...weightBySrc.keys()]

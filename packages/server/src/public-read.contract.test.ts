@@ -3966,4 +3966,117 @@ describe("public-read auth mode contract tests", () => {
       "guides/alpha",
     ]);
   });
+
+  it("ignores private draft reads/salience in anonymous search fallback and prefers link_meta over live draft link weights in backlinks", async () => {
+    const clock = createFakeClock("2026-10-01T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
+    await desk.changes.writeBatch("agent:writer", [
+      {
+        id: "company/hub",
+        type: "Policy",
+        title: "Hub Policy",
+        body: "Central policy hub.",
+      },
+      {
+        id: "guides/alpha",
+        type: "Guide",
+        title: "Onboarding overview",
+        body: "Standard onboarding checklist. Links to [Hub](../company/hub.md).",
+      },
+      {
+        id: "guides/beta",
+        type: "Guide",
+        title: "Onboarding overview",
+        body: "Standard onboarding checklist. Links to [Hub](../company/hub.md).",
+      },
+      {
+        id: "guides/mid",
+        type: "Guide",
+        title: "Reference guide",
+        body: "Points to [Hub](../company/hub.md).",
+      },
+    ]);
+
+    // Give guides/beta high published link weight (0.9) and guides/mid weight (0.6).
+    await desk.changes.transact("agent:writer", "sleep", "set published weights", async (scope) => {
+      await scope.setLinkMetadata("guides/beta", "company/hub", 0.9, null);
+      await scope.setLinkMetadata("guides/mid", "company/hub", 0.6, null);
+    });
+
+    // Advance clock, turn guides/beta into a draft (keeping the link to hub), then have a
+    // logged-in actor read the draft 60 times so concept_stats accumulates private draft reads.
+    clock.set("2026-12-01T09:00:00.000Z");
+    await desk.changes.write("agent:writer", {
+      id: "guides/beta",
+      type: "Guide",
+      title: "Onboarding draft rewrite",
+      status: "draft",
+      body: "Pending private draft linking to [Hub](../company/hub.md).",
+      expected_version: 1,
+    });
+    for (let i = 0; i < 60; i++) {
+      await desk.changes.read({ ids: ["guides/beta"] });
+    }
+    await desk.changes.flushReadStats();
+
+    // Simulate a live draft link weight (0.1) diverging from the published revision's link_meta (0.9).
+    await storage.run("UPDATE links SET weight = ? WHERE src = ? AND dst = ?", [
+      0.1,
+      "guides/beta",
+      "company/hub",
+    ]);
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Anonymous REST search: identical alpha & beta tie in base RRF score (2/61);
+    // fallback beta uses neutral usage/salience and its published timestamp (2026-10-01),
+    // so private draft reads cannot push beta ahead of alpha.
+    const searchRes = await fetch(`${server.url}/api/v1/search?q=onboarding`);
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as { hits: { id: string; score: number }[] };
+    expect(searchJson.hits.map((h) => h.id)).toEqual(["guides/alpha", "guides/beta"]);
+    expect(searchJson.hits[0]?.score).toBe(searchJson.hits[1]?.score);
+
+    // Anonymous REST read(with_backlinks): fallback guides/beta prefers link_meta (0.9) over
+    // live draft links (0.1), so it stays ahead of guides/mid (0.6) and guides/alpha (default 0.5).
+    const readRes = await fetch(`${server.url}/api/v1/concepts/company/hub?with_backlinks=true`);
+    expect(readRes.status).toBe(200);
+    const readJson = (await readRes.json()) as { backlinks?: string[] };
+    expect(readJson.backlinks).toEqual(["guides/beta", "guides/mid", "guides/alpha"]);
+
+    // Verify anonymous MCP matches REST for both search and read(with_backlinks)
+    const anonClient = new Client({ name: "anon-fallback-probe", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const mcpSearch = parseToolJson(
+      (await anonClient.callTool({
+        name: "search",
+        arguments: { query: "onboarding" },
+      })) as ToolCallResult,
+    ) as { hits: { id: string; score: number }[] };
+    expect(mcpSearch.hits.map((h) => h.id)).toEqual(["guides/alpha", "guides/beta"]);
+    expect(mcpSearch.hits[0]?.score).toBe(mcpSearch.hits[1]?.score);
+
+    const mcpRead = parseToolJson(
+      (await anonClient.callTool({
+        name: "read",
+        arguments: { ids: ["company/hub"], with_backlinks: true },
+      })) as ToolCallResult,
+    ) as { concepts: { id: string; backlinks?: string[] }[] };
+    expect(mcpRead.concepts[0]?.backlinks).toEqual(["guides/beta", "guides/mid", "guides/alpha"]);
+  });
 });

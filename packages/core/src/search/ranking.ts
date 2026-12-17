@@ -1,9 +1,11 @@
 /**
- * Engine-agnostic salience, recency, and usage ranking boost for search results.
+ * Engine-agnostic salience, recency, and usage ranking tie-breaker for search results.
  *
- * Kept pure (no SQL, no I/O) and tightly bounded in `[RANK_BOOST_MIN, RANK_BOOST_MAX]`
- * so lexical relevance (BM25 + trigram RRF) remains dominant while high-salience,
- * recent, and frequently read concepts break ties and lift cleanly among comparable matches.
+ * Kept pure (no SQL, no I/O). The combined boost stays in the reachable range
+ * `[RANK_BOOST_MIN, RANK_BOOST_MAX]` (`[0.874, 1.15]`), and is applied **only** as a
+ * tie-breaker between results whose base RRF scores are equal within floating-point
+ * tolerance (`RANK_SCORE_TIE_EPSILON`). A stronger lexical match never drops below a
+ * weaker one regardless of salience, recency, or usage.
  */
 
 const MS_PER_DAY = 86_400_000;
@@ -39,11 +41,29 @@ export const USAGE_WEIGHT = 0.06;
 /** Read count at which the logarithmic usage lift saturates at `1 + USAGE_WEIGHT`. */
 export const USAGE_SATURATION_READS = 50;
 
-/** Hard lower bound on the combined multiplicative ranking boost. */
-export const RANK_BOOST_MIN = 0.85;
+/**
+ * Exact reachable minimum of the combined boost:
+ * `(1 - SALIENCE_WEIGHT) * (1 - RECENCY_WEIGHT) * 1 = 0.92 * 0.95 * 1 = 0.874`.
+ */
+export const RANK_BOOST_MIN = 0.874;
 
-/** Hard upper bound on the combined multiplicative ranking boost. */
+/**
+ * Hard upper clamp on the combined boost (clamps raw max `1.08 * 1.05 * 1.06 = 1.20204`).
+ * Reachable combined boost range is `[RANK_BOOST_MIN, RANK_BOOST_MAX]` (`[0.874, 1.15]`).
+ */
 export const RANK_BOOST_MAX = 1.15;
+
+/**
+ * Relative floating-point tolerance for treating two base RRF scores as equal:
+ * `|a - b| <= RANK_SCORE_TIE_EPSILON * max(|a|, |b|)`.
+ */
+export const RANK_SCORE_TIE_EPSILON = 1e-12;
+
+export interface RankedEntry {
+  id: string;
+  baseScore: number;
+  boost: number;
+}
 
 export interface RankBoostInput {
   /** Concept salience in `[0, 1]` (defaults to `DEFAULT_RANK_SALIENCE = 0.5`). */
@@ -118,8 +138,8 @@ export function usageFactor(reads: number | null | undefined): number {
 }
 
 /**
- * Combined multiplicative ranking boost clamped to `[RANK_BOOST_MIN, RANK_BOOST_MAX]`:
- * `clamp(salienceFactor * recencyFactor * usageFactor, RANK_BOOST_MIN, RANK_BOOST_MAX)`.
+ * Combined tie-breaker boost in the reachable range `[RANK_BOOST_MIN, RANK_BOOST_MAX]`
+ * (`[0.874, 1.15]`): `clamp(salienceFactor * recencyFactor * usageFactor, 0.874, 1.15)`.
  */
 export function rankBoost(input: RankBoostInput): number {
   const raw =
@@ -129,4 +149,61 @@ export function rankBoost(input: RankBoostInput): number {
   if (raw <= RANK_BOOST_MIN) return RANK_BOOST_MIN;
   if (raw >= RANK_BOOST_MAX) return RANK_BOOST_MAX;
   return raw;
+}
+
+/**
+ * Returns `true` when two base RRF scores are equal within relative floating-point tolerance
+ * (`|a - b| <= RANK_SCORE_TIE_EPSILON * max(|a|, |b|)`).
+ */
+export function areBaseScoresTied(a: number, b: number): boolean {
+  const diff = Math.abs(a - b);
+  const scale = Math.max(Math.abs(a), Math.abs(b));
+  return diff <= RANK_SCORE_TIE_EPSILON * scale;
+}
+
+/**
+ * Engine-agnostic comparator enforcing lexical dominance:
+ * 1. Base RRF score descending whenever scores differ beyond `RANK_SCORE_TIE_EPSILON`.
+ * 2. Tie-breaker boost descending within equal base scores.
+ * 3. Concept id ascending as the final deterministic tie-break.
+ */
+export function compareRanked(a: RankedEntry, b: RankedEntry): number {
+  if (!areBaseScoresTied(a.baseScore, b.baseScore)) {
+    return b.baseScore - a.baseScore;
+  }
+  if (a.boost !== b.boost) {
+    return b.boost - a.boost;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+/**
+ * Sorts ranked search entries by base RRF score descending; within each contiguous group of
+ * equal base scores (within `RANK_SCORE_TIE_EPSILON` of the group head), orders by boost
+ * descending and then id ascending.
+ *
+ * Grouping after an exact base-score sort keeps strict weak ordering and guarantees that for
+ * non-negative base scores, if `a.baseScore > b.baseScore` (not tied), `a` always precedes `b`
+ * regardless of boost values.
+ */
+export function sortRanked<T extends RankedEntry>(entries: readonly T[]): T[] {
+  const byBase = [...entries].sort((a, b) => b.baseScore - a.baseScore || a.id.localeCompare(b.id));
+  const result: T[] = [];
+  let i = 0;
+  while (i < byBase.length) {
+    const head = byBase[i] as T;
+    let j = i + 1;
+    while (j < byBase.length && areBaseScoresTied(head.baseScore, (byBase[j] as T).baseScore)) {
+      j++;
+    }
+    if (j - i === 1) {
+      result.push(head);
+    } else {
+      const group = byBase.slice(i, j);
+      group.sort((a, b) => (a.boost !== b.boost ? b.boost - a.boost : a.id.localeCompare(b.id)));
+      result.push(...group);
+    }
+    i = j;
+  }
+  return result;
 }
