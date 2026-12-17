@@ -1,0 +1,247 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TOOL_CONTRACTS } from "@loredesk/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { parseToolOutput, REPO_ROOT, type ToolCallResult } from "./helpers.js";
+
+function buildCleanEnv(
+  homeDir: string,
+  overrides: Record<string, string | undefined> = {},
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (key.startsWith("LOREDESK_")) continue;
+    env[key] = value;
+  }
+  env.HOME = homeDir;
+  env.USERPROFILE = homeDir;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+async function connectMcpbServer(
+  entryPath: string,
+  options: { cwd: string; env: Record<string, string> },
+): Promise<{ client: Client; close: () => Promise<void> }> {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [entryPath],
+    cwd: options.cwd,
+    env: options.env,
+  });
+  const client = new Client({
+    name: "mcpb-e2e-client",
+    version: "0.1.0",
+  });
+  await client.connect(transport);
+  let closed = false;
+  return {
+    client,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await client.close();
+    },
+  };
+}
+
+describe("Claude Desktop .mcpb bundle e2e", () => {
+  let cliVersion = "";
+  let unpackRoot = "";
+  let entryPath = "";
+  const cleanups: (() => Promise<void>)[] = [];
+
+  beforeAll(async () => {
+    const cliPkg = JSON.parse(
+      await readFile(join(REPO_ROOT, "packages/cli/package.json"), "utf8"),
+    ) as { version: string };
+    cliVersion = cliPkg.version;
+
+    execFileSync("pnpm", ["--filter", "loredesk", "build"], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+
+    const buildEnv: NodeJS.ProcessEnv = { ...process.env, MCPB_SKIP_BUILD: "1" };
+    for (const key of Object.keys(buildEnv)) {
+      if (key.startsWith("npm_config_")) delete buildEnv[key];
+    }
+    execFileSync(process.execPath, [join(REPO_ROOT, "scripts/build-mcpb.mjs")], {
+      cwd: REPO_ROOT,
+      env: buildEnv,
+      stdio: "pipe",
+    });
+
+    const bundlePath = join(REPO_ROOT, "mcpb/dist", `loredesk-${cliVersion}.mcpb`);
+    expect(existsSync(bundlePath)).toBe(true);
+
+    unpackRoot = await mkdtemp(join(tmpdir(), "loredesk-mcpb-unpack-"));
+    execFileSync("unzip", ["-q", bundlePath, "-d", unpackRoot], {
+      cwd: REPO_ROOT,
+      stdio: "pipe",
+    });
+
+    entryPath = join(unpackRoot, "server/mcpb-entry.mjs");
+    expect(existsSync(entryPath)).toBe(true);
+  });
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  afterAll(async () => {
+    if (unpackRoot) {
+      await rm(unpackRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("starts with manifest default env values, creates missing DB parent dirs, and serves MCP tools", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const expectedDir = join(tmpHome, ".loredesk");
+    const expectedDb = join(expectedDir, "lore.db");
+    expect(existsSync(expectedDir)).toBe(false);
+
+    const { client, close } = await connectMcpbServer(entryPath, {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: expectedDb,
+        LOREDESK_AS: "agent:assistant",
+      }),
+    });
+    cleanups.push(close);
+
+    expect(client.getServerVersion()?.version).toBe(cliVersion);
+
+    const { tools } = await client.listTools();
+    const toolNames = tools.map((t) => t.name);
+    expect(toolNames).toContain("orient");
+    for (const contractName of Object.keys(TOOL_CONTRACTS)) {
+      expect(toolNames).toContain(contractName);
+    }
+
+    const orientOut = parseToolOutput(
+      "orient",
+      (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+    );
+    expect(orientOut.actor).toBe("agent:assistant");
+
+    expect((await stat(expectedDir)).isDirectory()).toBe(true);
+    expect((await stat(expectedDb)).isFile()).toBe(true);
+  });
+
+  it("falls back to default DB path and actor when LOREDESK_DB and LOREDESK_AS are unset", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-unset-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-unset-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const expectedDb = join(tmpHome, ".loredesk", "lore.db");
+    expect(existsSync(expectedDb)).toBe(false);
+
+    const { client, close } = await connectMcpbServer(entryPath, {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome),
+    });
+    cleanups.push(close);
+
+    expect(client.getServerVersion()?.version).toBe(cliVersion);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("orient");
+
+    const orientOut = parseToolOutput(
+      "orient",
+      (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+    );
+    expect(orientOut.actor).toBe("agent:assistant");
+    expect((await stat(expectedDb)).isFile()).toBe(true);
+  });
+
+  it("falls back to defaults when env values contain literal unsubstituted user_config placeholders", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-placeholder-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-placeholder-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const expectedDb = join(tmpHome, ".loredesk", "lore.db");
+    expect(existsSync(expectedDb)).toBe(false);
+
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing literal MCPB placeholder fallback
+    const rawDbPlaceholder = "${user_config.db_path}";
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing literal MCPB placeholder fallback
+    const rawActorPlaceholder = "${user_config.actor}";
+
+    const { client, close } = await connectMcpbServer(entryPath, {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: rawDbPlaceholder,
+        LOREDESK_AS: rawActorPlaceholder,
+      }),
+    });
+    cleanups.push(close);
+
+    expect(client.getServerVersion()?.version).toBe(cliVersion);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("orient");
+
+    const orientOut = parseToolOutput(
+      "orient",
+      (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+    );
+    expect(orientOut.actor).toBe("agent:assistant");
+    expect((await stat(expectedDb)).isFile()).toBe(true);
+    expect(existsSync(join(workDir, rawDbPlaceholder))).toBe(false);
+  });
+
+  it("expands a literal HOME placeholder in LOREDESK_DB instead of creating a literal directory in cwd", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "loredesk-mcpb-home-placeholder-home-"));
+    cleanups.push(() => rm(tmpHome, { recursive: true, force: true }));
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-mcpb-home-placeholder-cwd-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const expectedDb = join(tmpHome, ".loredesk", "lore.db");
+    expect(existsSync(expectedDb)).toBe(false);
+
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing literal HOME placeholder expansion
+    const literalHomeDir = "${HOME}";
+    const rawDbPath = `${literalHomeDir}/.loredesk/lore.db`;
+
+    const { client, close } = await connectMcpbServer(entryPath, {
+      cwd: workDir,
+      env: buildCleanEnv(tmpHome, {
+        LOREDESK_DB: rawDbPath,
+        LOREDESK_AS: "agent:assistant",
+      }),
+    });
+    cleanups.push(close);
+
+    expect(client.getServerVersion()?.version).toBe(cliVersion);
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("orient");
+
+    const orientOut = parseToolOutput(
+      "orient",
+      (await client.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+    );
+    expect(orientOut.actor).toBe("agent:assistant");
+    expect((await stat(expectedDb)).isFile()).toBe(true);
+    expect(existsSync(join(workDir, literalHomeDir))).toBe(false);
+  });
+});

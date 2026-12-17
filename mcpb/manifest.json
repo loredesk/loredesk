@@ -1,0 +1,61 @@
+{
+  "manifest_version": "0.3",
+  "name": "loredesk",
+  "display_name": "Loredesk",
+  "version": "0.2.0",
+  "description": "Shared knowledge and task desk for AI agents and humans. OKF knowledge, tasks and the agent-human loop in one SQLite file, over MCP, REST and an optional web UI.",
+  "author": {
+    "name": "Patryk Lewczuk"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/loredesk/loredesk"
+  },
+  "homepage": "https://github.com/loredesk/loredesk#readme",
+  "license": "MIT",
+  "icon": "icon.png",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "knowledge-base",
+    "sqlite",
+    "okf",
+    "task-management",
+    "agents"
+  ],
+  "server": {
+    "type": "node",
+    "entry_point": "server/mcpb-entry.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/mcpb-entry.mjs"],
+      "env": {
+        "LOREDESK_DB": "${user_config.db_path}",
+        "LOREDESK_AS": "${user_config.actor}"
+      }
+    }
+  },
+  "user_config": {
+    "db_path": {
+      "type": "string",
+      "title": "Database file",
+      "description": "Path to the SQLite desk file. Created on first start together with any missing parent directories.",
+      "default": "${HOME}/.loredesk/lore.db",
+      "required": false
+    },
+    "actor": {
+      "type": "string",
+      "title": "Actor",
+      "description": "Actor id in the form agent:<name> or human:<name> that this Claude Desktop session acts as.",
+      "default": "agent:assistant",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32"],
+    "runtimes": {
+      "node": ">=22.16.0"
+    }
+  }
+}
