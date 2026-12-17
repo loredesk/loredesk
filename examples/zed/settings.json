@@ -1,0 +1,9 @@
+{
+  "context_servers": {
+    "loredesk": {
+      "command": "npx",
+      "args": ["-y", "loredesk", "mcp", "--as", "agent:assistant"],
+      "env": {}
+    }
+  }
+}
