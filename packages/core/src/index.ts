@@ -290,6 +290,23 @@ export {
 } from "./tasks/inbox-service.js";
 export { ProjectService, validateKinds } from "./tasks/project-service.js";
 export {
+  clearTaskDueMarker,
+  clearTaskRemindMarker,
+  clearTaskTimeMarkers,
+  loadTaskTimeMarkers,
+  type PreviousTaskTimeFields,
+  pruneStaleTaskTimeMarkers,
+  syncTaskTimeMarkers,
+  type TaskTimeMarkerRow,
+  taskDueMarkerKey,
+  taskRemindMarkerKey,
+  upsertTaskTimeMarker,
+} from "./tasks/reminder-markers.js";
+export {
+  MAX_RRULE_BYDAY,
+  MAX_RRULE_BYMONTHDAY,
+  MAX_RRULE_COUNT,
+  MAX_RRULE_INTERVAL,
   nextOccurrence,
   parseRrule,
   type Rrule,
@@ -318,6 +335,9 @@ export {
   isDateOnlyTaskTime,
   isLeapYear,
   isValidCalendarDate,
+  isValidTaskTimeMs,
+  MAX_TASK_TIME_MS,
+  MIN_TASK_TIME_MS,
   makeUtcMs,
   parseTaskTime,
   shiftTaskTime,

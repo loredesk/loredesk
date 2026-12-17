@@ -53,6 +53,23 @@ describe("task reminders, due events, and recurrence", () => {
         }),
       ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
 
+      // INTERVAL / COUNT / BYMONTHDAY above documented caps -> INVALID_INPUT { field: "recur" }
+      for (const cappedRule of [
+        "FREQ=DAILY;INTERVAL=1001",
+        "FREQ=DAILY;INTERVAL=200000000",
+        "FREQ=DAILY;COUNT=10001",
+        `FREQ=MONTHLY;BYMONTHDAY=${Array.from({ length: 63 }, () => "1").join(",")}`,
+      ]) {
+        await expect(
+          desk.tasks.taskCreate("human:patryk", {
+            title: "Over-cap recur",
+            body: "",
+            due: "2026-12-20",
+            recur: cappedRule,
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+      }
+
       // Recurrence requires a valid due or remind_at anchor
       await expect(
         desk.tasks.taskCreate("human:patryk", {
@@ -303,6 +320,276 @@ describe("task reminders, due events, and recurrence", () => {
       expect(await desk2.changes.listEvents({ kind: "task.remind" })).toHaveLength(1);
       expect(await desk2.changes.listEvents({ kind: "task.due" })).toHaveLength(1);
     });
+
+    it("evaluates non-UTC numeric offsets (+01:00 and -05:00) at their exact UTC instants", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // remind_at 10:00:00+01:00 === 09:00:00Z; due 06:00:00-05:00 === 11:00:00Z
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Warsaw morning check-in",
+        body: "Verify offset scheduling.",
+        assignee: "agent:ops",
+        remind_at: "2026-12-17T10:00:00+01:00",
+        due: "2026-12-17T06:00:00-05:00",
+      });
+
+      // 08:59Z -> too early for 10:00+01:00 (09:00Z)
+      clock.advance(59 * MINUTE);
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+      expect(await desk.changes.listEvents({ kind: "task.remind" })).toEqual([]);
+      expect(await desk.changes.listEvents({ kind: "task.due" })).toEqual([]);
+
+      // 09:00Z -> task.remind fires once, task.due does not fire yet
+      clock.advance(MINUTE);
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        remindersEmitted: 1,
+      });
+      const reminds = await desk.changes.listEvents({ kind: "task.remind" });
+      expect(reminds).toHaveLength(1);
+      expect(reminds[0]?.concept_id).toBe(t.id);
+      expect(reminds[0]?.payload).toMatchObject({ remind_at: "2026-12-17T10:00:00+01:00" });
+      expect(await desk.changes.listEvents({ kind: "task.due" })).toEqual([]);
+
+      // 10:59Z -> still before 06:00-05:00 (11:00Z)
+      clock.advance(119 * MINUTE);
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+      expect(await desk.changes.listEvents({ kind: "task.due" })).toEqual([]);
+
+      // 11:00Z -> task.due fires once
+      clock.advance(MINUTE);
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        dueEmittedTasks: 1,
+      });
+      const dues = await desk.changes.listEvents({ kind: "task.due" });
+      expect(dues).toHaveLength(1);
+      expect(dues[0]?.concept_id).toBe(t.id);
+      expect(dues[0]?.payload).toMatchObject({ due: "2026-12-17T06:00:00-05:00" });
+    });
+  });
+
+  describe("task_update remind_at and recur", () => {
+    it("changes remind_at, clears marker and refires (including immediate refire when past), and ignores unchanged values", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Follow up with vendor",
+        body: "",
+        remind_at: "2026-12-17T09:00:00Z",
+      });
+
+      // Reach 09:00Z -> fires once
+      clock.advance(HOUR);
+      expect((await desk.scheduler.tick()).remindersEmitted).toBe(1);
+      expect(await desk.changes.listEvents({ kind: "task.remind" })).toHaveLength(1);
+
+      // Setting the exact same remind_at does NOT clear marker or refire
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: t.id,
+        remind_at: "2026-12-17T09:00:00Z",
+      });
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_REMIND_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toEqual({ value: "2026-12-17T09:00:00Z" });
+      expect((await desk.scheduler.tick()).remindersEmitted).toBeUndefined();
+      expect(await desk.changes.listEvents({ kind: "task.remind" })).toHaveLength(1);
+
+      // Updating remind_at to a future offset time clears the marker
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: t.id,
+        remind_at: "2026-12-17T12:00:00+01:00", // 11:00Z
+      });
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_REMIND_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toBeUndefined();
+
+      // Does not fire before 11:00Z
+      clock.advance(HOUR); // 10:00Z
+      expect((await desk.scheduler.tick()).remindersEmitted).toBeUndefined();
+
+      // Fires at 11:00Z
+      clock.advance(HOUR); // 11:00Z
+      expect((await desk.scheduler.tick()).remindersEmitted).toBe(1);
+      expect(await desk.changes.listEvents({ kind: "task.remind" })).toHaveLength(2);
+
+      // Changing remind_at to a different already-past time clears marker and fires immediately on next tick
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: t.id,
+        remind_at: "2026-12-17T10:30:00Z",
+      });
+      expect((await desk.scheduler.tick()).remindersEmitted).toBe(1);
+      expect(await desk.changes.listEvents({ kind: "task.remind" })).toHaveLength(3);
+
+      // Clearing remind_at with null removes the field and deletes the marker
+      await desk.tasks.taskUpdate("human:patryk", { id: t.id, remind_at: null });
+      const readCleared = (await desk.changes.read({ ids: [t.id] })).concepts[0];
+      expect(readCleared?.task?.remind_at).toBeUndefined();
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_REMIND_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toBeUndefined();
+    });
+
+    it("changes recur and turns recurrence off with recur: null", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // Change recur from DAILY to WEEKLY
+      const t1 = await desk.tasks.taskCreate("human:patryk", {
+        title: "Rotate credentials",
+        body: "",
+        due: "2026-12-17",
+        recur: "FREQ=DAILY",
+      });
+      await desk.tasks.taskUpdate("human:patryk", { id: t1.id, recur: "FREQ=WEEKLY" });
+      expect((await desk.changes.read({ ids: [t1.id] })).concepts[0]?.task?.recur).toBe(
+        "FREQ=WEEKLY",
+      );
+
+      await desk.tasks.taskClaim("human:patryk", { id: t1.id });
+      await desk.tasks.taskUpdate("human:patryk", { id: t1.id, state: "done", result: "Rotated" });
+      const recurred = await desk.changes.listEvents({ kind: "task.recurred" });
+      expect(recurred).toHaveLength(1);
+      expect(recurred[0]?.payload).toMatchObject({ previous: t1.id, due: "2026-12-24" });
+
+      // Turn recurrence off on the spawned task -> completing spawns nothing
+      const t2Id = recurred[0]?.concept_id ?? "";
+      await desk.tasks.taskUpdate("human:patryk", { id: t2Id, recur: null });
+      expect((await desk.changes.read({ ids: [t2Id] })).concepts[0]?.task?.recur).toBeUndefined();
+
+      await desk.tasks.taskClaim("human:patryk", { id: t2Id });
+      await desk.tasks.taskUpdate("human:patryk", { id: t2Id, state: "done", result: "Final run" });
+      expect(await desk.changes.listEvents({ kind: "task.recurred" })).toHaveLength(1);
+    });
+
+    it("enforces validation, anchor, assignee, lease, and finished-state rules on task_update", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Anchored by remind_at",
+        body: "",
+        assignee: "agent:ops",
+        remind_at: "2026-12-18T09:00:00Z",
+        recur: "FREQ=DAILY",
+      });
+
+      // Wrong assignee -> NOT_ASSIGNED_TO_YOU
+      await expect(
+        desk.tasks.taskUpdate("agent:other", { id: t.id, remind_at: "2026-12-19T09:00:00Z" }),
+      ).rejects.toMatchObject({ code: "NOT_ASSIGNED_TO_YOU" });
+
+      // Invalid remind_at -> INVALID_INPUT { field: "remind_at" }
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, remind_at: "next week" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "remind_at" } });
+
+      // Invalid recur -> INVALID_INPUT { field: "recur" }
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, recur: "FREQ=HOURLY" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+
+      // Over-cap INTERVAL / COUNT on task_update -> INVALID_INPUT { field: "recur" }
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, recur: "FREQ=DAILY;INTERVAL=1001" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, recur: "FREQ=DAILY;INTERVAL=200000000" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, recur: "FREQ=DAILY;COUNT=10001" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+
+      // Clearing remind_at while recur stays set and no valid due exists -> INVALID_INPUT { field: "recur" }
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, remind_at: null }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+
+      // Clearing both remind_at and recur together succeeds
+      await desk.tasks.taskUpdate("agent:ops", { id: t.id, remind_at: null, recur: null });
+      const afterClear = (await desk.changes.read({ ids: [t.id] })).concepts[0];
+      expect(afterClear?.task?.remind_at).toBeUndefined();
+      expect(afterClear?.task?.recur).toBeUndefined();
+
+      // Setting recur without any valid due or remind_at -> INVALID_INPUT { field: "recur" }
+      await expect(
+        desk.tasks.taskUpdate("agent:ops", { id: t.id, recur: "FREQ=DAILY" }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+
+      // Setting both remind_at and recur together succeeds
+      await desk.tasks.taskUpdate("agent:ops", {
+        id: t.id,
+        remind_at: "2026-12-19T09:00:00Z",
+        recur: "FREQ=DAILY",
+      });
+
+      // Unassigned task leased by agent:a rejects edits by agent:b with LEASE_HELD, allows agent:a
+      const unassigned = await desk.tasks.taskCreate("human:patryk", {
+        title: "Leased task",
+        body: "",
+        due: "2026-12-20",
+      });
+      await desk.tasks.taskClaim("agent:a", { id: unassigned.id });
+      await expect(
+        desk.tasks.taskUpdate("agent:b", { id: unassigned.id, remind_at: "2026-12-19T09:00:00Z" }),
+      ).rejects.toMatchObject({ code: "LEASE_HELD" });
+
+      await desk.tasks.taskUpdate("agent:a", {
+        id: unassigned.id,
+        remind_at: "2026-12-19T09:00:00Z",
+        recur: "FREQ=WEEKLY",
+      });
+      const leasedRead = (await desk.changes.read({ ids: [unassigned.id] })).concepts[0];
+      expect(leasedRead?.task?.state).toBe("claimed");
+      expect(leasedRead?.task?.lease_owner).toBe("agent:a");
+      expect(leasedRead?.task?.remind_at).toBe("2026-12-19T09:00:00Z");
+      expect(leasedRead?.task?.recur).toBe("FREQ=WEEKLY");
+
+      // Cannot edit remind_at/recur while transitioning to done or on finished (done/cancelled) tasks
+      await expect(
+        desk.tasks.taskUpdate("agent:a", {
+          id: unassigned.id,
+          state: "done",
+          result: "Done",
+          recur: null,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+
+      await desk.tasks.taskUpdate("agent:a", { id: unassigned.id, state: "done", result: "Done" });
+      await expect(
+        desk.tasks.taskUpdate("agent:a", { id: unassigned.id, remind_at: null }),
+      ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+      await expect(
+        desk.tasks.taskUpdate("agent:a", { id: unassigned.id, recur: null }),
+      ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+
+      const cancelled = await desk.tasks.taskCreate("human:patryk", {
+        title: "Cancelled task",
+        body: "",
+        due: "2026-12-20",
+      });
+      await desk.tasks.taskUpdate("human:patryk", { id: cancelled.id, state: "cancelled" });
+      await expect(
+        desk.tasks.taskUpdate("human:patryk", {
+          id: cancelled.id,
+          remind_at: "2026-12-19T09:00:00Z",
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_TRANSITION" });
+    });
   });
 
   describe("recurrence on completion", () => {
@@ -398,12 +685,13 @@ describe("task reminders, due events, and recurrence", () => {
       expect(nextConcept?.body).toBe("Summarize blockers.");
       expect(nextConcept?.tags).toEqual(["ops", "daily"]);
       expect(nextConcept?.extra).toEqual({ custom_key: "keep-me" });
+      expect(nextConcept?.author).toBe("agent:ops");
       expect(nextConcept?.task).toMatchObject({
         kind: "task",
         state: "open",
         project: "projects/ops",
         assignee: "agent:ops",
-        created_by: "agent:ops",
+        created_by: "human:patryk",
         priority: 1,
         depends_on: [dep.id],
         refs: [{ type: "doc", url: "https://example.com/runbook", name: "Runbook" }],
@@ -411,6 +699,11 @@ describe("task reminders, due events, and recurrence", () => {
         remind_at: "2026-12-18T07:00:00.000Z",
         recur: "FREQ=DAILY;INTERVAL=2",
       });
+      const nextTaskRow = await desk.storage.get<{ created_by: string }>(
+        "SELECT created_by FROM tasks WHERE concept_id = ?",
+        [nextId],
+      );
+      expect(nextTaskRow?.created_by).toBe("human:patryk");
       // Must NOT carry parent, blocks, result, or lease
       expect(nextConcept?.task?.parent).toBeUndefined();
       expect(nextConcept?.task?.blocks).toBeUndefined();
@@ -579,7 +872,543 @@ describe("task reminders, due events, and recurrence", () => {
       await desk.changes.revert("human:patryk", latestChange);
       const afterRevert = await desk.changes.read({ ids: [t1.id, t2Id] });
       expect(afterRevert.missing).toEqual([t2Id]);
-      expect(afterRevert.concepts[0]?.task?.state).toBe("open"); // leases are operational, not versioned
+      // Reverting restores the pre-completion revision (claimed), but leases are operational
+      // (not versioned), so the restored task has no live lease and reads back as open.
+      expect(afterRevert.concepts[0]?.task?.state).toBe("open");
+    });
+
+    it("preserves exact UTC instants when shifting offset due and remind_at on recurrence and drops task-scope scratch", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // due: 10:00+01:00 = 09:00Z; remind_at: 03:30-05:00 = 08:30Z
+      const t1 = await desk.tasks.taskCreate("human:patryk", {
+        title: "Offset recurring task",
+        body: "",
+        assignee: "agent:ops",
+        due: "2026-12-17T10:00:00+01:00",
+        remind_at: "2026-12-17T03:30:00-05:00",
+        recur: "FREQ=DAILY",
+      });
+      await desk.scratch.scratch("agent:ops", {
+        op: "set",
+        key: "progress",
+        value: { step: 2 },
+        task: t1.id,
+      });
+
+      await desk.tasks.taskClaim("agent:ops", { id: t1.id });
+      await desk.tasks.taskUpdate("agent:ops", { id: t1.id, state: "done", result: "Done" });
+
+      const ev = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
+      const nextId = ev?.concept_id ?? "";
+      expect(ev?.payload).toEqual({
+        title: "Offset recurring task",
+        previous: t1.id,
+        due: "2026-12-18T09:00:00.000Z",
+        remind_at: "2026-12-18T08:30:00.000Z",
+        assignee: "agent:ops",
+      });
+
+      // Task-scope scratch notes must NOT carry over to the new task
+      const claimedNext = await desk.tasks.taskClaim("agent:ops", { id: nextId });
+      expect(claimedNext.scratch).toEqual({});
+    });
+
+    it("catches up late recurring completions to the first strictly future occurrence without consuming COUNT", async () => {
+      const clock = createFakeClock("2026-05-01T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // 1. Daily task completed 5 days late -> next due is first strictly future day, remind_at shifted by full delta
+      const daily = await desk.tasks.taskCreate("human:patryk", {
+        title: "Daily backup check",
+        body: "",
+        due: "2026-05-01",
+        remind_at: "2026-04-30T18:00:00Z",
+        recur: "FREQ=DAILY",
+      });
+      // Advance to 2026-05-05T10:00:00Z (May 2, 3, 4, 5 are all <= now)
+      clock.advance(4 * 24 * HOUR + 2 * HOUR);
+      await desk.tasks.taskClaim("human:patryk", { id: daily.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: daily.id,
+        state: "done",
+        result: "Checked late",
+      });
+
+      const dailyNextEv = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
+      expect(dailyNextEv?.payload).toMatchObject({
+        previous: daily.id,
+        due: "2026-05-06",
+        remind_at: "2026-05-05T18:00:00.000Z",
+      });
+
+      // 2. Monthly task completed several months late -> first strictly future month
+      const monthly = await desk.tasks.taskCreate("human:patryk", {
+        title: "Monthly invoice",
+        body: "",
+        due: "2026-01-10",
+        recur: "FREQ=MONTHLY;BYMONTHDAY=10",
+      });
+      // Clock is currently 2026-05-05T10:00:00Z -> Feb 10, Mar 10, Apr 10 skipped; May 10 is in the future
+      await desk.tasks.taskClaim("human:patryk", { id: monthly.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: monthly.id,
+        state: "done",
+        result: "Sent late",
+      });
+      const monthlyNextEv = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
+      expect(monthlyNextEv?.payload).toMatchObject({
+        previous: monthly.id,
+        due: "2026-05-10",
+      });
+
+      // 3. COUNT counts created tasks, not skipped occurrences
+      const counted = await desk.tasks.taskCreate("human:patryk", {
+        title: "Counted catch-up",
+        body: "",
+        due: "2026-04-20",
+        recur: "FREQ=DAILY;COUNT=3",
+      });
+      // Clock is 2026-05-05T10:00:00Z -> skips 15 days, still decrements COUNT from 3 to 2
+      await desk.tasks.taskClaim("human:patryk", { id: counted.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: counted.id,
+        state: "done",
+        result: "1/3",
+      });
+      const c2Id = (await desk.changes.listEvents({ kind: "task.recurred" }))[0]?.concept_id ?? "";
+      const c2 = (await desk.changes.read({ ids: [c2Id] })).concepts[0];
+      expect(c2?.task?.due).toBe("2026-05-06");
+      expect(c2?.task?.recur).toBe("FREQ=DAILY;COUNT=2");
+
+      // Complete 2/3 -> spawns 3/3 with COUNT=1
+      await desk.tasks.taskClaim("human:patryk", { id: c2Id });
+      await desk.tasks.taskUpdate("human:patryk", { id: c2Id, state: "done", result: "2/3" });
+      const c3Id = (await desk.changes.listEvents({ kind: "task.recurred" }))[0]?.concept_id ?? "";
+      const c3 = (await desk.changes.read({ ids: [c3Id] })).concepts[0];
+      expect(c3?.task?.due).toBe("2026-05-07");
+      expect(c3?.task?.recur).toBe("FREQ=DAILY;COUNT=1");
+
+      // Complete 3/3 -> series ends
+      const countBeforeFinal = (await desk.changes.listEvents({ kind: "task.recurred" })).length;
+      await desk.tasks.taskClaim("human:patryk", { id: c3Id });
+      await desk.tasks.taskUpdate("human:patryk", { id: c3Id, state: "done", result: "3/3" });
+      expect((await desk.changes.listEvents({ kind: "task.recurred" })).length).toBe(
+        countBeforeFinal,
+      );
+
+      // 4. UNTIL ends the series when the first strictly future occurrence is after UNTIL,
+      //    and still spawns when the chosen future occurrence falls on/before UNTIL.
+      const untilPast = await desk.tasks.taskCreate("human:patryk", {
+        title: "Expired UNTIL series",
+        body: "",
+        due: "2026-05-01",
+        recur: "FREQ=DAILY;UNTIL=2026-05-05",
+      });
+      // Clock is 2026-05-05T10:00:00Z -> first future occurrence is 2026-05-06 > UNTIL (2026-05-05T23:59:59.999Z)
+      await desk.tasks.taskClaim("human:patryk", { id: untilPast.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: untilPast.id,
+        state: "done",
+        result: "Done after UNTIL",
+      });
+      expect((await desk.changes.listEvents({ kind: "task.recurred" })).length).toBe(
+        countBeforeFinal,
+      );
+
+      const untilIncluded = await desk.tasks.taskCreate("human:patryk", {
+        title: "Late UNTIL still active",
+        body: "",
+        due: "2026-05-01",
+        recur: "FREQ=DAILY;UNTIL=2026-05-06",
+      });
+      // Skips May 2..5 and spawns May 6 (<= UNTIL), then completing May 6 ends the series
+      await desk.tasks.taskClaim("human:patryk", { id: untilIncluded.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: untilIncluded.id,
+        state: "done",
+        result: "Caught up before UNTIL",
+      });
+      const untilEvs = await desk.changes.listEvents({ kind: "task.recurred" });
+      expect(untilEvs).toHaveLength(countBeforeFinal + 1);
+      const untilNextId = untilEvs[0]?.concept_id ?? "";
+      expect(untilEvs[0]?.payload).toMatchObject({ previous: untilIncluded.id, due: "2026-05-06" });
+
+      await desk.tasks.taskClaim("human:patryk", { id: untilNextId });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: untilNextId,
+        state: "done",
+        result: "Final occurrence on UNTIL",
+      });
+      expect(await desk.changes.listEvents({ kind: "task.recurred" })).toHaveLength(
+        countBeforeFinal + 1,
+      );
+    });
+
+    it("ends the series cleanly without throwing or writing NaN dates for huge INTERVAL or year > 9999", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // 1. OKF-imported tasks with huge INTERVAL=200000000 for BOTH timestamp due and date-only due
+      await importFiles(desk.changes, "human:patryk", [
+        {
+          path: "tasks/t-huge-ts.md",
+          content: [
+            "---",
+            "type: Task",
+            "title: Huge interval timestamp due",
+            "task:",
+            "  kind: task",
+            "  state: open",
+            "  created_by: human:patryk",
+            "  due: '2026-12-17T09:00:00Z'",
+            "  recur: 'FREQ=DAILY;INTERVAL=200000000'",
+            "---",
+            "",
+          ].join("\n"),
+        },
+        {
+          path: "tasks/t-huge-date.md",
+          content: [
+            "---",
+            "type: Task",
+            "title: Huge interval date-only due",
+            "task:",
+            "  kind: task",
+            "  state: open",
+            "  created_by: human:patryk",
+            "  due: '2026-12-17'",
+            "  recur: 'FREQ=DAILY;INTERVAL=200000000'",
+            "---",
+            "",
+          ].join("\n"),
+        },
+      ]);
+
+      await desk.tasks.taskClaim("human:patryk", { id: "tasks/t-huge-ts" });
+      const tsRes = await desk.tasks.taskUpdate("human:patryk", {
+        id: "tasks/t-huge-ts",
+        state: "done",
+        result: "Finished cleanly",
+      });
+      expect(tsRes.state).toBe("done");
+      expect((await desk.changes.read({ ids: ["tasks/t-huge-ts"] })).concepts[0]?.task?.state).toBe(
+        "done",
+      );
+
+      await desk.tasks.taskClaim("human:patryk", { id: "tasks/t-huge-date" });
+      const dateRes = await desk.tasks.taskUpdate("human:patryk", {
+        id: "tasks/t-huge-date",
+        state: "done",
+        result: "Finished cleanly",
+      });
+      expect(dateRes.state).toBe("done");
+      expect(
+        (await desk.changes.read({ ids: ["tasks/t-huge-date"] })).concepts[0]?.task?.state,
+      ).toBe("done");
+
+      expect(await desk.changes.listEvents({ kind: "task.recurred" })).toEqual([]);
+      expect((await desk.tasks.listTasks()).map((t) => t.id).sort()).toEqual([
+        "tasks/t-huge-date",
+        "tasks/t-huge-ts",
+      ]);
+
+      // 2. Valid-under-cap rules whose next occurrence (or shifted remind_at) exceeds year 9999
+      const nearEndTs = await desk.tasks.taskCreate("human:patryk", {
+        title: "Year 9999 timestamp due",
+        body: "",
+        due: "9999-12-01T09:00:00Z",
+        recur: "FREQ=MONTHLY",
+      });
+      await desk.tasks.taskClaim("human:patryk", { id: nearEndTs.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: nearEndTs.id,
+        state: "done",
+        result: "End of time",
+      });
+      expect((await desk.changes.read({ ids: [nearEndTs.id] })).concepts[0]?.task?.state).toBe(
+        "done",
+      );
+
+      const nearEndDate = await desk.tasks.taskCreate("human:patryk", {
+        title: "Year 9999 date-only due",
+        body: "",
+        due: "9999-12-01",
+        recur: "FREQ=MONTHLY",
+      });
+      await desk.tasks.taskClaim("human:patryk", { id: nearEndDate.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: nearEndDate.id,
+        state: "done",
+        result: "End of time",
+      });
+      expect((await desk.changes.read({ ids: [nearEndDate.id] })).concepts[0]?.task?.state).toBe(
+        "done",
+      );
+
+      // Shifted remind_at overflows year 9999 even though shifted due still fits
+      const remindOverflow = await desk.tasks.taskCreate("human:patryk", {
+        title: "Year 9999 remind_at overflow",
+        body: "",
+        due: "9999-12-01",
+        remind_at: "9999-12-25T09:00:00Z",
+        recur: "FREQ=DAILY;INTERVAL=10",
+      });
+      await desk.tasks.taskClaim("human:patryk", { id: remindOverflow.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: remindOverflow.id,
+        state: "done",
+        result: "Remind overflow",
+      });
+      expect((await desk.changes.read({ ids: [remindOverflow.id] })).concepts[0]?.task?.state).toBe(
+        "done",
+      );
+
+      expect(await desk.changes.listEvents({ kind: "task.recurred" })).toEqual([]);
+      expect(await desk.tasks.listTasks()).toHaveLength(5);
+    });
+  });
+
+  describe("task_time:* marker cleanup and revert behaviour", () => {
+    it("deletes markers on done, cancelled, and parent auto-completion in the same transaction", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      await desk.projects.projectCreate("human:patryk", {
+        slug: "ops",
+        title: "Ops",
+        goal: "Run ops.",
+        kinds: ["epic", "task"],
+      });
+
+      const doneTask = await desk.tasks.taskCreate("human:patryk", {
+        title: "Task to finish",
+        body: "",
+        remind_at: "2026-12-17T09:00:00Z",
+        due: "2026-12-17T10:00:00Z",
+      });
+      const cancelTask = await desk.tasks.taskCreate("human:patryk", {
+        title: "Task to cancel",
+        body: "",
+        remind_at: "2026-12-17T09:00:00Z",
+        due: "2026-12-17T10:00:00Z",
+      });
+      const parentTask = await desk.tasks.taskCreate("human:patryk", {
+        title: "Parent epic",
+        body: "",
+        project: "projects/ops",
+        kind: "epic",
+        remind_at: "2026-12-17T09:00:00Z",
+        due: "2026-12-17T10:00:00Z",
+      });
+      const childTask = await desk.tasks.taskCreate("human:patryk", {
+        title: "Child task",
+        body: "",
+        project: "projects/ops",
+        kind: "task",
+        parent: parentTask.id,
+      });
+
+      // Fire all remind and due markers
+      clock.advance(3 * HOUR); // 11:00Z
+      const tick = await desk.scheduler.tick();
+      expect(tick.remindersEmitted).toBe(3);
+      expect(tick.dueEmittedTasks).toBe(3);
+
+      const loadMarkerKeys = async () =>
+        (
+          await desk.storage.all<{ key: string }>(
+            "SELECT key FROM desk_settings WHERE key >= 'task_time:' AND key < 'task_time;' ORDER BY key",
+          )
+        ).map((r) => r.key);
+
+      expect(await loadMarkerKeys()).toHaveLength(6);
+
+      // 1. Completing doneTask deletes its remind and due markers immediately
+      await desk.tasks.taskClaim("human:patryk", { id: doneTask.id });
+      await desk.tasks.taskUpdate("human:patryk", { id: doneTask.id, state: "done", result: "Ok" });
+      expect(await loadMarkerKeys()).not.toContain(`${TASK_REMIND_SETTING_PREFIX}${doneTask.id}`);
+      expect(await loadMarkerKeys()).not.toContain(`${TASK_DUE_SETTING_PREFIX}${doneTask.id}`);
+      expect(await loadMarkerKeys()).toHaveLength(4);
+
+      // 2. Cancelling cancelTask deletes its remind and due markers immediately
+      await desk.tasks.taskUpdate("human:patryk", { id: cancelTask.id, state: "cancelled" });
+      expect(await loadMarkerKeys()).not.toContain(`${TASK_REMIND_SETTING_PREFIX}${cancelTask.id}`);
+      expect(await loadMarkerKeys()).not.toContain(`${TASK_DUE_SETTING_PREFIX}${cancelTask.id}`);
+      expect(await loadMarkerKeys()).toHaveLength(2);
+
+      // 3. Completing childTask auto-completes parentTask and deletes parentTask's markers in the same transaction
+      await desk.tasks.taskClaim("human:patryk", { id: childTask.id });
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: childTask.id,
+        state: "done",
+        result: "Child done",
+      });
+      expect((await desk.changes.read({ ids: [parentTask.id] })).concepts[0]?.task?.state).toBe(
+        "done",
+      );
+      expect(await loadMarkerKeys()).toEqual([]);
+    });
+
+    it("handles reverts reopening finished tasks and reverting remind_at/due back to earlier values", async () => {
+      const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Revertable reminder",
+        body: "",
+        remind_at: "2026-12-17T09:00:00Z",
+        due: "2026-12-17T10:00:00Z",
+      });
+
+      // Fire both at 10:00Z
+      clock.advance(2 * HOUR);
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        remindersEmitted: 1,
+        dueEmittedTasks: 1,
+      });
+
+      // Finish task -> markers deleted
+      await desk.tasks.taskClaim("human:patryk", { id: t.id });
+      await desk.tasks.taskUpdate("human:patryk", { id: t.id, state: "done", result: "Done" });
+      const finishChange = (await desk.changes.listChanges({ limit: 1 }))[0]?.id ?? "";
+
+      // Revert completion -> restores the pre-completion (claimed) revision without a live lease,
+      // so it reads back as open; scheduler emits at most once more and never repeatedly.
+      await desk.changes.revert("human:patryk", finishChange);
+      expect((await desk.changes.read({ ids: [t.id] })).concepts[0]?.task?.state).toBe("open");
+
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        remindersEmitted: 1,
+        dueEmittedTasks: 1,
+      });
+      // Subsequent ticks do NOT repeat
+      clock.advance(HOUR); // 11:00Z
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+
+      // Now update remind_at to 11:00Z (fires immediately), then revert back to 09:00Z
+      await desk.tasks.taskUpdate("human:patryk", {
+        id: t.id,
+        remind_at: "2026-12-17T11:00:00Z",
+      });
+      const updateChange = (await desk.changes.listChanges({ limit: 1 }))[0]?.id ?? "";
+      expect((await desk.scheduler.tick()).remindersEmitted).toBe(1);
+
+      // Reverting back to 09:00Z clears the 11:00Z marker so 09:00Z fires once and never repeats
+      await desk.changes.revert("human:patryk", updateChange);
+      expect((await desk.changes.read({ ids: [t.id] })).concepts[0]?.task?.remind_at).toBe(
+        "2026-12-17T09:00:00Z",
+      );
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_REMIND_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toBeUndefined();
+
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        remindersEmitted: 1,
+      });
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+
+      // Revert a due change via OKF re-import back to an earlier due -> clears due marker so it can fire once
+      await importFiles(
+        desk.changes,
+        "human:patryk",
+        [
+          {
+            path: `${t.id}.md`,
+            content: [
+              "---",
+              "type: Task",
+              "title: Revertable reminder",
+              "task:",
+              "  kind: task",
+              "  state: open",
+              "  created_by: human:patryk",
+              "  remind_at: 2026-12-17T09:00:00Z",
+              "  due: 2026-12-17T10:30:00Z",
+              "---",
+              "",
+            ].join("\n"),
+          },
+        ],
+        { onExisting: "update" },
+      );
+      const importChange = (await desk.changes.listChanges({ limit: 1 }))[0]?.id ?? "";
+      // Changing due via OKF import resets task_time:due:<id> immediately in the same transaction
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_DUE_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toBeUndefined();
+      expect((await desk.scheduler.tick()).dueEmittedTasks).toBe(1);
+
+      await desk.changes.revert("human:patryk", importChange);
+      expect((await desk.changes.read({ ids: [t.id] })).concepts[0]?.task?.due).toBe(
+        "2026-12-17T10:00:00Z",
+      );
+      // Reverting due also resets task_time:due:<id> immediately in the same transaction
+      expect(
+        await desk.storage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+          `${TASK_DUE_SETTING_PREFIX}${t.id}`,
+        ]),
+      ).toBeUndefined();
+      expect(await desk.scheduler.tick()).toEqual({
+        abortedSleepIds: [],
+        dueEmitted: false,
+        dueEmittedTasks: 1,
+      });
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+    });
+
+    it("prunes stale markers for finished, missing, or mismatched tasks on scheduler tick", async () => {
+      const clock = createFakeClock("2026-12-17T12:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Will be deleted",
+        body: "",
+        remind_at: "2026-12-17T09:00:00Z",
+      });
+      await desk.scheduler.tick();
+
+      // Tombstoning clears markers immediately
+      await desk.changes.delete("human:patryk", { id: t.id });
+      expect(
+        await desk.storage.all<{ key: string }>(
+          "SELECT key FROM desk_settings WHERE key >= 'task_time:' AND key < 'task_time;'",
+        ),
+      ).toEqual([]);
+
+      // Simulate legacy/orphaned stale markers in desk_settings when no active tasks exist
+      await desk.storage.run(
+        "INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [`${TASK_REMIND_SETTING_PREFIX}tasks/t-ghost`, "2026-12-17T09:00:00Z", clock.now()],
+      );
+      await desk.storage.run(
+        "INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)",
+        [`${TASK_DUE_SETTING_PREFIX}${t.id}`, "2026-12-17T10:00:00Z", clock.now()],
+      );
+
+      expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
+      expect(
+        await desk.storage.all<{ key: string }>(
+          "SELECT key FROM desk_settings WHERE key >= 'task_time:' AND key < 'task_time;'",
+        ),
+      ).toEqual([]);
     });
   });
 
@@ -639,6 +1468,108 @@ describe("task reminders, due events, and recurrence", () => {
 
       // Unrelated actor receives none of them
       expect((await desk.inbox.inbox("agent:bystander")).events).toEqual([]);
+    });
+
+    it("inherits created_by from the series creator and delivers task.recurred, task.remind, and task.due to the creator on the next occurrence", async () => {
+      const clock = createFakeClock("2026-12-16T08:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+
+      // Variant 1: A creates a recurring task assigned to B; B completes it.
+      const assigned = await desk.tasks.taskCreate("human:alice", {
+        title: "Assigned recurring task",
+        body: "Review weekly metrics.",
+        assignee: "agent:bob",
+        remind_at: "2026-12-16T09:00:00Z",
+        due: "2026-12-16T10:00:00Z",
+        recur: "FREQ=DAILY",
+      });
+
+      // Variant 2: A creates an unassigned recurring task; another actor C completes it.
+      const unassigned = await desk.tasks.taskCreate("human:alice", {
+        title: "Unassigned recurring task",
+        body: "Check shared queue.",
+        remind_at: "2026-12-16T09:30:00Z",
+        due: "2026-12-16T10:30:00Z",
+        recur: "FREQ=DAILY",
+      });
+
+      const aliceCursor = (await desk.inbox.orient("human:alice")).inbox_cursor;
+
+      await desk.tasks.taskClaim("agent:bob", { id: assigned.id });
+      await desk.tasks.taskUpdate("agent:bob", {
+        id: assigned.id,
+        state: "done",
+        result: "Metrics reviewed.",
+      });
+      const assignedChange = (await desk.changes.listChanges({ limit: 1 }))[0];
+      expect(assignedChange?.actor).toBe("agent:bob");
+
+      await desk.tasks.taskClaim("agent:charlie", { id: unassigned.id });
+      await desk.tasks.taskUpdate("agent:charlie", {
+        id: unassigned.id,
+        state: "done",
+        result: "Queue checked.",
+      });
+      const unassignedChange = (await desk.changes.listChanges({ limit: 1 }))[0];
+      expect(unassignedChange?.actor).toBe("agent:charlie");
+
+      const recurredEvents = await desk.changes.listEvents({ kind: "task.recurred" });
+      const nextAssignedId =
+        recurredEvents.find((e) => e.payload.previous === assigned.id)?.concept_id ?? "";
+      const nextUnassignedId =
+        recurredEvents.find((e) => e.payload.previous === unassigned.id)?.concept_id ?? "";
+      expect(nextAssignedId).not.toBe("");
+      expect(nextUnassignedId).not.toBe("");
+
+      // Concept state and tasks.created_by column both carry series creator human:alice,
+      // while the completer remains the change/concept author.
+      const nextAssignedConcept = (await desk.changes.read({ ids: [nextAssignedId] })).concepts[0];
+      expect(nextAssignedConcept?.task?.created_by).toBe("human:alice");
+      expect(nextAssignedConcept?.task?.assignee).toBe("agent:bob");
+      expect(nextAssignedConcept?.author).toBe("agent:bob");
+      const nextAssignedRow = await desk.storage.get<{ created_by: string }>(
+        "SELECT created_by FROM tasks WHERE concept_id = ?",
+        [nextAssignedId],
+      );
+      expect(nextAssignedRow?.created_by).toBe("human:alice");
+
+      const nextUnassignedConcept = (await desk.changes.read({ ids: [nextUnassignedId] }))
+        .concepts[0];
+      expect(nextUnassignedConcept?.task?.created_by).toBe("human:alice");
+      expect(nextUnassignedConcept?.task?.assignee).toBeUndefined();
+      expect(nextUnassignedConcept?.author).toBe("agent:charlie");
+      const nextUnassignedRow = await desk.storage.get<{ created_by: string }>(
+        "SELECT created_by FROM tasks WHERE concept_id = ?",
+        [nextUnassignedId],
+      );
+      expect(nextUnassignedRow?.created_by).toBe("human:alice");
+
+      // Advance past remind_at and due of both spawned tasks (2026-12-17T09:00..10:30Z) and tick
+      clock.advance(27 * HOUR); // 2026-12-17T11:00:00.000Z
+      const tick = await desk.scheduler.tick();
+      expect(tick.remindersEmitted).toBe(2);
+      expect(tick.dueEmittedTasks).toBe(2);
+
+      // Creator A's inbox contains task.recurred, task.remind, and task.due for both spawned tasks
+      const aliceInbox = await desk.inbox.inbox("human:alice", { since: aliceCursor });
+      const forNextAssigned = aliceInbox.events
+        .filter((e) => e.concept_id === nextAssignedId)
+        .map((e) => [e.kind, e.actor]);
+      expect(forNextAssigned).toEqual([
+        ["task.recurred", "agent:bob"],
+        ["task.remind", "system"],
+        ["task.due", "system"],
+      ]);
+
+      const forNextUnassigned = aliceInbox.events
+        .filter((e) => e.concept_id === nextUnassignedId)
+        .map((e) => [e.kind, e.actor]);
+      expect(forNextUnassigned).toEqual([
+        ["task.recurred", "agent:charlie"],
+        ["task.remind", "system"],
+        ["task.due", "system"],
+      ]);
     });
   });
 

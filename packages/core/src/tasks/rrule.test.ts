@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { LoredeskError } from "../errors.js";
-import { nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
-import { formatTaskTime, isDateOnlyTaskTime, parseTaskTime, shiftTaskTime } from "./time.js";
+import {
+  MAX_RRULE_BYDAY,
+  MAX_RRULE_BYMONTHDAY,
+  MAX_RRULE_COUNT,
+  MAX_RRULE_INTERVAL,
+  nextOccurrence,
+  parseRrule,
+  type Rrule,
+  tryParseRrule,
+} from "./rrule.js";
+import {
+  formatTaskTime,
+  isDateOnlyTaskTime,
+  MAX_TASK_TIME_MS,
+  MIN_TASK_TIME_MS,
+  parseTaskTime,
+  shiftTaskTime,
+} from "./time.js";
 
 describe("task time parsing", () => {
   it("parses valid ISO 8601 dates and timestamps to UTC instants", () => {
@@ -22,6 +38,9 @@ describe("task time parsing", () => {
     expect(parseTaskTime("2026-12-17T09:30:15")).toBe(Date.parse("2026-12-17T09:30:15.000Z"));
 
     // Numeric offsets normalize to UTC instant
+    expect(parseTaskTime("2026-12-17T10:00:00+01:00")).toBe(Date.parse("2026-12-17T09:00:00.000Z"));
+    expect(parseTaskTime("2026-12-17T04:00:00-05:00")).toBe(Date.parse("2026-12-17T09:00:00.000Z"));
+    expect(parseTaskTime("2026-12-17T20:00:00-05:00")).toBe(Date.parse("2026-12-18T01:00:00.000Z"));
     expect(parseTaskTime("2026-12-17T11:30:00+02:00")).toBe(Date.parse("2026-12-17T09:30:00.000Z"));
     expect(parseTaskTime("2026-12-17T04:00-05:30")).toBe(Date.parse("2026-12-17T09:30:00.000Z"));
   });
@@ -62,8 +81,32 @@ describe("task time parsing", () => {
     );
 
     expect(shiftTaskTime("2026-12-17", 3 * DAY)).toBe("2026-12-20");
+    expect(shiftTaskTime("2026-12-17T10:00:00+01:00", DAY)).toBe("2026-12-18T09:00:00.000Z");
+    expect(shiftTaskTime("2026-12-17T04:00:00-05:00", DAY)).toBe("2026-12-18T09:00:00.000Z");
     expect(shiftTaskTime("2026-12-17T11:30:00+02:00", DAY)).toBe("2026-12-18T09:30:00.000Z");
     expect(shiftTaskTime("not-a-date", DAY)).toBeUndefined();
+
+    // Out-of-range and non-finite inputs never throw RangeError or produce "NaN" strings
+    expect(formatTaskTime(Number.NaN, "date")).toBeUndefined();
+    expect(formatTaskTime(Number.NaN, "timestamp")).toBeUndefined();
+    expect(formatTaskTime(Number.POSITIVE_INFINITY, "date")).toBeUndefined();
+    expect(formatTaskTime(Number.POSITIVE_INFINITY, "timestamp")).toBeUndefined();
+    expect(formatTaskTime(MAX_TASK_TIME_MS + 1, "date")).toBeUndefined();
+    expect(formatTaskTime(MAX_TASK_TIME_MS + 1, "timestamp")).toBeUndefined();
+    expect(formatTaskTime(MIN_TASK_TIME_MS - 1, "date")).toBeUndefined();
+    expect(formatTaskTime(MIN_TASK_TIME_MS - 1, "timestamp")).toBeUndefined();
+    expect(formatTaskTime(1e18, "date")).toBeUndefined();
+    expect(formatTaskTime(1e18, "timestamp")).toBeUndefined();
+
+    expect(shiftTaskTime("9999-12-31", DAY)).toBeUndefined();
+    expect(shiftTaskTime("9999-12-31T23:00:00Z", DAY)).toBeUndefined();
+    expect(shiftTaskTime("2026-12-17", 200_000_000 * DAY)).toBeUndefined();
+    expect(shiftTaskTime("2026-12-17T09:00:00Z", 200_000_000 * DAY)).toBeUndefined();
+    expect(shiftTaskTime("2026-12-17", Number.POSITIVE_INFINITY)).toBeUndefined();
+
+    // Offsets pushing UTC instant outside years 0000..9999 are rejected
+    expect(parseTaskTime("9999-12-31T23:30:00-01:00")).toBeUndefined();
+    expect(parseTaskTime("0000-01-01T00:30:00+01:00")).toBeUndefined();
   });
 });
 
@@ -181,6 +224,99 @@ describe("RRULE parsing and nextOccurrence", () => {
     expect(nextOccurrence(untilTs, Date.parse("2026-05-01T10:00:01Z"))).toBeUndefined();
   });
 
+  it("skips occurrences <= afterMs for late completions without consuming COUNT", () => {
+    // Regular next occurrence already in the future -> keep it
+    const daily = parseRrule("FREQ=DAILY");
+    expect(
+      nextOccurrence(daily, Date.parse("2026-05-10T09:00:00Z"), Date.parse("2026-05-01T08:00:00Z"))
+        ?.at,
+    ).toBe(Date.parse("2026-05-11T09:00:00Z"));
+
+    // DAILY completed several days late -> first strictly future day
+    expect(
+      nextOccurrence(daily, Date.parse("2026-05-01T00:00:00Z"), Date.parse("2026-05-05T08:00:00Z"))
+        ?.at,
+    ).toBe(Date.parse("2026-05-06T00:00:00Z"));
+
+    // Exact match with afterMs is skipped (must be strictly > afterMs)
+    expect(
+      nextOccurrence(daily, Date.parse("2026-05-01T09:00:00Z"), Date.parse("2026-05-04T09:00:00Z"))
+        ?.at,
+    ).toBe(Date.parse("2026-05-05T09:00:00Z"));
+
+    // DAILY with INTERVAL preserves phase from anchor
+    const every3 = parseRrule("FREQ=DAILY;INTERVAL=3");
+    expect(
+      nextOccurrence(every3, Date.parse("2026-05-01T00:00:00Z"), Date.parse("2026-05-08T00:00:00Z"))
+        ?.at,
+    ).toBe(Date.parse("2026-05-10T00:00:00Z"));
+
+    // WEEKLY with INTERVAL and BYDAY preserves week phase
+    const biweekly = parseRrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR");
+    // 2026-01-05 is Monday; week 0: Jan 5,7,9; week 1: Jan 19,21,23; week 2: Feb 2,4,6
+    expect(
+      nextOccurrence(
+        biweekly,
+        Date.parse("2026-01-05T08:00:00Z"),
+        Date.parse("2026-01-20T08:00:00Z"),
+      )?.at,
+    ).toBe(Date.parse("2026-01-21T08:00:00Z"));
+    expect(
+      nextOccurrence(
+        biweekly,
+        Date.parse("2026-01-05T08:00:00Z"),
+        Date.parse("2026-01-23T08:00:00Z"),
+      )?.at,
+    ).toBe(Date.parse("2026-02-02T08:00:00Z"));
+
+    // MONTHLY with INTERVAL and BYMONTHDAY
+    const monthly = parseRrule("FREQ=MONTHLY;BYMONTHDAY=10;INTERVAL=2");
+    expect(
+      nextOccurrence(
+        monthly,
+        Date.parse("2026-01-10T00:00:00Z"),
+        Date.parse("2026-04-01T00:00:00Z"),
+      )?.at,
+    ).toBe(Date.parse("2026-05-10T00:00:00Z"));
+
+    // YEARLY Feb 29 leap year catch-up
+    const yearly = parseRrule("FREQ=YEARLY");
+    expect(
+      nextOccurrence(yearly, Date.parse("2024-02-29T09:00:00Z"), Date.parse("2029-01-01T00:00:00Z"))
+        ?.at,
+    ).toBe(Date.parse("2032-02-29T09:00:00Z"));
+
+    // COUNT is not consumed by skipped occurrences
+    const counted = parseRrule("FREQ=DAILY;COUNT=3");
+    expect(
+      nextOccurrence(
+        counted,
+        Date.parse("2026-05-01T00:00:00Z"),
+        Date.parse("2026-05-20T08:00:00Z"),
+      ),
+    ).toEqual({
+      at: Date.parse("2026-05-21T00:00:00Z"),
+      nextRule: "FREQ=DAILY;COUNT=2",
+    });
+
+    // UNTIL still ends series when first future occurrence exceeds UNTIL
+    const bounded = parseRrule("FREQ=DAILY;UNTIL=2026-05-10");
+    expect(
+      nextOccurrence(
+        bounded,
+        Date.parse("2026-05-01T00:00:00Z"),
+        Date.parse("2026-05-10T08:00:00Z"),
+      ),
+    ).toBeUndefined();
+    expect(
+      nextOccurrence(
+        bounded,
+        Date.parse("2026-05-01T00:00:00Z"),
+        Date.parse("2026-05-09T08:00:00Z"),
+      )?.at,
+    ).toBe(Date.parse("2026-05-10T00:00:00Z"));
+  });
+
   it("rejects invalid, unsupported, or duplicate RRULE parts with INVALID_INPUT", () => {
     const invalidRules = [
       "",
@@ -217,6 +353,12 @@ describe("RRULE parsing and nextOccurrence", () => {
       "FREQ=DAILY;",
       "FREQ=DAILY;=1",
       "FREQ",
+      `FREQ=DAILY;INTERVAL=${MAX_RRULE_INTERVAL + 1}`,
+      "FREQ=DAILY;INTERVAL=200000000",
+      `FREQ=DAILY;COUNT=${MAX_RRULE_COUNT + 1}`,
+      "FREQ=DAILY;COUNT=999999999",
+      `FREQ=WEEKLY;BYDAY=${Array.from({ length: MAX_RRULE_BYDAY + 1 }, () => "MO").join(",")}`,
+      `FREQ=MONTHLY;BYMONTHDAY=${Array.from({ length: MAX_RRULE_BYMONTHDAY + 1 }, () => "1").join(",")}`,
     ];
 
     for (const raw of invalidRules) {
@@ -231,5 +373,50 @@ describe("RRULE parsing and nextOccurrence", () => {
       expect((caught as LoredeskError).details).toMatchObject({ field: "recur" });
       expect(tryParseRrule(raw)).toBeUndefined();
     }
+
+    // Boundary values right at the caps are accepted
+    expect(parseRrule(`FREQ=DAILY;INTERVAL=${MAX_RRULE_INTERVAL}`).interval).toBe(
+      MAX_RRULE_INTERVAL,
+    );
+    expect(parseRrule(`FREQ=DAILY;COUNT=${MAX_RRULE_COUNT}`).count).toBe(MAX_RRULE_COUNT);
+    expect(parseRrule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR,SA,SU").byday).toHaveLength(
+      MAX_RRULE_BYDAY,
+    );
+    const allMonthDays = [
+      ...Array.from({ length: 31 }, (_, i) => String(i + 1)),
+      ...Array.from({ length: 31 }, (_, i) => String(-(i + 1))),
+    ];
+    expect(parseRrule(`FREQ=MONTHLY;BYMONTHDAY=${allMonthDays.join(",")}`).bymonthday).toHaveLength(
+      MAX_RRULE_BYMONTHDAY,
+    );
+  });
+
+  it("returns undefined instead of throwing or overflowing when next occurrence exceeds year 9999", () => {
+    const anchor2026 = Date.parse("2026-12-17T09:00:00.000Z");
+
+    // Independently of parseRrule caps, manually constructed huge-interval rules return undefined
+    for (const freq of ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] as const) {
+      const hugeRule: Rrule = {
+        raw: `FREQ=${freq};INTERVAL=200000000`,
+        freq,
+        interval: 200_000_000,
+      };
+      expect(nextOccurrence(hugeRule, anchor2026)).toBeUndefined();
+    }
+
+    // Valid-under-cap rules near year 9999 cleanly end the series
+    expect(
+      nextOccurrence(parseRrule("FREQ=DAILY;INTERVAL=1000"), Date.parse("9999-01-01T00:00:00Z")),
+    ).toBeUndefined();
+    expect(
+      nextOccurrence(parseRrule("FREQ=WEEKLY;INTERVAL=100"), Date.parse("9999-01-01T00:00:00Z")),
+    ).toBeUndefined();
+    expect(
+      nextOccurrence(parseRrule("FREQ=MONTHLY;INTERVAL=1000"), Date.parse("9950-01-01T00:00:00Z")),
+    ).toBeUndefined();
+    expect(
+      nextOccurrence(parseRrule("FREQ=YEARLY;INTERVAL=1000"), Date.parse("9500-01-01T00:00:00Z")),
+    ).toBeUndefined();
+    expect(nextOccurrence(parseRrule("FREQ=DAILY"), anchor2026, MAX_TASK_TIME_MS)).toBeUndefined();
   });
 });

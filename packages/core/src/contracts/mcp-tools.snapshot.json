@@ -394,7 +394,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, or extend lease.",
+    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -466,6 +466,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 7200
+        },
+        "remind_at": {
+          "description": "New reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp), or null to clear",
+          "type": ["string", "null"]
+        },
+        "recur": {
+          "description": "New RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at), or null to turn recurrence off",
+          "type": ["string", "null"]
         }
       },
       "required": ["id"],

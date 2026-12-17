@@ -1675,4 +1675,56 @@ describe("MCP contract tests", () => {
       body: "Always run smoke tests after migration.",
     });
   });
+
+  it("supports updating and clearing remind_at and recur via MCP task_update", async () => {
+    const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+    const desk = await openDesk({ path: ":memory:", clock });
+    cleanups.push(() => desk.close());
+
+    const conn = await connectInMemory(desk, "human:patryk");
+    cleanups.push(() => conn.close());
+
+    const created = await callOk(conn.client, "task_create", {
+      title: "MCP recurring reminder",
+      body: "Check status",
+      due: "2026-12-17",
+      remind_at: "2026-12-17T09:00:00Z",
+      recur: "FREQ=DAILY",
+    });
+
+    // Update remind_at (with explicit offset) and recur via MCP
+    const updated = await callOk(conn.client, "task_update", {
+      id: created.id,
+      remind_at: "2026-12-17T10:30:00+01:00",
+      recur: "FREQ=WEEKLY",
+    });
+    expect(updated).toEqual({ id: created.id, state: "open" });
+
+    const read1 = await callOk(conn.client, "read", { ids: [created.id] });
+    expect(read1.concepts[0]?.task?.remind_at).toBe("2026-12-17T10:30:00+01:00");
+    expect(read1.concepts[0]?.task?.recur).toBe("FREQ=WEEKLY");
+
+    // Invalid remind_at / recur map to INVALID_INPUT
+    const badRemind = await callErr(conn.client, "task_update", {
+      id: created.id,
+      remind_at: "sometime tomorrow",
+    });
+    expect(badRemind.error.code).toBe("INVALID_INPUT");
+
+    const badRecur = await callErr(conn.client, "task_update", {
+      id: created.id,
+      recur: "FREQ=HOURLY",
+    });
+    expect(badRecur.error.code).toBe("INVALID_INPUT");
+
+    // Clear both via null
+    await callOk(conn.client, "task_update", {
+      id: created.id,
+      remind_at: null,
+      recur: null,
+    });
+    const read2 = await callOk(conn.client, "read", { ids: [created.id] });
+    expect(read2.concepts[0]?.task?.remind_at).toBeUndefined();
+    expect(read2.concepts[0]?.task?.recur).toBeUndefined();
+  });
 });

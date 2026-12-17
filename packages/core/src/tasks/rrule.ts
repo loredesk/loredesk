@@ -1,5 +1,11 @@
 import { LoredeskError } from "../errors.js";
-import { daysInMonth, isValidCalendarDate, makeUtcMs } from "./time.js";
+import {
+  daysInMonth,
+  isValidCalendarDate,
+  isValidTaskTimeMs,
+  MAX_TASK_TIME_MS,
+  makeUtcMs,
+} from "./time.js";
 
 export type RruleFreq = "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY";
 
@@ -23,6 +29,15 @@ export interface RruleNextOccurrence {
   /** Rule string for the next occurrence (COUNT decremented by 1 when present). */
   nextRule: string;
 }
+
+/** Maximum accepted RRULE `INTERVAL` value (keeps normal anchor steps well within years 0000..9999). */
+export const MAX_RRULE_INTERVAL = 1_000;
+/** Maximum accepted RRULE `COUNT` value. */
+export const MAX_RRULE_COUNT = 10_000;
+/** Maximum number of entries in `BYDAY` (7 distinct weekdays). */
+export const MAX_RRULE_BYDAY = 7;
+/** Maximum number of entries in `BYMONTHDAY` (62 distinct values across -31..-1 and 1..31). */
+export const MAX_RRULE_BYMONTHDAY = 62;
 
 const MS_PER_DAY = 86_400_000;
 const MAX_MONTHLY_STEPS = 4_800; // Full 400-year Gregorian cycle
@@ -107,11 +122,11 @@ function parseUntil(raw: string): number | undefined {
  *
  * Supported parts (case-insensitive keys, optional `"RRULE:"` prefix):
  * - `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`
- * - `INTERVAL=<positive int>` (default 1)
- * - `COUNT=<positive int>` (mutually exclusive with `UNTIL`)
+ * - `INTERVAL=<int 1..MAX_RRULE_INTERVAL>` (default 1, max 1000)
+ * - `COUNT=<int 1..MAX_RRULE_COUNT>` (max 10000, mutually exclusive with `UNTIL`)
  * - `UNTIL=<date or UTC timestamp>` (date means end of that UTC day)
- * - `BYDAY=<MO..SU list>` (only for `FREQ=WEEKLY`, no ordinal prefixes)
- * - `BYMONTHDAY=<1..31 or -31..-1 list>` (only for `FREQ=MONTHLY`)
+ * - `BYDAY=<MO..SU list>` (only for `FREQ=WEEKLY`, up to 7 entries, no ordinal prefixes)
+ * - `BYMONTHDAY=<1..31 or -31..-1 list>` (only for `FREQ=MONTHLY`, up to 62 entries)
  * - `WKST=MO` (accepted; any other value is rejected)
  *
  * Throws `LoredeskError("INVALID_INPUT", ..., { field: "recur" })` on invalid or unsupported rules.
@@ -168,8 +183,11 @@ export function parseRrule(text: string): Rrule {
           throw invalidRrule(text, `INTERVAL must be a positive integer, got '${val}'`);
         }
         const parsed = Number.parseInt(val, 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) {
-          throw invalidRrule(text, `INTERVAL must be a positive integer, got '${val}'`);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_RRULE_INTERVAL) {
+          throw invalidRrule(
+            text,
+            `INTERVAL must be an integer between 1 and ${MAX_RRULE_INTERVAL}, got '${val}'`,
+          );
         }
         interval = parsed;
         break;
@@ -179,8 +197,11 @@ export function parseRrule(text: string): Rrule {
           throw invalidRrule(text, `COUNT must be a positive integer, got '${val}'`);
         }
         const parsed = Number.parseInt(val, 10);
-        if (!Number.isSafeInteger(parsed) || parsed < 1) {
-          throw invalidRrule(text, `COUNT must be a positive integer, got '${val}'`);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_RRULE_COUNT) {
+          throw invalidRrule(
+            text,
+            `COUNT must be an integer between 1 and ${MAX_RRULE_COUNT}, got '${val}'`,
+          );
         }
         count = parsed;
         break;
@@ -195,6 +216,9 @@ export function parseRrule(text: string): Rrule {
       }
       case "BYDAY": {
         const tokens = val.split(",");
+        if (tokens.length > MAX_RRULE_BYDAY) {
+          throw invalidRrule(text, `BYDAY accepts at most ${MAX_RRULE_BYDAY} entries`);
+        }
         const indices = new Set<number>();
         for (const token of tokens) {
           const idx = WEEKDAY_TO_INDEX[token.toUpperCase()];
@@ -211,6 +235,9 @@ export function parseRrule(text: string): Rrule {
       }
       case "BYMONTHDAY": {
         const tokens = val.split(",");
+        if (tokens.length > MAX_RRULE_BYMONTHDAY) {
+          throw invalidRrule(text, `BYMONTHDAY accepts at most ${MAX_RRULE_BYMONTHDAY} entries`);
+        }
         const days = new Set<number>();
         for (const token of tokens) {
           if (!SIGNED_INT_RE.test(token)) {
@@ -294,14 +321,30 @@ function resolveMonthDays(year: number, month: number, bymonthday: readonly numb
 }
 
 /**
- * Computes the next occurrence strictly after `anchorMs` (UTC milliseconds) under `rule`.
+ * Computes the next occurrence strictly after `anchorMs` (and strictly after `afterMs` when
+ * provided) in UTC milliseconds under `rule`.
  *
- * Returns `undefined` when the series has ended (`COUNT <= 1`, next occurrence exceeds `UNTIL`,
- * or no valid calendar date matches the rule).
+ * When `afterMs` is given (e.g. completion time `now`), occurrences `<= afterMs` are skipped so
+ * late completions yield the first occurrence strictly in the future relative to `afterMs`.
+ * Skipped occurrences do not consume `COUNT` (`COUNT` counts created tasks and decrements by 1).
+ *
+ * Returns `undefined` when the series has ended (`COUNT <= 1`, chosen occurrence exceeds `UNTIL`,
+ * falls outside the valid 4-digit UTC year range `0000..9999`, or no valid calendar date matches
+ * within bounded iteration limits).
  */
-export function nextOccurrence(rule: Rrule, anchorMs: number): RruleNextOccurrence | undefined {
-  if (!Number.isFinite(anchorMs)) return undefined;
+export function nextOccurrence(
+  rule: Rrule,
+  anchorMs: number,
+  afterMs?: number,
+): RruleNextOccurrence | undefined {
+  if (!isValidTaskTimeMs(anchorMs)) return undefined;
+  if (afterMs !== undefined && (!Number.isFinite(afterMs) || afterMs > MAX_TASK_TIME_MS)) {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(rule.interval) || rule.interval < 1) return undefined;
   if (rule.count !== undefined && rule.count <= 1) return undefined;
+
+  const targetAfterMs = afterMs !== undefined ? Math.max(anchorMs, afterMs) : anchorMs;
 
   const anchor = new Date(anchorMs);
   const year = anchor.getUTCFullYear();
@@ -316,72 +359,152 @@ export function nextOccurrence(rule: Rrule, anchorMs: number): RruleNextOccurren
 
   switch (rule.freq) {
     case "DAILY": {
-      nextAt = anchorMs + rule.interval * MS_PER_DAY;
+      const stepMs = rule.interval * MS_PER_DAY;
+      if (!Number.isSafeInteger(stepMs) || stepMs <= 0) return undefined;
+      let steps =
+        targetAfterMs > anchorMs ? Math.floor((targetAfterMs - anchorMs) / stepMs) + 1 : 1;
+      if (!Number.isSafeInteger(steps) || steps < 1) return undefined;
+      for (let i = 0; i < 4 && steps > 1 && anchorMs + (steps - 1) * stepMs > targetAfterMs; i++) {
+        steps--;
+      }
+      for (let i = 0; i < 4 && anchorMs + steps * stepMs <= targetAfterMs; i++) {
+        steps++;
+      }
+      nextAt = anchorMs + steps * stepMs;
       break;
     }
     case "WEEKLY": {
+      const periodMs = rule.interval * 7 * MS_PER_DAY;
+      if (!Number.isSafeInteger(periodMs) || periodMs <= 0) return undefined;
       if (!rule.byday || rule.byday.length === 0) {
-        nextAt = anchorMs + rule.interval * 7 * MS_PER_DAY;
+        let steps =
+          targetAfterMs > anchorMs ? Math.floor((targetAfterMs - anchorMs) / periodMs) + 1 : 1;
+        if (!Number.isSafeInteger(steps) || steps < 1) return undefined;
+        for (
+          let i = 0;
+          i < 4 && steps > 1 && anchorMs + (steps - 1) * periodMs > targetAfterMs;
+          i++
+        ) {
+          steps--;
+        }
+        for (let i = 0; i < 4 && anchorMs + steps * periodMs <= targetAfterMs; i++) {
+          steps++;
+        }
+        nextAt = anchorMs + steps * periodMs;
       } else {
         const anchorMonIdx = (anchor.getUTCDay() + 6) % 7; // 0 = MO .. 6 = SU
-        const laterInWeek = rule.byday.find((d) => d > anchorMonIdx);
-        if (laterInWeek !== undefined) {
-          nextAt = anchorMs + (laterInWeek - anchorMonIdx) * MS_PER_DAY;
-        } else {
-          const firstDay = rule.byday[0] ?? 0;
-          const deltaDays = rule.interval * 7 - anchorMonIdx + firstDay;
-          nextAt = anchorMs + deltaDays * MS_PER_DAY;
+        const week0MonMs = anchorMs - anchorMonIdx * MS_PER_DAY;
+        for (const d of rule.byday) {
+          if (d <= anchorMonIdx) continue;
+          const cand = week0MonMs + d * MS_PER_DAY;
+          if (cand > targetAfterMs) {
+            nextAt = cand;
+            break;
+          }
+        }
+        if (nextAt === undefined) {
+          const wStart =
+            targetAfterMs > week0MonMs
+              ? Math.max(1, Math.floor((targetAfterMs - week0MonMs) / periodMs))
+              : 1;
+          if (!Number.isSafeInteger(wStart) || wStart < 1) return undefined;
+          for (let w = wStart; w <= wStart + 2 && nextAt === undefined; w++) {
+            const weekMonMs = week0MonMs + w * periodMs;
+            for (const d of rule.byday) {
+              const cand = weekMonMs + d * MS_PER_DAY;
+              if (cand > targetAfterMs) {
+                nextAt = cand;
+                break;
+              }
+            }
+          }
         }
       }
       break;
     }
     case "MONTHLY": {
+      const baseTotalMonths = year * 12 + (month - 1);
+      const targetDate = new Date(targetAfterMs);
+      const targetTotalMonths = targetDate.getUTCFullYear() * 12 + targetDate.getUTCMonth();
+
       if (rule.bymonthday && rule.bymonthday.length > 0) {
-        const sameMonthDays = resolveMonthDays(year, month, rule.bymonthday);
-        const laterInMonth = sameMonthDays.find((d) => d > day);
-        if (laterInMonth !== undefined) {
-          nextAt = makeUtcMs(year, month, laterInMonth, hour, minute, second, ms);
-        } else {
-          const baseTotalMonths = year * 12 + (month - 1);
-          for (let step = 1; step <= MAX_MONTHLY_STEPS; step++) {
-            const totalMonths = baseTotalMonths + step * rule.interval;
-            const targetYear = Math.floor(totalMonths / 12);
-            const targetMonth = (totalMonths % 12) + 1;
-            const candidates = resolveMonthDays(targetYear, targetMonth, rule.bymonthday);
-            const first = candidates[0];
-            if (first !== undefined) {
-              nextAt = makeUtcMs(targetYear, targetMonth, first, hour, minute, second, ms);
+        if (baseTotalMonths >= targetTotalMonths) {
+          const sameMonthDays = resolveMonthDays(year, month, rule.bymonthday);
+          for (const d of sameMonthDays) {
+            if (d <= day) continue;
+            const cand = makeUtcMs(year, month, d, hour, minute, second, ms);
+            if (cand > targetAfterMs) {
+              nextAt = cand;
               break;
             }
           }
         }
+        if (nextAt === undefined) {
+          const startStep =
+            targetTotalMonths > baseTotalMonths
+              ? Math.max(1, Math.ceil((targetTotalMonths - baseTotalMonths) / rule.interval))
+              : 1;
+          if (!Number.isSafeInteger(startStep) || startStep < 1) return undefined;
+          for (let offset = 0; offset < MAX_MONTHLY_STEPS && nextAt === undefined; offset++) {
+            const totalMonths = baseTotalMonths + (startStep + offset) * rule.interval;
+            if (!Number.isSafeInteger(totalMonths)) break;
+            const targetYear = Math.floor(totalMonths / 12);
+            if (targetYear < 0 || targetYear > 9999) break;
+            const targetMonth = (totalMonths % 12) + 1;
+            const candidates = resolveMonthDays(targetYear, targetMonth, rule.bymonthday);
+            for (const d of candidates) {
+              const cand = makeUtcMs(targetYear, targetMonth, d, hour, minute, second, ms);
+              if (cand > targetAfterMs) {
+                nextAt = cand;
+                break;
+              }
+            }
+          }
+        }
       } else {
-        const baseTotalMonths = year * 12 + (month - 1);
-        for (let step = 1; step <= MAX_MONTHLY_STEPS; step++) {
-          const totalMonths = baseTotalMonths + step * rule.interval;
+        const startStep =
+          targetTotalMonths > baseTotalMonths
+            ? Math.max(1, Math.ceil((targetTotalMonths - baseTotalMonths) / rule.interval))
+            : 1;
+        if (!Number.isSafeInteger(startStep) || startStep < 1) return undefined;
+        for (let offset = 0; offset < MAX_MONTHLY_STEPS; offset++) {
+          const totalMonths = baseTotalMonths + (startStep + offset) * rule.interval;
+          if (!Number.isSafeInteger(totalMonths)) break;
           const targetYear = Math.floor(totalMonths / 12);
+          if (targetYear < 0 || targetYear > 9999) break;
           const targetMonth = (totalMonths % 12) + 1;
           if (day <= daysInMonth(targetYear, targetMonth)) {
-            nextAt = makeUtcMs(targetYear, targetMonth, day, hour, minute, second, ms);
-            break;
+            const cand = makeUtcMs(targetYear, targetMonth, day, hour, minute, second, ms);
+            if (cand > targetAfterMs) {
+              nextAt = cand;
+              break;
+            }
           }
         }
       }
       break;
     }
     case "YEARLY": {
-      for (let step = 1; step <= MAX_YEARLY_STEPS; step++) {
-        const targetYear = year + step * rule.interval;
+      const targetYearBase = new Date(targetAfterMs).getUTCFullYear();
+      const startStep =
+        targetYearBase > year ? Math.max(1, Math.ceil((targetYearBase - year) / rule.interval)) : 1;
+      if (!Number.isSafeInteger(startStep) || startStep < 1) return undefined;
+      for (let offset = 0; offset < MAX_YEARLY_STEPS; offset++) {
+        const targetYear = year + (startStep + offset) * rule.interval;
+        if (!Number.isSafeInteger(targetYear) || targetYear < 0 || targetYear > 9999) break;
         if (day <= daysInMonth(targetYear, month)) {
-          nextAt = makeUtcMs(targetYear, month, day, hour, minute, second, ms);
-          break;
+          const cand = makeUtcMs(targetYear, month, day, hour, minute, second, ms);
+          if (cand > targetAfterMs) {
+            nextAt = cand;
+            break;
+          }
         }
       }
       break;
     }
   }
 
-  if (nextAt === undefined || !Number.isFinite(nextAt)) return undefined;
+  if (nextAt === undefined || !isValidTaskTimeMs(nextAt)) return undefined;
   if (rule.untilMs !== undefined && nextAt > rule.untilMs) return undefined;
 
   const nextRule =

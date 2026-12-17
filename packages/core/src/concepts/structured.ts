@@ -1,6 +1,7 @@
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
+import { syncTaskTimeMarkers } from "../tasks/reminder-markers.js";
 import { isFinished } from "../tasks/state.js";
 import type {
   ProjectState,
@@ -259,6 +260,7 @@ export async function syncTask(
   if (!task) {
     const dependents = await loadDependents(tx, id);
     await tx.run("DELETE FROM tasks WHERE concept_id = ?", [id]);
+    await syncTaskTimeMarkers(tx, id, undefined, undefined);
     return refreshTaskReady(tx, dependents, id);
   }
   await ensureActor(tx, task.created_by, at);
@@ -305,6 +307,7 @@ export async function syncTask(
       task.result ?? null,
     ],
   );
+  await syncTaskTimeMarkers(tx, id, existing, task);
 
   // Sync task_deps and reject cycles on insert.
   await tx.run("DELETE FROM task_deps WHERE task_id = ?", [id]);

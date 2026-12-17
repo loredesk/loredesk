@@ -154,6 +154,8 @@ export interface TaskUpdateInput {
   depends_on_remove?: string[];
   refs_add?: TaskRef[];
   extend_lease_seconds?: number;
+  remind_at?: string | null;
+  recur?: string | null;
 }
 
 export interface TaskUpdateResult {

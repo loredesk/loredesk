@@ -15,6 +15,8 @@ export function daysInMonth(year: number, month: number): number {
 }
 
 export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (year < 0 || year > 9999) return false;
   if (month < 1 || month > 12) return false;
   const maxDay = daysInMonth(year, month);
   return day >= 1 && day <= maxDay;
@@ -30,10 +32,31 @@ export function makeUtcMs(
   second = 0,
   ms = 0,
 ): number {
+  if (
+    !Number.isFinite(year) ||
+    !Number.isFinite(month) ||
+    !Number.isFinite(day) ||
+    !Number.isFinite(hour) ||
+    !Number.isFinite(minute) ||
+    !Number.isFinite(second) ||
+    !Number.isFinite(ms)
+  ) {
+    return Number.NaN;
+  }
   const date = new Date(0);
   date.setUTCFullYear(year, month - 1, day);
   date.setUTCHours(hour, minute, second, ms);
   return date.getTime();
+}
+
+/** Earliest UTC instant representable as a 4-digit ISO 8601 date (`0000-01-01T00:00:00.000Z`). */
+export const MIN_TASK_TIME_MS = makeUtcMs(0, 1, 1, 0, 0, 0, 0);
+/** Latest UTC instant representable as a 4-digit ISO 8601 date (`9999-12-31T23:59:59.999Z`). */
+export const MAX_TASK_TIME_MS = makeUtcMs(9999, 12, 31, 23, 59, 59, 999);
+
+/** True when `ms` is a finite UTC instant within the valid 4-digit ISO 8601 year range (`0000..9999`). */
+export function isValidTaskTimeMs(ms: number): boolean {
+  return Number.isFinite(ms) && ms >= MIN_TASK_TIME_MS && ms <= MAX_TASK_TIME_MS;
 }
 
 /**
@@ -44,7 +67,8 @@ export function makeUtcMs(
  * - ISO 8601 timestamp `"YYYY-MM-DDTHH:MM[:SS[.sss]]"` with `"Z"`, numeric offset `"+HH:MM"`/`"-HH:MM"`,
  *   or no zone (treated as UTC).
  *
- * Rejects invalid calendar dates (e.g. `"2026-02-30"`), invalid clock/offset fields, and arbitrary prose.
+ * Rejects invalid calendar dates (e.g. `"2026-02-30"`), invalid clock/offset fields, out-of-range
+ * UTC instants (outside `0000..9999`), and arbitrary prose.
  */
 export function parseTaskTime(value: string): number | undefined {
   if (typeof value !== "string") return undefined;
@@ -55,7 +79,8 @@ export function parseTaskTime(value: string): number | undefined {
     const month = Number.parseInt(dateMatch[2] ?? "", 10);
     const day = Number.parseInt(dateMatch[3] ?? "", 10);
     if (!isValidCalendarDate(year, month, day)) return undefined;
-    return makeUtcMs(year, month, day);
+    const utcMs = makeUtcMs(year, month, day);
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
   const tsMatch = TIMESTAMP_RE.exec(value);
@@ -84,7 +109,7 @@ export function parseTaskTime(value: string): number | undefined {
   }
 
   const utcMs = makeUtcMs(year, month, day, hour, minute, second, ms) - offsetMs;
-  return Number.isFinite(utcMs) ? utcMs : undefined;
+  return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
 }
 
 /** True when `value` is a valid ISO 8601 date-only string (`"YYYY-MM-DD"`). */
@@ -97,23 +122,34 @@ export function isDateOnlyTaskTime(value: string): boolean {
   return isValidCalendarDate(year, month, day);
 }
 
-/** Formats a UTC instant in milliseconds as either `"YYYY-MM-DD"` or ISO UTC `"...Z"`. */
-export function formatTaskTime(ms: number, style: "date" | "timestamp"): string {
+/**
+ * Formats a UTC instant in milliseconds as either `"YYYY-MM-DD"` or ISO UTC `"...Z"`.
+ * Returns `undefined` if `ms` is not finite or falls outside the 4-digit UTC year range (`0000..9999`),
+ * never throwing `RangeError` or producing `"NaN"` date strings.
+ */
+export function formatTaskTime(ms: number, style: "date" | "timestamp"): string | undefined {
+  if (!isValidTaskTimeMs(ms)) return undefined;
   const date = new Date(ms);
+  const time = date.getTime();
+  if (!isValidTaskTimeMs(time)) return undefined;
+  const year = date.getUTCFullYear();
+  if (!Number.isInteger(year) || year < 0 || year > 9999) return undefined;
   if (style === "date") {
-    const year = String(date.getUTCFullYear()).padStart(4, "0");
+    const yearStr = String(year).padStart(4, "0");
     const month = String(date.getUTCMonth() + 1).padStart(2, "0");
     const day = String(date.getUTCDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
+    return `${yearStr}-${month}-${day}`;
   }
   return date.toISOString();
 }
 
 /**
  * Shifts a valid task time string by `deltaMs`, preserving date-only format for `"YYYY-MM-DD"`
- * and formatting timestamps as ISO UTC `"...Z"`. Returns `undefined` when `original` is invalid.
+ * and formatting timestamps as ISO UTC `"...Z"`. Returns `undefined` when `original` is invalid,
+ * `deltaMs` is not finite, or the shifted instant falls outside the 4-digit UTC year range (`0000..9999`).
  */
 export function shiftTaskTime(original: string, deltaMs: number): string | undefined {
+  if (!Number.isFinite(deltaMs)) return undefined;
   const parsed = parseTaskTime(original);
   if (parsed === undefined) return undefined;
   return formatTaskTime(parsed + deltaMs, isDateOnlyTaskTime(original) ? "date" : "timestamp");

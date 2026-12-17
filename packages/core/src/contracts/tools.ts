@@ -333,6 +333,20 @@ export const TaskUpdateInputSchema = z.object({
     .max(MAX_LEASE_SECONDS)
     .optional()
     .describe("Seconds to extend the active lease (capped at 7200s from now)"),
+  remind_at: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "New reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp), or null to clear",
+    ),
+  recur: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "New RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at), or null to turn recurrence off",
+    ),
 });
 
 export const TaskUpdateOutputSchema = z.object({
@@ -913,7 +927,7 @@ export const TOOL_CONTRACTS = {
   task_update: {
     name: "task_update",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, or extend lease.",
+      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur.",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
   },

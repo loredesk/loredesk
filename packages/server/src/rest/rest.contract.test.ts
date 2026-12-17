@@ -1779,4 +1779,69 @@ describe("REST API contract tests", () => {
       version: 1,
     });
   });
+
+  it("supports updating and clearing remind_at and recur via PATCH /api/v1/tasks/{id}", async () => {
+    const clock = createFakeClock("2026-12-17T08:00:00.000Z");
+    const desk = createDesk({ storage: await openDatabase({ path: ":memory:" }), clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    const createRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "human:patryk",
+      body: {
+        title: "REST recurring reminder",
+        body: "Check billing",
+        due: "2026-12-17",
+        remind_at: "2026-12-17T10:00:00+01:00",
+        recur: "FREQ=DAILY",
+      },
+    });
+    expect(createRes.status).toBe(201);
+    const created = TaskCreateOutputSchema.parse(await createRes.json());
+
+    const patchRes = await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+      actor: "human:patryk",
+      body: {
+        remind_at: "2026-12-17T05:00:00-05:00",
+        recur: "FREQ=MONTHLY;BYMONTHDAY=17",
+      },
+    });
+    expect(patchRes.status).toBe(200);
+    expect(TaskUpdateOutputSchema.parse(await patchRes.json())).toEqual({
+      id: created.id,
+      state: "open",
+    });
+
+    const getRes1 = await req(app, "GET", `/api/v1/concepts/${created.id}`, {
+      actor: "human:patryk",
+    });
+    expect(getRes1.status).toBe(200);
+    const concept1 = ConceptSchema.parse(await getRes1.json());
+    expect(concept1.task?.remind_at).toBe("2026-12-17T05:00:00-05:00");
+    expect(concept1.task?.recur).toBe("FREQ=MONTHLY;BYMONTHDAY=17");
+
+    // Validation error returns 400 INVALID_INPUT
+    const badRes = await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+      actor: "human:patryk",
+      body: { remind_at: "not-a-timestamp" },
+    });
+    expect(badRes.status).toBe(400);
+    const badErr = ErrorEnvelopeSchema.parse(await badRes.json());
+    expect(badErr.error.code).toBe("INVALID_INPUT");
+
+    // Clear remind_at and recur with null
+    const clearRes = await req(app, "PATCH", `/api/v1/tasks/${created.id}`, {
+      actor: "human:patryk",
+      body: { remind_at: null, recur: null },
+    });
+    expect(clearRes.status).toBe(200);
+
+    const getRes2 = await req(app, "GET", `/api/v1/concepts/${created.id}`, {
+      actor: "human:patryk",
+    });
+    const concept2 = ConceptSchema.parse(await getRes2.json());
+    expect(concept2.task?.remind_at).toBeUndefined();
+    expect(concept2.task?.recur).toBeUndefined();
+  });
 });

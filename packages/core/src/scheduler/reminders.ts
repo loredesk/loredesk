@@ -1,11 +1,16 @@
 import type { ChangeScope } from "../concepts/change-service.js";
-import type { Storage } from "../storage/types.js";
+import {
+  loadTaskTimeMarkers,
+  pruneStaleTaskTimeMarkers,
+  TASK_DUE_SETTING_PREFIX,
+  TASK_REMIND_SETTING_PREFIX,
+  taskDueMarkerKey,
+  taskRemindMarkerKey,
+  upsertTaskTimeMarker,
+} from "../tasks/reminder-markers.js";
 import { parseTaskTime } from "../tasks/time.js";
 
-/** `desk_settings` key prefix for emitted `task.remind` markers (`task_time:remind:<task_id>`). */
-export const TASK_REMIND_SETTING_PREFIX = "task_time:remind:";
-/** `desk_settings` key prefix for emitted `task.due` markers (`task_time:due:<task_id>`). */
-export const TASK_DUE_SETTING_PREFIX = "task_time:due:";
+export { TASK_DUE_SETTING_PREFIX, TASK_REMIND_SETTING_PREFIX };
 
 export interface TaskReminderTickResult {
   remindersEmitted: number;
@@ -20,18 +25,10 @@ interface CandidateTaskRow {
   remind_at: string | null;
 }
 
-async function upsertMarker(tx: Storage, key: string, value: string, now: string): Promise<void> {
-  await tx.run(
-    `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-    [key, value, now],
-  );
-}
-
 /**
  * Evaluates unfinished tasks with parsable `remind_at` / `due_at` values inside a `ChangeService`
  * transaction scope, emitting `task.remind` and `task.due` once per `(task, value)` using durable
- * markers in `desk_settings`.
+ * markers in `desk_settings`, and pruning stale markers for finished, missing, or changed tasks.
  */
 export async function processTaskRemindersInScope(
   scope: ChangeScope,
@@ -49,18 +46,25 @@ export async function processTaskRemindersInScope(
        AND (t.remind_at IS NOT NULL OR t.due_at IS NOT NULL)
      ORDER BY t.concept_id ASC`,
   );
-  if (rows.length === 0) {
+
+  const markerRows = await loadTaskTimeMarkers(scope.tx);
+  if (rows.length === 0 && markerRows.length === 0) {
     return { remindersEmitted: 0, dueEmittedTasks: 0 };
   }
 
-  // Range scan on primary key: ASCII ';' (59) immediately follows ':' (58), avoiding LIKE '_' wildcard issues.
-  const markerRows = await scope.tx.all<{ key: string; value: string }>(
-    `SELECT key, value FROM desk_settings
-     WHERE key >= 'task_time:' AND key < 'task_time;'`,
-  );
-  const markers = new Map<string, string>();
-  for (const row of markerRows) {
-    markers.set(row.key, row.value);
+  const activeValues = new Map<string, string>();
+  for (const row of rows) {
+    if (row.remind_at !== null) {
+      activeValues.set(taskRemindMarkerKey(row.concept_id), row.remind_at);
+    }
+    if (row.due_at !== null) {
+      activeValues.set(taskDueMarkerKey(row.concept_id), row.due_at);
+    }
+  }
+
+  const markers = await pruneStaleTaskTimeMarkers(scope.tx, markerRows, activeValues);
+  if (rows.length === 0) {
+    return { remindersEmitted: 0, dueEmittedTasks: 0 };
   }
 
   let remindersEmitted = 0;
@@ -70,7 +74,7 @@ export async function processTaskRemindersInScope(
     if (row.remind_at !== null) {
       const remindMs = parseTaskTime(row.remind_at);
       if (remindMs !== undefined && remindMs <= nowMs) {
-        const key = `${TASK_REMIND_SETTING_PREFIX}${row.concept_id}`;
+        const key = taskRemindMarkerKey(row.concept_id);
         if (markers.get(key) !== row.remind_at) {
           const payload: Record<string, unknown> = {
             title: row.title,
@@ -78,7 +82,7 @@ export async function processTaskRemindersInScope(
           };
           if (row.assignee !== null) payload.assignee = row.assignee;
           await scope.event("task.remind", row.concept_id, payload);
-          await upsertMarker(scope.tx, key, row.remind_at, scope.now);
+          await upsertTaskTimeMarker(scope.tx, key, row.remind_at, scope.now);
           markers.set(key, row.remind_at);
           remindersEmitted++;
         }
@@ -88,7 +92,7 @@ export async function processTaskRemindersInScope(
     if (row.due_at !== null) {
       const dueMs = parseTaskTime(row.due_at);
       if (dueMs !== undefined && dueMs <= nowMs) {
-        const key = `${TASK_DUE_SETTING_PREFIX}${row.concept_id}`;
+        const key = taskDueMarkerKey(row.concept_id);
         if (markers.get(key) !== row.due_at) {
           const payload: Record<string, unknown> = {
             title: row.title,
@@ -96,7 +100,7 @@ export async function processTaskRemindersInScope(
           };
           if (row.assignee !== null) payload.assignee = row.assignee;
           await scope.event("task.due", row.concept_id, payload);
-          await upsertMarker(scope.tx, key, row.due_at, scope.now);
+          await upsertTaskTimeMarker(scope.tx, key, row.due_at, scope.now);
           markers.set(key, row.due_at);
           dueEmittedTasks++;
         }

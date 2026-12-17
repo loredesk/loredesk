@@ -15,6 +15,7 @@ import { type ExtractedLink, extractLinks } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
+import { clearTaskTimeMarkers } from "../tasks/reminder-markers.js";
 import { isFinished } from "../tasks/state.js";
 import type { TaskFields, TaskStateName } from "../tasks/types.js";
 import { conceptAt, conceptsAt, type HistoricalConcept, resolveAsOf } from "./asof.js";
@@ -1721,6 +1722,7 @@ export async function putConcept(
     // Clear sleep dream-journal FK references before tombstoning (e.g. when reverting a sleep change).
     await tx.run("UPDATE sleeps SET report_id = NULL WHERE report_id = ?", [id]);
     await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps, concept_stats cascade
+    if (wasTask) await clearTaskTimeMarkers(tx, id);
     await indexConcept(tx, id, null);
     if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);
     const becameReady = await refreshTaskReady(tx, dependents, id);
