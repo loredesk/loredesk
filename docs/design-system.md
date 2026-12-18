@@ -133,7 +133,7 @@ Unselected nodes drop to 60% opacity; links are `#D5D5DD` (dark `#33333D`), high
 
 ## 5. Iconography
 
-Inline SVG, outline, `stroke-width: 2`, round caps and joins, `currentColor`. Sizes: 14 px in inputs, 15 px in nav, 16–18 px in banners, 22 px in the mobile tab bar. Decorative icons get `aria-hidden="true"`; icon-only buttons get `aria-label`. No emoji in the UI.
+Inline SVG, outline, `stroke-width: 1.4`, round caps and joins, `currentColor`. Sizes: 14 px in inputs, 16 px in nav, 16–18 px in banners, 22 px in the mobile tab bar. Decorative icons get `aria-hidden="true"`; icon-only buttons get `aria-label`. No emoji in the UI.
 
 ---
 
@@ -148,7 +148,7 @@ Inline SVG, outline, `stroke-width: 2`, round caps and joins, `currentColor`. Si
 
 **Identifier chip:** mono 12 px, `--border-control`, radius 7, padding 5×10, optional version (`v14`) in `--text-muted` and a draft badge.
 
-**Nav item:** 13 px, height ~30, radius 6, icon 15 px + label + optional count pill (accent fill, white, radius 10). Active: `--bg-active`, weight 500.
+**Nav item:** 13 px, height ~30, radius 6, icon 16 px + label + optional count pill (accent fill, white, radius 10). Active: `--bg-active`, weight 500.
 
 **Task row (list):** padding 12, radius 8, three lines: badges and id with time on the right; title 14 px / 500; meta 12 px with the agent id in `--accent-text` mono. Selected: `--bg-selected` + `--border-selected`.
 
