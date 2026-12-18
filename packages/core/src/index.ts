@@ -480,6 +480,17 @@ export {
   readDeskIdFromFile,
 } from "./storage/desk-id.js";
 export {
+  type Dialect,
+  jsonArrayContains,
+  jsonArrayElements,
+  jsonExtractText,
+  likeInsensitive,
+  linksOrderColumn,
+  stringPosition,
+  sumInt,
+  utf8ByteLength,
+} from "./storage/dialect.js";
+export {
   getBundledMigrations,
   getBundledPostgresMigrations,
   loadBundledMigrations,

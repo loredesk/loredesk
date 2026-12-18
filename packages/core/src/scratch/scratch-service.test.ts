@@ -433,13 +433,27 @@ describe("TTL expiry, lazy purge and periodic sweep", () => {
     vi.useFakeTimers();
     await scratch.scratch(AGENT, { op: "set", key: "soon", value: 1, ttl: "30m" });
 
+    // Track in-flight async sweep() promises so async storage backends (e.g. PostgreSQL)
+    // finish their DELETE before we assert on the table state.
+    const sweepCalls: Promise<number>[] = [];
+    const origSweep = scratch.sweep.bind(scratch);
+    vi.spyOn(scratch, "sweep").mockImplementation(() => {
+      const p = origSweep();
+      sweepCalls.push(p);
+      return p;
+    });
+
     const stop = scratch.startSweep({ intervalMs: 60_000 });
     try {
       await vi.advanceTimersByTimeAsync(60_000);
+      expect(sweepCalls).toHaveLength(1);
+      await Promise.all(sweepCalls);
       expect(await desk.storage.get("SELECT COUNT(*) AS n FROM scratch")).toEqual({ n: 1 });
 
       desk.clock.advance(30 * MIN);
       await vi.advanceTimersByTimeAsync(60_000);
+      expect(sweepCalls).toHaveLength(2);
+      await Promise.all(sweepCalls);
       expect(await desk.storage.get("SELECT COUNT(*) AS n FROM scratch")).toEqual({ n: 0 });
     } finally {
       stop();
@@ -449,6 +463,7 @@ describe("TTL expiry, lazy purge and periodic sweep", () => {
     await scratch.scratch(AGENT, { op: "set", key: "after_stop", value: 1, ttl: "1m" });
     desk.clock.advance(2 * MIN);
     await vi.advanceTimersByTimeAsync(120_000);
+    expect(sweepCalls).toHaveLength(2);
     expect(await desk.storage.get("SELECT COUNT(*) AS n FROM scratch")).toEqual({ n: 1 });
   });
 });

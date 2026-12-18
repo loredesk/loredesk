@@ -8,6 +8,7 @@ import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { isConceptStatus, parseConceptFile } from "../frontmatter.js";
 import { isValidConceptId, parseActorId, RESERVED_SEGMENTS } from "../ids.js";
+import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskState } from "../tasks/types.js";
 import { parseLoredeskStatus, parseProjectNamespace, parseTaskNamespace } from "./namespaces.js";
@@ -304,15 +305,17 @@ async function collectBrokenLinks(
   pathById: ReadonlyMap<string, string>,
   warnings: ImportWarning[],
 ): Promise<void> {
+  const ordCol = linksOrderColumn(tx.dialect);
   for (let i = 0; i < importedIds.length; i += BROKEN_LINK_CHUNK) {
     const chunk = importedIds.slice(i, i + BROKEN_LINK_CHUNK);
     const placeholders = chunk.map(() => "?").join(", ");
     const rows = await tx.all<{ src: string; dst: string }>(
-      `SELECT DISTINCT l.src, l.dst
+      `SELECT l.src, l.dst
        FROM links l
        LEFT JOIN concepts c ON c.id = l.dst
        WHERE l.src IN (${placeholders}) AND c.id IS NULL
-       ORDER BY l.src, l.rowid`,
+       GROUP BY l.src, l.dst
+       ORDER BY l.src, MIN(l.${ordCol})`,
       chunk,
     );
     for (const row of rows) {

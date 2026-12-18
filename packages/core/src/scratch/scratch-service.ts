@@ -10,6 +10,7 @@ import { decodeMeta } from "../concepts/revisions.js";
 import { ensureActor } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
+import { likeInsensitive, sumInt, utf8ByteLength } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 
 export const SCRATCH_SCOPES = ["agent", "task"] as const;
@@ -172,9 +173,10 @@ async function queryUsage(
 ): Promise<ScratchUsage> {
   // ASSUMPTION: quota bytes count UTF-8 bytes of both key and JSON-serialised value
   // across both scopes (agent + task) for the actor.
+  const rowBytes = `${utf8ByteLength(db.dialect, "key")} + ${utf8ByteLength(db.dialect, "value")}`;
   const row = await db.get<UsageRow>(
     `SELECT COUNT(*) AS keys,
-            COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) AS bytes
+            ${sumInt(db.dialect, rowBytes)} AS bytes
      FROM scratch
      WHERE actor = ?`,
     [actor],
@@ -306,7 +308,7 @@ export async function listAgentScratchForSleep(
   return db.all<AgentScratchRow>(
     `SELECT actor, scope, task_id, key, value, updated_at
      FROM scratch
-     WHERE actor LIKE 'agent:%'
+     WHERE ${likeInsensitive(db.dialect, "actor", "'agent:%'")}
        AND scope IN ('agent', 'task')
        AND (expires_at IS NULL OR expires_at > ?)
      ORDER BY updated_at DESC, actor ASC, scope ASC, task_id ASC, key ASC`,
@@ -331,7 +333,7 @@ export async function getAgentScratchEntryForSleep(
        AND scope = ?
        AND task_id = ?
        AND key = ?
-       AND actor LIKE 'agent:%'
+       AND ${likeInsensitive(db.dialect, "actor", "'agent:%'")}
        AND (expires_at IS NULL OR expires_at > ?)`,
     [ref.actor, ref.scope, ref.task_id, ref.key, now],
   );
@@ -497,7 +499,7 @@ export class ScratchService {
 
           const current = await queryUsage(tx, actor, this.#maxBytes, this.#maxKeys);
           const existing = await tx.get<{ bytes: number }>(
-            `SELECT LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB)) AS bytes
+            `SELECT ${utf8ByteLength(tx.dialect, "key")} + ${utf8ByteLength(tx.dialect, "value")} AS bytes
              FROM scratch
              WHERE actor = ? AND scope = ? AND task_id = ? AND key = ?`,
             [actor, scope, taskId, key],

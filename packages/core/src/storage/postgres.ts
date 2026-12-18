@@ -259,48 +259,65 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
     };
   }
 
-  function createTxHandle(client: PoolClient, isActive: () => boolean): Storage {
+  function createTxHandle(
+    client: PoolClient,
+    isActive: () => boolean,
+    enqueueTx: <T>(op: () => Promise<T>) => Promise<T>,
+  ): Storage {
     function assertTxActive(): void {
       if (!isActive()) throw new Error("Transaction is no longer active");
     }
 
     const handle: Storage = {
-      run: async (sql, params) => {
-        assertTxActive();
-        return runOnClient(client, sql, params);
-      },
-      all: async <T>(sql: string, params?: readonly SqlValue[]): Promise<T[]> => {
-        assertTxActive();
-        const result = await client.query(
-          translatePlaceholders(sql),
-          normalizePostgresParams(params),
-        );
-        return result.rows as T[];
-      },
-      get: async <T>(sql: string, params?: readonly SqlValue[]): Promise<T | undefined> => {
-        assertTxActive();
-        const result = await client.query(
-          translatePlaceholders(sql),
-          normalizePostgresParams(params),
-        );
-        return result.rows[0] as T | undefined;
-      },
-      exec: async (sql) => {
-        assertTxActive();
-        await client.query(sql);
-      },
+      dialect: "postgres",
+      run: (sql, params) =>
+        enqueueTx(async () => {
+          assertTxActive();
+          return runOnClient(client, sql, params);
+        }),
+      all: <T>(sql: string, params?: readonly SqlValue[]): Promise<T[]> =>
+        enqueueTx(async () => {
+          assertTxActive();
+          const result = await client.query(
+            translatePlaceholders(sql),
+            normalizePostgresParams(params),
+          );
+          return result.rows as T[];
+        }),
+      get: <T>(sql: string, params?: readonly SqlValue[]): Promise<T | undefined> =>
+        enqueueTx(async () => {
+          assertTxActive();
+          const result = await client.query(
+            translatePlaceholders(sql),
+            normalizePostgresParams(params),
+          );
+          return result.rows[0] as T | undefined;
+        }),
+      exec: (sql) =>
+        enqueueTx(async () => {
+          assertTxActive();
+          await client.query(sql);
+        }),
       transaction: async <T>(fn: (tx: Storage) => Promise<T>): Promise<T> => {
-        assertTxActive();
         const sp = `sp_${++savepointSeq}`;
-        await client.query(`SAVEPOINT ${sp}`);
+        await enqueueTx(async () => {
+          assertTxActive();
+          await client.query(`SAVEPOINT ${sp}`);
+        });
         try {
           const value = await fn(handle);
-          await client.query(`RELEASE SAVEPOINT ${sp}`);
+          await enqueueTx(async () => {
+            assertTxActive();
+            await client.query(`RELEASE SAVEPOINT ${sp}`);
+          });
           return value;
         } catch (error) {
           try {
-            await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
-            await client.query(`RELEASE SAVEPOINT ${sp}`);
+            await enqueueTx(async () => {
+              if (!isActive()) return;
+              await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+              await client.query(`RELEASE SAVEPOINT ${sp}`);
+            });
           } catch {
             // Preserve the original error if rollback fails.
           }
@@ -315,6 +332,7 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
   }
 
   return {
+    dialect: "postgres",
     run: (sql, params) => runOnPool(sql, params),
     all: async <T>(sql: string, params?: readonly SqlValue[]): Promise<T[]> => {
       assertOpen();
@@ -337,6 +355,12 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
         const client = await pool.connect();
         let txActive = true;
         let destroyClient = false;
+        let txTail: Promise<unknown> = Promise.resolve();
+        const enqueueTx = <U>(op: () => Promise<U>): Promise<U> => {
+          const result = txTail.then(op, op);
+          txTail = result.catch(() => undefined);
+          return result;
+        };
         try {
           try {
             await client.query("BEGIN");
@@ -345,12 +369,14 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
             throw error;
           }
           try {
-            const value = await fn(createTxHandle(client, () => txActive));
-            await client.query("COMMIT");
+            const value = await fn(createTxHandle(client, () => txActive, enqueueTx));
+            txActive = false;
+            await enqueueTx(() => client.query("COMMIT"));
             return value;
           } catch (error) {
+            txActive = false;
             try {
-              await client.query("ROLLBACK");
+              await enqueueTx(() => client.query("ROLLBACK"));
             } catch {
               destroyClient = true;
             }

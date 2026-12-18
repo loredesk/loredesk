@@ -373,14 +373,13 @@ export class ActorService {
         await assertNoRestrictiveAclForSleeper(tx, ref.id);
       }
       await tx.run(
-        "INSERT OR IGNORE INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?)",
+        "INSERT INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?) ON CONFLICT DO NOTHING",
         [ref.id, ref.kind, ref.slug, now],
       );
-      await tx.run("INSERT OR IGNORE INTO actor_roles (actor, role, granted_at) VALUES (?, ?, ?)", [
-        ref.id,
-        validRole,
-        now,
-      ]);
+      await tx.run(
+        "INSERT INTO actor_roles (actor, role, granted_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+        [ref.id, validRole, now],
+      );
       const row = await tx.get<ActorRoleRecord>(
         "SELECT actor, role, granted_at FROM actor_roles WHERE actor = ? AND role = ?",
         [ref.id, validRole],

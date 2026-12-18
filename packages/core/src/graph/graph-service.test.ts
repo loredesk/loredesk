@@ -262,12 +262,10 @@ describe("GraphService and read-only list queries", () => {
         const srcFolder = folders[i % folders.length] ?? "company";
         const targetIndex = Math.floor(i / 2);
         const dstFolder = folders[targetIndex % folders.length] ?? "company";
-        await tx.run("INSERT OR IGNORE INTO links (src, dst, label, weight) VALUES (?, ?, ?, ?)", [
-          `${srcFolder}/n-${i}`,
-          `${dstFolder}/n-${targetIndex}`,
-          "ref",
-          0.3 + (i % 7) * 0.1,
-        ]);
+        await tx.run(
+          "INSERT INTO links (src, dst, label, weight) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+          [`${srcFolder}/n-${i}`, `${dstFolder}/n-${targetIndex}`, "ref", 0.3 + (i % 7) * 0.1],
+        );
       }
     });
 

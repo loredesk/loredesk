@@ -41,6 +41,7 @@ import {
 } from "../ids.js";
 import { type ExtractedLink, extractLinks, extractLinksWithUrls } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
+import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
 import { clearTaskTimeMarkers } from "../tasks/reminder-markers.js";
@@ -206,7 +207,7 @@ function registerPendingService(service: ChangeService): void {
 }
 
 interface ExistingLinkRow {
-  rowid: number;
+  ord: number;
   dst: string;
   label: string | null;
   weight: number;
@@ -743,8 +744,9 @@ export class ChangeService {
           return res.changed;
         },
         setLinkMetadata: async (src, dst, weight, linkKind) => {
+          const ordCol = linksOrderColumn(tx.dialect);
           const existing = await tx.get<{ weight: number; kind: string | null }>(
-            "SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY rowid LIMIT 1",
+            `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} LIMIT 1`,
             [src, dst],
           );
           if (!existing) return false;
@@ -1261,8 +1263,9 @@ export class ChangeService {
           if (row.kind === "link") {
             const targetWeight = row.before_weight ?? DEFAULT_LINK_WEIGHT;
             const targetKind = row.before_kind;
+            const ordCol = linksOrderColumn(tx.dialect);
             const currentLink = await tx.get<{ weight: number; kind: string | null }>(
-              "SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY rowid LIMIT 1",
+              `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} LIMIT 1`,
               [row.src, row.dst],
             );
             const currentMeta = await tx.get<{ weight: number; kind: string | null }>(
@@ -2168,8 +2171,9 @@ export async function readConcepts(
       missing.push(id);
       continue;
     }
+    const ordCol = linksOrderColumn(db.dialect);
     const links = await db.all<{ dst: string }>(
-      "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
+      `SELECT dst FROM links WHERE src = ? ORDER BY ${ordCol}`,
       [id],
     );
     let outLinks: string[];
@@ -2240,7 +2244,7 @@ async function recordReadStatsBatch(
   await db.transaction(async (tx) => {
     for (let i = 0; i < entries.length; i += READ_STATS_BATCH_SIZE) {
       const chunk = entries.slice(i, i + READ_STATS_BATCH_SIZE);
-      const values = chunk.map(() => "(?, ?, ?)").join(", ");
+      const values = chunk.map(() => "(?, CAST(? AS BIGINT), ?)").join(", ");
       const params: (string | number)[] = [];
       for (const [id, stat] of chunk) {
         params.push(id, stat.count, stat.lastReadAt);
@@ -2254,8 +2258,8 @@ async function recordReadStatsBatch(
          JOIN concepts c ON c.id = b.concept_id
          WHERE true
          ON CONFLICT(concept_id) DO UPDATE SET
-           reads = reads + excluded.reads,
-           reads_since_sleep = reads_since_sleep + excluded.reads_since_sleep,
+           reads = concept_stats.reads + excluded.reads,
+           reads_since_sleep = concept_stats.reads_since_sleep + excluded.reads_since_sleep,
            last_read_at = CASE
              WHEN concept_stats.last_read_at IS NULL OR excluded.last_read_at > concept_stats.last_read_at
              THEN excluded.last_read_at
@@ -2290,7 +2294,7 @@ async function recordReadsBestEffort(
 async function snapshotLinkMeta(
   tx: Storage,
   src: string,
-  existingRows: readonly ExistingLinkRow[],
+  existingRows: readonly Pick<ExistingLinkRow, "dst" | "weight" | "kind">[],
 ): Promise<void> {
   if (existingRows.length === 0) return;
   const byDst = new Map<string, { weight: number; kind: string | null; nonDefault: boolean }>();
@@ -2328,13 +2332,14 @@ async function syncLinks(
   src: string,
   nextLinks: readonly ExtractedLink[],
 ): Promise<void> {
+  const ordCol = linksOrderColumn(tx.dialect);
   const existing = await tx.all<ExistingLinkRow>(
-    "SELECT rowid, dst, label, weight, kind FROM links WHERE src = ? ORDER BY rowid",
+    `SELECT ${ordCol} AS ord, dst, label, weight, kind FROM links WHERE src = ? ORDER BY ${ordCol}`,
     [src],
   );
   await snapshotLinkMeta(tx, src, existing);
 
-  const nextKeys = new Set(nextLinks.map((l) => `${l.dst}\0${l.label}`));
+  const nextKeys = new Set(nextLinks.map((l) => `${l.dst}\0${l.label ?? ""}`));
   const existingKeys = new Set<string>();
   for (const row of existing) {
     // Treat NULL and "" as the same label so existing NULL-label rows stay untouched.
@@ -2342,11 +2347,11 @@ async function syncLinks(
     if (nextKeys.has(key) && !existingKeys.has(key)) {
       existingKeys.add(key);
     } else {
-      await tx.run("DELETE FROM links WHERE rowid = ?", [row.rowid]);
+      await tx.run(`DELETE FROM links WHERE ${ordCol} = ?`, [row.ord]);
     }
   }
 
-  const toInsert = nextLinks.filter((l) => !existingKeys.has(`${l.dst}\0${l.label}`));
+  const toInsert = nextLinks.filter((l) => !existingKeys.has(`${l.dst}\0${l.label ?? ""}`));
   if (toInsert.length === 0) return;
 
   const savedRows = await tx.all<{ dst: string; weight: number; kind: string | null }>(
@@ -2356,17 +2361,18 @@ async function syncLinks(
   const metaByDst = new Map(savedRows.map((r) => [r.dst, r]));
 
   for (const link of toInsert) {
+    const label = link.label ?? "";
     const saved = metaByDst.get(link.dst);
     if (saved) {
       await tx.run(
-        "INSERT OR IGNORE INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?)",
-        [src, link.dst, link.label, saved.weight, saved.kind],
+        "INSERT INTO links (src, dst, label, weight, kind) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        [src, link.dst, label, saved.weight, saved.kind],
       );
     } else {
-      await tx.run("INSERT OR IGNORE INTO links (src, dst, label) VALUES (?, ?, ?)", [
+      await tx.run("INSERT INTO links (src, dst, label) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", [
         src,
         link.dst,
-        link.label,
+        label,
       ]);
     }
   }
@@ -2542,7 +2548,7 @@ export async function putConcept(
       change.at,
     ],
   );
-  await tx.run("INSERT OR IGNORE INTO concept_stats (concept_id) VALUES (?)", [id]);
+  await tx.run("INSERT INTO concept_stats (concept_id) VALUES (?) ON CONFLICT DO NOTHING", [id]);
 
   const extractedLinks = extractLinks(next.body, id);
   await syncLinks(tx, id, extractedLinks);
@@ -2598,9 +2604,10 @@ async function brokenLinks(
   visibility?: AclVisibility,
 ): Promise<string[]> {
   if (!visibility) {
+    const ordCol = linksOrderColumn(tx.dialect);
     const rows = await tx.all<{ dst: string }>(
-      `SELECT DISTINCT l.dst FROM links l LEFT JOIN concepts c ON c.id = l.dst
-       WHERE l.src = ? AND c.id IS NULL ORDER BY l.rowid`,
+      `SELECT l.dst FROM links l LEFT JOIN concepts c ON c.id = l.dst
+       WHERE l.src = ? AND c.id IS NULL GROUP BY l.dst ORDER BY MIN(l.${ordCol})`,
       [id],
     );
     return rows.map((r) => r.dst);

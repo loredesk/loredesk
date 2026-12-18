@@ -20,6 +20,8 @@ export async function indexConcept(
   id: string,
   fields: IndexedFields | null,
 ): Promise<void> {
+  // PostgreSQL FTS index is deferred to #63.
+  if (tx.dialect === "postgres") return;
   const row = await tx.get<{ rid: number }>("SELECT rid FROM concept_search WHERE concept_id = ?", [
     id,
   ]);

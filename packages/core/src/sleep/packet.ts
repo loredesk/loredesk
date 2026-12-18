@@ -238,6 +238,8 @@ async function findNearDuplicatePartners(
   seed: NearDuplicateDoc,
   visibility?: AclVisibility,
 ): Promise<NearDuplicateDoc[]> {
+  // PostgreSQL FTS near-duplicate search is deferred to #63.
+  if (storage.dialect === "postgres") return [];
   const partners = new Map<string, NearDuplicateDoc>();
 
   // 1. Trigram FTS on title terms catches similar titles, inflections and typos.
@@ -679,7 +681,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
              AND r.change_id > ?
              AND r.change_id <= ?
              AND ch.kind <> 'sleep'
-           GROUP BY c.id
+           GROUP BY c.id, cs.salience, cs.reads_since_sleep
            ORDER BY MAX(r.change_id) DESC, c.id ASC`,
           [DEFAULT_SALIENCE, sinceChange, headChange],
         )
@@ -703,7 +705,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
            AND r.change_id > ?
            AND r.change_id <= ?
            AND ch.kind <> 'sleep'
-         GROUP BY c.id
+         GROUP BY c.id, cs.salience, cs.reads_since_sleep
          ORDER BY MAX(r.change_id) DESC, c.id ASC
          LIMIT ?`,
         [DEFAULT_SALIENCE, sinceChange, headChange, maxCandidates],

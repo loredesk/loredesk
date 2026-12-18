@@ -1,3 +1,5 @@
+export type Dialect = "sqlite" | "postgres";
+
 export type SqlValue = string | number | bigint | null | Uint8Array;
 
 export interface RunResult {
@@ -10,6 +12,7 @@ export interface RunResult {
  * but Cloudflare D1 (v0.3) is async and must slot in without touching core.
  */
 export interface Storage {
+  readonly dialect: Dialect;
   run(sql: string, params?: readonly SqlValue[]): Promise<RunResult>;
   all<T = Record<string, unknown>>(sql: string, params?: readonly SqlValue[]): Promise<T[]>;
   get<T = Record<string, unknown>>(

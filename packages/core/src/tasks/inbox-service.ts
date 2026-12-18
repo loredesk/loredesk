@@ -12,6 +12,7 @@ import type { Clock } from "../clock.js";
 import { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
 import { formatChangeId, parseActorId } from "../ids.js";
+import { jsonExtractText, likeInsensitive, stringPosition } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "./lifecycle.js";
 import type { TaskStateName } from "./types.js";
@@ -237,6 +238,8 @@ export class InboxService {
         // (concept.written…) are left out — except `sleep.due`, which is delivered to
         // actors holding the `sleeper` role.
         const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
+        const taskKindLike = likeInsensitive(tx.dialect, "e.kind", "'task.%'");
+        const payloadOwner = jsonExtractText(tx.dialect, "e.payload", "owner");
         const rows = await tx.all<EventRow>(
           `SELECT e.seq, e.at, e.actor, e.kind, e.concept_id, e.payload, c.title
            FROM events e
@@ -246,13 +249,13 @@ export class InboxService {
              AND (
                (
                  t.concept_id IS NOT NULL
-                 AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired')
+                 AND (${taskKindLike} OR e.kind = 'lease.expired')
                  AND (e.actor IS NULL OR e.actor <> ? OR e.kind = 'task.recurred')
                  AND (t.assignee = ? OR t.created_by = ?
                       OR (t.state = 'claimed' AND t.lease_owner = ? AND t.lease_until IS NOT NULL AND t.lease_until > ?)
                       OR e.lease_owner = ?
                       OR EXISTS (SELECT 1 FROM tasks b WHERE b.blocks = t.concept_id AND b.created_by = ?)
-                      OR (e.kind = 'lease.expired' AND json_extract(e.payload, '$.owner') = ?))
+                      OR (e.kind = 'lease.expired' AND ${payloadOwner} = ?))
                )
                ${sleeperClause}
              )
@@ -291,6 +294,7 @@ export class InboxService {
       }
 
       const sleeperClause = isSleeper ? "OR e.kind = 'sleep.due'" : "";
+      const taskKindLike = likeInsensitive(tx.dialect, "e.kind", "'task.%'");
       const candidateRows = await tx.all<
         EventRow & {
           task_id: string | null;
@@ -312,7 +316,7 @@ export class InboxService {
          LEFT JOIN concepts c ON c.id = e.concept_id
          WHERE e.seq > ? AND e.seq <= ?
            AND (
-             (t.concept_id IS NOT NULL AND (e.kind LIKE 'task.%' OR e.kind = 'lease.expired'))
+             (t.concept_id IS NOT NULL AND (${taskKindLike} OR e.kind = 'lease.expired'))
              ${sleeperClause}
            )
          ORDER BY e.seq ASC`,
@@ -389,7 +393,7 @@ export class InboxService {
       // Every folder prefix (top-level and nested) containing non-archived concepts,
       // with subtree concept counts (excluding archived) and stored section descriptions.
       const conceptRows = await tx.all<{ id: string }>(
-        "SELECT id FROM concepts WHERE instr(id, '/') > 0 AND status <> 'archived'",
+        `SELECT id FROM concepts WHERE ${stringPosition(tx.dialect, "id", "'/'")} > 0 AND status <> 'archived'`,
       );
       const sectionCounts = new Map<string, number>();
       for (const { id } of conceptRows) {

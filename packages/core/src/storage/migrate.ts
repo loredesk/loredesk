@@ -43,6 +43,9 @@ export async function loadBundledPostgresMigrations(): Promise<Migration[]> {
   return getBundledPostgresMigrations();
 }
 
+const POSTGRES_MIGRATE_ADVISORY_LOCK_SQL =
+  "SELECT pg_advisory_xact_lock(hashtext('loredesk_schema_migrations'), hashtext(current_schema()))";
+
 /**
  * Applies migrations that are not recorded yet, each in its own transaction.
  * Re-checks schema_migrations inside each transaction so concurrent processes
@@ -54,15 +57,27 @@ export async function migrate(
   migrations: readonly Migration[],
   now: () => string,
 ): Promise<string[]> {
-  await storage.exec(
-    "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
-  );
+  if (storage.dialect === "postgres") {
+    await storage.transaction(async (tx) => {
+      await tx.exec(POSTGRES_MIGRATE_ADVISORY_LOCK_SQL);
+      await tx.exec(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
+      );
+    });
+  } else {
+    await storage.exec(
+      "CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL)",
+    );
+  }
   const rows = await storage.all<{ id: string }>("SELECT id FROM schema_migrations");
   const done = new Set(rows.map((row) => row.id));
   const applied: string[] = [];
   for (const migration of [...migrations].sort((a, b) => a.id.localeCompare(b.id))) {
     if (done.has(migration.id)) continue;
     const ran = await storage.transaction(async (tx) => {
+      if (tx.dialect === "postgres") {
+        await tx.exec(POSTGRES_MIGRATE_ADVISORY_LOCK_SQL);
+      }
       const existing = await tx.get<{ id: string }>(
         "SELECT id FROM schema_migrations WHERE id = ?",
         [migration.id],
