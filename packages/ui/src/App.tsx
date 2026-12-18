@@ -649,6 +649,7 @@ function DeskShell({
             {...(route.center !== undefined ? { initialCenter: route.center } : {})}
             {...(route.depth !== undefined ? { initialDepth: route.depth } : {})}
             {...(route.select !== undefined ? { initialSelect: route.select } : {})}
+            {...(route.mode !== undefined ? { initialMode: route.mode } : {})}
           />
         )}
         {route.page === "history" && (

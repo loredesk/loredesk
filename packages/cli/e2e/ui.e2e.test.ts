@@ -740,4 +740,120 @@ describeUi("loredesk Web UI browser e2e", () => {
     const fillStyle = await salienceRow.locator(".salience-fill").getAttribute("style");
     expect(fillStyle).toContain("width: 87%");
   }, 60_000);
+
+  it("supports switching graph modes (last-night, health + fix, agent-view, heat) on /graph", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-graph-modes-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "graph-modes.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    runNpx(
+      packed.tarball,
+      ["actor", "add", "agent:night", "--role", "sleeper", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+    runNpx(packed.tarball, ["actor", "add", "agent:sales", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    runNpx(
+      packed.tarball,
+      ["acl", "set", "agent:sales", "decisions/", "none", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const ownerClient = createClient({ baseUrl: server.url, actor: "human:owner" });
+    const sleeperClient = createClient({ baseUrl: server.url, actor: "agent:night" });
+
+    // Create an orphan concept to fix in Health mode
+    await ownerClient.write({
+      id: "notes/standalone-orphan",
+      type: "Note",
+      title: "Standalone Orphan Note",
+      body: "An unlinked note waiting for a link.",
+    });
+
+    // Run one committed sleep so Last night mode has data
+    const started = await sleeperClient.sleepBegin({ lease_seconds: 600 });
+    await sleeperClient.sleepApply({
+      sleep_id: started.sleep_id,
+      ops: [{ op: "salience", id: "company/pricing-policy", value: 0.88, why: "core policy" }],
+    });
+    await sleeperClient.sleepEnd({
+      sleep_id: started.sleep_id,
+      commit: true,
+      summary: "Graph modes E2E sleep",
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/graph`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("explore-node-count").waitFor({ state: "visible" });
+
+    // 1. Switch to Last night mode
+    await page.getByTestId("graph-mode-last-night").click();
+    await page.getByTestId("graph-last-night-panel").waitFor({ state: "visible" });
+    expect(page.url()).toContain("mode=last-night");
+    expect(await page.getByTestId("graph-last-night-panel").innerText()).toContain(
+      "company/pricing-policy",
+    );
+
+    // 2. Switch to Health mode and archive the orphan via the Fix button
+    await page.getByTestId("graph-mode-health").click();
+    await page.getByTestId("graph-health-panel").waitFor({ state: "visible" });
+    expect(page.url()).toContain("mode=health");
+    const orphanCard = page.getByTestId("health-orphan-notes/standalone-orphan");
+    await orphanCard.waitFor({ state: "visible" });
+    await orphanCard.getByRole("button", { name: "Archive" }).click();
+    await page.getByTestId("health-fix-feedback").waitFor({ state: "visible" });
+    expect(await page.getByTestId("health-fix-feedback").innerText()).toContain(
+      "Archived notes/standalone-orphan",
+    );
+
+    // 3. Switch to Agent view mode and inspect agent:sales ACL
+    await page.getByTestId("graph-mode-agent-view").click();
+    await page.getByTestId("graph-agent-view-panel").waitFor({ state: "visible" });
+    expect(page.url()).toContain("mode=agent-view");
+    await page.locator("#graph-agent-actor-select").selectOption("agent:sales");
+    await page
+      .getByTestId("agent-view-none-count")
+      .filter({ hasNotText: /^0$/ })
+      .waitFor({ state: "visible" });
+
+    // 4. Switch to Heat mode and toggle window
+    await page.getByTestId("graph-mode-heat").click();
+    await page.getByTestId("graph-heat-panel").waitFor({ state: "visible" });
+    expect(page.url()).toContain("mode=heat");
+    await page.getByTestId("heat-window-7d").click();
+    expect(await page.getByTestId("graph-heat-panel").innerText()).toContain("Hottest concepts");
+
+    // 5. Switch back to Explore mode -> ?mode param removed
+    await page.getByTestId("graph-mode-explore").click();
+    expect(page.url()).not.toContain("mode=");
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 60_000);
 });

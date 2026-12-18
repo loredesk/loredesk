@@ -1,5 +1,17 @@
 import { z } from "zod";
+import {
+  DEFAULT_HEALTH_LIMIT,
+  DEFAULT_HEAT_WINDOW,
+  DEFAULT_ISLAND_MAX_SIZE,
+  DEFAULT_LAST_NIGHT_LIMIT,
+  HEAT_WINDOWS,
+  MAX_HEALTH_LIMIT,
+  MAX_ISLAND_MAX_SIZE,
+  MAX_LAST_NIGHT_LIMIT,
+  MIN_ISLAND_MAX_SIZE,
+} from "../graph/graph-modes.js";
 import { DEFAULT_GRAPH_LIMIT, MAX_GRAPH_LIMIT, MAX_LOCAL_DEPTH } from "../graph/graph-service.js";
+import { AclAccessSchema, AclRuleSchema } from "./acl.js";
 import { ConceptStatusSchema } from "./common.js";
 import {
   ActorSummarySchema,
@@ -138,6 +150,286 @@ export const GraphOutputSchema = z.object({
 });
 
 export const GRAPH_DEFAULT_LIMIT = DEFAULT_GRAPH_LIMIT;
+export const GRAPH_LAST_NIGHT_DEFAULT_LIMIT = DEFAULT_LAST_NIGHT_LIMIT;
+export const GRAPH_HEALTH_DEFAULT_LIMIT = DEFAULT_HEALTH_LIMIT;
+export const GRAPH_ISLAND_DEFAULT_MAX_SIZE = DEFAULT_ISLAND_MAX_SIZE;
+export const GRAPH_HEAT_DEFAULT_WINDOW = DEFAULT_HEAT_WINDOW;
+
+// --- Graph mode 1: Last night's sleep ---
+
+export const GraphLastNightQuerySchema = z.object({
+  sleep_id: z.number().int().min(1).optional(),
+  include_archived: z.boolean().optional(),
+  limit: z.number().int().min(1).max(MAX_LAST_NIGHT_LIMIT).optional(),
+});
+
+export const GraphLastNightNodeActionSchema = z.enum([
+  "added",
+  "updated",
+  "archived",
+  "salience_up",
+  "salience_down",
+]);
+
+export const GraphLastNightEdgeActionSchema = z.enum([
+  "strengthened",
+  "weakened",
+  "retyped",
+  "added",
+]);
+
+export const GraphLastNightSleepSchema = z.object({
+  id: z.number().int().min(1),
+  change_id: z.string(),
+  started_at: z.string(),
+  ended_at: z.string().nullable(),
+  report_id: z.string().optional(),
+});
+
+export const GraphLastNightNodeSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  type: z.string(),
+  folder: z.string(),
+  status: ConceptStatusSchema,
+  action: GraphLastNightNodeActionSchema,
+  version: z.number().int().min(1).optional(),
+  before_salience: z.number().min(0).max(1).optional(),
+  after_salience: z.number().min(0).max(1).optional(),
+  salience_delta: z.number().optional(),
+});
+
+export const GraphLastNightEdgeSchema = z.object({
+  source: z.string(),
+  target: z.string(),
+  action: GraphLastNightEdgeActionSchema,
+  before_weight: z.number().min(0).max(1).nullable(),
+  after_weight: z.number().min(0).max(1).nullable(),
+  before_kind: z.string().nullable(),
+  after_kind: z.string().nullable(),
+});
+
+export const GraphLastNightSummarySchema = z.object({
+  added: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  archived: z.number().int().nonnegative(),
+  salience_up: z.number().int().nonnegative(),
+  salience_down: z.number().int().nonnegative(),
+  links_changed: z.number().int().nonnegative(),
+});
+
+export const GraphLastNightOutputSchema = z.object({
+  sleep: GraphLastNightSleepSchema.nullable(),
+  nodes: z.array(GraphLastNightNodeSchema),
+  edges: z.array(GraphLastNightEdgeSchema),
+  truncated: z.boolean(),
+  total_nodes: z.number().int().nonnegative(),
+  summary: GraphLastNightSummarySchema,
+});
+
+// --- Graph mode 2: Health & fixes ---
+
+export const GraphHealthQuerySchema = z.object({
+  folders: z.array(z.string()).optional(),
+  types: z.array(z.string()).optional(),
+  include_archived: z.boolean().optional(),
+  limit: z.number().int().min(1).max(MAX_HEALTH_LIMIT).optional(),
+  island_max_size: z.number().int().min(MIN_ISLAND_MAX_SIZE).max(MAX_ISLAND_MAX_SIZE).optional(),
+});
+
+export const GraphHealthOrphanSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  type: z.string(),
+  folder: z.string(),
+  status: ConceptStatusSchema,
+  reads: z.number().int().nonnegative(),
+});
+
+export const GraphHealthIslandNodeSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  type: z.string(),
+  folder: z.string(),
+  status: ConceptStatusSchema,
+});
+
+export const GraphHealthIslandSchema = z.object({
+  id: z.string(),
+  size: z.number().int().min(2),
+  nodes: z.array(GraphHealthIslandNodeSchema),
+});
+
+export const GraphHealthDuplicateReasonSchema = z.enum([
+  "same_title",
+  "same_slug",
+  "similar_title",
+]);
+
+export const GraphHealthDuplicateSchema = z.object({
+  a: z.string(),
+  b: z.string(),
+  a_title: z.string().optional(),
+  b_title: z.string().optional(),
+  similarity: z.number().min(0).max(1),
+  reason: GraphHealthDuplicateReasonSchema,
+});
+
+export const GraphHealthSummarySchema = z.object({
+  total_nodes: z.number().int().nonnegative(),
+  orphan_count: z.number().int().nonnegative(),
+  island_count: z.number().int().nonnegative(),
+  island_node_count: z.number().int().nonnegative(),
+  duplicate_count: z.number().int().nonnegative(),
+});
+
+export const GraphHealthOutputSchema = z.object({
+  orphans: z.array(GraphHealthOrphanSchema),
+  islands: z.array(GraphHealthIslandSchema),
+  duplicates: z.array(GraphHealthDuplicateSchema),
+  summary: GraphHealthSummarySchema,
+});
+
+export const GraphHealthFixLinkInputSchema = z
+  .object({
+    action: z.literal("link"),
+    source: z.string().min(1),
+    target: z.string().min(1),
+    label: z.string().min(1).max(200).optional(),
+    message: z.string().max(500).optional(),
+  })
+  .strict();
+
+export const GraphHealthFixArchiveInputSchema = z
+  .object({
+    action: z.literal("archive"),
+    id: z.string().min(1),
+    message: z.string().max(500).optional(),
+  })
+  .strict();
+
+export const GraphHealthFixMergeDuplicateInputSchema = z
+  .object({
+    action: z.literal("merge_duplicate"),
+    keep: z.string().min(1),
+    archive: z.string().min(1),
+    message: z.string().max(500).optional(),
+  })
+  .strict();
+
+export const GraphHealthFixInputSchema = z.discriminatedUnion("action", [
+  GraphHealthFixLinkInputSchema,
+  GraphHealthFixArchiveInputSchema,
+  GraphHealthFixMergeDuplicateInputSchema,
+]);
+
+export const GraphHealthFixLinkOutputSchema = z.object({
+  action: z.literal("link"),
+  change_id: z.string(),
+  source: z.string(),
+  target: z.string(),
+  already_linked: z.boolean(),
+});
+
+export const GraphHealthFixArchiveOutputSchema = z.object({
+  action: z.literal("archive"),
+  change_id: z.string(),
+  id: z.string(),
+});
+
+export const GraphHealthFixMergeDuplicateOutputSchema = z.object({
+  action: z.literal("merge_duplicate"),
+  keep: z.string(),
+  archive: z.string(),
+  keep_change_id: z.string().optional(),
+  archive_change_id: z.string(),
+});
+
+export const GraphHealthFixOutputSchema = z.discriminatedUnion("action", [
+  GraphHealthFixLinkOutputSchema,
+  GraphHealthFixArchiveOutputSchema,
+  GraphHealthFixMergeDuplicateOutputSchema,
+]);
+
+// --- Graph mode 3: Agent view through ACL ---
+
+export const GraphAgentViewQuerySchema = z.object({
+  actor: z.string().min(1).optional(),
+  folders: z.array(z.string()).optional(),
+  types: z.array(z.string()).optional(),
+  include_archived: z.boolean().optional(),
+  limit: z.number().int().min(1).max(MAX_GRAPH_LIMIT).optional(),
+});
+
+export const GraphAgentViewNodeSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  type: z.string(),
+  folder: z.string(),
+  status: ConceptStatusSchema,
+  access: AclAccessSchema,
+  matched_prefix: z.string().nullable(),
+});
+
+export const GraphAgentViewSummarySchema = z.object({
+  total_nodes: z.number().int().nonnegative(),
+  write_count: z.number().int().nonnegative(),
+  read_count: z.number().int().nonnegative(),
+  none_count: z.number().int().nonnegative(),
+});
+
+export const GraphAgentViewOutputSchema = z.object({
+  actor: z.string(),
+  rules: z.array(AclRuleSchema),
+  nodes: z.array(GraphAgentViewNodeSchema),
+  summary: GraphAgentViewSummarySchema,
+  truncated: z.boolean(),
+});
+
+// --- Graph mode 4: Usage heat ---
+
+export const GraphHeatWindowSchema = z.enum(HEAT_WINDOWS);
+
+export const GraphHeatQuerySchema = z.object({
+  window: GraphHeatWindowSchema.optional(),
+  folders: z.array(z.string()).optional(),
+  types: z.array(z.string()).optional(),
+  include_archived: z.boolean().optional(),
+  limit: z.number().int().min(1).max(MAX_GRAPH_LIMIT).optional(),
+});
+
+export const GraphHeatNodeSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  type: z.string(),
+  folder: z.string(),
+  status: ConceptStatusSchema,
+  heat: z.number().min(0).max(1),
+  reads: z.number().int().nonnegative(),
+  window_events: z.number().int().nonnegative(),
+  cited_by_tasks: z.number().int().nonnegative(),
+  last_read_at: z.string().optional(),
+});
+
+export const GraphHeatOutputSchema = z.object({
+  window: GraphHeatWindowSchema,
+  since: z.string().optional(),
+  max_raw: z.number().nonnegative(),
+  nodes: z.array(GraphHeatNodeSchema),
+  truncated: z.boolean(),
+  total_nodes: z.number().int().nonnegative(),
+});
+
+export type GraphLastNightQueryInput = z.infer<typeof GraphLastNightQuerySchema>;
+export type GraphLastNightOutput = z.infer<typeof GraphLastNightOutputSchema>;
+export type GraphHealthQueryInput = z.infer<typeof GraphHealthQuerySchema>;
+export type GraphHealthOutput = z.infer<typeof GraphHealthOutputSchema>;
+export type GraphHealthFixContractInput = z.infer<typeof GraphHealthFixInputSchema>;
+export type GraphHealthFixContractOutput = z.infer<typeof GraphHealthFixOutputSchema>;
+export type GraphAgentViewQueryInput = z.infer<typeof GraphAgentViewQuerySchema>;
+export type GraphAgentViewOutput = z.infer<typeof GraphAgentViewOutputSchema>;
+export type GraphHeatQueryInput = z.infer<typeof GraphHeatQuerySchema>;
+export type GraphHeatOutput = z.infer<typeof GraphHeatOutputSchema>;
 
 export type RestWriteBody = z.infer<typeof RestWriteBodySchema>;
 export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;

@@ -1,6 +1,12 @@
 import {
   assertNoDueInTaskUpdate,
   type Desk,
+  GraphAgentViewQuerySchema,
+  type GraphHealthFixInput,
+  GraphHealthFixInputSchema,
+  GraphHealthQuerySchema,
+  GraphHeatQuerySchema,
+  GraphLastNightQuerySchema,
   GraphQuerySchema,
   InboxInputSchema,
   isPublicReadTool,
@@ -683,6 +689,112 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
       const acl = await resolvePrincipalAcl(principal, desk);
       return c.json(await desk.graph.getGraph(stripUndefined(query), { acl }));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/graph/last-night?sleep_id=&include_archived=&limit=
+  app.get("/api/v1/graph/last-night", async (c) => {
+    try {
+      const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = GraphLastNightQuerySchema.parse({
+        sleep_id: parseIntParam("sleep_id", url.searchParams.get("sleep_id") ?? undefined),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      if (principal.kind === "anonymous") {
+        return c.json(await desk.publicRead.getGraphLastNight(stripUndefined(query)));
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      return c.json(await desk.graph.getLastNight(stripUndefined(query), { acl }));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/graph/health?folders=&types=&include_archived=&limit=&island_max_size=
+  app.get("/api/v1/graph/health", async (c) => {
+    try {
+      const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = GraphHealthQuerySchema.parse({
+        folders: parseListParam(url, "folders", (f) => (f === "(root)" ? "" : f)),
+        types: parseListParam(url, "types"),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+        island_max_size: parseIntParam(
+          "island_max_size",
+          url.searchParams.get("island_max_size") ?? undefined,
+        ),
+      });
+      if (principal.kind === "anonymous") {
+        return c.json(await desk.publicRead.getGraphHealth(stripUndefined(query)));
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      return c.json(await desk.graph.getHealth(stripUndefined(query), { acl }));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/graph/health/fix (denied anonymously with 403 PUBLIC_READ_ONLY)
+  app.post("/api/v1/graph/health/fix", async (c) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const body = GraphHealthFixInputSchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.graph.applyHealthFix(
+        principal.actor,
+        stripUndefined(body) as GraphHealthFixInput,
+        { acl },
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/graph/agent-view?actor=&folders=&types=&include_archived=&limit=
+  // (denied anonymously with 403 PUBLIC_READ_ONLY; D7 authorization enforced in core)
+  app.get("/api/v1/graph/agent-view", async (c) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const callerAcl = await resolvePrincipalAcl(principal, desk);
+      const url = new URL(c.req.url);
+      const query = GraphAgentViewQuerySchema.parse({
+        actor: nonEmptyParam(url.searchParams.get("actor")),
+        folders: parseListParam(url, "folders", (f) => (f === "(root)" ? "" : f)),
+        types: parseListParam(url, "types"),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      return c.json(
+        await desk.graph.getAgentView(principal.actor, stripUndefined(query), { callerAcl }),
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/graph/heat?window=&folders=&types=&include_archived=&limit=
+  app.get("/api/v1/graph/heat", async (c) => {
+    try {
+      const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = GraphHeatQuerySchema.parse({
+        window: nonEmptyParam(url.searchParams.get("window")),
+        folders: parseListParam(url, "folders", (f) => (f === "(root)" ? "" : f)),
+        types: parseListParam(url, "types"),
+        include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      if (principal.kind === "anonymous") {
+        return c.json(await desk.publicRead.getGraphHeat(stripUndefined(query)));
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      return c.json(await desk.graph.getHeat(stripUndefined(query), { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }

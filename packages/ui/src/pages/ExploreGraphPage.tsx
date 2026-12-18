@@ -4,17 +4,37 @@ import { Link } from "../components/Link.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import { type ApiClient, formatApiError } from "../lib/api.js";
+import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { buildTimelineTicks, folderLabel } from "../lib/format.js";
 import {
+  AGENT_ACCESS_COLORS,
+  applyAgentViewOverlay,
+  applyHealthOverlay,
+  applyHeatOverlay,
+  applyLastNightOverlay,
   buildExploreGraph,
   buildFolderColorMap,
   buildLocalGraph,
   folderColor,
   type GraphSizeMetric,
+  HEALTH_OVERLAY_COLORS,
+  heatColor,
+  LAST_NIGHT_NODE_COLORS,
 } from "../lib/graph-layout.js";
 import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
-import type { ChangeSummary, GraphNode, GraphOutput } from "../lib/types.js";
+import type {
+  ActorSummary,
+  ChangeSummary,
+  GraphAgentViewOutput,
+  GraphHealthOutput,
+  GraphHeatOutput,
+  GraphHeatWindow,
+  GraphLastNightNodeAction,
+  GraphLastNightOutput,
+  GraphMode,
+  GraphNode,
+  GraphOutput,
+} from "../lib/types.js";
 
 export interface ExploreGraphPageProps {
   api: ApiClient;
@@ -25,9 +45,37 @@ export interface ExploreGraphPageProps {
   initialCenter?: string;
   initialDepth?: number;
   initialSelect?: string;
+  initialMode?: GraphMode;
 }
 
 const DEFAULT_LIMIT = 2000;
+const MAX_PANEL_ITEMS = 50;
+const MAX_LINK_SUGGESTIONS = 80;
+
+const GRAPH_MODES: readonly { id: GraphMode; label: string }[] = [
+  { id: "explore", label: "Explore" },
+  { id: "last-night", label: "Last night" },
+  { id: "health", label: "Health" },
+  { id: "agent-view", label: "Agent view" },
+  { id: "heat", label: "Heat" },
+];
+
+const HEAT_WINDOW_OPTIONS: readonly { id: GraphHeatWindow; label: string }[] = [
+  { id: "7d", label: "7d" },
+  { id: "30d", label: "30d" },
+  { id: "90d", label: "90d" },
+  { id: "all", label: "All time" },
+];
+
+const LAST_NIGHT_ACTION_LABELS: Record<GraphLastNightNodeAction, string> = {
+  added: "added",
+  updated: "updated",
+  archived: "archived",
+  salience_up: "boosted",
+  salience_down: "decayed",
+};
+
+type HealthTab = "orphans" | "islands" | "duplicates";
 
 export function ExploreGraphPage({
   api,
@@ -38,7 +86,9 @@ export function ExploreGraphPage({
   initialCenter,
   initialDepth,
   initialSelect,
+  initialMode,
 }: ExploreGraphPageProps) {
+  const [mode, setMode] = useState<GraphMode>(initialMode ?? "explore");
   const [limit, setLimit] = useState<number>(initialLimit ?? DEFAULT_LIMIT);
   const [centerNodeId, setCenterNodeId] = useState<string | undefined>(initialCenter);
   const [centerDepth, setCenterDepth] = useState<number>(initialDepth ?? 2);
@@ -59,7 +109,7 @@ export function ExploreGraphPage({
   const [playing, setPlaying] = useState(false);
   const [playSpeedMs, setPlaySpeedMs] = useState<number>(1000);
 
-  // Graph data & selection
+  // Base graph data & selection
   const [data, setData] = useState<GraphOutput | null>(null);
   const [stableFolders, setStableFolders] = useState<string[]>([]);
   const [folderCounts, setFolderCounts] = useState<Record<string, number>>({});
@@ -70,18 +120,43 @@ export function ExploreGraphPage({
   );
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
 
+  // Mode-specific data & controls
+  const [modeLoading, setModeLoading] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
+
+  const [lastNightData, setLastNightData] = useState<GraphLastNightOutput | null>(null);
+
+  const [healthData, setHealthData] = useState<GraphHealthOutput | null>(null);
+  const [healthTab, setHealthTab] = useState<HealthTab>("orphans");
+  const [healthLinkSource, setHealthLinkSource] = useState<string | null>(null);
+  const [healthLinkTarget, setHealthLinkTarget] = useState("");
+  const [healthFixing, setHealthFixing] = useState(false);
+  const [healthFixFeedback, setHealthFixFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
+
+  const [actors, setActors] = useState<ActorSummary[]>([]);
+  const [agentActor, setAgentActor] = useState<string>("");
+  const [agentViewData, setAgentViewData] = useState<GraphAgentViewOutput | null>(null);
+  const [agentSelfOnly, setAgentSelfOnly] = useState(false);
+
+  const [heatWindow, setHeatWindow] = useState<GraphHeatWindow>("30d");
+  const [heatData, setHeatData] = useState<GraphHeatOutput | null>(null);
+
   const controllerRef = useRef<SigmaCameraController | null>(null);
   const requestIdRef = useRef(0);
+  const modeRequestIdRef = useRef(0);
   const stableFoldersRef = useRef<string[]>([]);
   stableFoldersRef.current = stableFolders;
 
-  const syncSelectInUrl = useCallback((nodeId: string | null) => {
+  const syncQueryParam = useCallback((key: string, value: string | null) => {
     try {
       const url = new URL(window.location.href);
-      if (nodeId) {
-        url.searchParams.set("select", nodeId);
+      if (value) {
+        url.searchParams.set(key, value);
       } else {
-        url.searchParams.delete("select");
+        url.searchParams.delete(key);
       }
       const nextPath = `${url.pathname}${url.search}${url.hash}`;
       const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
@@ -96,9 +171,21 @@ export function ExploreGraphPage({
   const selectNode = useCallback(
     (nodeId: string | null) => {
       setSelectedNodeId(nodeId);
-      syncSelectInUrl(nodeId);
+      syncQueryParam("select", nodeId);
     },
-    [syncSelectInUrl],
+    [syncQueryParam],
+  );
+
+  const switchMode = useCallback(
+    (nextMode: GraphMode) => {
+      if (nextMode === "agent-view" && readOnly) return;
+      setMode(nextMode);
+      setModeError(null);
+      setHealthFixFeedback(null);
+      setHealthLinkSource(null);
+      syncQueryParam("mode", nextMode === "explore" ? null : nextMode);
+    },
+    [readOnly, syncQueryParam],
   );
 
   useEffect(() => {
@@ -110,6 +197,10 @@ export function ExploreGraphPage({
       setSelectedNodeId(initialCenter);
     }
   }, [initialCenter, initialDepth, initialSelect]);
+
+  useEffect(() => {
+    setMode(initialMode ?? "explore");
+  }, [initialMode]);
 
   // Load full change history via cursor pagination for the as_of time slider (oldest first)
   useEffect(() => {
@@ -231,6 +322,104 @@ export function ExploreGraphPage({
     void loadGraph();
   }, [loadGraph]);
 
+  // Load actors list when entering Agent view (authenticated only)
+  useEffect(() => {
+    if (mode !== "agent-view" || readOnly) return;
+    let alive = true;
+    api
+      .listActors()
+      .then((res) => {
+        if (!alive) return;
+        setActors(res.actors);
+      })
+      .catch(() => {
+        if (alive) setActors([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api, mode, readOnly]);
+
+  // Load active mode overlay data
+  const loadModeData = useCallback(async () => {
+    if (mode === "explore") {
+      setModeLoading(false);
+      setModeError(null);
+      return;
+    }
+    if (mode === "agent-view" && readOnly) {
+      setModeLoading(false);
+      setModeError(null);
+      setAgentViewData(null);
+      return;
+    }
+    const reqId = ++modeRequestIdRef.current;
+    setModeLoading(true);
+    setModeError(null);
+    try {
+      const filterArgs = {
+        ...(includedFolders && includedFolders.length > 0 ? { folders: includedFolders } : {}),
+        ...(selectedTypes.length > 0 ? { types: selectedTypes } : {}),
+        ...(includeArchived ? { include_archived: true } : {}),
+      };
+
+      if (mode === "last-night") {
+        const res = await api.graphLastNight({
+          ...(includeArchived ? { include_archived: true } : {}),
+        });
+        if (reqId !== modeRequestIdRef.current) return;
+        setLastNightData(res);
+      } else if (mode === "health") {
+        const res = await api.graphHealth(filterArgs);
+        if (reqId !== modeRequestIdRef.current) return;
+        setHealthData(res);
+      } else if (mode === "agent-view") {
+        try {
+          const res = await api.graphAgentView({
+            ...(agentActor !== "" ? { actor: agentActor } : {}),
+            ...filterArgs,
+          });
+          if (reqId !== modeRequestIdRef.current) return;
+          setAgentViewData(res);
+          setAgentSelfOnly(res.actor.startsWith("agent:") && agentActor === "");
+        } catch (err: unknown) {
+          if (reqId !== modeRequestIdRef.current) return;
+          if (err instanceof ApiError && err.code === "FORBIDDEN" && agentActor !== "") {
+            setAgentSelfOnly(true);
+            setAgentActor("");
+            return;
+          }
+          throw err;
+        }
+      } else if (mode === "heat") {
+        const res = await api.graphHeat({
+          window: heatWindow,
+          ...filterArgs,
+        });
+        if (reqId !== modeRequestIdRef.current) return;
+        setHeatData(res);
+      }
+    } catch (err: unknown) {
+      if (reqId !== modeRequestIdRef.current) return;
+      setModeError(formatApiError(err));
+    } finally {
+      if (reqId === modeRequestIdRef.current) setModeLoading(false);
+    }
+  }, [
+    api,
+    mode,
+    readOnly,
+    includedFolders,
+    selectedTypes,
+    includeArchived,
+    agentActor,
+    heatWindow,
+  ]);
+
+  useEffect(() => {
+    void loadModeData();
+  }, [loadModeData]);
+
   // Fetch version for selected node (lightweight single read)
   useEffect(() => {
     if (!selectedNodeId) {
@@ -314,7 +503,7 @@ export function ExploreGraphPage({
 
   const effectiveShowDrafts = readOnly ? false : showDrafts;
 
-  const graph = useMemo(() => {
+  const baseGraph = useMemo(() => {
     if (!data) return null;
     if (centerNodeId) {
       const filtered: GraphOutput = {
@@ -336,6 +525,23 @@ export function ExploreGraphPage({
       stableFolders,
     });
   }, [data, centerNodeId, showOrphans, effectiveShowDrafts, showTasks, sizeBy, stableFolders]);
+
+  const graph = useMemo(() => {
+    if (!baseGraph) return null;
+    if (mode === "last-night" && lastNightData) {
+      return applyLastNightOverlay(baseGraph, lastNightData, isDark);
+    }
+    if (mode === "health" && healthData) {
+      return applyHealthOverlay(baseGraph, healthData, isDark);
+    }
+    if (mode === "agent-view" && agentViewData) {
+      return applyAgentViewOverlay(baseGraph, agentViewData, isDark);
+    }
+    if (mode === "heat" && heatData) {
+      return applyHeatOverlay(baseGraph, heatData, isDark);
+    }
+    return baseGraph;
+  }, [baseGraph, mode, lastNightData, healthData, agentViewData, heatData, isDark]);
 
   const folderColorMap = useMemo(() => {
     const all = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
@@ -375,6 +581,101 @@ export function ExploreGraphPage({
 
   const orphanCount = useMemo(() => (data ? data.nodes.filter((n) => n.orphan).length : 0), [data]);
 
+  const linkTargetSuggestions = useMemo(() => {
+    if (!data) return [] as GraphNode[];
+    return [...data.nodes]
+      .filter((n) => n.id !== healthLinkSource)
+      .sort((a, b) => b.degree - a.degree || b.reads - a.reads || a.id.localeCompare(b.id))
+      .slice(0, MAX_LINK_SUGGESTIONS);
+  }, [data, healthLinkSource]);
+
+  const selectedAgentInfo = useMemo(() => {
+    if (mode !== "agent-view" || !agentViewData || !selectedNodeId) return undefined;
+    return agentViewData.nodes.find((n) => n.id === selectedNodeId);
+  }, [mode, agentViewData, selectedNodeId]);
+
+  const selectedHeatInfo = useMemo(() => {
+    if (mode !== "heat" || !heatData || !selectedNodeId) return undefined;
+    return heatData.nodes.find((n) => n.id === selectedNodeId);
+  }, [mode, heatData, selectedNodeId]);
+
+  const selectedLastNightInfo = useMemo(() => {
+    if (mode !== "last-night" || !lastNightData || !selectedNodeId) return undefined;
+    return lastNightData.nodes.find((n) => n.id === selectedNodeId);
+  }, [mode, lastNightData, selectedNodeId]);
+
+  const handleHealthLink = async (source: string, target: string) => {
+    const trimmed = target.trim();
+    if (!trimmed || healthFixing) return;
+    setHealthFixing(true);
+    setHealthFixFeedback(null);
+    try {
+      const res = await api.graphHealthFix({ action: "link", source, target: trimmed });
+      setHealthLinkSource(null);
+      setHealthLinkTarget("");
+      if (res.action === "link") {
+        setHealthFixFeedback({
+          kind: "ok",
+          text: res.already_linked
+            ? `${source} already links to ${trimmed}`
+            : `Linked ${source} → ${trimmed} (${res.change_id})`,
+        });
+      }
+      await Promise.all([loadGraph(), loadModeData()]);
+    } catch (err: unknown) {
+      setHealthFixFeedback({ kind: "error", text: formatApiError(err) });
+    } finally {
+      setHealthFixing(false);
+    }
+  };
+
+  const handleHealthArchive = async (id: string) => {
+    if (healthFixing) return;
+    setHealthFixing(true);
+    setHealthFixFeedback(null);
+    try {
+      const res = await api.graphHealthFix({ action: "archive", id });
+      if (res.action === "archive") {
+        setHealthFixFeedback({ kind: "ok", text: `Archived ${id} (${res.change_id})` });
+      }
+      if (selectedNodeId === id) selectNode(null);
+      await Promise.all([loadGraph(), loadModeData()]);
+    } catch (err: unknown) {
+      setHealthFixFeedback({ kind: "error", text: formatApiError(err) });
+    } finally {
+      setHealthFixing(false);
+    }
+  };
+
+  const handleHealthMergeDuplicate = async (keep: string, archive: string) => {
+    if (healthFixing) return;
+    setHealthFixing(true);
+    setHealthFixFeedback(null);
+    try {
+      const res = await api.graphHealthFix({ action: "merge_duplicate", keep, archive });
+      if (res.action === "merge_duplicate") {
+        setHealthFixFeedback({
+          kind: "ok",
+          text: `Merged ${archive} into ${keep} (${res.archive_change_id})`,
+        });
+      }
+      if (selectedNodeId === archive) selectNode(keep);
+      await Promise.all([loadGraph(), loadModeData()]);
+    } catch (err: unknown) {
+      setHealthFixFeedback({ kind: "error", text: formatApiError(err) });
+    } finally {
+      setHealthFixing(false);
+    }
+  };
+
+  const focusNodeOnCanvas = useCallback(
+    (nodeId: string) => {
+      selectNode(nodeId);
+      controllerRef.current?.focusNode(nodeId);
+    },
+    [selectNode],
+  );
+
   const toggleFolderChecked = (folder: string) => {
     setExcludedFolders((prev) =>
       prev.includes(folder) ? prev.filter((f) => f !== folder) : [...prev, folder],
@@ -395,8 +696,7 @@ export function ExploreGraphPage({
       (n) => n.id.toLowerCase().includes(q) || (n.title ?? "").toLowerCase().includes(q),
     );
     if (hit) {
-      selectNode(hit.id);
-      controllerRef.current?.focusNode(hit.id);
+      focusNodeOnCanvas(hit.id);
     }
   };
 
@@ -406,6 +706,726 @@ export function ExploreGraphPage({
   const timelineTicks = useMemo(() => buildTimelineTicks(timeline), [timeline]);
 
   const displayFolders = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
+
+  const actorOptions = useMemo(() => {
+    const ids = new Set<string>();
+    for (const a of actors) ids.add(a.id);
+    if (!agentSelfOnly) {
+      ids.add("agent:anonymous");
+    }
+    return [...ids].sort((a, b) => a.localeCompare(b));
+  }, [actors, agentSelfOnly]);
+
+  const renderModePanel = () => {
+    if (mode === "last-night") {
+      if (modeLoading && !lastNightData) {
+        return (
+          <div class="muted" style={{ fontSize: "12.5px" }}>
+            Loading last night's sleep...
+          </div>
+        );
+      }
+      if (modeError) {
+        return <div class="banner banner-error">{modeError}</div>;
+      }
+      if (!lastNightData?.sleep) {
+        return (
+          <div class="stack" style={{ gap: "8px" }} data-testid="graph-last-night-panel">
+            <strong style={{ fontSize: "13.5px" }}>Last night</strong>
+            <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
+              No committed sleep run yet. Once a sleeper consolidates the desk, its additions,
+              updates, archives, and link changes appear here.
+            </p>
+          </div>
+        );
+      }
+      const { sleep, summary, nodes: lnNodes, edges: lnEdges } = lastNightData;
+      const shownNodes = lnNodes.slice(0, MAX_PANEL_ITEMS);
+      const shownEdges = lnEdges.slice(0, 30);
+      return (
+        <div class="stack" style={{ gap: "12px" }} data-testid="graph-last-night-panel">
+          <div>
+            <div class="space-between">
+              <strong style={{ fontSize: "13.5px" }}>Last night</strong>
+              <span class="mono muted" style={{ fontSize: "11.5px" }}>
+                {sleep.change_id}
+              </span>
+            </div>
+            <div class="muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+              {sleep.ended_at ?? sleep.started_at}
+            </div>
+            {sleep.report_id && (
+              <div style={{ marginTop: "6px" }}>
+                <Link href={conceptHref(sleep.report_id)} class="btn btn-sm">
+                  Open dream journal
+                </Link>
+              </div>
+            )}
+          </div>
+
+          <div class="mode-stat-grid">
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.added }} />
+              <span>Added</span>
+              <strong class="mono">{summary.added}</strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.updated }} />
+              <span>Updated</span>
+              <strong class="mono">{summary.updated}</strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.archived }} />
+              <span>Archived</span>
+              <strong class="mono">{summary.archived}</strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.salience_up }} />
+              <span>Boosted</span>
+              <strong class="mono">{summary.salience_up}</strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.salience_down }} />
+              <span>Decayed</span>
+              <strong class="mono">{summary.salience_down}</strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span class="swatch" style={{ background: "#3b82f6" }} />
+              <span>Links</span>
+              <strong class="mono">{summary.links_changed}</strong>
+            </div>
+          </div>
+
+          <div class="stack" style={{ gap: "6px" }}>
+            <div class="explore-section-title" style={{ marginBottom: 0 }}>
+              Changed concepts ({lastNightData.total_nodes})
+            </div>
+            {shownNodes.length === 0 ? (
+              <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                No visible concept changes in this sleep.
+              </p>
+            ) : (
+              <div class="mode-item-list">
+                {shownNodes.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    class="mode-list-row"
+                    onClick={() => focusNodeOnCanvas(item.id)}
+                  >
+                    <span
+                      class="swatch"
+                      style={{ background: LAST_NIGHT_NODE_COLORS[item.action] }}
+                    />
+                    <span class="mode-list-main">
+                      <span class="mode-list-title">{item.title ?? item.id}</span>
+                      <span class="mono muted mode-list-sub">{item.id}</span>
+                    </span>
+                    <span class="badge mode-badge-compact">
+                      {LAST_NIGHT_ACTION_LABELS[item.action]}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {lastNightData.total_nodes > MAX_PANEL_ITEMS && (
+              <div class="muted" style={{ fontSize: "11px" }}>
+                Showing first {MAX_PANEL_ITEMS} of {lastNightData.total_nodes.toLocaleString()}.
+              </div>
+            )}
+          </div>
+
+          {shownEdges.length > 0 && (
+            <div class="stack" style={{ gap: "6px" }}>
+              <div class="explore-section-title" style={{ marginBottom: 0 }}>
+                Changed links ({lnEdges.length})
+              </div>
+              <div class="mode-item-list">
+                {shownEdges.map((edge) => (
+                  <div key={`${edge.source}->${edge.target}`} class="mode-edge-row">
+                    <span
+                      class="mono mode-list-sub"
+                      style={{ overflow: "hidden", textOverflow: "ellipsis" }}
+                    >
+                      {edge.source} → {edge.target}
+                    </span>
+                    <span class="badge mode-badge-compact">{edge.action}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (mode === "health") {
+      if (modeLoading && !healthData) {
+        return (
+          <div class="muted" style={{ fontSize: "12.5px" }}>
+            Analyzing graph health...
+          </div>
+        );
+      }
+      if (modeError) {
+        return <div class="banner banner-error">{modeError}</div>;
+      }
+      if (!healthData) return null;
+      const { summary, orphans, islands, duplicates } = healthData;
+      const shownOrphans = orphans.slice(0, MAX_PANEL_ITEMS);
+      const shownIslands = islands.slice(0, MAX_PANEL_ITEMS);
+      const shownDuplicates = duplicates.slice(0, MAX_PANEL_ITEMS);
+
+      return (
+        <div class="stack" style={{ gap: "12px" }} data-testid="graph-health-panel">
+          <div>
+            <strong style={{ fontSize: "13.5px" }}>Graph health</strong>
+            <div class="muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+              {summary.total_nodes.toLocaleString()} visible concepts analyzed
+            </div>
+          </div>
+
+          {healthFixFeedback && (
+            <div
+              class={`banner ${healthFixFeedback.kind === "error" ? "banner-error" : "banner-info"}`}
+              data-testid="health-fix-feedback"
+              style={{ fontSize: "12px", padding: "7px 10px" }}
+            >
+              {healthFixFeedback.text}
+            </div>
+          )}
+
+          <div class="mode-tabs" role="tablist" aria-label="Health issue categories">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={healthTab === "orphans"}
+              class={`mode-tab${healthTab === "orphans" ? " active" : ""}`}
+              data-testid="health-tab-orphans"
+              onClick={() => setHealthTab("orphans")}
+            >
+              Orphans <span class="mono">{summary.orphan_count}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={healthTab === "islands"}
+              class={`mode-tab${healthTab === "islands" ? " active" : ""}`}
+              data-testid="health-tab-islands"
+              onClick={() => setHealthTab("islands")}
+            >
+              Islands <span class="mono">{summary.island_count}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={healthTab === "duplicates"}
+              class={`mode-tab${healthTab === "duplicates" ? " active" : ""}`}
+              data-testid="health-tab-duplicates"
+              onClick={() => setHealthTab("duplicates")}
+            >
+              Dupes <span class="mono">{summary.duplicate_count}</span>
+            </button>
+          </div>
+
+          {healthLinkSource && !readOnly && (
+            <form
+              class="health-link-form"
+              data-testid="health-link-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleHealthLink(healthLinkSource, healthLinkTarget);
+              }}
+            >
+              <div class="space-between">
+                <span style={{ fontSize: "11.5px", fontWeight: 500 }}>
+                  Link <span class="mono">{healthLinkSource}</span> to:
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style={{ padding: "1px 6px", fontSize: "11px" }}
+                  onClick={() => {
+                    setHealthLinkSource(null);
+                    setHealthLinkTarget("");
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+              <input
+                type="text"
+                class="input"
+                list="health-link-target-list"
+                placeholder="Target concept id (e.g. company/pricing)"
+                aria-label="Target concept id"
+                value={healthLinkTarget}
+                onInput={(e) => setHealthLinkTarget(e.currentTarget.value)}
+                disabled={healthFixing}
+              />
+              <datalist id="health-link-target-list">
+                {linkTargetSuggestions.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.title ?? n.id}
+                  </option>
+                ))}
+              </datalist>
+              <button
+                type="submit"
+                class="btn btn-primary btn-sm"
+                disabled={healthFixing || healthLinkTarget.trim() === ""}
+              >
+                {healthFixing ? "Linking..." : "Apply link"}
+              </button>
+            </form>
+          )}
+
+          {healthTab === "orphans" && (
+            <div class="stack" style={{ gap: "6px" }}>
+              {shownOrphans.length === 0 ? (
+                <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                  No orphan concepts found.
+                </p>
+              ) : (
+                <div class="mode-item-list">
+                  {shownOrphans.map((item) => (
+                    <div key={item.id} class="health-card" data-testid={`health-orphan-${item.id}`}>
+                      <button
+                        type="button"
+                        class="mode-list-row"
+                        style={{ padding: 0, border: "none", background: "transparent" }}
+                        onClick={() => focusNodeOnCanvas(item.id)}
+                      >
+                        <span class="swatch" style={{ background: HEALTH_OVERLAY_COLORS.orphan }} />
+                        <span class="mode-list-main">
+                          <span class="mode-list-title">{item.title ?? item.id}</span>
+                          <span class="mono muted mode-list-sub">
+                            {item.id} · {item.reads} reads
+                          </span>
+                        </span>
+                      </button>
+                      {!readOnly && (
+                        <div class="row" style={{ gap: "6px", marginTop: "6px" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={healthFixing}
+                            onClick={() => {
+                              setHealthLinkSource(item.id);
+                              setHealthLinkTarget(linkTargetSuggestions[0]?.id ?? "");
+                            }}
+                          >
+                            Link to...
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={healthFixing}
+                            onClick={() => void handleHealthArchive(item.id)}
+                          >
+                            Archive
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {summary.orphan_count > MAX_PANEL_ITEMS && (
+                <div class="muted" style={{ fontSize: "11px" }}>
+                  Showing first {MAX_PANEL_ITEMS} of {summary.orphan_count.toLocaleString()}.
+                </div>
+              )}
+            </div>
+          )}
+
+          {healthTab === "islands" && (
+            <div class="stack" style={{ gap: "6px" }}>
+              {shownIslands.length === 0 ? (
+                <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                  No small disconnected islands found.
+                </p>
+              ) : (
+                <div class="mode-item-list">
+                  {shownIslands.map((isl) => (
+                    <div key={isl.id} class="health-card">
+                      <div class="space-between" style={{ marginBottom: "4px" }}>
+                        <span class="row" style={{ gap: "6px" }}>
+                          <span
+                            class="swatch"
+                            style={{ background: HEALTH_OVERLAY_COLORS.island }}
+                          />
+                          <strong style={{ fontSize: "12px" }}>{isl.size} concepts</strong>
+                        </span>
+                        {!readOnly && isl.nodes[0] && (
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={healthFixing}
+                            onClick={() => {
+                              setHealthLinkSource(isl.nodes[0]?.id ?? null);
+                              setHealthLinkTarget(linkTargetSuggestions[0]?.id ?? "");
+                            }}
+                          >
+                            Link to...
+                          </button>
+                        )}
+                      </div>
+                      <div class="stack" style={{ gap: "3px" }}>
+                        {isl.nodes.map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            class="mode-pill-link"
+                            onClick={() => focusNodeOnCanvas(n.id)}
+                          >
+                            <span class="mono">{n.id}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {summary.island_count > MAX_PANEL_ITEMS && (
+                <div class="muted" style={{ fontSize: "11px" }}>
+                  Showing first {MAX_PANEL_ITEMS} of {summary.island_count.toLocaleString()}.
+                </div>
+              )}
+            </div>
+          )}
+
+          {healthTab === "duplicates" && (
+            <div class="stack" style={{ gap: "6px" }}>
+              {shownDuplicates.length === 0 ? (
+                <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                  No duplicate candidates detected.
+                </p>
+              ) : (
+                <div class="mode-item-list">
+                  {shownDuplicates.map((dup) => (
+                    <div key={`${dup.a}|${dup.b}`} class="health-card">
+                      <div class="space-between" style={{ marginBottom: "4px" }}>
+                        <span class="badge mode-badge-compact">{dup.reason.replace("_", " ")}</span>
+                        <span class="mono muted" style={{ fontSize: "11px" }}>
+                          {Math.round(dup.similarity * 100)}%
+                        </span>
+                      </div>
+                      <div class="stack" style={{ gap: "3px" }}>
+                        <button
+                          type="button"
+                          class="mode-pill-link"
+                          onClick={() => focusNodeOnCanvas(dup.a)}
+                        >
+                          <span class="mono">{dup.a}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="mode-pill-link"
+                          onClick={() => focusNodeOnCanvas(dup.b)}
+                        >
+                          <span class="mono">{dup.b}</span>
+                        </button>
+                      </div>
+                      {!readOnly && (
+                        <div class="row" style={{ gap: "6px", marginTop: "6px" }}>
+                          <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled={healthFixing}
+                            onClick={() => void handleHealthMergeDuplicate(dup.a, dup.b)}
+                          >
+                            Merge duplicate
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {summary.duplicate_count > MAX_PANEL_ITEMS && (
+                <div class="muted" style={{ fontSize: "11px" }}>
+                  Showing first {MAX_PANEL_ITEMS} of {summary.duplicate_count.toLocaleString()}.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (mode === "agent-view") {
+      if (readOnly) {
+        return (
+          <div class="stack" style={{ gap: "8px" }} data-testid="graph-agent-view-panel">
+            <strong style={{ fontSize: "13.5px" }}>Agent view</strong>
+            <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
+              Sign in with an actor token to inspect path-prefix ACL visibility across the graph.
+            </p>
+          </div>
+        );
+      }
+      if (modeLoading && !agentViewData) {
+        return (
+          <div class="muted" style={{ fontSize: "12.5px" }}>
+            Loading agent ACL view...
+          </div>
+        );
+      }
+      if (modeError) {
+        return <div class="banner banner-error">{modeError}</div>;
+      }
+      if (!agentViewData) return null;
+      const { summary, rules, nodes: avNodes } = agentViewData;
+      const shownNodes = avNodes.slice(0, MAX_PANEL_ITEMS);
+
+      return (
+        <div class="stack" style={{ gap: "12px" }} data-testid="graph-agent-view-panel">
+          <div>
+            <strong style={{ fontSize: "13.5px" }}>Agent view</strong>
+            <div class="mono muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+              {agentViewData.actor}
+            </div>
+          </div>
+
+          {!agentSelfOnly && (
+            <div>
+              <label
+                for="graph-agent-actor-select"
+                class="explore-section-title"
+                style={{ display: "block" }}
+              >
+                Inspect actor
+              </label>
+              <select
+                id="graph-agent-actor-select"
+                class="select"
+                value={agentActor}
+                onChange={(e) => setAgentActor(e.currentTarget.value)}
+              >
+                <option value="">My own view</option>
+                {actorOptions.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div class="mode-stat-grid">
+            <div class="mode-stat-pill">
+              <span
+                class="swatch"
+                style={{
+                  background: isDark
+                    ? AGENT_ACCESS_COLORS.write.dark
+                    : AGENT_ACCESS_COLORS.write.light,
+                }}
+              />
+              <span>Write</span>
+              <strong class="mono" data-testid="agent-view-write-count">
+                {summary.write_count}
+              </strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span
+                class="swatch"
+                style={{
+                  background: isDark
+                    ? AGENT_ACCESS_COLORS.read.dark
+                    : AGENT_ACCESS_COLORS.read.light,
+                }}
+              />
+              <span>Read</span>
+              <strong class="mono" data-testid="agent-view-read-count">
+                {summary.read_count}
+              </strong>
+            </div>
+            <div class="mode-stat-pill">
+              <span
+                class="swatch"
+                style={{
+                  background: isDark
+                    ? AGENT_ACCESS_COLORS.none.dark
+                    : AGENT_ACCESS_COLORS.none.light,
+                }}
+              />
+              <span>Hidden</span>
+              <strong class="mono" data-testid="agent-view-none-count">
+                {summary.none_count}
+              </strong>
+            </div>
+          </div>
+
+          <div class="stack" style={{ gap: "6px" }}>
+            <div class="explore-section-title" style={{ marginBottom: 0 }}>
+              ACL rules ({rules.length})
+            </div>
+            {rules.length === 0 ? (
+              <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                {agentViewData.actor === "agent:anonymous"
+                  ? "Default public-read access (published concepts readable, drafts hidden)."
+                  : "No restrictive rules — full write access."}
+              </p>
+            ) : (
+              <div class="mode-item-list">
+                {rules.map((r) => (
+                  <div key={`${r.actor}:${r.prefix}`} class="mode-edge-row">
+                    <span class="mono" style={{ fontSize: "11.5px" }}>
+                      {r.prefix === "" ? "(root)" : r.prefix}
+                    </span>
+                    <span class="badge mode-badge-compact">{r.access}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div class="stack" style={{ gap: "6px" }}>
+            <div class="explore-section-title" style={{ marginBottom: 0 }}>
+              Concepts ({summary.total_nodes})
+            </div>
+            <div class="mode-item-list">
+              {shownNodes.map((n) => (
+                <button
+                  key={n.id}
+                  type="button"
+                  class="mode-list-row"
+                  onClick={() => focusNodeOnCanvas(n.id)}
+                >
+                  <span
+                    class="swatch"
+                    style={{
+                      background: isDark
+                        ? AGENT_ACCESS_COLORS[n.access].dark
+                        : AGENT_ACCESS_COLORS[n.access].light,
+                    }}
+                  />
+                  <span class="mode-list-main">
+                    <span class="mode-list-title">{n.title ?? n.id}</span>
+                    <span class="mono muted mode-list-sub">{n.id}</span>
+                  </span>
+                  <span class="badge mode-badge-compact">{n.access}</span>
+                </button>
+              ))}
+            </div>
+            {summary.total_nodes > MAX_PANEL_ITEMS && (
+              <div class="muted" style={{ fontSize: "11px" }}>
+                Showing first {MAX_PANEL_ITEMS} of {summary.total_nodes.toLocaleString()}.
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (mode === "heat") {
+      if (modeLoading && !heatData) {
+        return (
+          <div class="muted" style={{ fontSize: "12.5px" }}>
+            Computing usage heat...
+          </div>
+        );
+      }
+      if (modeError) {
+        return <div class="banner banner-error">{modeError}</div>;
+      }
+      if (!heatData) return null;
+      const shownNodes = heatData.nodes.slice(0, MAX_PANEL_ITEMS);
+
+      return (
+        <div class="stack" style={{ gap: "12px" }} data-testid="graph-heat-panel">
+          <div>
+            <strong style={{ fontSize: "13.5px" }}>Usage heat</strong>
+            <div class="muted" style={{ fontSize: "11.5px", marginTop: "2px" }}>
+              {heatData.total_nodes.toLocaleString()} concepts · peak score {heatData.max_raw}
+            </div>
+          </div>
+
+          <div class="mode-tabs" role="toolbar" aria-label="Usage heat window">
+            {HEAT_WINDOW_OPTIONS.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                class={`mode-tab${heatWindow === w.id ? " active" : ""}`}
+                data-testid={`heat-window-${w.id}`}
+                onClick={() => setHeatWindow(w.id)}
+              >
+                {w.label}
+              </button>
+            ))}
+          </div>
+
+          <div class="heat-legend-bar" aria-hidden="true">
+            <span class="muted" style={{ fontSize: "11px" }}>
+              Cold
+            </span>
+            <div
+              class="heat-gradient"
+              style={{
+                background: `linear-gradient(90deg, ${heatColor(0, isDark)}, ${heatColor(0.35, isDark)}, ${heatColor(0.7, isDark)}, ${heatColor(1, isDark)})`,
+              }}
+            />
+            <span class="muted" style={{ fontSize: "11px" }}>
+              Hot
+            </span>
+          </div>
+
+          <div class="stack" style={{ gap: "6px" }}>
+            <div class="explore-section-title" style={{ marginBottom: 0 }}>
+              Hottest concepts
+            </div>
+            {shownNodes.length === 0 ? (
+              <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+                No concepts match current filters.
+              </p>
+            ) : (
+              <div class="mode-item-list">
+                {shownNodes.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    class="mode-list-row"
+                    onClick={() => focusNodeOnCanvas(item.id)}
+                  >
+                    <span class="swatch" style={{ background: heatColor(item.heat, isDark) }} />
+                    <span class="mode-list-main">
+                      <span class="mode-list-title">{item.title ?? item.id}</span>
+                      <span class="mono muted mode-list-sub">
+                        {item.reads}r · {item.window_events}ev · {item.cited_by_tasks}t
+                      </span>
+                    </span>
+                    <span class="mono" style={{ fontSize: "11.5px", fontWeight: 500 }}>
+                      {Math.round(item.heat * 100)}%
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {heatData.total_nodes > MAX_PANEL_ITEMS && (
+              <div class="muted" style={{ fontSize: "11px" }}>
+                Showing first {MAX_PANEL_ITEMS} of {heatData.total_nodes.toLocaleString()}.
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div class="stack" style={{ gap: "8px", paddingTop: "8px" }}>
+        <strong style={{ fontSize: "13.5px" }}>Concept inspector</strong>
+        <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
+          Click any node on the graph to inspect its reads, incoming and outgoing links, or focus on
+          its 2-hop neighborhood.
+        </p>
+        <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
+          Double-click a node to open the concept directly.
+        </p>
+      </div>
+    );
+  };
 
   return (
     <div class="explore-page">
@@ -427,14 +1447,32 @@ export function ExploreGraphPage({
                 class="btn btn-sm"
                 onClick={() => {
                   setCenterNodeId(undefined);
-                  navigateTo("/graph", true);
+                  navigateTo(graphHref({ mode }), true);
                 }}
               >
                 Full desk graph
               </button>
             )}
-            <div class="segmented">
-              <span class="segmented-item active">Explore</span>
+            <div class="segmented" role="toolbar" aria-label="Graph modes">
+              {GRAPH_MODES.map((m) => {
+                const disabled = m.id === "agent-view" && readOnly;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    class={`segmented-item${mode === m.id ? " active" : ""}`}
+                    data-testid={`graph-mode-${m.id}`}
+                    aria-pressed={mode === m.id}
+                    disabled={disabled}
+                    title={
+                      disabled ? "Sign in with an actor token to inspect Agent view" : undefined
+                    }
+                    onClick={() => switchMode(m.id)}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
             </div>
           </>
         }
@@ -579,9 +1617,40 @@ export function ExploreGraphPage({
           )}
 
           <div class="explore-legend-footer">
-            <div>Node size: {sizeBy}</div>
-            <div>Line width: link weight</div>
-            <div>Dashed ring: orphan</div>
+            {mode === "explore" && (
+              <>
+                <div>Node size: {sizeBy}</div>
+                <div>Line width: link weight</div>
+                <div>Dashed ring: orphan</div>
+              </>
+            )}
+            {mode === "last-night" && (
+              <>
+                <div>Emerald: added · Blue: updated</div>
+                <div>Amber/Rose: weight boosted/decayed</div>
+                <div>Slate: archived · Dim: untouched</div>
+              </>
+            )}
+            {mode === "health" && (
+              <>
+                <div>Amber ring: orphan</div>
+                <div>Violet: small island</div>
+                <div>Rose: duplicate candidate</div>
+              </>
+            )}
+            {mode === "agent-view" && (
+              <>
+                <div>Emerald: write access</div>
+                <div>Blue: read-only access</div>
+                <div>Muted red: hidden (none)</div>
+              </>
+            )}
+            {mode === "heat" && (
+              <>
+                <div>Color &amp; size: usage heat ({heatWindow})</div>
+                <div>Slate (cold) → Red (hot)</div>
+              </>
+            )}
           </div>
         </aside>
 
@@ -646,7 +1715,7 @@ export function ExploreGraphPage({
             {graph ? (
               <SigmaGraph
                 graph={graph}
-                preserveCamera={asOfIndex !== null}
+                preserveCamera={asOfIndex !== null || mode !== "explore"}
                 renderLabels={graph.order <= 600}
                 labelRenderedSizeThreshold={0}
                 selectiveLabels={!centerNodeId}
@@ -780,10 +1849,20 @@ export function ExploreGraphPage({
           </div>
         </div>
 
-        {/* Right inspector panel */}
+        {/* Right inspector / mode panel */}
         <aside class="explore-inspector-pane">
           {selectedNode ? (
             <>
+              {mode !== "explore" && (
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style={{ alignSelf: "flex-start", padding: "2px 6px", fontSize: "11.5px" }}
+                  onClick={() => selectNode(null)}
+                >
+                  ← Back to {GRAPH_MODES.find((m) => m.id === mode)?.label}
+                </button>
+              )}
               <div>
                 <div class="row" style={{ gap: "7px", marginBottom: "6px" }}>
                   <span
@@ -805,6 +1884,55 @@ export function ExploreGraphPage({
                   {selectedVersion !== null ? ` · v${selectedVersion}` : ""}
                 </div>
               </div>
+
+              {selectedLastNightInfo && (
+                <div class="mode-inspector-callout">
+                  <span
+                    class="swatch"
+                    style={{ background: LAST_NIGHT_NODE_COLORS[selectedLastNightInfo.action] }}
+                  />
+                  <span>
+                    Sleep action:{" "}
+                    <strong>{LAST_NIGHT_ACTION_LABELS[selectedLastNightInfo.action]}</strong>
+                    {selectedLastNightInfo.salience_delta !== undefined
+                      ? ` (${selectedLastNightInfo.salience_delta > 0 ? "+" : ""}${selectedLastNightInfo.salience_delta})`
+                      : ""}
+                  </span>
+                </div>
+              )}
+
+              {selectedAgentInfo && (
+                <div class="mode-inspector-callout">
+                  <span
+                    class="swatch"
+                    style={{
+                      background: isDark
+                        ? AGENT_ACCESS_COLORS[selectedAgentInfo.access].dark
+                        : AGENT_ACCESS_COLORS[selectedAgentInfo.access].light,
+                    }}
+                  />
+                  <span>
+                    Access: <strong>{selectedAgentInfo.access}</strong>
+                    {selectedAgentInfo.matched_prefix !== null
+                      ? ` (rule: ${selectedAgentInfo.matched_prefix === "" ? "(root)" : selectedAgentInfo.matched_prefix})`
+                      : ""}
+                  </span>
+                </div>
+              )}
+
+              {selectedHeatInfo && (
+                <div class="mode-inspector-callout">
+                  <span
+                    class="swatch"
+                    style={{ background: heatColor(selectedHeatInfo.heat, isDark) }}
+                  />
+                  <span>
+                    Heat: <strong>{Math.round(selectedHeatInfo.heat * 100)}%</strong> ·{" "}
+                    {selectedHeatInfo.window_events} events · {selectedHeatInfo.cited_by_tasks} task
+                    citations
+                  </span>
+                </div>
+              )}
 
               <div class="inspector-tile-grid">
                 <div class="inspector-tile">
@@ -832,10 +1960,7 @@ export function ExploreGraphPage({
                         key={item.id}
                         type="button"
                         class="strongest-link-row"
-                        onClick={() => {
-                          selectNode(item.id);
-                          controllerRef.current?.focusNode(item.id);
-                        }}
+                        onClick={() => focusNodeOnCanvas(item.id)}
                       >
                         <span class="strongest-link-id">{item.id}</span>
                         <span class="weight-bar-track">
@@ -861,7 +1986,9 @@ export function ExploreGraphPage({
                     onClick={() => {
                       setCenterNodeId(undefined);
                       navigateTo(
-                        selectedNodeId ? graphHref({ select: selectedNodeId }) : "/graph",
+                        selectedNodeId
+                          ? graphHref({ select: selectedNodeId, mode })
+                          : graphHref({ mode }),
                         true,
                       );
                     }}
@@ -875,7 +2002,7 @@ export function ExploreGraphPage({
                     onClick={() => {
                       setCenterNodeId(selectedNode.id);
                       setCenterDepth(2);
-                      navigateTo(graphHref({ center: selectedNode.id, depth: 2 }), true);
+                      navigateTo(graphHref({ center: selectedNode.id, depth: 2, mode }), true);
                     }}
                   >
                     Local graph, 2 hops
@@ -884,16 +2011,7 @@ export function ExploreGraphPage({
               </div>
             </>
           ) : (
-            <div class="stack" style={{ gap: "8px", paddingTop: "8px" }}>
-              <strong style={{ fontSize: "13.5px" }}>Concept inspector</strong>
-              <p class="muted" style={{ margin: 0, fontSize: "12.5px" }}>
-                Click any node on the graph to inspect its reads, incoming and outgoing links, or
-                focus on its 2-hop neighborhood.
-              </p>
-              <p class="muted" style={{ margin: 0, fontSize: "12px" }}>
-                Double-click a node to open the concept directly.
-              </p>
-            </div>
+            renderModePanel()
           )}
         </aside>
       </div>

@@ -170,7 +170,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 - **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
-  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/actors`, `/api/v1/graph`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
   - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - scratchpad content (`scratch` table);
@@ -1352,6 +1352,11 @@ The same operations over HTTP for your own runtime or scripts.
 | `PATCH` | `/api/v1/sleeps/{id}` | `sleep_apply` (body `{ "ops": [...] }`) or `sleep_end` (body `{ "end": { "commit": true|false, "summary": "..." } }`); sleeper role required |
 | `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
+| `GET` | `/api/v1/graph/last-night?sleep_id=&include_archived=&limit=` | concept, salience, and link deltas from the latest committed non-reverted sleep (or `sleep_id`; UI/REST only) |
+| `GET` | `/api/v1/graph/health?folders=&types=&include_archived=&limit=&island_max_size=` | graph health diagnostics: orphans, small disconnected islands, and duplicate candidates (UI/REST only) |
+| `POST` | `/api/v1/graph/health/fix` | versioned health fixes (`link`, `archive`, `merge_duplicate`) through `ChangeService` (denied anonymously with `403 PUBLIC_READ_ONLY`; UI/REST only) |
+| `GET` | `/api/v1/graph/agent-view?actor=&folders=&types=&include_archived=&limit=` | per-concept effective ACL access (`write`/`read`/`none`) and matched prefix for an actor (D7 auth; denied anonymously with `403 PUBLIC_READ_ONLY`; UI/REST only) |
+| `GET` | `/api/v1/graph/heat?window=&folders=&types=&include_archived=&limit=` | normalized `0..1` usage heat over `7d`/`30d`/`90d`/`all` combining reads, events, and task citations (UI/REST only) |
 | `POST` | `/api/v1/webhooks` | register webhook (returns `201` with `secret` once; `human:*` only) |
 | `GET` | `/api/v1/webhooks` | list registered webhooks without secrets (`human:*` only; denied anonymously) |
 | `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; `human:*` only) |
@@ -1403,6 +1408,34 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
   3. its commit change has not been reverted: there is no `changes` row `r` with `r.reverts = sleeps.change_id` (a later revert-of-revert does not re-count the reverted sleep; simple and deterministic).
   Aborted/running sleeps and committed sleeps with no effective salience changes never count. `salience_ready` is identical for every concept and every caller, and `as_of` queries still report the current desk-wide `salience_ready`. Anonymous `public-read` callers evaluate the same desk-wide rule via the same core helper, revealing only this single boolean and no sleep counts, ids, or notes.
 - **Concept page salience bar:** the web UI renders the `Salience` bar in the Concept page Properties panel only when `salience_ready === true` and the concept's node is present in the local graph response (displaying the node's salience clamped to `[0, 1]` as a percentage bar and `0.00`–`1.00` value); otherwise the row stays hidden. The Explore graph view is unchanged.
+
+#### Graph modes (`last-night`, `health`, `agent-view`, `heat`)
+
+Five additional REST-only endpoints (never exposed as MCP tools) power the mode switcher on `/graph` (`?mode=last-night|health|agent-view|heat`, omitted for default `explore`):
+
+1. **`GET /api/v1/graph/last-night`:**
+   - Query: `sleep_id` (optional positive integer), `include_archived` (`boolean`, default `false`), `limit` (`1..5000`, default `2000`).
+   - Selects the latest committed, non-reverted sleep (`sleeps.state = 'committed'`, `change_id IS NOT NULL`, no `changes` row with `reverts = sleeps.change_id`), or the requested `sleep_id` (`404 NOT_FOUND` if missing, uncommitted, or reverted). Returns `sleep: null` with empty `nodes`/`edges` and zeroed `summary` when no `sleep_id` is requested and none exists.
+   - Collects concept revisions (`version === 1` → `"added"`, `status === "archived"` → `"archived"`, else `"updated"`) and `change_meta` deltas (`salience` effective changes → `"salience_up"` / `"salience_down"`; `link` changes → `"strengthened"` / `"weakened"` / `"retyped"` / `"added"`).
+   - Filters every node, edge (both endpoints must be visible), `report_id`, and `summary` count through caller ACL and anonymous `public-read` draft/title redaction. Never returns `actor`, `packet`, `ops`, or internal sleep notes.
+
+2. **`GET /api/v1/graph/health` and `POST /api/v1/graph/health/fix`:**
+   - `GET` query: `folders`, `types`, `include_archived` (default `false`), `limit` (`1..500`, default `100`), `island_max_size` (`2..10`, default `3`).
+   - Computes caller-visible `orphans` (degree 0, sorted by `reads DESC, id ASC`), `islands` (connected components of size `2..island_max_size` via `O(V + E)` BFS, ignoring self-loops), and `duplicates` (`O(N)` inverted-index blocking over normalized title, leaf slug, and word tokens of length `>= 3` skipping buckets `> 50` concepts and capping candidate partners at `20` per node, threshold `>= 0.5` with reason `"same_title" | "same_slug" | "similar_title"`), plus `summary: { total_nodes, orphan_count, island_count, island_node_count, duplicate_count }`. Anonymous `public-read` excludes drafts and ACL-hidden concepts and redacts titles.
+   - `POST /api/v1/graph/health/fix` (denied anonymously with `403 PUBLIC_READ_ONLY`): discriminated union on `action`, executing every write through `ChangeService.write` (versioned, never hard-deleting, enforcing ACL):
+     - `{ action: "link", source, target, label?, message? }` → appends a relative Markdown link to `target` if not already linked (`already_linked` boolean); returns `{ action, change_id, source, target, already_linked }`.
+     - `{ action: "archive", id, message? }` → sets `status: "archived"`; returns `{ action, change_id, id }`.
+     - `{ action: "merge_duplicate", keep, archive, message? }` → merges unique tags from `archive` into `keep` (if any) and archives `archive` with a pointer link to `keep`; returns `{ action, keep, archive, keep_change_id?, archive_change_id }`.
+
+3. **`GET /api/v1/graph/agent-view`:**
+   - Query: `actor` (defaults to caller), `folders`, `types`, `include_archived` (default `false`), `limit` (`1..10000`, default `2000`).
+   - Authorization (follows D7): anonymous `public-read` callers fail with `403 PUBLIC_READ_ONLY`; `agent:*` callers may only inspect themselves (`403 FORBIDDEN` for any other actor) and never see `'none'` nodes (`none_count: 0`); `human:*` callers may inspect any registered actor or `agent:anonymous` (`404 NOT_FOUND` for unknown actors), filtered by the caller's own ACL if restricted. For `agent:anonymous`, effective access is clamped to `"read"`/`"none"` and drafts are `"none"`.
+   - Returns `{ actor, rules, nodes: { id, title?, type, folder, status, access, matched_prefix }[], summary: { total_nodes, write_count, read_count, none_count }, truncated }`.
+
+4. **`GET /api/v1/graph/heat`:**
+   - Query: `window` (`"7d" | "30d" | "90d" | "all"`, default `"30d"`), `folders`, `types`, `include_archived` (default `false`), `limit` (`1..10000`, default `2000`).
+   - Scores each caller-visible concept via `effective_reads + window_events * 2 + cited_by_tasks` (where `effective_reads` uses full `reads` when `window === "all"` or `last_read_at >= since`, else `Math.floor(reads * 0.25)`), normalized to `0..1` via `log1p(raw) / log1p(max_raw)` strictly across visible concepts. Anonymous `public-read` excludes drafts, applies anonymous ACL, restricts event counts to allow-listed public event kinds, and redacts titles.
+   - Returns `{ window, since?, max_raw, nodes: { id, title?, type, folder, status, heat, reads, window_events, cited_by_tasks, last_read_at? }[], truncated, total_nodes }`.
 
 ---
 

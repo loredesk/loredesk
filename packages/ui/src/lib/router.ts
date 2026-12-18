@@ -1,3 +1,7 @@
+import type { GraphMode } from "./types.js";
+
+const VALID_GRAPH_MODES = new Set<string>(["last-night", "health", "agent-view", "heat"]);
+
 export type Route =
   | { page: "home"; query: string; folder: string }
   | { page: "concept"; id: string; edit: boolean; asOf?: string }
@@ -11,6 +15,7 @@ export type Route =
       center?: string;
       depth?: number;
       select?: string;
+      mode?: GraphMode;
     }
   | { page: "history" };
 
@@ -63,12 +68,15 @@ export function parseRoute(pathname: string, search: string): Route {
     const select = params.get("select") ?? undefined;
     const rawDepth = params.get("depth");
     const depth = rawDepth && /^[123]$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : undefined;
+    const rawMode = params.get("mode");
+    const mode = rawMode && VALID_GRAPH_MODES.has(rawMode) ? (rawMode as GraphMode) : undefined;
     const out: Route = { page: "graph" };
     if (limit !== undefined) out.limit = limit;
     if (asOf) out.asOf = asOf;
     if (center) out.center = center;
     if (depth !== undefined) out.depth = depth;
     if (select) out.select = select;
+    if (mode !== undefined) out.mode = mode;
     return out;
   }
 
@@ -112,12 +120,14 @@ export function graphHref(opts?: {
   depth?: number;
   asOf?: string;
   select?: string;
+  mode?: GraphMode;
 }): string {
   const qs = new URLSearchParams();
   if (opts?.center) qs.set("center", opts.center);
   if (opts?.depth !== undefined) qs.set("depth", String(opts.depth));
   if (opts?.asOf) qs.set("as_of", opts.asOf);
   if (opts?.select) qs.set("select", opts.select);
+  if (opts?.mode && opts.mode !== "explore") qs.set("mode", opts.mode);
   const q = qs.toString();
   return q ? `/graph?${q}` : "/graph";
 }

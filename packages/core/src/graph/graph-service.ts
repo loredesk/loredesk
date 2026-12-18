@@ -4,13 +4,34 @@ import {
   hasReadRestrictions,
   loadCurrentAclVisibility,
 } from "../acl/index.js";
+import { type Clock, systemClock } from "../clock.js";
 import { fallbackPublicConcepts, resolveAsOf } from "../concepts/asof.js";
+import type { ChangeService } from "../concepts/change-service.js";
 import { decodeMeta, loadRevisionState } from "../concepts/revisions.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId } from "../ids.js";
 import { extractLinks, extractLinksWithUrls } from "../links.js";
 import type { Storage } from "../storage/types.js";
+import {
+  applyGraphHealthFix,
+  type GraphAgentViewQuery,
+  type GraphAgentViewResult,
+  type GraphHealthFixInput,
+  type GraphHealthFixResult,
+  type GraphHealthQuery,
+  type GraphHealthResult,
+  type GraphHeatOptions,
+  type GraphHeatQuery,
+  type GraphHeatResult,
+  type GraphLastNightQuery,
+  type GraphLastNightResult,
+  type GraphModeVisibilityOptions,
+  queryGraphAgentView,
+  queryGraphHealth,
+  queryGraphHeat,
+  queryGraphLastNight,
+} from "./graph-modes.js";
 
 export const DEFAULT_GRAPH_LIMIT = 2000;
 export const MAX_GRAPH_LIMIT = 10_000;
@@ -135,16 +156,70 @@ function addDedupedEdge(map: Map<string, RawEdge>, edge: RawEdge): void {
   if (existing.label === undefined && edge.label !== undefined) existing.label = edge.label;
 }
 
+export interface GraphServiceOptions {
+  storage: Storage;
+  clock?: Clock;
+  changes?: ChangeService;
+}
+
 /**
- * Read-only graph query service backing both Local Graph (1-2 hops around a concept)
- * and Explore Graph (whole desk with folder/type filters and as_of time travel).
- * UI-only: never exposed as an MCP tool.
+ * Read-only graph query service backing Local Graph (1-3 hops around a concept),
+ * Explore Graph (whole desk with folder/type filters and as_of time travel),
+ * and Graph Modes (last night, health + fixes, agent view, usage heat).
+ * UI/REST only: never exposed as an MCP tool.
  */
 export class GraphService {
   readonly #storage: Storage;
+  readonly #clock: Clock;
+  readonly #changes: ChangeService | undefined;
 
-  constructor(options: { storage: Storage }) {
+  constructor(options: GraphServiceOptions) {
     this.#storage = options.storage;
+    this.#clock = options.clock ?? systemClock;
+    this.#changes = options.changes;
+  }
+
+  async getLastNight(
+    query: GraphLastNightQuery = {},
+    options: GraphModeVisibilityOptions = {},
+  ): Promise<GraphLastNightResult> {
+    return queryGraphLastNight(this.#storage, query, options);
+  }
+
+  async getHealth(
+    query: GraphHealthQuery = {},
+    options: GraphModeVisibilityOptions = {},
+  ): Promise<GraphHealthResult> {
+    return queryGraphHealth(this.#storage, query, options);
+  }
+
+  async applyHealthFix(
+    actor: string,
+    input: GraphHealthFixInput,
+    options: { acl?: AclView | null; changes?: ChangeService } = {},
+  ): Promise<GraphHealthFixResult> {
+    const changes = options.changes ?? this.#changes;
+    if (!changes) {
+      throw new Error("GraphService requires a ChangeService to apply health fixes");
+    }
+    return applyGraphHealthFix(this.#storage, changes, actor, input, {
+      acl: options.acl ?? null,
+    });
+  }
+
+  async getAgentView(
+    caller: string,
+    query: GraphAgentViewQuery = {},
+    options: { callerAcl?: AclView | null } = {},
+  ): Promise<GraphAgentViewResult> {
+    return queryGraphAgentView(this.#storage, caller, query, options);
+  }
+
+  async getHeat(
+    query: GraphHeatQuery = {},
+    options: GraphHeatOptions = {},
+  ): Promise<GraphHeatResult> {
+    return queryGraphHeat(this.#storage, this.#clock, query, options);
   }
 
   async getGraph(
