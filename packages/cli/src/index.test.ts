@@ -1383,6 +1383,117 @@ describe("loredesk CLI", () => {
     await expect(readFile(dbPath)).rejects.toThrow();
   });
 
+  it("manages desk timezone on the desk host via timezone [set <IANA> | unset] with --json and validation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-tz-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    expect(formatHelp()).toContain("loredesk timezone");
+    expect(formatHelp()).toContain("timezone set <IANA>");
+    expect(formatHelp()).toContain("timezone unset");
+
+    // Initially unset -> UTC (default)
+    const showDefault = await captureCli(["timezone", "--db", dbPath], { env: {} });
+    expect(showDefault.code).toBe(0);
+    expect(showDefault.stdout.trim()).toBe("UTC (default)");
+
+    const showDefaultJson = await captureCli(["timezone", "--db", dbPath, "--json"], { env: {} });
+    expect(showDefaultJson.code).toBe(0);
+    expect(JSON.parse(showDefaultJson.stdout)).toEqual({ timezone: null, effective: "UTC" });
+
+    // Set Europe/Warsaw
+    const setRes = await captureCli(["timezone", "set", "Europe/Warsaw", "--db", dbPath], {
+      env: {},
+    });
+    expect(setRes.code).toBe(0);
+    expect(setRes.stdout).toContain("Europe/Warsaw");
+
+    const showSet = await captureCli(["timezone", "--db", dbPath], { env: {} });
+    expect(showSet.code).toBe(0);
+    expect(showSet.stdout.trim()).toBe("Europe/Warsaw");
+
+    const showSetJson = await captureCli(["timezone", "--db", dbPath, "--json"], { env: {} });
+    expect(showSetJson.code).toBe(0);
+    expect(JSON.parse(showSetJson.stdout)).toEqual({
+      timezone: "Europe/Warsaw",
+      effective: "Europe/Warsaw",
+    });
+
+    // Update to Asia/Kolkata with --json
+    const setKolkata = await captureCli(
+      ["timezone", "set", "Asia/Kolkata", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(setKolkata.code).toBe(0);
+    expect(JSON.parse(setKolkata.stdout)).toEqual({
+      timezone: "Asia/Kolkata",
+      effective: "Asia/Kolkata",
+    });
+
+    // Unset reverts to UTC default
+    const unsetJson = await captureCli(["timezone", "unset", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(unsetJson.code).toBe(0);
+    expect(JSON.parse(unsetJson.stdout)).toEqual({
+      timezone: null,
+      effective: "UTC",
+      removed: true,
+    });
+
+    // Idempotent second unset
+    const unsetAgain = await captureCli(["timezone", "unset", "--db", dbPath], { env: {} });
+    expect(unsetAgain.code).toBe(0);
+    expect(unsetAgain.stdout).toContain("UTC");
+
+    const afterUnset = await captureCli(["timezone", "--db", dbPath], { env: {} });
+    expect(afterUnset.code).toBe(0);
+    expect(afterUnset.stdout.trim()).toBe("UTC (default)");
+
+    // Invalid timezones exit non-zero with readable errors and do not create a new DB
+    const untouchedDb = join(dir, "untouched.db");
+    for (const argv of [
+      ["timezone", "set", "+01:00", "--db", untouchedDb],
+      ["timezone", "set", "Mars/Olympus", "--db", untouchedDb],
+      ["timezone", "set", "", "--db", untouchedDb],
+      ["timezone", "set", "--db", untouchedDb],
+      ["timezone", "set", "Europe/Warsaw", "extra", "--db", untouchedDb],
+      ["timezone", "unset", "extra", "--db", untouchedDb],
+      ["timezone", "bogus", "--db", untouchedDb],
+    ]) {
+      const bad = await captureCli(argv, { env: {} });
+      expect(bad.code).toBe(1);
+      expect(bad.stderr.trim().length).toBeGreaterThan(0);
+    }
+    await expect(readFile(untouchedDb)).rejects.toThrow();
+  });
+
+  it("refuses --url and LOREDESK_URL on timezone commands without touching any local DB", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-tz-url-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "must-not-exist.db");
+
+    const cases: string[][] = [
+      ["timezone", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["timezone", "set", "Europe/Warsaw", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["timezone", "unset", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+    ];
+
+    for (const argv of cases) {
+      const res = await captureCli(argv, { env: {} });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toMatch(/--db.*--url is not supported/i);
+    }
+
+    const envUrlRes = await captureCli(["timezone", "--db", dbPath], {
+      env: { LOREDESK_URL: "http://127.0.0.1:4747" },
+    });
+    expect(envUrlRes.code).toBe(1);
+    expect(envUrlRes.stderr).toMatch(/--db.*--url is not supported/i);
+
+    await expect(readFile(dbPath)).rejects.toThrow();
+  });
+
   it("rejects leading-dash --db and LOREDESK_DB values with a friendly one-line error without creating files", async () => {
     const cases: {
       argv: string[];

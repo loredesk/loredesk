@@ -19,7 +19,7 @@ import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
 import { loadTaskScratch } from "../scratch/scratch-service.js";
-import type { SqlValue } from "../storage/types.js";
+import type { SqlValue, Storage } from "../storage/types.js";
 import {
   expireExpiredLeases,
   type LoadedTask,
@@ -29,9 +29,19 @@ import {
   putTask,
 } from "./lifecycle.js";
 import { taskRemindMarkerKey, upsertTaskTimeMarker } from "./reminder-markers.js";
-import { nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
+import { nextLocalOccurrence, nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
 import { isFinished, type TaskAction, transition } from "./state.js";
-import { formatTaskTime, isDateOnlyTaskTime, parseTaskTime, sameTaskTime } from "./time.js";
+import {
+  formatTaskTime,
+  formatZonelessWallTime,
+  hasExplicitTimeZone,
+  isDateOnlyTaskTime,
+  isValidTaskTimeMs,
+  parseTaskTime,
+  parseZonelessWallMs,
+  sameTaskTime,
+} from "./time.js";
+import { floatingMsToUtcMs, loadDeskTimezone, utcMsToFloatingMs } from "./timezone.js";
 import {
   canonicalTask,
   DEFAULT_KINDS,
@@ -157,9 +167,20 @@ export class TaskService {
   readonly #changes: ChangeService;
   readonly #random: RandomBytes;
 
-  constructor(options: { changes: ChangeService; random?: RandomBytes }) {
+  readonly #storage: Storage | undefined;
+
+  constructor(options: { changes: ChangeService; random?: RandomBytes; storage?: Storage }) {
     this.#changes = options.changes;
+    this.#storage = options.storage;
     this.#random = options.random ?? cryptoRandomBytes;
+  }
+
+  /**
+   * Desk timezone used for `recur` validation (`UNTIL` grammar). Validation runs outside the write
+   * transaction so invalid input never expires leases; without a storage handle, UTC grammar applies.
+   */
+  async #validationTimeZone(): Promise<string | undefined> {
+    return this.#storage === undefined ? undefined : loadDeskTimezone(this.#storage);
   }
 
   /** Turns claims whose lease ran out back into open tasks (lease.expired). */
@@ -183,7 +204,7 @@ export class TaskService {
       );
     }
     if (input.recur !== undefined) {
-      parseRrule(input.recur);
+      parseRrule(input.recur, await this.#validationTimeZone());
       const dueMs = input.due !== undefined ? parseTaskTime(input.due) : undefined;
       // ASSUMPTION: recurring tasks require a valid ISO 8601 due or remind_at anchor so completion can schedule the next occurrence.
       if (dueMs === undefined && remindMs === undefined) {
@@ -661,14 +682,17 @@ export class TaskService {
           }
           // Keep the stored string as-is when the parsed instant is unchanged so notation-only
           // differences do not create a new revision or reset the reminder marker.
-          if (!sameTaskTime(loaded.task.remind_at, input.remind_at)) {
-            next.remind_at = input.remind_at;
+          if (loaded.task.remind_at !== input.remind_at) {
+            const timeZone = await loadDeskTimezone(scope.tx);
+            if (!sameTaskTime(loaded.task.remind_at, input.remind_at, timeZone)) {
+              next.remind_at = input.remind_at;
+            }
           }
         }
         if (input.recur === null) {
           delete next.recur;
         } else if (input.recur !== undefined) {
-          parseRrule(input.recur);
+          parseRrule(input.recur, await loadDeskTimezone(scope.tx));
           next.recur = input.recur;
         }
         if (next.recur !== undefined) {
@@ -942,31 +966,73 @@ export class TaskService {
     completedTask: TaskState,
   ): Promise<void> {
     if (completedTask.recur === undefined) return;
-    const rule = tryParseRrule(completedTask.recur);
+    const timeZone = await loadDeskTimezone(scope.tx);
+    const rule = tryParseRrule(completedTask.recur, timeZone);
     if (!rule) return;
-    const dueMs = completedTask.due !== undefined ? parseTaskTime(completedTask.due) : undefined;
+    const dueMs =
+      completedTask.due !== undefined ? parseTaskTime(completedTask.due, timeZone) : undefined;
     const remindMs =
-      completedTask.remind_at !== undefined ? parseTaskTime(completedTask.remind_at) : undefined;
+      completedTask.remind_at !== undefined
+        ? parseTaskTime(completedTask.remind_at, timeZone)
+        : undefined;
     const anchorMs = dueMs ?? remindMs;
     if (anchorMs === undefined) return;
+    const anchorRaw =
+      dueMs !== undefined ? (completedTask.due ?? "") : (completedTask.remind_at ?? "");
     const nowMs = Date.parse(scope.now);
-    const occ = nextOccurrence(rule, anchorMs, Number.isFinite(nowMs) ? nowMs : undefined);
-    if (!occ) return;
+    const afterMs = Number.isFinite(nowMs) ? nowMs : undefined;
+    const useLocalCalendar = timeZone !== undefined && !hasExplicitTimeZone(anchorRaw);
 
-    const deltaMs = occ.at - anchorMs;
+    let nextAnchorMs: number;
+    let nextAnchorFloatingMs: number | undefined;
+    let nextRule: string;
+
+    if (useLocalCalendar) {
+      const anchorFloatingMs =
+        parseZonelessWallMs(anchorRaw) ?? utcMsToFloatingMs(anchorMs, timeZone);
+      const localOcc = nextLocalOccurrence(rule, anchorFloatingMs, afterMs, timeZone);
+      if (!localOcc) return;
+      nextAnchorMs = localOcc.at;
+      nextAnchorFloatingMs = localOcc.floatingAt;
+      nextRule = localOcc.nextRule;
+    } else {
+      const occ = nextOccurrence(rule, anchorMs, afterMs);
+      if (!occ) return;
+      nextAnchorMs = occ.at;
+      nextRule = occ.nextRule;
+    }
+
+    const deltaMs = nextAnchorMs - anchorMs;
     if (!Number.isFinite(deltaMs)) return;
 
     let nextDue: string | undefined;
     let nextDueMs: number | undefined;
+    let dueFloatingMs: number | undefined;
+    let nextDueFloatingMs: number | undefined;
     if (completedTask.due !== undefined) {
       if (dueMs !== undefined) {
-        const formatted = formatTaskTime(
-          occ.at,
-          isDateOnlyTaskTime(completedTask.due) ? "date" : "timestamp",
-        );
-        if (formatted === undefined) return;
-        nextDue = formatted;
-        nextDueMs = parseTaskTime(nextDue);
+        if (useLocalCalendar && nextAnchorFloatingMs !== undefined && timeZone !== undefined) {
+          dueFloatingMs =
+            parseZonelessWallMs(completedTask.due) ?? utcMsToFloatingMs(dueMs, timeZone);
+          nextDueFloatingMs = nextAnchorFloatingMs;
+          // Keep local occurrences zoneless so the next completion still uses the local calendar.
+          const formatted = isDateOnlyTaskTime(completedTask.due)
+            ? formatTaskTime(nextDueFloatingMs, "date")
+            : formatZonelessWallTime(nextDueFloatingMs);
+          if (formatted === undefined) return;
+          nextDue = formatted;
+          nextDueMs = parseTaskTime(nextDue, timeZone);
+          if (nextDueMs === undefined) return;
+        } else {
+          const formatted = formatTaskTime(
+            nextAnchorMs,
+            isDateOnlyTaskTime(completedTask.due) ? "date" : "timestamp",
+          );
+          if (formatted === undefined) return;
+          nextDue = formatted;
+          nextDueMs = parseTaskTime(nextDue, timeZone);
+          if (nextDueMs === undefined) return;
+        }
       } else {
         nextDue = completedTask.due;
       }
@@ -975,17 +1041,58 @@ export class TaskService {
     let nextRemindAt: string | undefined;
     let nextRemindMs: number | undefined;
     if (completedTask.remind_at !== undefined && remindMs !== undefined) {
-      const targetRemindMs =
-        dueMs !== undefined && nextDueMs !== undefined
-          ? nextDueMs + (remindMs - dueMs)
-          : remindMs + deltaMs;
-      const formatted = formatTaskTime(
-        targetRemindMs,
-        isDateOnlyTaskTime(completedTask.remind_at) ? "date" : "timestamp",
-      );
-      if (formatted === undefined) return;
-      nextRemindAt = formatted;
-      nextRemindMs = parseTaskTime(nextRemindAt);
+      const remindIsDateOnly = isDateOnlyTaskTime(completedTask.remind_at);
+      const remindIsLocal = timeZone !== undefined && !hasExplicitTimeZone(completedTask.remind_at);
+
+      if (
+        dueMs !== undefined &&
+        nextDueMs !== undefined &&
+        dueFloatingMs !== undefined &&
+        nextDueFloatingMs !== undefined &&
+        remindIsLocal &&
+        timeZone !== undefined
+      ) {
+        // Compute relative offset in local wall-clock space so wall times stay invariant across DST.
+        const remindFloatingMs =
+          parseZonelessWallMs(completedTask.remind_at) ?? utcMsToFloatingMs(remindMs, timeZone);
+        const targetRemindFloatingMs = nextDueFloatingMs + (remindFloatingMs - dueFloatingMs);
+        const targetRemindUtcMs = floatingMsToUtcMs(targetRemindFloatingMs, timeZone);
+        if (!isValidTaskTimeMs(targetRemindUtcMs)) return;
+        const formatted = remindIsDateOnly
+          ? formatTaskTime(targetRemindFloatingMs, "date")
+          : formatZonelessWallTime(targetRemindFloatingMs);
+        if (formatted === undefined) return;
+        nextRemindAt = formatted;
+        nextRemindMs = parseTaskTime(nextRemindAt, timeZone);
+        if (nextRemindMs === undefined) return;
+      } else if (
+        dueMs === undefined &&
+        useLocalCalendar &&
+        nextAnchorFloatingMs !== undefined &&
+        timeZone !== undefined
+      ) {
+        const formatted = remindIsDateOnly
+          ? formatTaskTime(nextAnchorFloatingMs, "date")
+          : formatZonelessWallTime(nextAnchorFloatingMs);
+        if (formatted === undefined) return;
+        nextRemindAt = formatted;
+        nextRemindMs = parseTaskTime(nextRemindAt, timeZone);
+        if (nextRemindMs === undefined) return;
+      } else {
+        const targetRemindMs =
+          dueMs !== undefined && nextDueMs !== undefined
+            ? nextDueMs + (remindMs - dueMs)
+            : remindMs + deltaMs;
+        if (!isValidTaskTimeMs(targetRemindMs)) return;
+        const formatted =
+          remindIsDateOnly && timeZone !== undefined
+            ? formatTaskTime(utcMsToFloatingMs(targetRemindMs, timeZone), "date")
+            : formatTaskTime(targetRemindMs, remindIsDateOnly ? "date" : "timestamp");
+        if (formatted === undefined) return;
+        nextRemindAt = formatted;
+        nextRemindMs = parseTaskTime(nextRemindAt, timeZone);
+        if (nextRemindMs === undefined) return;
+      }
     }
 
     const nextId = await this.#newTaskId(scope);
@@ -996,7 +1103,7 @@ export class TaskService {
       depends_on: [...completedTask.depends_on],
       priority: completedTask.priority,
       refs: mergeRefs([], completedTask.refs),
-      recur: occ.nextRule,
+      recur: nextRule,
     };
     if (completedTask.assignee !== undefined) nextTask.assignee = completedTask.assignee;
     if (completedTask.project !== undefined) nextTask.project = completedTask.project;

@@ -1,3 +1,5 @@
+import { localPartsToUtcMs } from "./timezone.js";
+
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))?$/;
@@ -60,17 +62,37 @@ export function isValidTaskTimeMs(ms: number): boolean {
 }
 
 /**
- * Parses a task time string into a UTC instant in milliseconds.
- *
- * Accepted formats:
- * - ISO 8601 date `"YYYY-MM-DD"` (interpreted as `00:00:00.000Z` of that UTC day)
- * - ISO 8601 timestamp `"YYYY-MM-DDTHH:MM[:SS[.sss]]"` with `"Z"`, numeric offset `"+HH:MM"`/`"-HH:MM"`,
- *   or no zone (treated as UTC).
- *
- * Rejects invalid calendar dates (e.g. `"2026-02-30"`), invalid clock/offset fields, out-of-range
- * UTC instants (outside `0000..9999`), and arbitrary prose.
+ * True when `value` is a valid ISO 8601 timestamp with an explicit zone designator
+ * (`"Z"` or numeric offset `"+HH:MM"` / `"-HH:MM"`). Date-only strings, zoneless
+ * timestamps, and invalid strings return `false`.
  */
-export function parseTaskTime(value: string): number | undefined {
+export function hasExplicitTimeZone(value: string): boolean {
+  if (typeof value !== "string") return false;
+  const tsMatch = TIMESTAMP_RE.exec(value);
+  if (!tsMatch || tsMatch[8] === undefined) return false;
+  const year = Number.parseInt(tsMatch[1] ?? "", 10);
+  const month = Number.parseInt(tsMatch[2] ?? "", 10);
+  const day = Number.parseInt(tsMatch[3] ?? "", 10);
+  const hour = Number.parseInt(tsMatch[4] ?? "", 10);
+  const minute = Number.parseInt(tsMatch[5] ?? "", 10);
+  const second = tsMatch[6] !== undefined ? Number.parseInt(tsMatch[6], 10) : 0;
+  if (!isValidCalendarDate(year, month, day)) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (tsMatch[9] !== undefined) {
+    const offHour = Number.parseInt(tsMatch[10] ?? "", 10);
+    const offMin = Number.parseInt(tsMatch[11] ?? "", 10);
+    if (offHour > 23 || offMin > 59) return false;
+  }
+  return true;
+}
+
+/**
+ * Parses a date-only (`"YYYY-MM-DD"`) or zoneless timestamp (`"YYYY-MM-DDTHH:MM[:SS[.sss]]"`)
+ * into a "floating" wall-clock millisecond value (its literal calendar/clock components packed
+ * into UTC ms via `makeUtcMs`). Returns `undefined` for timestamps with explicit `"Z"` or numeric
+ * offsets, or for invalid values.
+ */
+export function parseZonelessWallMs(value: string): number | undefined {
   if (typeof value !== "string") return undefined;
 
   const dateMatch = DATE_ONLY_RE.exec(value);
@@ -79,7 +101,55 @@ export function parseTaskTime(value: string): number | undefined {
     const month = Number.parseInt(dateMatch[2] ?? "", 10);
     const day = Number.parseInt(dateMatch[3] ?? "", 10);
     if (!isValidCalendarDate(year, month, day)) return undefined;
-    const utcMs = makeUtcMs(year, month, day);
+    const wallMs = makeUtcMs(year, month, day);
+    return isValidTaskTimeMs(wallMs) ? wallMs : undefined;
+  }
+
+  const tsMatch = TIMESTAMP_RE.exec(value);
+  if (!tsMatch || tsMatch[8] !== undefined) return undefined;
+
+  const year = Number.parseInt(tsMatch[1] ?? "", 10);
+  const month = Number.parseInt(tsMatch[2] ?? "", 10);
+  const day = Number.parseInt(tsMatch[3] ?? "", 10);
+  const hour = Number.parseInt(tsMatch[4] ?? "", 10);
+  const minute = Number.parseInt(tsMatch[5] ?? "", 10);
+  const second = tsMatch[6] !== undefined ? Number.parseInt(tsMatch[6], 10) : 0;
+  const fracRaw = tsMatch[7];
+  const ms = fracRaw !== undefined ? Number.parseInt(fracRaw.slice(0, 3).padEnd(3, "0"), 10) : 0;
+
+  if (!isValidCalendarDate(year, month, day)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  const wallMs = makeUtcMs(year, month, day, hour, minute, second, ms);
+  return isValidTaskTimeMs(wallMs) ? wallMs : undefined;
+}
+
+/**
+ * Parses a task time string into a UTC instant in milliseconds.
+ *
+ * Accepted formats:
+ * - ISO 8601 date `"YYYY-MM-DD"` (interpreted as `00:00:00.000` UTC when `timeZone` is omitted,
+ *   or `00:00:00.000` local wall time in `timeZone` when set)
+ * - ISO 8601 timestamp `"YYYY-MM-DDTHH:MM[:SS[.sss]]"` with `"Z"` or numeric offset `"+HH:MM"`/`"-HH:MM"`
+ *   (always preserves its exact UTC instant regardless of `timeZone`), or without a zone
+ *   (treated as UTC when `timeZone` is omitted, or local wall time in `timeZone` when set).
+ *
+ * Rejects invalid calendar dates (e.g. `"2026-02-30"`), invalid clock/offset fields, out-of-range
+ * UTC instants (outside `0000..9999`), and arbitrary prose.
+ */
+export function parseTaskTime(value: string, timeZone?: string): number | undefined {
+  if (typeof value !== "string") return undefined;
+
+  const dateMatch = DATE_ONLY_RE.exec(value);
+  if (dateMatch) {
+    const year = Number.parseInt(dateMatch[1] ?? "", 10);
+    const month = Number.parseInt(dateMatch[2] ?? "", 10);
+    const day = Number.parseInt(dateMatch[3] ?? "", 10);
+    if (!isValidCalendarDate(year, month, day)) return undefined;
+    const utcMs =
+      timeZone !== undefined
+        ? localPartsToUtcMs({ year, month, day, hour: 0, minute: 0, second: 0, ms: 0 }, timeZone)
+        : makeUtcMs(year, month, day);
     return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
@@ -97,6 +167,12 @@ export function parseTaskTime(value: string): number | undefined {
 
   if (!isValidCalendarDate(year, month, day)) return undefined;
   if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  const zoneStr = tsMatch[8];
+  if (zoneStr === undefined && timeZone !== undefined) {
+    const utcMs = localPartsToUtcMs({ year, month, day, hour, minute, second, ms }, timeZone);
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
+  }
 
   let offsetMs = 0;
   const signStr = tsMatch[9];
@@ -144,6 +220,22 @@ export function formatTaskTime(ms: number, style: "date" | "timestamp"): string 
 }
 
 /**
+ * Formats a "floating" wall-clock millisecond value (local calendar components packed into UTC ms)
+ * as a zoneless timestamp `"YYYY-MM-DDTHH:MM:SS"`, appending `".sss"` only when milliseconds are
+ * non-zero. Used to keep spawned local recurring occurrences zoneless so later completions still
+ * interpret them in the desk timezone.
+ */
+export function formatZonelessWallTime(floatingMs: number): string | undefined {
+  const date = formatTaskTime(floatingMs, "date");
+  if (date === undefined) return undefined;
+  const d = new Date(floatingMs);
+  const pad = (n: number, width = 2): string => String(n).padStart(width, "0");
+  const base = `${date}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  const ms = d.getUTCMilliseconds();
+  return ms === 0 ? base : `${base}.${pad(ms, 3)}`;
+}
+
+/**
  * Shifts a valid task time string by `deltaMs`, preserving date-only format for `"YYYY-MM-DD"`
  * and formatting timestamps as ISO UTC `"...Z"`. Returns `undefined` when `original` is invalid,
  * `deltaMs` is not finite, or the shifted instant falls outside the 4-digit UTC year range (`0000..9999`).
@@ -156,16 +248,21 @@ export function shiftTaskTime(original: string, deltaMs: number): string | undef
 }
 
 /**
- * Compares two optional task time strings by their parsed UTC instant, falling back to raw
- * string equality when either value is null/undefined or fails to parse.
+ * Compares two optional task time strings by their parsed UTC instant (using `timeZone` for
+ * date-only and zoneless values when provided), falling back to raw string equality when either
+ * value is null/undefined or fails to parse. Identical stored strings always compare equal.
  */
-export function sameTaskTime(a: string | null | undefined, b: string | null | undefined): boolean {
+export function sameTaskTime(
+  a: string | null | undefined,
+  b: string | null | undefined,
+  timeZone?: string,
+): boolean {
   const left = a ?? null;
   const right = b ?? null;
   if (left === right) return true;
   if (left === null || right === null) return false;
-  const leftMs = parseTaskTime(left);
-  const rightMs = parseTaskTime(right);
+  const leftMs = parseTaskTime(left, timeZone);
+  const rightMs = parseTaskTime(right, timeZone);
   if (leftMs !== undefined && rightMs !== undefined) return leftMs === rightMs;
   return false;
 }

@@ -15,6 +15,7 @@ import type { Storage } from "./storage/types.js";
 import { InboxService } from "./tasks/inbox-service.js";
 import { ProjectService } from "./tasks/project-service.js";
 import { TaskService } from "./tasks/task-service.js";
+import { loadDeskTimezone, setDeskTimezone, unsetDeskTimezone } from "./tasks/timezone.js";
 import { WebhookService, type WebhookServiceOptions } from "./webhooks/index.js";
 
 export type WebhookDeskOptions = Pick<
@@ -59,6 +60,9 @@ export interface Desk {
   readonly publicRead: PublicReadService;
   readonly webhooks: WebhookService;
   getDeskId(): Promise<string>;
+  getTimezone(): Promise<string | undefined>;
+  setTimezone(timeZone: string): Promise<string>;
+  unsetTimezone(): Promise<boolean>;
   flushReadStats(): Promise<void>;
   close(): Promise<void>;
 }
@@ -73,7 +77,9 @@ export function createDesk(options: DeskOptions): Desk {
   const search = new SearchService({ storage: options.storage, clock });
   const projects = new ProjectService({ changes });
   const tasks = new TaskService(
-    options.random === undefined ? { changes } : { changes, random: options.random },
+    options.random === undefined
+      ? { changes, storage: options.storage }
+      : { changes, random: options.random, storage: options.storage },
   );
   const inbox = new InboxService({ storage: options.storage, clock, changes });
   const scratch = new ScratchService({
@@ -143,6 +149,9 @@ export function createDesk(options: DeskOptions): Desk {
     publicRead,
     webhooks,
     getDeskId: () => ensureDeskId(options.storage, clock, options.random),
+    getTimezone: () => loadDeskTimezone(options.storage),
+    setTimezone: (timeZone: string) => setDeskTimezone(options.storage, timeZone, clock.now()),
+    unsetTimezone: () => unsetDeskTimezone(options.storage),
     flushReadStats: () => changes.flushReadStats(),
     close: async () => {
       scheduler.stop();
