@@ -1,7 +1,10 @@
 import type { Storage } from "@loredesk/core";
 import { describe, expect, it, vi } from "vitest";
 import type { AuthMode } from "../actor.js";
+import { createStripeBillingProvider } from "./billing.js";
+import type { CloudDeskRuntimeResolution } from "./control-plane.js";
 import { migrateCloudPostgres } from "./migrate.js";
+import { resolveCloudEntitlements } from "./plans.js";
 import type { WorkerEnv, WorkerStorageConfig } from "./types.js";
 import { createCloudflareWorker } from "./worker.js";
 
@@ -208,6 +211,176 @@ describe("createCloudflareWorker", () => {
       }),
     ).rejects.toThrow(/public.?url|invalid url/i);
 
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces suspended (402), archived (403), and requiredEntitlement (402) before opening tenant storage without leaking tenant_id", async () => {
+    const storageFactory = vi.fn<(config: WorkerStorageConfig) => Storage>(
+      () => createMockStorage().storage,
+    );
+    const env: WorkerEnv = {
+      HYPERDRIVE: { connectionString: "postgres://user:pass@localhost:5432/db" },
+    };
+
+    const runtimes: Record<string, CloudDeskRuntimeResolution> = {
+      suspended: {
+        tenantId: "tnt_secret_suspended",
+        deskSlug: "suspended",
+        accountId: "acct_1",
+        deskId: "cdesk_1",
+        deskStatus: "active",
+        plan: "premium",
+        subscriptionStatus: "suspended",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "suspended" }),
+      },
+      deskdown: {
+        tenantId: "tnt_secret_deskdown",
+        deskSlug: "deskdown",
+        accountId: "acct_1",
+        deskId: "cdesk_2",
+        deskStatus: "suspended",
+        plan: "premium",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "active" }),
+      },
+      archived: {
+        tenantId: "tnt_secret_archived",
+        deskSlug: "archived",
+        accountId: "acct_1",
+        deskId: "cdesk_3",
+        deskStatus: "archived",
+        plan: "team",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "team", status: "active" }),
+      },
+      starter: {
+        tenantId: "tnt_secret_starter",
+        deskSlug: "starter",
+        accountId: "acct_2",
+        deskId: "cdesk_4",
+        deskStatus: "active",
+        plan: "starter",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "starter", status: "active" }),
+      },
+      premium: {
+        tenantId: "tnt_secret_premium",
+        deskSlug: "premium",
+        accountId: "acct_3",
+        deskId: "cdesk_5",
+        deskStatus: "active",
+        plan: "premium",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "active" }),
+      },
+    };
+
+    const worker = createCloudflareWorker({
+      cloudDomain: "cloud.loredesk.dev",
+      resolveDeskRuntime: (slug) => runtimes[slug] ?? null,
+      requiredEntitlement: (req) =>
+        new URL(req.url).pathname.startsWith("/api/v1/sleeps") ? "hostedSleep" : null,
+      storageFactory,
+    });
+
+    // Suspended subscription -> 402 ACCOUNT_SUSPENDED, zero tenant_id leak, tenant storage not opened
+    const suspRes = await worker.fetch(
+      new Request("https://suspended.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(suspRes.status).toBe(402);
+    const suspText = await suspRes.text();
+    expect(suspText).not.toContain("tenant_id");
+    expect(suspText).not.toContain("tnt_secret_suspended");
+    expect(JSON.parse(suspText)).toMatchObject({ error: { code: "ACCOUNT_SUSPENDED" } });
+
+    // Suspended desk -> 402 ACCOUNT_SUSPENDED
+    const deskDownRes = await worker.fetch(
+      new Request("https://deskdown.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(deskDownRes.status).toBe(402);
+    const deskDownText = await deskDownRes.text();
+    expect(deskDownText).not.toContain("tenant_id");
+    expect(deskDownText).not.toContain("tnt_secret_deskdown");
+    expect(JSON.parse(deskDownText)).toMatchObject({ error: { code: "ACCOUNT_SUSPENDED" } });
+
+    // Archived desk -> 403 DESK_ARCHIVED
+    const archRes = await worker.fetch(
+      new Request("https://archived.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(archRes.status).toBe(403);
+    const archText = await archRes.text();
+    expect(archText).not.toContain("tenant_id");
+    expect(archText).not.toContain("tnt_secret_archived");
+    expect(JSON.parse(archText)).toMatchObject({ error: { code: "DESK_ARCHIVED" } });
+
+    // Starter hitting hostedSleep-gated path -> 402 PLAN_UPGRADE_REQUIRED
+    const gatedRes = await worker.fetch(
+      new Request("https://starter.cloud.loredesk.dev/api/v1/sleeps", { method: "POST" }),
+      env,
+    );
+    expect(gatedRes.status).toBe(402);
+    const gatedText = await gatedRes.text();
+    expect(gatedText).not.toContain("tenant_id");
+    expect(gatedText).not.toContain("tnt_secret_starter");
+    expect(JSON.parse(gatedText)).toMatchObject({ error: { code: "PLAN_UPGRADE_REQUIRED" } });
+
+    expect(storageFactory).not.toHaveBeenCalled();
+
+    // Starter on non-gated path -> passes through to tenant storage
+    const starterHealth = await worker.fetch(
+      new Request("https://starter.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(starterHealth.status).toBe(200);
+    expect(storageFactory).toHaveBeenCalledTimes(1);
+    expect(storageFactory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tenantId: "tnt_secret_starter" }),
+    );
+
+    // Premium on gated path -> allowed past entitlement gate
+    const premiumRes = await worker.fetch(
+      new Request("https://premium.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(premiumRes.status).toBe(200);
+    expect(storageFactory).toHaveBeenCalledTimes(2);
+    expect(storageFactory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tenantId: "tnt_secret_premium" }),
+    );
+  });
+
+  it("rejects non-POST methods (405) and invalid signatures (401) on the billing webhook endpoint", async () => {
+    const closeSpy = vi.fn<() => Promise<void>>(async () => {});
+    const cpStorage = createMockStorage({ close: closeSpy }).storage;
+    const worker = createCloudflareWorker({
+      cloudDomain: "cloud.loredesk.dev",
+      billingProvider: createStripeBillingProvider({ webhookSecret: "whsec_unit_test" }),
+      controlPlaneStorageFactory: () => cpStorage,
+    });
+    const env: WorkerEnv = {
+      HYPERDRIVE: { connectionString: "postgres://user:pass@localhost:5432/db" },
+    };
+
+    const getRes = await worker.fetch(
+      new Request("https://cloud.loredesk.dev/_cloud/billing/webhook", { method: "GET" }),
+      env,
+    );
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get("allow")).toBe("POST");
+
+    const badSigRes = await worker.fetch(
+      new Request("https://cloud.loredesk.dev/_cloud/billing/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json", "stripe-signature": "t=1,v1=bad" },
+        body: "{}",
+      }),
+      env,
+    );
+    expect(badSigRes.status).toBe(401);
+    expect(await badSigRes.json()).toMatchObject({ error: { code: "INVALID_SIGNATURE" } });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });
@@ -524,6 +697,176 @@ describe("Cloud per-desk routing, HTTPS enforcement, CORS, WWW-Authenticate, and
       }),
     ).rejects.toThrow("boom during migration");
 
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces suspended (402), archived (403), and requiredEntitlement (402) before opening tenant storage without leaking tenant_id", async () => {
+    const storageFactory = vi.fn<(config: WorkerStorageConfig) => Storage>(
+      () => createMockStorage().storage,
+    );
+    const env: WorkerEnv = {
+      HYPERDRIVE: { connectionString: "postgres://user:pass@localhost:5432/db" },
+    };
+
+    const runtimes: Record<string, CloudDeskRuntimeResolution> = {
+      suspended: {
+        tenantId: "tnt_secret_suspended",
+        deskSlug: "suspended",
+        accountId: "acct_1",
+        deskId: "cdesk_1",
+        deskStatus: "active",
+        plan: "premium",
+        subscriptionStatus: "suspended",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "suspended" }),
+      },
+      deskdown: {
+        tenantId: "tnt_secret_deskdown",
+        deskSlug: "deskdown",
+        accountId: "acct_1",
+        deskId: "cdesk_2",
+        deskStatus: "suspended",
+        plan: "premium",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "active" }),
+      },
+      archived: {
+        tenantId: "tnt_secret_archived",
+        deskSlug: "archived",
+        accountId: "acct_1",
+        deskId: "cdesk_3",
+        deskStatus: "archived",
+        plan: "team",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "team", status: "active" }),
+      },
+      starter: {
+        tenantId: "tnt_secret_starter",
+        deskSlug: "starter",
+        accountId: "acct_2",
+        deskId: "cdesk_4",
+        deskStatus: "active",
+        plan: "starter",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "starter", status: "active" }),
+      },
+      premium: {
+        tenantId: "tnt_secret_premium",
+        deskSlug: "premium",
+        accountId: "acct_3",
+        deskId: "cdesk_5",
+        deskStatus: "active",
+        plan: "premium",
+        subscriptionStatus: "active",
+        entitlements: resolveCloudEntitlements({ plan: "premium", status: "active" }),
+      },
+    };
+
+    const worker = createCloudflareWorker({
+      cloudDomain: "cloud.loredesk.dev",
+      resolveDeskRuntime: (slug) => runtimes[slug] ?? null,
+      requiredEntitlement: (req) =>
+        new URL(req.url).pathname.startsWith("/api/v1/sleeps") ? "hostedSleep" : null,
+      storageFactory,
+    });
+
+    // Suspended subscription -> 402 ACCOUNT_SUSPENDED, zero tenant_id leak, tenant storage not opened
+    const suspRes = await worker.fetch(
+      new Request("https://suspended.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(suspRes.status).toBe(402);
+    const suspText = await suspRes.text();
+    expect(suspText).not.toContain("tenant_id");
+    expect(suspText).not.toContain("tnt_secret_suspended");
+    expect(JSON.parse(suspText)).toMatchObject({ error: { code: "ACCOUNT_SUSPENDED" } });
+
+    // Suspended desk -> 402 ACCOUNT_SUSPENDED
+    const deskDownRes = await worker.fetch(
+      new Request("https://deskdown.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(deskDownRes.status).toBe(402);
+    const deskDownText = await deskDownRes.text();
+    expect(deskDownText).not.toContain("tenant_id");
+    expect(deskDownText).not.toContain("tnt_secret_deskdown");
+    expect(JSON.parse(deskDownText)).toMatchObject({ error: { code: "ACCOUNT_SUSPENDED" } });
+
+    // Archived desk -> 403 DESK_ARCHIVED
+    const archRes = await worker.fetch(
+      new Request("https://archived.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(archRes.status).toBe(403);
+    const archText = await archRes.text();
+    expect(archText).not.toContain("tenant_id");
+    expect(archText).not.toContain("tnt_secret_archived");
+    expect(JSON.parse(archText)).toMatchObject({ error: { code: "DESK_ARCHIVED" } });
+
+    // Starter hitting hostedSleep-gated path -> 402 PLAN_UPGRADE_REQUIRED
+    const gatedRes = await worker.fetch(
+      new Request("https://starter.cloud.loredesk.dev/api/v1/sleeps", { method: "POST" }),
+      env,
+    );
+    expect(gatedRes.status).toBe(402);
+    const gatedText = await gatedRes.text();
+    expect(gatedText).not.toContain("tenant_id");
+    expect(gatedText).not.toContain("tnt_secret_starter");
+    expect(JSON.parse(gatedText)).toMatchObject({ error: { code: "PLAN_UPGRADE_REQUIRED" } });
+
+    expect(storageFactory).not.toHaveBeenCalled();
+
+    // Starter on non-gated path -> passes through to tenant storage
+    const starterHealth = await worker.fetch(
+      new Request("https://starter.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(starterHealth.status).toBe(200);
+    expect(storageFactory).toHaveBeenCalledTimes(1);
+    expect(storageFactory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tenantId: "tnt_secret_starter" }),
+    );
+
+    // Premium on gated path -> allowed past entitlement gate
+    const premiumRes = await worker.fetch(
+      new Request("https://premium.cloud.loredesk.dev/api/v1/health"),
+      env,
+    );
+    expect(premiumRes.status).toBe(200);
+    expect(storageFactory).toHaveBeenCalledTimes(2);
+    expect(storageFactory).toHaveBeenLastCalledWith(
+      expect.objectContaining({ tenantId: "tnt_secret_premium" }),
+    );
+  });
+
+  it("rejects non-POST methods (405) and invalid signatures (401) on the billing webhook endpoint", async () => {
+    const closeSpy = vi.fn<() => Promise<void>>(async () => {});
+    const cpStorage = createMockStorage({ close: closeSpy }).storage;
+    const worker = createCloudflareWorker({
+      cloudDomain: "cloud.loredesk.dev",
+      billingProvider: createStripeBillingProvider({ webhookSecret: "whsec_unit_test" }),
+      controlPlaneStorageFactory: () => cpStorage,
+    });
+    const env: WorkerEnv = {
+      HYPERDRIVE: { connectionString: "postgres://user:pass@localhost:5432/db" },
+    };
+
+    const getRes = await worker.fetch(
+      new Request("https://cloud.loredesk.dev/_cloud/billing/webhook", { method: "GET" }),
+      env,
+    );
+    expect(getRes.status).toBe(405);
+    expect(getRes.headers.get("allow")).toBe("POST");
+
+    const badSigRes = await worker.fetch(
+      new Request("https://cloud.loredesk.dev/_cloud/billing/webhook", {
+        method: "POST",
+        headers: { "content-type": "application/json", "stripe-signature": "t=1,v1=bad" },
+        body: "{}",
+      }),
+      env,
+    );
+    expect(badSigRes.status).toBe(401);
+    expect(await badSigRes.json()).toMatchObject({ error: { code: "INVALID_SIGNATURE" } });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

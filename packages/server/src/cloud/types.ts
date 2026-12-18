@@ -1,5 +1,8 @@
 import type { Clock, Storage } from "@loredesk/core";
 import type { AuthMode } from "../actor.js";
+import type { BillingProvider } from "./billing.js";
+import type { CloudDeskRuntimeResolution } from "./control-plane.js";
+import type { CloudEntitlementKey } from "./plans.js";
 
 /**
  * Minimal Cloudflare Hyperdrive binding contract.
@@ -39,6 +42,8 @@ export interface WorkerEnv {
   LOREDESK_CORS_ORIGINS?: string;
   /** Enforce HTTPS on Cloud requests (`"true"` / `"false"`, defaults to `"true"`). */
   LOREDESK_REQUIRE_HTTPS?: string;
+  /** Enable PostgreSQL control-plane desk & entitlement resolution (`"true"` / `"false"`). */
+  LOREDESK_CLOUD_CONTROL_PLANE?: string;
 }
 
 /** Context passed to `TenantResolver` when per-desk routing resolved a desk slug. */
@@ -137,6 +142,25 @@ export interface WorkerStorageConfig {
   statementTimeoutMs?: number;
 }
 
+/** Short-lived per-request PostgreSQL storage options for control-plane queries (`tenantId: null`). */
+export interface WorkerControlPlaneStorageConfig {
+  connectionString: string;
+  tenantId: null;
+  max: number;
+  idleTimeoutMillis: number;
+  connectionTimeoutMillis: number;
+  schema?: string;
+  lockTimeoutMs?: number;
+  statementTimeoutMs?: number;
+}
+
+/** Resolves full control-plane runtime metadata (tenantId, desk status, and entitlements) for a desk slug. */
+export type DeskRuntimeResolver = (
+  deskSlug: string,
+  request: Request,
+  env: WorkerEnv,
+) => Promise<CloudDeskRuntimeResolution | null> | CloudDeskRuntimeResolution | null;
+
 export interface CreateCloudflareWorkerOptions {
   /**
    * Pluggable tenant resolver (e.g. OAuth/session/subdomain lookup in #67).
@@ -183,6 +207,18 @@ export interface CreateCloudflareWorkerOptions {
   statementTimeoutMs?: number;
   /** Optional OAuth 2.1 configuration for remote MCP (enabled by default on Cloud Worker). */
   oauth?: CloudOAuthOptions;
+  /** Optional control-plane desk runtime resolver (returns tenantId, deskStatus, and entitlements). */
+  resolveDeskRuntime?: DeskRuntimeResolver;
+  /** Enable built-in PostgreSQL control-plane desk lookup (`020_cloud_plans.sql`). */
+  useControlPlane?: boolean;
+  /** Custom control-plane storage factory (defaults to `openPostgresStorage`). */
+  controlPlaneStorageFactory?: (config: WorkerControlPlaneStorageConfig) => Storage;
+  /** Optional billing provider enabling signed webhook ingestion on the Cloud Worker. */
+  billingProvider?: BillingProvider;
+  /** Path for incoming billing webhooks when `billingProvider` is configured (default `"/_cloud/billing/webhook"`). */
+  billingWebhookPath?: string;
+  /** Optional server-side entitlement gate checked on control-plane-resolved desk requests. */
+  requiredEntitlement?: CloudEntitlementKey | ((request: Request) => CloudEntitlementKey | null);
   /** Custom storage factory (defaults to `openPostgresStorage`). */
   storageFactory?: (config: WorkerStorageConfig) => Storage;
 }

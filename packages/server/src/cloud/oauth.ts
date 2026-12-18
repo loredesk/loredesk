@@ -161,7 +161,7 @@ export function normalizeOAuthResource(raw: string): string | null {
   return `${parsed.origin}${pathname}${parsed.search}`;
 }
 
-function resolveCanonicalOrigin(request: Request, publicUrl?: string): string {
+function resolveCanonicalOrigin(request: Request, publicUrl?: string, trustProxy = false): string {
   if (publicUrl !== undefined && publicUrl.trim() !== "") {
     try {
       const parsed = new URL(publicUrl.trim());
@@ -172,7 +172,15 @@ function resolveCanonicalOrigin(request: Request, publicUrl?: string): string {
       // Invalid publicUrl falls back to request origin here so createApp handles validation consistently.
     }
   }
-  return new URL(request.url).origin;
+  const url = new URL(request.url);
+  if (trustProxy && url.protocol === "http:") {
+    const forwardedProto = request.headers.get("x-forwarded-proto");
+    const firstProto = forwardedProto?.split(",")[0]?.trim().toLowerCase();
+    if (firstProto === "https") {
+      url.protocol = "https:";
+    }
+  }
+  return url.origin;
 }
 
 /**
@@ -183,8 +191,9 @@ export function resolveOAuthUrls(
   request: Request,
   route: CloudDeskRouteResult,
   publicUrl?: string,
+  trustProxy = false,
 ): OAuthUrls {
-  const origin = resolveCanonicalOrigin(request, publicUrl);
+  const origin = resolveCanonicalOrigin(request, publicUrl, trustProxy);
 
   if (route.kind === "desk" && route.source === "path") {
     const prefix = `/desks/${route.deskSlug}`;
@@ -743,9 +752,16 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
       return oauthRedirect(deniedUrl.toString());
     }
     if (decision.scopes !== undefined) {
-      grantedScopes = sanitizeOAuthScopes(decision.scopes);
+      const requestedScopeSet = new Set<OAuthScope>(requestedScopes);
+      grantedScopes = sanitizeOAuthScopes(decision.scopes).filter((scope) =>
+        requestedScopeSet.has(scope),
+      );
       if (grantedScopes.length === 0) {
-        return oauthError(400, "invalid_scope", "Consent decision granted no supported scopes.");
+        return oauthError(
+          400,
+          "invalid_scope",
+          "Consent decision granted no scopes within the requested set.",
+        );
       }
     }
   }
@@ -908,6 +924,20 @@ async function handleOAuthToken(ctx: {
         };
       }
 
+      const clientRow = await tx.get<{ grant_types: string }>(
+        "SELECT grant_types FROM oauth_clients WHERE client_id = ?",
+        [row.client_id],
+      );
+      const clientGrantTypes = clientRow ? parseJsonStringArray(clientRow.grant_types) : [];
+      if (!clientRow || !clientGrantTypes.includes("authorization_code")) {
+        return {
+          ok: false,
+          status: 400,
+          error: "unauthorized_client",
+          errorDescription: "Client is not authorized for grant_type='authorization_code'.",
+        };
+      }
+
       const consumed = await tx.run(
         "UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
         [nowIso, codeHash],
@@ -960,7 +990,7 @@ async function handleOAuthToken(ctx: {
       );
 
       let refreshToken: string | undefined;
-      if (grantedScopes.includes("offline_access")) {
+      if (grantedScopes.includes("offline_access") && clientGrantTypes.includes("refresh_token")) {
         refreshToken = `ld_ort_${randomBytes(32).toString("base64url")}`;
         const refreshTokenHash = hashOAuthSecret(refreshToken);
         const refreshExpiresAt = new Date(nowMs + refreshTokenTtlSeconds * 1000).toISOString();
@@ -1013,6 +1043,20 @@ async function handleOAuthToken(ctx: {
     const tokenHash = hashOAuthSecret(refreshToken);
 
     const outcome = await storage.transaction<TokenExchangeResult>(async (tx) => {
+      const clientRow = await tx.get<{ grant_types: string }>(
+        "SELECT grant_types FROM oauth_clients WHERE client_id = ?",
+        [clientId],
+      );
+      const clientGrantTypes = clientRow ? parseJsonStringArray(clientRow.grant_types) : [];
+      if (!clientRow || !clientGrantTypes.includes("refresh_token")) {
+        return {
+          ok: false,
+          status: 400,
+          error: "unauthorized_client",
+          errorDescription: "Client is not authorized for grant_type='refresh_token'.",
+        };
+      }
+
       const row = await tx.get<OAuthTokenRow>(
         `SELECT token_hash, token_type, family_id, client_id, actor_id, scope, resource,
                 expires_at, rotated_at, revoked_at

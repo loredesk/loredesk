@@ -45,6 +45,15 @@ const EXPECTED_TENANT_TABLES = [
   "webhooks",
 ] as const;
 
+const EXPECTED_CONTROL_PLANE_TABLES = [
+  "cloud_accounts",
+  "cloud_billing_events",
+  "cloud_desks",
+  "cloud_subscriptions",
+] as const;
+
+const EXPECTED_ALL_TABLES = [...EXPECTED_TENANT_TABLES, ...EXPECTED_CONTROL_PLANE_TABLES].sort();
+
 function buildNonSuperuserUrl(baseUrl: string): string {
   const url = new URL(baseUrl);
   url.username = RLS_TEST_ROLE;
@@ -138,9 +147,9 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
     try {
       const clock = createFakeClock("2026-12-18T00:00:00.000Z");
       const pgMigrations = getBundledPostgresMigrations();
-      expect(pgMigrations).toHaveLength(19);
+      expect(pgMigrations).toHaveLength(20);
       const applied = await migrate(schemaAdmin, pgMigrations, () => clock.now());
-      expect(applied).toHaveLength(19);
+      expect(applied).toHaveLength(20);
     } finally {
       await schemaAdmin.close();
     }
@@ -240,7 +249,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
     });
   });
 
-  it("Test 2: schema completeness audit confirms all 28 tables have NOT NULL text tenant_id, FORCE RLS, and tenant_isolation policy", async () => {
+  it("Test 2: schema completeness audit confirms all 28 tenant tables and 4 control-plane tables have FORCE RLS and isolation policies", async () => {
     const schema = await createIsolatedRlsSchema();
     const tenantStorage = openTenantStorage(schema, "tenant-audit");
 
@@ -252,8 +261,8 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND table_name <> 'schema_migrations'
        ORDER BY table_name ASC`,
     );
-    expect(tables).toHaveLength(28);
-    expect(tables.map((r) => r.table_name)).toEqual([...EXPECTED_TENANT_TABLES]);
+    expect(tables).toHaveLength(32);
+    expect(tables.map((r) => r.table_name)).toEqual(EXPECTED_ALL_TABLES);
 
     const columns = await tenantStorage.all<{
       table_name: string;
@@ -267,9 +276,11 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND column_name = 'tenant_id'
        ORDER BY table_name ASC`,
     );
-    expect(columns).toHaveLength(28);
-    expect(columns.map((r) => r.table_name)).toEqual([...EXPECTED_TENANT_TABLES]);
-    for (const col of columns) {
+    const controlPlaneSet = new Set<string>(EXPECTED_CONTROL_PLANE_TABLES);
+    const tenantColumns = columns.filter((col) => !controlPlaneSet.has(col.table_name));
+    expect(tenantColumns).toHaveLength(28);
+    expect(tenantColumns.map((r) => r.table_name)).toEqual([...EXPECTED_TENANT_TABLES]);
+    for (const col of tenantColumns) {
       expect(col.data_type, `${col.table_name}.tenant_id must be text`).toBe("text");
       expect(col.is_nullable, `${col.table_name}.tenant_id must be NOT NULL`).toBe("NO");
     }
@@ -287,8 +298,8 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND c.relname <> 'schema_migrations'
        ORDER BY c.relname ASC`,
     );
-    expect(rlsFlags).toHaveLength(28);
-    expect(rlsFlags.map((r) => r.relname)).toEqual([...EXPECTED_TENANT_TABLES]);
+    expect(rlsFlags).toHaveLength(32);
+    expect(rlsFlags.map((r) => r.relname)).toEqual(EXPECTED_ALL_TABLES);
     for (const row of rlsFlags) {
       expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
       expect(row.relforcerowsecurity, `${row.relname} must force RLS`).toBe(true);
@@ -306,12 +317,29 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
        WHERE schemaname = current_schema()
        ORDER BY tablename ASC, policyname ASC`,
     );
-    expect(policies).toHaveLength(28);
-    expect(policies.map((r) => r.tablename)).toEqual([...EXPECTED_TENANT_TABLES]);
-    for (const policy of policies) {
+    expect(policies).toHaveLength(32);
+    const tenantPolicies = policies.filter((p) => !controlPlaneSet.has(p.tablename));
+    const controlPlanePolicies = policies.filter((p) => controlPlaneSet.has(p.tablename));
+
+    expect(tenantPolicies).toHaveLength(28);
+    expect(tenantPolicies.map((r) => r.tablename)).toEqual([...EXPECTED_TENANT_TABLES]);
+    for (const policy of tenantPolicies) {
       expect(policy.policyname).toBe("tenant_isolation");
       expect(policy.cmd).toBe("ALL");
       expect(policy.qual).toContain("app.tenant_id");
+      expect(policy.with_check).toContain("app.tenant_id");
+    }
+
+    expect(controlPlanePolicies).toHaveLength(4);
+    expect(controlPlanePolicies.map((r) => r.tablename)).toEqual([
+      ...EXPECTED_CONTROL_PLANE_TABLES,
+    ]);
+    for (const policy of controlPlanePolicies) {
+      expect(policy.policyname).toBe("cloud_control_plane_isolation");
+      expect(policy.cmd).toBe("ALL");
+      expect(policy.qual).toContain("app.control_plane");
+      expect(policy.qual).toContain("app.tenant_id");
+      expect(policy.with_check).toContain("app.control_plane");
       expect(policy.with_check).toContain("app.tenant_id");
     }
   });
@@ -1220,5 +1248,186 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
       expect(allA[i]).toEqual({ key: expectedKey, value: `alpha-updated-${i}` });
       expect(allB[i]).toEqual({ key: expectedKey, value: `beta-updated-${i}` });
     }
+  });
+
+  it("Test 7: strict bidirectional RLS isolation between tenant sessions and control-plane sessions", async () => {
+    const schema = await createIsolatedRlsSchema();
+    const tenantStorage = openTenantStorage(schema, "tenant-isolated-a");
+    const controlStorage = openTenantStorage(schema, null);
+    const ts = "2026-12-18T12:00:00.000Z";
+
+    // Seed tenant data under tenant-isolated-a
+    await tenantStorage.run(
+      "INSERT INTO actors (id, kind, name, created_at) VALUES (?, 'human', 'Tenant Alice', ?)",
+      ["human:alice", ts],
+    );
+    await tenantStorage.run("INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)", [
+      "secret_key",
+      "tenant-only-secret",
+      ts,
+    ]);
+
+    // Seed control-plane rows using a control-plane transaction (app.control_plane = '1', app.tenant_id unset)
+    await controlStorage.transaction(async (tx) => {
+      await tx.get("SELECT set_config('app.control_plane', '1', true)");
+      await tx.run(
+        `INSERT INTO cloud_accounts (id, email, display_name, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        ["acct_rls_1", "owner@example.com", "Owner", ts, ts],
+      );
+      await tx.run(
+        `INSERT INTO cloud_subscriptions (id, account_id, plan, status, created_at, updated_at)
+         VALUES (?, ?, 'premium', 'active', ?, ?)`,
+        ["sub_rls_1", "acct_rls_1", ts, ts],
+      );
+      await tx.run(
+        `INSERT INTO cloud_desks (id, account_id, desk_slug, tenant_id, display_name, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+        ["cdesk_rls_1", "acct_rls_1", "acme", "tenant-isolated-a", "Acme Desk", ts, ts],
+      );
+      await tx.run(
+        `INSERT INTO cloud_billing_events (provider, event_id, event_type, account_id, payload_sha256, processed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        ["stripe", "evt_rls_1", "customer.subscription.updated", "acct_rls_1", "a".repeat(64), ts],
+      );
+    });
+
+    // 1. Bare session (neither app.tenant_id nor app.control_plane) sees 0 rows and cannot mutate control-plane tables
+    for (const tbl of EXPECTED_CONTROL_PLANE_TABLES) {
+      expect(await controlStorage.all(`SELECT * FROM ${tbl}`)).toEqual([]);
+    }
+    await expect(
+      controlStorage.run(
+        `INSERT INTO cloud_accounts (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+        ["acct_bare", "bare@example.com", ts, ts],
+      ),
+    ).rejects.toThrow();
+
+    // 2. Tenant session (app.tenant_id set) sees 0 rows and cannot insert/update/delete ANY of the 4 control-plane tables,
+    //    even if it attempts to set app.control_plane = '1' within the same transaction!
+    for (const tbl of EXPECTED_CONTROL_PLANE_TABLES) {
+      expect(await tenantStorage.all(`SELECT * FROM ${tbl}`)).toEqual([]);
+    }
+
+    await tenantStorage.transaction(async (tx) => {
+      await tx.get("SELECT set_config('app.control_plane', '1', true)");
+
+      for (const tbl of EXPECTED_CONTROL_PLANE_TABLES) {
+        expect(await tx.all(`SELECT * FROM ${tbl}`)).toEqual([]);
+      }
+
+      // INSERT fails closed on all 4 control-plane tables
+      await expect(
+        tx.transaction(async (sp) => {
+          await sp.run(
+            `INSERT INTO cloud_accounts (id, email, created_at, updated_at) VALUES (?, ?, ?, ?)`,
+            ["acct_evil", "evil@example.com", ts, ts],
+          );
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        tx.transaction(async (sp) => {
+          await sp.run(
+            `INSERT INTO cloud_subscriptions (id, account_id, plan, status, created_at, updated_at)
+             VALUES (?, ?, 'enterprise', 'active', ?, ?)`,
+            ["sub_evil", "acct_rls_1", ts, ts],
+          );
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        tx.transaction(async (sp) => {
+          await sp.run(
+            `INSERT INTO cloud_desks (id, account_id, desk_slug, tenant_id, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+            ["cdesk_evil", "acct_rls_1", "evil", "tnt_evil", ts, ts],
+          );
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        tx.transaction(async (sp) => {
+          await sp.run(
+            `INSERT INTO cloud_billing_events (provider, event_id, event_type, account_id, payload_sha256, processed_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            ["stripe", "evt_evil", "invoice.paid", "acct_rls_1", "b".repeat(64), ts],
+          );
+        }),
+      ).rejects.toThrow();
+
+      // UPDATE and DELETE affect 0 rows on all 4 control-plane tables
+      expect(
+        (
+          await tx.run("UPDATE cloud_accounts SET display_name = 'Tampered' WHERE id = ?", [
+            "acct_rls_1",
+          ])
+        ).changes,
+      ).toBe(0);
+      expect(
+        (
+          await tx.run("UPDATE cloud_subscriptions SET plan = 'enterprise' WHERE id = ?", [
+            "sub_rls_1",
+          ])
+        ).changes,
+      ).toBe(0);
+      expect(
+        (await tx.run("UPDATE cloud_desks SET status = 'archived' WHERE id = ?", ["cdesk_rls_1"]))
+          .changes,
+      ).toBe(0);
+      expect(
+        (
+          await tx.run("DELETE FROM cloud_billing_events WHERE provider = ? AND event_id = ?", [
+            "stripe",
+            "evt_rls_1",
+          ])
+        ).changes,
+      ).toBe(0);
+    });
+
+    // 3. Control-plane session (app.control_plane = '1', app.tenant_id unset) reads/writes control-plane tables,
+    //    AND sees 0 rows / fails closed on ALL 28 tenant-scoped data tables!
+    await controlStorage.transaction(async (tx) => {
+      await tx.get("SELECT set_config('app.control_plane', '1', true)");
+
+      const acct = await tx.get<{ id: string; display_name: string }>(
+        "SELECT id, display_name FROM cloud_accounts WHERE id = ?",
+        ["acct_rls_1"],
+      );
+      expect(acct).toEqual({ id: "acct_rls_1", display_name: "Owner" });
+
+      // All 28 tenant tables return 0 rows under control-plane session
+      for (const tbl of EXPECTED_TENANT_TABLES) {
+        expect(
+          await tx.all(`SELECT * FROM ${tbl}`),
+          `control-plane must see 0 rows in ${tbl}`,
+        ).toEqual([]);
+      }
+
+      // Writing to tenant tables fails closed
+      await expect(
+        tx.transaction(async (sp) => {
+          await sp.run(
+            "INSERT INTO actors (id, kind, name, created_at) VALUES (?, 'human', 'Ghost', ?)",
+            ["human:ghost", ts],
+          );
+        }),
+      ).rejects.toThrow();
+
+      expect(
+        (await tx.run("UPDATE desk_settings SET value = 'tampered' WHERE key = ?", ["secret_key"]))
+          .changes,
+      ).toBe(0);
+      expect(
+        (await tx.run("DELETE FROM desk_settings WHERE key = ?", ["secret_key"])).changes,
+      ).toBe(0);
+    });
+
+    // Verify original tenant data is completely intact
+    expect(
+      await tenantStorage.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+        "secret_key",
+      ]),
+    ).toEqual({ value: "tenant-only-secret" });
   });
 });

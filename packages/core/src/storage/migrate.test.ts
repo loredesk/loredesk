@@ -81,7 +81,7 @@ describe("bundled migrations", () => {
     const postgresFiles = (await readdir(postgresDir)).sort();
 
     expect(postgresFiles).toEqual(sqliteFiles);
-    expect(postgresFiles).toHaveLength(19);
+    expect(postgresFiles).toHaveLength(20);
     for (const name of postgresFiles) {
       expect(name).toMatch(MIGRATION_FILE);
     }
@@ -97,7 +97,7 @@ describe("bundled migrations", () => {
     const pgSyncBundled = getBundledPostgresMigrations();
     const pgAsyncBundled = await loadBundledPostgresMigrations();
 
-    expect(pgSyncBundled).toHaveLength(19);
+    expect(pgSyncBundled).toHaveLength(20);
     expect(pgSyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
     expect(pgAsyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
 
@@ -122,7 +122,7 @@ describe("bundled migrations", () => {
 
   it("contains no SQLite-only constructs or placeholders in bundled PostgreSQL migrations", () => {
     const pgMigrations = getBundledPostgresMigrations();
-    expect(pgMigrations).toHaveLength(19);
+    expect(pgMigrations).toHaveLength(20);
 
     for (const { id, sql } of pgMigrations) {
       expect(sql, `${id} must not reference fts5`).not.toMatch(/fts5/i);
@@ -141,7 +141,7 @@ describe("bundled migrations", () => {
     const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
     const migrations = await loadBundledMigrations();
-    expect(migrations).toHaveLength(19);
+    expect(migrations).toHaveLength(20);
     expect(migrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf("function");
     expect(migrations.find((m) => m.id === "016_desk_id")?.afterSql).toBeTypeOf("function");
 

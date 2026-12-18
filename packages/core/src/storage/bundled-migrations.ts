@@ -18,6 +18,7 @@ import pgSql016DeskId from "./migrations/postgres/016_desk_id.sql";
 import pgSql017RetentionIndexes from "./migrations/postgres/017_retention_indexes.sql";
 import pgSql018MultiTenantRls from "./migrations/postgres/018_multi_tenant_rls.sql";
 import pgSql019OAuth from "./migrations/postgres/019_oauth.sql";
+import pgSql020CloudPlans from "./migrations/postgres/020_cloud_plans.sql";
 import sql001Init from "./migrations/sqlite/001_init.sql";
 import sql002RevisionStorage from "./migrations/sqlite/002_revision_storage.sql";
 import sql003SearchTrigram from "./migrations/sqlite/003_search_trigram.sql";
@@ -37,6 +38,7 @@ import sql016DeskId from "./migrations/sqlite/016_desk_id.sql";
 import sql017RetentionIndexes from "./migrations/sqlite/017_retention_indexes.sql";
 import sql018MultiTenantRls from "./migrations/sqlite/018_multi_tenant_rls.sql";
 import sql019OAuth from "./migrations/sqlite/019_oauth.sql";
+import sql020CloudPlans from "./migrations/sqlite/020_cloud_plans.sql";
 
 export interface BundledSqlMigration {
   readonly id: string;
@@ -68,6 +70,7 @@ export const BUNDLED_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "017_retention_indexes", sql: sql017RetentionIndexes },
   { id: "018_multi_tenant_rls", sql: sql018MultiTenantRls },
   { id: "019_oauth", sql: sql019OAuth },
+  { id: "020_cloud_plans", sql: sql020CloudPlans },
 ];
 
 /**
@@ -94,4 +97,5 @@ export const BUNDLED_POSTGRES_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "017_retention_indexes", sql: pgSql017RetentionIndexes },
   { id: "018_multi_tenant_rls", sql: pgSql018MultiTenantRls },
   { id: "019_oauth", sql: pgSql019OAuth },
+  { id: "020_cloud_plans", sql: pgSql020CloudPlans },
 ];

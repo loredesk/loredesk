@@ -6,6 +6,7 @@ import {
   buildAuthorizationServerMetadata,
   buildProtectedResourceMetadata,
   computePkceS256Challenge,
+  handleOAuthEndpointRequest,
   hashOAuthSecret,
   normalizeOAuthResource,
   OAUTH_SCOPES,
@@ -424,6 +425,275 @@ describe("OAuth 2.1 pure helpers", () => {
       expect(unauthMcp.headers.get("www-authenticate")).toBe(
         'Bearer realm="loredesk", resource_metadata="https://desk.example.com/.well-known/oauth-protected-resource"',
       );
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("upgrades canonical OAuth origin to https when trustProxy=true and X-Forwarded-Proto starts with https", async () => {
+    const proxiedReq = new Request("http://alpha.cloud.loredesk.dev/mcp", {
+      headers: { "x-forwarded-proto": "https, http" },
+    });
+    const route = resolveCloudDeskRoute(proxiedReq, { cloudDomain: "cloud.loredesk.dev" });
+
+    // Default (trustProxy=false) keeps http:
+    expect(resolveOAuthUrls(proxiedReq, route)).toMatchObject({
+      issuer: "http://alpha.cloud.loredesk.dev",
+      resource: "http://alpha.cloud.loredesk.dev/mcp",
+    });
+
+    // trustProxy=true upgrades to https:
+    expect(resolveOAuthUrls(proxiedReq, route, undefined, true)).toEqual({
+      issuer: "https://alpha.cloud.loredesk.dev",
+      resource: "https://alpha.cloud.loredesk.dev/mcp",
+      resourceMetadataUrl: "https://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource",
+      authorizationServerMetadataUrl:
+        "https://alpha.cloud.loredesk.dev/.well-known/oauth-authorization-server",
+    });
+
+    // Explicit publicUrl takes precedence over X-Forwarded-Proto
+    expect(resolveOAuthUrls(proxiedReq, route, "https://custom.example.com", true).issuer).toBe(
+      "https://custom.example.com",
+    );
+
+    // Worker passes trustProxy into resolveOAuthUrls for discovery
+    const worker = createCloudflareWorker({
+      cloudDomain: "cloud.loredesk.dev",
+      trustProxy: true,
+    });
+    const discRes = await worker.fetch(
+      new Request("http://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource", {
+        headers: { "x-forwarded-proto": "https" },
+      }),
+      {},
+    );
+    expect(discRes.status).toBe(200);
+    expect(await discRes.json()).toMatchObject({
+      resource: "https://alpha.cloud.loredesk.dev/mcp",
+      authorization_servers: ["https://alpha.cloud.loredesk.dev"],
+    });
+  });
+
+  it("enforces oauth_clients.grant_types before issuing or refreshing refresh_token and clamps consent scopes to requestedScopes", async () => {
+    const storage = openSqliteStorage();
+    const clock = createFakeClock("2026-12-18T12:00:00.000Z");
+    const desk = createDesk({ storage, clock });
+    try {
+      const { migrate, loadBundledMigrations } = await import("@loredesk/core");
+      await migrate(storage, await loadBundledMigrations(), clock.now);
+      // Create lightweight SQLite OAuth tables for unit testing handleOAuthEndpointRequest.
+      await storage.exec(`
+        CREATE TABLE oauth_clients (
+          client_id TEXT PRIMARY KEY,
+          client_name TEXT NOT NULL DEFAULT '',
+          redirect_uris TEXT NOT NULL,
+          grant_types TEXT NOT NULL,
+          response_types TEXT NOT NULL,
+          token_endpoint_auth_method TEXT NOT NULL DEFAULT 'none',
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE oauth_codes (
+          code_hash TEXT PRIMARY KEY,
+          client_id TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          redirect_uri TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          code_challenge TEXT NOT NULL,
+          code_challenge_method TEXT NOT NULL DEFAULT 'S256',
+          expires_at TEXT NOT NULL,
+          used_at TEXT,
+          created_at TEXT NOT NULL
+        );
+        CREATE TABLE oauth_tokens (
+          token_hash TEXT PRIMARY KEY,
+          token_type TEXT NOT NULL,
+          family_id TEXT NOT NULL,
+          client_id TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          resource TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          rotated_at TEXT,
+          revoked_at TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+      await desk.actors.addActor("agent:oauth-unit", { name: "OAuth Unit" });
+
+      const urls = {
+        issuer: "https://alpha.cloud.loredesk.dev",
+        resource: "https://alpha.cloud.loredesk.dev/mcp",
+        resourceMetadataUrl:
+          "https://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource",
+        authorizationServerMetadataUrl:
+          "https://alpha.cloud.loredesk.dev/.well-known/oauth-authorization-server",
+      };
+      const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+
+      // 1. Register a client with ONLY authorization_code (no refresh_token grant)
+      const regRes = await handleOAuthEndpointRequest({
+        request: new Request("https://alpha.cloud.loredesk.dev/oauth/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "AuthCode Only Client",
+            redirect_uris: [redirectUri],
+            grant_types: ["authorization_code"],
+          }),
+        }),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+      });
+      expect(regRes.status).toBe(201);
+      const client = (await regRes.json()) as { client_id: string; grant_types: string[] };
+      expect(client.grant_types).toEqual(["authorization_code"]);
+
+      // 2. Authorize requesting mcp:read + offline_access; approveConsent tries to escalate to mcp:write
+      const verifier = "unit-verifier-with-plenty-of-length-1234567890abcd";
+      const challenge = computePkceS256Challenge(verifier);
+      const authUrl = new URL("https://alpha.cloud.loredesk.dev/oauth/authorize");
+      authUrl.searchParams.set("client_id", client.client_id);
+      authUrl.searchParams.set("redirect_uri", redirectUri);
+      authUrl.searchParams.set("response_type", "code");
+      authUrl.searchParams.set("code_challenge", challenge);
+      authUrl.searchParams.set("code_challenge_method", "S256");
+      authUrl.searchParams.set("scope", "mcp:read offline_access");
+
+      const authRes = await handleOAuthEndpointRequest({
+        request: new Request(authUrl.toString()),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+        options: {
+          authenticateUser: () => ({ actorId: "agent:oauth-unit" }),
+          // Attempt to widen scope beyond requestedScopes with mcp:write
+          approveConsent: () => ({
+            approved: true,
+            scopes: ["mcp:read", "mcp:write", "offline_access"],
+          }),
+        },
+      });
+      expect(authRes.status).toBe(302);
+      const code = new URL(authRes.headers.get("location") ?? "").searchParams.get("code") ?? "";
+      expect(code).toMatch(/^ld_code_/);
+
+      // 3. Exchange code: scope MUST be clamped (no mcp:write), and NO refresh_token issued (client lacks refresh_token grant)
+      const tokenRes = await handleOAuthEndpointRequest({
+        request: new Request("https://alpha.cloud.loredesk.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code,
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            code_verifier: verifier,
+          }),
+        }),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+      });
+      expect(tokenRes.status).toBe(200);
+      const tokenPayload = (await tokenRes.json()) as {
+        access_token: string;
+        scope: string;
+        refresh_token?: string;
+      };
+      expect(tokenPayload.scope).toBe("mcp:read offline_access");
+      expect(tokenPayload.scope).not.toContain("mcp:write");
+      expect(tokenPayload.refresh_token).toBeUndefined();
+
+      // 4. Attempting refresh_token grant with a client that lacks refresh_token in grant_types -> 400 unauthorized_client
+      const deniedRefreshRes = await handleOAuthEndpointRequest({
+        request: new Request("https://alpha.cloud.loredesk.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: "ld_ort_any_token",
+            client_id: client.client_id,
+          }),
+        }),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+      });
+      expect(deniedRefreshRes.status).toBe(400);
+      expect(await deniedRefreshRes.json()).toMatchObject({ error: "unauthorized_client" });
+
+      // 5. approveConsent returning disjoint scopes from requestedScopes -> 400 invalid_scope
+      const disjointAuthUrl = new URL(authUrl.toString());
+      disjointAuthUrl.searchParams.set("scope", "mcp:read");
+      const disjointRes = await handleOAuthEndpointRequest({
+        request: new Request(disjointAuthUrl.toString()),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+        options: {
+          authenticateUser: () => ({ actorId: "agent:oauth-unit" }),
+          approveConsent: () => ({ approved: true, scopes: ["mcp:write"] }),
+        },
+      });
+      expect(disjointRes.status).toBe(400);
+      expect(await disjointRes.json()).toMatchObject({ error: "invalid_scope" });
+
+      // 6. Client stripped of authorization_code grant is rejected on authorization_code exchange with 400 unauthorized_client
+      const authRes2 = await handleOAuthEndpointRequest({
+        request: new Request(disjointAuthUrl.toString()),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+        options: {
+          authenticateUser: () => ({ actorId: "agent:oauth-unit" }),
+        },
+      });
+      expect(authRes2.status).toBe(302);
+      const code2 = new URL(authRes2.headers.get("location") ?? "").searchParams.get("code") ?? "";
+      await storage.run("UPDATE oauth_clients SET grant_types = '[]' WHERE client_id = ?", [
+        client.client_id,
+      ]);
+      const deniedCodeExchange = await handleOAuthEndpointRequest({
+        request: new Request("https://alpha.cloud.loredesk.dev/oauth/token", {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: code2,
+            client_id: client.client_id,
+            redirect_uri: redirectUri,
+            code_verifier: verifier,
+          }),
+        }),
+        env: {},
+        storage,
+        desk,
+        tenantId: "tnt_unit",
+        deskSlug: "alpha",
+        urls,
+      });
+      expect(deniedCodeExchange.status).toBe(400);
+      expect(await deniedCodeExchange.json()).toMatchObject({ error: "unauthorized_client" });
     } finally {
       await desk.close();
     }

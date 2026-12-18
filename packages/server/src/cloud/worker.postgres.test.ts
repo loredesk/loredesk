@@ -9,8 +9,11 @@ import {
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { createStripeBillingProvider, signStripeWebhookPayload } from "./billing.js";
+import { createCloudControlPlane } from "./control-plane.js";
 import { migrateCloudPostgres } from "./migrate.js";
 import { computePkceS256Challenge, hashOAuthSecret } from "./oauth.js";
+import { checkSeatLimit, hasCloudEntitlement } from "./plans.js";
 import type { CloudflareWorkerHandler, WorkerEnv, WorkerExecutionContext } from "./types.js";
 import { createCloudflareWorker } from "./worker.js";
 
@@ -185,8 +188,8 @@ describe.skipIf(!connectionString)(
         schema,
         clock,
       });
-      expect(migResult.total).toBe(19);
-      expect(migResult.applied).toHaveLength(19);
+      expect(migResult.total).toBe(20);
+      expect(migResult.applied).toHaveLength(20);
 
       const admin = getAdminStorage();
       await admin.exec(
@@ -270,17 +273,17 @@ describe.skipIf(!connectionString)(
       );
       expect(tableCheck?.exists ?? null).toBeNull();
 
-      // Out-of-band migration applies all 19 bundled PostgreSQL migrations.
+      // Out-of-band migration applies all 20 bundled PostgreSQL migrations.
       const clock = createFakeClock("2026-12-18T10:00:00.000Z");
       const firstRun = await migrateCloudPostgres({ connectionString, schema, clock });
-      expect(firstRun.total).toBe(19);
-      expect(firstRun.applied).toHaveLength(19);
+      expect(firstRun.total).toBe(20);
+      expect(firstRun.applied).toHaveLength(20);
       expect(firstRun.applied[0]).toBe("001_init");
-      expect(firstRun.applied[18]).toBe("019_oauth");
+      expect(firstRun.applied[19]).toBe("020_cloud_plans");
 
       // Second run is a strict idempotent no-op.
       const secondRun = await migrateCloudPostgres({ connectionString, schema, clock });
-      expect(secondRun).toEqual({ applied: [], total: 19 });
+      expect(secondRun).toEqual({ applied: [], total: 20 });
     });
 
     it("serves full REST /api/v1 contract through worker.fetch over Hyperdrive binding without leaking tenant_id", async () => {
@@ -2226,6 +2229,477 @@ describe.skipIf(!connectionString)(
         200,
       );
       expect(cliCheck.title).toBe("OAuth Note");
+    });
+
+    it("enforces Cloud plans, control-plane RLS, server-side entitlements, suspension, and idempotent Stripe webhooks end-to-end on PG 17", async () => {
+      const schema = await createMigratedSchema();
+      const clock = createFakeClock("2026-06-01T12:00:00.000Z");
+      const webhookSecret = "whsec_pg17_e2e_billing_secret";
+
+      const billingProvider = createStripeBillingProvider({
+        webhookSecret,
+        priceIds: {
+          starter: "price_e2e_starter",
+          premium: "price_e2e_premium",
+          team: "price_e2e_team",
+          enterprise: "price_e2e_enterprise",
+        },
+      });
+
+      const cpStorage = openPostgresStorage({
+        connectionString: getRlsConnectionString(),
+        schema,
+        tenantId: null,
+        max: 2,
+      });
+      openedStorages.push(cpStorage);
+      const controlPlane = createCloudControlPlane({ storage: cpStorage, clock });
+
+      // 1. Signup two isolated accounts with desks; verify zero tenant_id / tenantId leaks in DTOs
+      const signupA = await controlPlane.signupAccount({
+        email: "  Alice@Example.COM  ",
+        displayName: "Alice",
+        deskSlug: "alice-desk",
+        deskDisplayName: "Alice Desk",
+      });
+      expect(signupA.account.email).toBe("alice@example.com");
+      expect(signupA.account.subscription.plan).toBe("starter");
+      expect(signupA.account.subscription.status).toBe("active");
+      expect(signupA.account.entitlements).toMatchObject({
+        effectivePlan: "starter",
+        deskAccessible: true,
+        hostedSleep: false,
+        pgvector: false,
+        sharedTeamAccess: false,
+        customAgreement: false,
+      });
+      expect(signupA.desk?.deskSlug).toBe("alice-desk");
+      expect(JSON.stringify(signupA)).not.toContain("tenant_id");
+      expect(JSON.stringify(signupA)).not.toContain("tenantId");
+
+      const signupB = await controlPlane.signupAccount({
+        email: "bob@example.com",
+        displayName: "Bob",
+        deskSlug: "bob-desk",
+        deskDisplayName: "Bob Desk",
+      });
+      expect(JSON.stringify(signupB)).not.toContain("tenant_id");
+      expect(JSON.stringify(signupB)).not.toContain("tenantId");
+
+      // Cross-account isolation on control plane
+      expect(
+        (await controlPlane.listDesksForAccount(signupA.account.id)).map((d) => d.deskSlug),
+      ).toEqual(["alice-desk"]);
+      expect(
+        (await controlPlane.listDesksForAccount(signupB.account.id)).map((d) => d.deskSlug),
+      ).toEqual(["bob-desk"]);
+      await expect(
+        controlPlane.updateDeskStatus({
+          accountId: signupA.account.id,
+          deskSlug: "bob-desk",
+          status: "archived",
+        }),
+      ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      // Resolve opaque internal tenant IDs and seed actors + knowledge in both desks
+      const runtimeA = await controlPlane.resolveDeskRuntime("alice-desk");
+      const runtimeB = await controlPlane.resolveDeskRuntime("bob-desk");
+      expect(runtimeA?.tenantId).toMatch(/^tnt_[0-9a-f]{32}$/);
+      expect(runtimeB?.tenantId).toMatch(/^tnt_[0-9a-f]{32}$/);
+      expect(runtimeA?.tenantId).not.toBe(runtimeB?.tenantId);
+
+      const tokenA = await seedActorToken(schema, runtimeA?.tenantId ?? "", "human:alice", "Alice");
+      const tokenB = await seedActorToken(schema, runtimeB?.tenantId ?? "", "human:bob", "Bob");
+
+      const worker = createCloudflareWorker({
+        cloudDomain: "cloud.loredesk.dev",
+        useControlPlane: true,
+        billingProvider,
+        clock,
+        requiredEntitlement: (req) =>
+          req.headers.get("x-require-feature") === "hostedSleep" ? "hostedSleep" : null,
+      });
+
+      const env: WorkerEnv = {
+        HYPERDRIVE: { connectionString: getRlsConnectionString() },
+        LOREDESK_POSTGRES_SCHEMA: schema,
+        LOREDESK_AUTH_MODE: "token",
+      };
+
+      // Write a concept into Alice's desk and Bob's desk over HTTP
+      const writeA = await expectJsonWithoutTenantId<{ id: string; version: number }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${tokenA}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              type: "Note",
+              title: "Alice Permanent Knowledge",
+              body: "Must survive downgrades and cancellations.",
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        201,
+      );
+      expect(writeA.version).toBe(1);
+
+      await expectJsonWithoutTenantId<{ id: string }>(
+        await worker.fetch(
+          new Request("https://bob-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${tokenB}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              type: "Note",
+              title: "Bob Isolated Knowledge",
+              body: "Strictly isolated from Alice.",
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        201,
+      );
+
+      // Starter plan is blocked from hostedSleep-gated endpoint with 402 PLAN_UPGRADE_REQUIRED
+      const starterBlocked = await expectJsonWithoutTenantId<{ error: { code: string } }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/health", {
+            headers: { "x-require-feature": "hostedSleep" },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        402,
+      );
+      expect(starterBlocked.error.code).toBe("PLAN_UPGRADE_REQUIRED");
+
+      // 2. Trial -> Expired trial fail-closed -> Stripe webhook activation & upgrades
+      const trialEndIso = "2026-06-10T12:00:00.000Z";
+      const trialingA = await controlPlane.updatePlan({
+        accountId: signupA.account.id,
+        plan: "premium",
+        status: "trialing",
+        trialEndsAt: trialEndIso,
+      });
+      expect(hasCloudEntitlement(trialingA.entitlements, "hostedSleep")).toBe(true);
+      expect(hasCloudEntitlement(trialingA.entitlements, "pgvector")).toBe(true);
+      expect(hasCloudEntitlement(trialingA.entitlements, "sharedTeamAccess")).toBe(false);
+
+      // During active trial, hostedSleep-gated route succeeds
+      const trialAllowed = await worker.fetch(
+        new Request("https://alice-desk.cloud.loredesk.dev/api/v1/health", {
+          headers: { "x-require-feature": "hostedSleep" },
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(trialAllowed.status).toBe(200);
+
+      // Advance clock past trialEndsAt -> fail closed to starter capabilities (desk still accessible)
+      clock.set("2026-06-11T00:00:00.000Z");
+      const expiredAccount = await controlPlane.getAccount(signupA.account.id);
+      expect(expiredAccount?.entitlements.effectivePlan).toBe("starter");
+      expect(expiredAccount?.entitlements.trialExpired).toBe(true);
+      expect(expiredAccount?.entitlements.deskAccessible).toBe(true);
+      expect(expiredAccount?.entitlements.hostedSleep).toBe(false);
+
+      const expiredBlocked = await worker.fetch(
+        new Request("https://alice-desk.cloud.loredesk.dev/api/v1/health", {
+          headers: { "x-require-feature": "hostedSleep" },
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(expiredBlocked.status).toBe(402);
+
+      // 3. Stripe webhook ingestion via Worker endpoint (bad sig 401, stale timestamp 401, valid sig 200, duplicate idempotent)
+      const nowSec = Math.floor(Date.parse(clock.now()) / 1000);
+      const webhookUrl = "https://cloud.loredesk.dev/_cloud/billing/webhook";
+
+      async function sendStripeWebhook(
+        payload: unknown,
+        opts: { timestampSeconds?: number; secret?: string } = {},
+      ): Promise<Response> {
+        const rawBody = JSON.stringify(payload);
+        const sig = signStripeWebhookPayload({
+          rawBody,
+          webhookSecret: opts.secret ?? webhookSecret,
+          timestampSeconds: opts.timestampSeconds ?? nowSec,
+        });
+        return worker.fetch(
+          new Request(webhookUrl, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "stripe-signature": sig,
+            },
+            body: rawBody,
+          }),
+          env,
+          createNoopCtx(),
+        );
+      }
+
+      const upgradePayload = {
+        id: "evt_e2e_checkout_team",
+        type: "checkout.session.completed",
+        data: {
+          object: {
+            client_reference_id: signupA.account.id,
+            customer: "cus_e2e_alice",
+            subscription: "sub_e2e_alice",
+            payment_status: "paid",
+            metadata: { price_id: "price_e2e_team", seat_limit: "5" },
+          },
+        },
+      };
+
+      // Invalid signature -> 401
+      const badSig = await sendStripeWebhook(upgradePayload, { secret: "whsec_wrong" });
+      expect(badSig.status).toBe(401);
+
+      // Stale timestamp (> 300s) -> 401
+      const staleSig = await sendStripeWebhook(upgradePayload, {
+        timestampSeconds: nowSec - 600,
+      });
+      expect(staleSig.status).toBe(401);
+
+      // Valid webhook upgrades Alice to active Team plan with seatLimit 5
+      const okHook = await expectJsonWithoutTenantId<{
+        ok: boolean;
+        duplicate: boolean;
+        applied: boolean;
+        eventId: string;
+        eventType: string;
+      }>(await sendStripeWebhook(upgradePayload), 200);
+      expect(okHook).toEqual({
+        ok: true,
+        duplicate: false,
+        applied: true,
+        eventId: "evt_e2e_checkout_team",
+        eventType: "checkout.session.completed",
+      });
+
+      // Duplicate delivery of the exact same event_id is a strict idempotent no-op
+      const dupHook = await expectJsonWithoutTenantId<{
+        ok: boolean;
+        duplicate: boolean;
+        applied: boolean;
+      }>(await sendStripeWebhook(upgradePayload), 200);
+      expect(dupHook).toMatchObject({ ok: true, duplicate: true, applied: false });
+      expect(await controlPlane.hasProcessedBillingEvent("stripe", "evt_e2e_checkout_team")).toBe(
+        true,
+      );
+
+      const teamAcct = await controlPlane.getAccountByProviderCustomerId("cus_e2e_alice");
+      expect(teamAcct?.subscription.plan).toBe("team");
+      expect(teamAcct?.subscription.status).toBe("active");
+      expect(teamAcct?.subscription.seatLimit).toBe(5);
+      expect(teamAcct?.entitlements).toMatchObject({
+        effectivePlan: "team",
+        hostedSleep: true,
+        pgvector: true,
+        sharedTeamAccess: true,
+        customAgreement: false,
+      });
+      expect(teamAcct).not.toBeNull();
+      if (!teamAcct) throw new Error("expected teamAcct");
+      expect(checkSeatLimit(teamAcct.entitlements, 5).allowed).toBe(true);
+      expect(checkSeatLimit(teamAcct.entitlements, 6).allowed).toBe(false);
+
+      // Upgrade to Enterprise via customer.subscription.updated webhook
+      await expectJsonWithoutTenantId(
+        await sendStripeWebhook({
+          id: "evt_e2e_sub_enterprise",
+          type: "customer.subscription.updated",
+          data: {
+            object: {
+              id: "sub_e2e_alice",
+              customer: "cus_e2e_alice",
+              status: "active",
+              trial_end: null,
+              cancel_at_period_end: false,
+              items: { data: [{ price: { id: "price_e2e_enterprise" }, quantity: 20 }] },
+            },
+          },
+        }),
+        200,
+      );
+      const entAcct = await controlPlane.getAccount(signupA.account.id);
+      expect(entAcct?.entitlements).toMatchObject({
+        effectivePlan: "enterprise",
+        hostedSleep: true,
+        pgvector: true,
+        sharedTeamAccess: true,
+        customAgreement: true,
+        seatLimit: 20,
+      });
+
+      // 4. Cancellation / downgrade preserves desk data while dropping paid entitlements
+      await expectJsonWithoutTenantId(
+        await sendStripeWebhook({
+          id: "evt_e2e_sub_deleted",
+          type: "customer.subscription.deleted",
+          data: {
+            object: {
+              id: "sub_e2e_alice",
+              customer: "cus_e2e_alice",
+            },
+          },
+        }),
+        200,
+      );
+      const canceledAcct = await controlPlane.getAccount(signupA.account.id);
+      expect(canceledAcct?.subscription.status).toBe("canceled");
+      expect(canceledAcct?.entitlements.effectivePlan).toBe("starter");
+      expect(canceledAcct?.entitlements.hostedSleep).toBe(false);
+      expect(canceledAcct?.entitlements.deskAccessible).toBe(true);
+
+      // Desk data is 100% preserved after cancellation!
+      const preservedRead = await expectJsonWithoutTenantId<{
+        id: string;
+        title: string;
+        body: string;
+      }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            headers: { authorization: `Bearer ${tokenA}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(preservedRead.title).toBe("Alice Permanent Knowledge");
+      expect(preservedRead.body).toContain("Must survive downgrades");
+
+      // 5. Suspension blocks HTTP & MCP with 402 ACCOUNT_SUSPENDED while Bob's desk remains unaffected
+      await expectJsonWithoutTenantId(
+        await sendStripeWebhook({
+          id: "evt_e2e_sub_suspended",
+          type: "customer.subscription.updated",
+          data: {
+            object: {
+              id: "sub_e2e_alice",
+              customer: "cus_e2e_alice",
+              status: "unpaid",
+            },
+          },
+        }),
+        200,
+      );
+
+      const suspRest = await expectJsonWithoutTenantId<{ error: { code: string } }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            headers: { authorization: `Bearer ${tokenA}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        402,
+      );
+      expect(suspRest.error.code).toBe("ACCOUNT_SUSPENDED");
+
+      const suspMcp = await expectJsonWithoutTenantId<{ error: { code: string } }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/mcp", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${tokenA}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        402,
+      );
+      expect(suspMcp.error.code).toBe("ACCOUNT_SUSPENDED");
+
+      // Bob's desk is completely unaffected and isolated
+      const bobRead = await expectJsonWithoutTenantId<{ title: string }>(
+        await worker.fetch(
+          new Request("https://bob-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            headers: { authorization: `Bearer ${tokenB}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(bobRead.title).toBe("Bob Isolated Knowledge");
+
+      // Reactivating via invoice.paid restores HTTP & MCP access cleanly
+      await expectJsonWithoutTenantId(
+        await sendStripeWebhook({
+          id: "evt_e2e_invoice_paid",
+          type: "invoice.paid",
+          data: {
+            object: {
+              customer: "cus_e2e_alice",
+              subscription: "sub_e2e_alice",
+              lines: { data: [{ price: { id: "price_e2e_premium" } }] },
+            },
+          },
+        }),
+        200,
+      );
+
+      const restoredRead = await expectJsonWithoutTenantId<{ title: string }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            headers: { authorization: `Bearer ${tokenA}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(restoredRead.title).toBe("Alice Permanent Knowledge");
+
+      const restoredMcp = await worker.fetch(
+        new Request("https://alice-desk.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${tokenA}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(restoredMcp.status).toBe(200);
+
+      // Archiving Alice's desk returns 403 DESK_ARCHIVED
+      await controlPlane.updateDeskStatus({
+        accountId: signupA.account.id,
+        deskSlug: "alice-desk",
+        status: "archived",
+      });
+      const archivedRes = await expectJsonWithoutTenantId<{ error: { code: string } }>(
+        await worker.fetch(
+          new Request("https://alice-desk.cloud.loredesk.dev/api/v1/concepts/kb/plan-note", {
+            headers: { authorization: `Bearer ${tokenA}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        403,
+      );
+      expect(archivedRes.error.code).toBe("DESK_ARCHIVED");
     });
   },
 );

@@ -23,7 +23,7 @@ Cloudflare Workers isolates must not share open TCP sockets or database pools ac
 
 ## Hyperdrive transaction pooling and PostgreSQL RLS
 
-Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sql` and `019_oauth.sql`) enforced across all 28 application tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
+Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sql`, `019_oauth.sql`, and `020_cloud_plans.sql`) enforced across all 28 tenant-scoped application tables and 4 Cloud control-plane tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
 
 - **Runtime database role**: Configure Hyperdrive to connect as a dedicated `NOSUPERUSER NOBYPASSRLS` application role with DML grants (`SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT, UPDATE` on sequences) and no DDL ownership.
 - **Transaction-local tenant scoping (`SET LOCAL`)**: Every query and transaction in `PostgresStorage` executes `SELECT set_config('app.tenant_id', $1, true)` inside an explicit `BEGIN ... COMMIT` / `ROLLBACK` transaction. Because `is_local = true`, PostgreSQL automatically clears `app.tenant_id` on transaction end, making it safe to share a single upstream backend across tenants in Hyperdrive transaction-pooling mode.
@@ -46,7 +46,7 @@ Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sq
 ```
 
 - Programmatically, deploy scripts can import `migrateCloudPostgres` from `@loredesk/server`.
-- `migrateCloudPostgres` opens `openPostgresStorage({ connectionString, max: 1, idleTimeoutMillis: 0, tenantId: null })`, applies all bundled PostgreSQL migrations (`001`–`019`) under an advisory lock (`pg_advisory_xact_lock`), closes the connection in `finally`, and prints `{ "ok": true, "applied": [...], "total": 19 }`. Re-running is an idempotent no-op (`"applied": []`).
+- `migrateCloudPostgres` opens `openPostgresStorage({ connectionString, max: 1, idleTimeoutMillis: 0, tenantId: null })`, applies all bundled PostgreSQL migrations (`001`–`020`) under an advisory lock (`pg_advisory_xact_lock`), closes the connection in `finally`, and prints `{ "ok": true, "applied": [...], "total": 20 }`. Re-running is an idempotent no-op (`"applied": []`).
 
 ## Hosted remote MCP over HTTPS
 
@@ -112,6 +112,27 @@ Loredesk Cloud implements the MCP OAuth 2.1 authorization flow (`packages/server
   - Multi-tenant RLS on `oauth_clients`, `oauth_codes`, and `oauth_tokens` plus canonical `resource` binding prevent cross-desk token use, and `tenant_id` never appears in any OAuth or MCP JSON response.
 - **Local mode unchanged**: Local SQLite mode (`loredesk serve` / `loredesk mcp` on loopback) remains 100% login-free and unaffected, and `019_oauth.sql` is a no-op parity stub on SQLite. Existing CLI/host Bearer tokens (`loredesk connect`) continue working alongside OAuth 2.1 access tokens.
 
+### Cloud plans, control-plane RLS, and billing webhooks
+
+Loredesk Cloud supports four plan tiers (`starter`, `premium`, `team`, `enterprise`) with PostgreSQL-only control-plane tables (`020_cloud_plans.sql`), server-side entitlement evaluation (`packages/server/src/cloud/plans.ts`), an isolated control-plane service (`packages/server/src/cloud/control-plane.ts`), and a runtime-configured Stripe-compatible billing adapter (`packages/server/src/cloud/billing.ts`):
+
+- **PostgreSQL control-plane schema (`020_cloud_plans.sql`)**:
+  - Creates `cloud_accounts`, `cloud_subscriptions`, `cloud_desks`, and `cloud_billing_events` (paired with a SQLite no-op stub so self-hosted SQLite remains completely unaffected and never runs Cloud billing logic).
+  - Enforces strict bidirectional Row-Level Security (`ENABLE`/`FORCE ROW LEVEL SECURITY`) with the `cloud_control_plane_isolation` policy requiring `current_setting('app.control_plane', true) = '1' AND NULLIF(current_setting('app.tenant_id', true), '') IS NULL`:
+    - Any tenant session (`app.tenant_id` set) sees zero rows and cannot mutate any control-plane table, even if it sets `app.control_plane = '1'`.
+    - Any bare session (neither setting configured) fails closed on both tenant and control-plane tables.
+    - A control-plane transaction (`tenantId: null` + transaction-local `set_config('app.control_plane', '1', true)`) can read and write only the 4 control-plane tables and still fails closed on all 28 tenant-scoped data tables.
+  - Control-plane DTOs (`CloudAccountDto`, `CloudSubscriptionDto`, `CloudDeskDto`, `CloudAccountWithSubscriptionDto`) never expose internal `tenant_id` values.
+- **Server-side plan entitlements (`resolveCloudEntitlements`, `requireEntitlement`, `checkSeatLimit`)**:
+  - Plan capabilities: `starter` (base hosted desk), `premium` (`hostedSleep`, `pgvector`), `team` (`hostedSleep`, `pgvector`, `sharedTeamAccess` with optional `seatLimit`), and `enterprise` (`hostedSleep`, `pgvector`, `sharedTeamAccess`, `customAgreement`).
+  - Fail-closed lifecycle handling: `trialing` drops paid capabilities to `starter` when `trialEndsAt` is expired or malformed; `past_due` and `canceled` drop paid capabilities to `starter` while keeping desk data accessible (no data loss); `suspended` sets `deskAccessible: false` and blocks Worker HTTP/MCP requests with HTTP `402 ACCOUNT_SUSPENDED` before opening tenant storage. Archived desks return HTTP `403 DESK_ARCHIVED`.
+- **Stripe-compatible billing webhooks**:
+  - Billing provider Price IDs are strictly runtime-injected via `priceIds` options (no billing amounts or Price IDs are hardcoded in source control).
+  - `createStripeBillingProvider` verifies `Stripe-Signature` HMAC-SHA256 signatures using Node's built-in `node:crypto` (`timingSafeEqual`) with timestamp tolerance checks (default `300` s), rejecting missing/invalid signatures and out-of-window timestamps with HTTP `401`.
+  - When `billingProvider` is passed to `createCloudflareWorker`, `POST /_cloud/billing/webhook` (configurable via `billingWebhookPath`) verifies, deduplicates (`INSERT INTO cloud_billing_events ... ON CONFLICT (provider, event_id) DO NOTHING`), and applies subscription updates atomically inside a short-lived control-plane transaction (`tenantId: null`, always closed in `finally`).
+- **Control-plane desk resolution in the Worker**:
+  - Set `useControlPlane: true` (or `LOREDESK_CLOUD_CONTROL_PLANE="true"`) or pass `resolveDeskRuntime` to resolve per-desk slugs to opaque `tnt_<hex>` tenant IDs, enforce suspended (`402`) / archived (`403`) states, and optionally gate endpoints via `requiredEntitlement`. Existing `resolveTenantId`, `resolveDeskTenant`, and `LOREDESK_TENANT_ID` modes remain fully backward compatible.
+
 ### Self-hosted behind a tunnel
 
 Self-hosting Loredesk behind a reverse proxy or tunnel (such as Cloudflare Tunnel, Tailscale Funnel, or ngrok) remains supported. Local loopback mode (`authMode: "local"`) is **not** a security boundary:
@@ -135,6 +156,7 @@ See [`wrangler.jsonc`](../wrangler.jsonc) for the baseline Worker configuration 
 | `LOREDESK_CLOUD_DOMAIN` | No | — | Cloud base hostname enabling per-desk subdomain routing (`https://<desk-slug>.<domain>/mcp`). |
 | `LOREDESK_REQUIRE_HTTPS` | No | `"true"` | Enforce HTTPS on all Cloud requests (plain HTTP rejected with `426 Upgrade Required`). Set `"false"` only for local tests. |
 | `LOREDESK_CORS_ORIGINS` | No | `"*"` | CORS policy for remote MCP clients: `"*"`, `"none"`, or comma-separated `http(s)` origins (no blind reflection). |
+| `LOREDESK_CLOUD_CONTROL_PLANE` | No | `"false"` | Enable PostgreSQL control-plane desk and entitlement resolution (`020_cloud_plans.sql`) for per-desk routes. |
 | `LOREDESK_TENANT_ID` | Conditional | — | Static tenant ID when neither per-desk routing nor `resolveTenantId` is configured. |
 
 \* One of `HYPERDRIVE` or `LOREDESK_DATABASE_URL` must be configured.

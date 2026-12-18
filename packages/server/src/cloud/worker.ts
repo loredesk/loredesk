@@ -1,6 +1,8 @@
 import { createDesk, openPostgresStorage } from "@loredesk/core";
 import type { AuthMode } from "../actor.js";
 import { createApp } from "../app.js";
+import { BillingWebhookError, processBillingWebhook } from "./billing.js";
+import { type CloudDeskRuntimeResolution, createCloudControlPlane } from "./control-plane.js";
 import {
   applyCloudResponseHeaders,
   type CorsConfig,
@@ -14,10 +16,12 @@ import {
   resolveOAuthAccessToken,
   resolveOAuthUrls,
 } from "./oauth.js";
+import { requireEntitlement } from "./plans.js";
 import { isHttpsRequest, normalizeCloudDomain, resolveCloudDeskRoute } from "./routing.js";
 import type {
   CloudflareWorkerHandler,
   CreateCloudflareWorkerOptions,
+  WorkerControlPlaneStorageConfig,
   WorkerEnv,
   WorkerExecutionContext,
   WorkerStorageConfig,
@@ -25,6 +29,7 @@ import type {
 
 const DEFAULT_MAX_CONNECTIONS_PER_REQUEST = 1;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
+const DEFAULT_BILLING_WEBHOOK_PATH = "/_cloud/billing/webhook";
 
 function jsonError(
   status: number,
@@ -93,6 +98,10 @@ export function createCloudflareWorker(
 ): CloudflareWorkerHandler {
   const createStorage =
     options.storageFactory ?? ((config: WorkerStorageConfig) => openPostgresStorage(config));
+  const createControlPlaneStorage =
+    options.controlPlaneStorageFactory ??
+    ((config: WorkerControlPlaneStorageConfig) => openPostgresStorage(config));
+  const billingWebhookPath = options.billingWebhookPath ?? DEFAULT_BILLING_WEBHOOK_PATH;
 
   return {
     async fetch(
@@ -160,6 +169,86 @@ export function createCloudflareWorker(
         return handleCorsPreflight(request, corsConfig);
       }
 
+      const requestUrl = new URL(request.url);
+      if (options.billingProvider !== undefined && requestUrl.pathname === billingWebhookPath) {
+        if (request.method !== "POST") {
+          return finalizeBase(
+            jsonError(405, "METHOD_NOT_ALLOWED", "Billing webhook endpoint requires POST.", {
+              Allow: "POST",
+            }),
+          );
+        }
+
+        const connectionString =
+          env.HYPERDRIVE?.connectionString?.trim() || env.LOREDESK_DATABASE_URL?.trim();
+        if (!connectionString) {
+          return finalizeBase(
+            jsonError(
+              500,
+              "INTERNAL",
+              "PostgreSQL connection string (HYPERDRIVE binding) is not configured.",
+            ),
+          );
+        }
+
+        const rawBody = await request.text();
+        const sigHeaderName = options.billingProvider.signatureHeaderName ?? "stripe-signature";
+        const signatureHeader = request.headers.get(sigHeaderName);
+        const nowMs = options.clock ? Date.parse(options.clock.now()) : undefined;
+        const schema = env.LOREDESK_POSTGRES_SCHEMA?.trim() || undefined;
+
+        const cpStorage = createControlPlaneStorage({
+          connectionString,
+          tenantId: null,
+          max: 1,
+          idleTimeoutMillis: 0,
+          connectionTimeoutMillis: options.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
+          ...(schema !== undefined ? { schema } : {}),
+          ...(options.lockTimeoutMs !== undefined ? { lockTimeoutMs: options.lockTimeoutMs } : {}),
+          ...(options.statementTimeoutMs !== undefined
+            ? { statementTimeoutMs: options.statementTimeoutMs }
+            : {}),
+        });
+        let webhookFailed = false;
+        try {
+          const controlPlane = createCloudControlPlane({
+            storage: cpStorage,
+            ...(options.clock !== undefined ? { clock: options.clock } : {}),
+          });
+          const result = await processBillingWebhook({
+            provider: options.billingProvider,
+            controlPlane,
+            rawBody,
+            signatureHeader,
+            ...(nowMs !== undefined && Number.isFinite(nowMs) ? { nowMs } : {}),
+          });
+          return finalizeBase(
+            Response.json(
+              {
+                ok: true,
+                duplicate: result.duplicate,
+                applied: result.applied,
+                eventId: result.eventId,
+                eventType: result.eventType,
+              },
+              { status: 200 },
+            ),
+          );
+        } catch (error) {
+          if (error instanceof BillingWebhookError) {
+            return finalizeBase(jsonError(error.status, error.code, error.message));
+          }
+          webhookFailed = true;
+          throw error;
+        } finally {
+          if (webhookFailed) {
+            await cpStorage.close().catch(() => {});
+          } else {
+            await cpStorage.close();
+          }
+        }
+      }
+
       const rawCloudDomain =
         options.cloudDomain !== undefined ? options.cloudDomain : env.LOREDESK_CLOUD_DOMAIN;
       const cloudDomain = normalizeCloudDomain(rawCloudDomain);
@@ -184,7 +273,9 @@ export function createCloudflareWorker(
       const effectiveRequest = route.kind === "desk" ? route.rewrittenRequest : request;
       const publicUrl = options.publicUrl ?? (env.LOREDESK_PUBLIC_URL?.trim() || undefined);
       const oauthEnabled = options.oauth?.enabled ?? true;
-      const oauthUrls = oauthEnabled ? resolveOAuthUrls(request, route, publicUrl) : undefined;
+      const oauthUrls = oauthEnabled
+        ? resolveOAuthUrls(request, route, publicUrl, trustProxy)
+        : undefined;
       const resourceMetadataUrl = oauthUrls?.resourceMetadataUrl;
       const finalize = (res: Response): Response =>
         applyCloudResponseHeaders(request, res, corsConfig, resourceMetadataUrl);
@@ -201,7 +292,25 @@ export function createCloudflareWorker(
         }
       }
 
+      let useControlPlane: boolean;
+      if (options.useControlPlane !== undefined) {
+        useControlPlane = options.useControlPlane;
+      } else {
+        const parsedControlPlane = parseEnvBoolean(env.LOREDESK_CLOUD_CONTROL_PLANE);
+        if (parsedControlPlane === "invalid") {
+          return finalize(
+            jsonError(
+              500,
+              "INTERNAL",
+              "Invalid LOREDESK_CLOUD_CONTROL_PLANE: expected 'true', 'false', '1', or '0'.",
+            ),
+          );
+        }
+        useControlPlane = parsedControlPlane ?? false;
+      }
+
       let resolvedTenantId: string | null | undefined;
+      let deskRuntime: CloudDeskRuntimeResolution | undefined;
       if (options.resolveTenantId) {
         resolvedTenantId = await options.resolveTenantId(
           effectiveRequest,
@@ -209,15 +318,100 @@ export function createCloudflareWorker(
           route.kind === "desk" ? { deskSlug: route.deskSlug } : undefined,
         );
       } else if (route.kind === "desk") {
-        resolvedTenantId = options.resolveDeskTenant
-          ? await options.resolveDeskTenant(route.deskSlug, effectiveRequest, env)
-          : route.deskSlug;
+        if (options.resolveDeskRuntime) {
+          deskRuntime =
+            (await options.resolveDeskRuntime(route.deskSlug, effectiveRequest, env)) ?? undefined;
+          resolvedTenantId = deskRuntime?.tenantId;
+        } else if (useControlPlane) {
+          const cpConnString =
+            env.HYPERDRIVE?.connectionString?.trim() || env.LOREDESK_DATABASE_URL?.trim();
+          if (!cpConnString) {
+            return finalize(
+              jsonError(
+                500,
+                "INTERNAL",
+                "PostgreSQL connection string (HYPERDRIVE binding) is not configured.",
+              ),
+            );
+          }
+          const cpSchema = env.LOREDESK_POSTGRES_SCHEMA?.trim() || undefined;
+          const cpStorage = createControlPlaneStorage({
+            connectionString: cpConnString,
+            tenantId: null,
+            max: 1,
+            idleTimeoutMillis: 0,
+            connectionTimeoutMillis:
+              options.connectionTimeoutMillis ?? DEFAULT_CONNECTION_TIMEOUT_MS,
+            ...(cpSchema !== undefined ? { schema: cpSchema } : {}),
+            ...(options.lockTimeoutMs !== undefined
+              ? { lockTimeoutMs: options.lockTimeoutMs }
+              : {}),
+            ...(options.statementTimeoutMs !== undefined
+              ? { statementTimeoutMs: options.statementTimeoutMs }
+              : {}),
+          });
+          let cpFailed = false;
+          try {
+            const controlPlane = createCloudControlPlane({
+              storage: cpStorage,
+              ...(options.clock !== undefined ? { clock: options.clock } : {}),
+            });
+            deskRuntime = (await controlPlane.resolveDeskRuntime(route.deskSlug)) ?? undefined;
+            resolvedTenantId = deskRuntime?.tenantId;
+          } catch (error) {
+            cpFailed = true;
+            throw error;
+          } finally {
+            if (cpFailed) {
+              await cpStorage.close().catch(() => {});
+            } else {
+              await cpStorage.close();
+            }
+          }
+        } else {
+          resolvedTenantId = options.resolveDeskTenant
+            ? await options.resolveDeskTenant(route.deskSlug, effectiveRequest, env)
+            : route.deskSlug;
+        }
       } else {
         resolvedTenantId = env.LOREDESK_TENANT_ID;
       }
 
       if (!isValidTenantId(resolvedTenantId)) {
         return finalize(jsonError(401, "UNAUTHORIZED", "Missing or invalid tenant context."));
+      }
+
+      if (deskRuntime !== undefined) {
+        if (deskRuntime.deskStatus === "suspended" || !deskRuntime.entitlements.deskAccessible) {
+          return finalize(
+            jsonError(
+              402,
+              "ACCOUNT_SUSPENDED",
+              "This Cloud account or desk is suspended. Restore billing status to regain access.",
+            ),
+          );
+        }
+        if (deskRuntime.deskStatus === "archived") {
+          return finalize(
+            jsonError(
+              403,
+              "DESK_ARCHIVED",
+              "This Cloud desk is archived and no longer accepts requests.",
+            ),
+          );
+        }
+        if (options.requiredEntitlement !== undefined) {
+          const requiredFeature =
+            typeof options.requiredEntitlement === "function"
+              ? options.requiredEntitlement(effectiveRequest)
+              : options.requiredEntitlement;
+          if (requiredFeature !== null) {
+            const denied = requireEntitlement(deskRuntime.entitlements, requiredFeature);
+            if (denied !== null) {
+              return finalize(denied);
+            }
+          }
+        }
       }
 
       const connectionString =
