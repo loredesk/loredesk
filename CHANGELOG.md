@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Composite GitHub Action (`action.yml` + zero-dependency `action/run.mjs`) wrapping `loredesk import` and `loredesk export` for syncing Markdown/OKF folders with a Loredesk desk in CI: imports as a single revertible `import` change, exports an Obsidian-openable OKF bundle without committing or pushing, exposes `change`/`concepts`/`created`/`updated`/`skipped`/`files` outputs via `GITHUB_OUTPUT`, checks Node.js >= 22.16 without external `uses:` actions, passes all inputs via `env:` (never `${{ }}` in `run:`), validates `loredesk-version` (semver, dist-tag, or `local` for dev builds) before installing with `--ignore-scripts`, confines `path`/`db` inside `GITHUB_WORKSPACE` (blocking traversal, symlinks outside the workspace, leading `-`, NUL/newlines, and flag/shell injection), and adds usage/security docs in `docs/github-action.md` (#57).
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
