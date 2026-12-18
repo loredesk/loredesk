@@ -1,5 +1,6 @@
 import { LoredeskError } from "../errors.js";
 import { parseChangeId } from "../ids.js";
+import { jsonExtractText } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { loadRevisionState } from "./revisions.js";
 import type { ConceptState } from "./types.js";
@@ -143,6 +144,7 @@ export async function publicConceptAt(
   id: string,
   changeId?: number,
 ): Promise<HistoricalConcept | undefined> {
+  const snapshotStatus = jsonExtractText(db.dialect, "r.snapshot", "status");
   const row =
     changeId !== undefined
       ? await db.get<{
@@ -159,7 +161,7 @@ export async function publicConceptAt(
            JOIN changes c ON c.id = r.change_id
            WHERE r.concept_id = ?
              AND r.change_id <= ?
-             AND (r.snapshot IS NULL OR COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft')
+             AND (r.snapshot IS NULL OR COALESCE(${snapshotStatus}, 'published') <> 'draft')
            ORDER BY r.version DESC LIMIT 1`,
           [id, changeId],
         )
@@ -176,7 +178,7 @@ export async function publicConceptAt(
            FROM concept_revisions r
            JOIN changes c ON c.id = r.change_id
            WHERE r.concept_id = ?
-             AND (r.snapshot IS NULL OR COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft')
+             AND (r.snapshot IS NULL OR COALESCE(${snapshotStatus}, 'published') <> 'draft')
            ORDER BY r.version DESC LIMIT 1`,
           [id],
         );
@@ -198,12 +200,13 @@ export async function publicConceptsAt(
   db: Storage,
   changeId: number,
 ): Promise<HistoricalConcept[]> {
+  const snapshotStatus = jsonExtractText(db.dialect, "snapshot", "status");
   const rows = await db.all<{ concept_id: string }>(
     `SELECT DISTINCT concept_id
      FROM concept_revisions
      WHERE change_id <= ?
        AND snapshot IS NOT NULL
-       AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+       AND COALESCE(${snapshotStatus}, 'published') <> 'draft'
      ORDER BY concept_id`,
     [changeId],
   );

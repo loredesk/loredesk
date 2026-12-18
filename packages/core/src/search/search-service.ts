@@ -19,6 +19,7 @@ import {
   resolveAsOf,
 } from "../concepts/asof.js";
 import type { ConceptStatus } from "../frontmatter.js";
+import { type Dialect, jsonArrayContains } from "../storage/dialect.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import {
   makeSnippet,
@@ -107,7 +108,7 @@ interface Doc {
   status: ConceptStatus;
 }
 
-function filterSql(filters: SearchFilters): { sql: string; params: SqlValue[] } {
+function filterSql(dialect: Dialect, filters: SearchFilters): { sql: string; params: SqlValue[] } {
   const clauses = [`c.status IN (${filters.statuses.map(() => "?").join(", ")})`];
   const params: SqlValue[] = [...filters.statuses];
   if (filters.type !== undefined) {
@@ -115,7 +116,7 @@ function filterSql(filters: SearchFilters): { sql: string; params: SqlValue[] } 
     params.push(filters.type);
   }
   for (const tag of filters.tags) {
-    clauses.push("EXISTS (SELECT 1 FROM json_each(c.tags) WHERE json_each.value = ?)");
+    clauses.push(jsonArrayContains(dialect, "c.tags", "?"));
     params.push(tag);
   }
   if (filters.under !== undefined) {
@@ -154,9 +155,11 @@ export function ftsWordRetriever(storage: Storage): Retriever {
   return {
     name: "fts-word",
     async retrieve({ terms, filters, limit, aclSql, isVisible }) {
+      // PostgreSQL FTS retrievers are deferred to #63.
+      if (storage.dialect === "postgres") return [];
       const match = wordMatchExpression(terms);
       if (match === undefined) return [];
-      const where = filterSql(filters);
+      const where = filterSql(storage.dialect, filters);
       if (isVisible && !aclSql) {
         const rows = await storage.all<{ id: string }>(
           `SELECT c.id FROM concepts_fts f
@@ -195,10 +198,12 @@ export function ftsTrigramRetriever(storage: Storage): Retriever {
   return {
     name: "fts-trigram",
     async retrieve({ terms, filters, limit, aclSql, isVisible }) {
+      // PostgreSQL FTS retrievers are deferred to #63.
+      if (storage.dialect === "postgres") return [];
       const long = terms.filter((t) => [...t].length >= 3);
       const match = trigramMatchExpression(long);
       if (match === undefined) return [];
-      const where = filterSql(filters);
+      const where = filterSql(storage.dialect, filters);
       if (isVisible && !aclSql) {
         const rows = await storage.all<Doc>(
           `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f

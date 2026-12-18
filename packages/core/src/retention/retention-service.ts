@@ -740,7 +740,10 @@ export class RetentionService {
               );
             }
             const { hash, data } = hashAndCompressBody(body);
-            await tx.run("INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)", [hash, data]);
+            await tx.run("INSERT INTO blobs (hash, data) VALUES (?, ?) ON CONFLICT DO NOTHING", [
+              hash,
+              data,
+            ]);
             await tx.run(
               `UPDATE concept_revisions
                SET body_hash = ?, body_delta = NULL

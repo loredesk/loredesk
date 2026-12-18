@@ -1,7 +1,6 @@
 import { createFakeClock, type FakeClock } from "./clock.js";
 import { ChangeService } from "./concepts/change-service.js";
-import { loadBundledMigrations, migrate } from "./storage/migrate.js";
-import { openSqliteStorage } from "./storage/sqlite.js";
+import { openDatabase } from "./storage/open.js";
 import type { Storage } from "./storage/types.js";
 
 export interface TestDesk {
@@ -10,11 +9,15 @@ export interface TestDesk {
   changes: ChangeService;
 }
 
+/** True when running under the PostgreSQL Vitest harness (`vitest.postgres.config.ts`). */
+export function isPostgresTestDialect(): boolean {
+  return process.env.LOREDESK_TEST_DIALECT === "postgres";
+}
+
 /** In-memory desk with a fake clock, for tests. */
 export async function createTestDesk(start = "2026-12-01T09:00:00.000Z"): Promise<TestDesk> {
-  const storage = openSqliteStorage();
   const clock = createFakeClock(start);
-  await migrate(storage, await loadBundledMigrations(), clock.now);
+  const storage = await openDatabase({ path: ":memory:", clock });
   return { storage, clock, changes: new ChangeService({ storage, clock }) };
 }
 

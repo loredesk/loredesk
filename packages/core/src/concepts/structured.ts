@@ -59,12 +59,10 @@ export interface ReadyTransition {
 export async function ensureActor(tx: Storage, actor: string, at: string): Promise<void> {
   const ref = parseActorId(actor);
   // Local single-user mode: actors are created on first use.
-  await tx.run("INSERT OR IGNORE INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?)", [
-    ref.id,
-    ref.kind,
-    ref.slug,
-    at,
-  ]);
+  await tx.run(
+    "INSERT INTO actors (id, kind, name, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+    [ref.id, ref.kind, ref.slug, at],
+  );
 }
 
 export async function loadTaskRow(db: Storage, id: string): Promise<TaskRow | undefined> {
@@ -92,7 +90,7 @@ async function hasDependencyPath(db: Storage, fromId: string, toId: string): Pro
   if (fromId === toId) return true;
   const hit = await db.get<{ hit: number }>(
     `WITH RECURSIVE deps(id) AS (
-       SELECT ?
+       SELECT d.depends_on FROM task_deps d WHERE d.task_id = ?
        UNION
        SELECT d.depends_on FROM task_deps d JOIN deps ON d.task_id = deps.id
      )

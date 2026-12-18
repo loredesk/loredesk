@@ -176,6 +176,18 @@ export interface OpenDatabaseOptions {
   busyTimeoutMs?: number;
 }
 
+export type MemoryDatabaseOpener = (options: OpenDatabaseOptions) => Promise<Storage>;
+
+let memoryDatabaseOpenerForTests: MemoryDatabaseOpener | undefined;
+
+/**
+ * Registers a test-only opener for in-memory `openDatabase()` calls (`path` omitted or `:memory:`).
+ * When unset (production and default SQLite test runs), `openDatabase()` opens SQLite directly.
+ */
+export function setMemoryDatabaseOpenerForTests(opener: MemoryDatabaseOpener | undefined): void {
+  memoryDatabaseOpenerForTests = opener;
+}
+
 function isSqliteLockError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if ("errcode" in error && typeof error.errcode === "number") {
@@ -188,6 +200,9 @@ function isSqliteLockError(error: unknown): boolean {
 /** Opens a SQLite desk and applies pending migrations (done at every startup). */
 export async function openDatabase(options: OpenDatabaseOptions = {}): Promise<Storage> {
   const path = options.path ?? ":memory:";
+  if (memoryDatabaseOpenerForTests !== undefined && isInMemoryPath(path)) {
+    return memoryDatabaseOpenerForTests(options);
+  }
   const busyTimeoutMs = normalizeBusyTimeoutMs(options.busyTimeoutMs);
   const clock = options.clock ?? systemClock;
   let storage: Storage | undefined;

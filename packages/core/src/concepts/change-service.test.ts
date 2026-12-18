@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDesk } from "../desk.js";
+import { linksOrderColumn } from "../storage/dialect.js";
 import { TaskService } from "../tasks/task-service.js";
-import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
+import { createTestDesk, errorCode, isPostgresTestDialect, type TestDesk } from "../testing.js";
 import { ChangeService, readConcepts } from "./change-service.js";
 
 let desk: TestDesk;
@@ -219,7 +220,9 @@ describe("links and backlinks", () => {
     read = await desk.changes.read({ ids: ["notes/b"], with_backlinks: true });
     expect(read.concepts[0]?.backlinks).toEqual([]);
     expect(
-      await desk.storage.all("SELECT dst, label FROM links WHERE src = 'notes/a' ORDER BY rowid"),
+      await desk.storage.all(
+        `SELECT dst, label FROM links WHERE src = 'notes/a' ORDER BY ${linksOrderColumn(desk.storage.dialect)}`,
+      ),
     ).toEqual([
       { dst: "notes/c", label: "C" },
       { dst: "other/d", label: "D" },
@@ -269,7 +272,8 @@ describe("links and backlinks", () => {
   });
 });
 
-describe("full-text index", () => {
+// Deferred to #63 (PostgreSQL FTS)
+describe.skipIf(isPostgresTestDialect())("full-text index", () => {
   it("finds updated text and not removed text", async () => {
     await desk.changes.write(AGENT, {
       id: "company/pricing",
@@ -676,45 +680,49 @@ describe("link weight and kind preservation", () => {
     ]);
   });
 
-  it("preserves NULL link labels and their weight/kind when rewriting a concept keeping that link", async () => {
-    await desk.changes.write(AGENT, {
-      id: "notes/a",
-      type: "Note",
-      body: "Initial body without links.",
-    });
-    // Insert a link row with label NULL directly (e.g. from legacy or external SQL writes).
-    await desk.storage.run(
-      "INSERT INTO links (src, dst, label, weight, kind) VALUES ('notes/a', 'notes/b', NULL, 0.88, 'supports')",
-    );
+  // SQLite-only: PostgreSQL PRIMARY KEY (src, dst, label) forbids NULL labels (label defaults to '').
+  it.skipIf(isPostgresTestDialect())(
+    "preserves NULL link labels and their weight/kind when rewriting a concept keeping that link",
+    async () => {
+      await desk.changes.write(AGENT, {
+        id: "notes/a",
+        type: "Note",
+        body: "Initial body without links.",
+      });
+      // Insert a link row with label NULL directly (e.g. from legacy or external SQL writes).
+      await desk.storage.run(
+        "INSERT INTO links (src, dst, label, weight, kind) VALUES ('notes/a', 'notes/b', NULL, 0.88, 'supports')",
+      );
 
-    // Rewrite keeping the unlabelled link ([](./b.md) extracts label ""); NULL row stays untouched.
-    await desk.changes.write(AGENT, {
-      id: "notes/a",
-      type: "Note",
-      body: "Updated body keeping [](./b.md) and adding [C](./c.md).",
-      expected_version: 1,
-    });
-    expect(await linksFrom("notes/a")).toEqual([
-      { dst: "notes/b", label: null, weight: 0.88, kind: "supports" },
-      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
-    ]);
+      // Rewrite keeping the unlabelled link ([](./b.md) extracts label ""); NULL row stays untouched.
+      await desk.changes.write(AGENT, {
+        id: "notes/a",
+        type: "Note",
+        body: "Updated body keeping [](./b.md) and adding [C](./c.md).",
+        expected_version: 1,
+      });
+      expect(await linksFrom("notes/a")).toEqual([
+        { dst: "notes/b", label: null, weight: 0.88, kind: "supports" },
+        { dst: "notes/c", label: "C", weight: 0.5, kind: null },
+      ]);
 
-    // Removing the link deletes the NULL-label row cleanly and snapshots its metadata.
-    const removed = await desk.changes.write(AGENT, {
-      id: "notes/a",
-      type: "Note",
-      body: "Only [C](./c.md) remains.",
-      expected_version: 2,
-    });
-    expect(await linksFrom("notes/a")).toEqual([
-      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
-    ]);
+      // Removing the link deletes the NULL-label row cleanly and snapshots its metadata.
+      const removed = await desk.changes.write(AGENT, {
+        id: "notes/a",
+        type: "Note",
+        body: "Only [C](./c.md) remains.",
+        expected_version: 2,
+      });
+      expect(await linksFrom("notes/a")).toEqual([
+        { dst: "notes/c", label: "C", weight: 0.5, kind: null },
+      ]);
 
-    // Reverting restores the link with its saved weight and kind.
-    await desk.changes.revert("human:patryk", removed.change);
-    expect(await linksFrom("notes/a")).toEqual([
-      { dst: "notes/b", label: "", weight: 0.88, kind: "supports" },
-      { dst: "notes/c", label: "C", weight: 0.5, kind: null },
-    ]);
-  });
+      // Reverting restores the link with its saved weight and kind.
+      await desk.changes.revert("human:patryk", removed.change);
+      expect(await linksFrom("notes/a")).toEqual([
+        { dst: "notes/b", label: "", weight: 0.88, kind: "supports" },
+        { dst: "notes/c", label: "C", weight: 0.5, kind: null },
+      ]);
+    },
+  );
 });

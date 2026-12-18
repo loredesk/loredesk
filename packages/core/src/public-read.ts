@@ -93,6 +93,12 @@ import type {
   SearchResult,
   SearchService,
 } from "./search/search-service.js";
+import {
+  type Dialect,
+  jsonExtractText,
+  linksOrderColumn,
+  stringPosition,
+} from "./storage/dialect.js";
 import type { Storage } from "./storage/types.js";
 import { type OrientResult, RECENT_CHANGES } from "./tasks/inbox-service.js";
 import { isFinished } from "./tasks/state.js";
@@ -139,14 +145,26 @@ const PUBLIC_EVENT_KINDS = [
 const PUBLIC_EVENT_KIND_SET: ReadonlySet<string> = new Set(PUBLIC_EVENT_KINDS);
 const PUBLIC_EVENT_KINDS_SQL = PUBLIC_EVENT_KINDS.map((k) => `'${k}'`).join(", ");
 
+function snapshotStatus(dialect: Dialect, col: string): string {
+  return jsonExtractText(dialect, col, "status");
+}
+
+function snapshotNotDraftSql(dialect: Dialect, col: string): string {
+  return `COALESCE(${snapshotStatus(dialect, col)}, 'published') <> 'draft'`;
+}
+
+function payloadField(dialect: Dialect, col: string, field: string): string {
+  return jsonExtractText(dialect, col, field);
+}
+
 /**
  * SQL predicate matching a `concept_revisions` row (with table alias `alias`) that is
  * publicly visible: either a non-draft snapshot, or a tombstone whose immediately
  * preceding non-draft/tombstone revision was a non-draft snapshot (never a draft delete).
  */
-function publicRevisionSql(alias: string): string {
+function publicRevisionSql(dialect: Dialect, alias: string): string {
   return `(
-    (${alias}.snapshot IS NOT NULL AND COALESCE(json_extract(${alias}.snapshot, '$.status'), 'published') <> 'draft')
+    (${alias}.snapshot IS NOT NULL AND ${snapshotNotDraftSql(dialect, `${alias}.snapshot`)})
     OR (
       ${alias}.snapshot IS NULL
       AND EXISTS (
@@ -156,7 +174,7 @@ function publicRevisionSql(alias: string): string {
             SELECT MAX(p2.version) FROM concept_revisions p2
             WHERE p2.concept_id = ${alias}.concept_id
               AND p2.version < ${alias}.version
-              AND (p2.snapshot IS NULL OR COALESCE(json_extract(p2.snapshot, '$.status'), 'published') <> 'draft')
+              AND (p2.snapshot IS NULL OR ${snapshotNotDraftSql(dialect, "p2.snapshot")})
           )
           AND prev.snapshot IS NOT NULL
       )
@@ -168,11 +186,11 @@ function publicRevisionSql(alias: string): string {
  * SQL predicate matching a `changes` row (with alias `changeAlias`) that touched at least
  * one publicly visible revision.
  */
-function publicChangeExistsSql(changeAlias: string): string {
+function publicChangeExistsSql(dialect: Dialect, changeAlias: string): string {
   return `EXISTS (
     SELECT 1 FROM concept_revisions r
     WHERE r.change_id = ${changeAlias}.id
-      AND ${publicRevisionSql("r")}
+      AND ${publicRevisionSql(dialect, "r")}
   )`;
 }
 
@@ -181,24 +199,23 @@ function publicChangeExistsSql(changeAlias: string): string {
  * least one hidden (draft or draft-tombstone) revision. Mixed changes must never expose
  * their combined raw `changes.message`.
  */
-function hasHiddenRevisionSql(changeAlias: string): string {
+function hasHiddenRevisionSql(dialect: Dialect, changeAlias: string): string {
   return `EXISTS (
     SELECT 1 FROM concept_revisions hr
     WHERE hr.change_id = ${changeAlias}.id
-      AND NOT ${publicRevisionSql("hr")}
+      AND NOT ${publicRevisionSql(dialect, "hr")}
   )`;
 }
 
-const PUBLIC_CHANGE_EXISTS_SQL = publicChangeExistsSql("ch");
-const HAS_HIDDEN_REVISION_SQL = hasHiddenRevisionSql("ch");
-
 /** SQL predicate matching concept ids that have at least one non-draft non-deleted revision. */
-const CONCEPT_HAS_PUBLIC_REVISION_SQL = `EXISTS (
+function conceptHasPublicRevisionSql(dialect: Dialect): string {
+  return `EXISTS (
   SELECT 1 FROM concept_revisions r
   WHERE r.concept_id = e.concept_id
     AND r.snapshot IS NOT NULL
-    AND COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft'
+    AND ${snapshotNotDraftSql(dialect, "r.snapshot")}
 )`;
+}
 
 function uniqueInOrder(values: Iterable<string>): string[] {
   return [...new Set(values)];
@@ -306,17 +323,18 @@ async function loadRedactionContext(
   db: Storage,
   acl: AclView | null = null,
 ): Promise<RedactionContext> {
+  const dialect = db.dialect;
   const [publicIdRows, draftIdRows, tokenHashRows, allRevIdRows, exposedTaskRows] =
     await Promise.all([
       db.all<{ concept_id: string }>(
         `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
-         AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'`,
+         AND ${snapshotNotDraftSql(dialect, "snapshot")}`,
       ),
       db.all<{ concept_id: string }>(
         `SELECT DISTINCT concept_id FROM concept_revisions
        WHERE snapshot IS NOT NULL
-         AND json_extract(snapshot, '$.status') = 'draft'`,
+         AND ${snapshotStatus(dialect, "snapshot")} = 'draft'`,
       ),
       db.all<{ token_hash: string }>("SELECT token_hash FROM actors WHERE token_hash IS NOT NULL"),
       acl !== null
@@ -327,16 +345,16 @@ async function loadRedactionContext(
             // Project of the latest non-draft revision: the state anonymous readers are shown
             // (live published state, published fallback behind a pending draft, or last state
             // of a deleted task).
-            `SELECT r.concept_id AS concept_id, json_extract(r.snapshot, '$.task.project') AS project_id
+            `SELECT r.concept_id AS concept_id, ${jsonExtractText(dialect, "r.snapshot", "task.project")} AS project_id
            FROM concept_revisions r
            WHERE r.snapshot IS NOT NULL
-             AND json_extract(r.snapshot, '$.task') IS NOT NULL
-             AND COALESCE(json_extract(r.snapshot, '$.status'), 'published') <> 'draft'
+             AND ${jsonExtractText(dialect, "r.snapshot", "task")} IS NOT NULL
+             AND ${snapshotNotDraftSql(dialect, "r.snapshot")}
              AND r.version = (
                SELECT MAX(r2.version) FROM concept_revisions r2
                WHERE r2.concept_id = r.concept_id
                  AND r2.snapshot IS NOT NULL
-                 AND COALESCE(json_extract(r2.snapshot, '$.status'), 'published') <> 'draft'
+                 AND ${snapshotNotDraftSql(dialect, "r2.snapshot")}
              )`,
           )
         : Promise.resolve([] as { concept_id: string; project_id: string | null }[]),
@@ -490,7 +508,7 @@ function createPublicConceptAclChecker(
       const rev = await db.get<{ snapshot: string }>(
         `SELECT snapshot FROM concept_revisions
          WHERE concept_id = ? AND snapshot IS NOT NULL
-           AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+           AND ${snapshotNotDraftSql(db.dialect, "snapshot")}
          ORDER BY version DESC LIMIT 1`,
         [id],
       );
@@ -528,7 +546,7 @@ async function classifyPublicChangesForAcl(
       current_status: ConceptStatus | null;
     }>(
       `SELECT r.change_id, r.concept_id, r.version, r.snapshot,
-              CASE WHEN ${publicRevisionSql("r")} THEN 1 ELSE 0 END AS is_public,
+              CASE WHEN ${publicRevisionSql(db.dialect, "r")} THEN 1 ELSE 0 END AS is_public,
               c.title AS current_title, c.status AS current_status
        FROM concept_revisions r
        LEFT JOIN concepts c ON c.id = r.concept_id
@@ -593,7 +611,7 @@ async function classifyPublicChangesForAcl(
             const prev = await db.get<{ snapshot: string | null }>(
               `SELECT snapshot FROM concept_revisions
                WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
-                 AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+                 AND ${snapshotNotDraftSql(db.dialect, "snapshot")}
                ORDER BY version DESC LIMIT 1`,
               [rev.concept_id, rev.version],
             );
@@ -669,7 +687,7 @@ async function summarizePublicChange(
      FROM concept_revisions r
      LEFT JOIN concepts c ON c.id = r.concept_id
      WHERE r.change_id = ?
-       AND ${publicRevisionSql("r")}
+       AND ${publicRevisionSql(db.dialect, "r")}
      ORDER BY r.concept_id LIMIT 4`,
     [changeId],
   );
@@ -1075,10 +1093,11 @@ export class PublicReadService {
     const counts = new Map<string, number>();
 
     if (acl === null) {
+      const slashPos = stringPosition(db.dialect, "id", "'/'");
       const sectionRows = await db.all<{ path: string; concepts: number }>(
-        `SELECT substr(id, 1, instr(id, '/') - 1) AS path, COUNT(*) AS concepts
+        `SELECT substr(id, 1, ${slashPos} - 1) AS path, COUNT(*) AS concepts
          FROM concepts
-         WHERE instr(id, '/') > 0 AND status = 'published'
+         WHERE ${slashPos} > 0 AND status = 'published'
          GROUP BY path ORDER BY path`,
       );
       for (const row of sectionRows) {
@@ -1104,9 +1123,9 @@ export class PublicReadService {
         has_hidden: number;
       }>(
         `SELECT ch.id, ch.at, ch.actor, ch.message,
-                CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
+                CASE WHEN ${hasHiddenRevisionSql(db.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden
          FROM changes ch
-         WHERE ${PUBLIC_CHANGE_EXISTS_SQL}
+         WHERE ${publicChangeExistsSql(db.dialect, "ch")}
          ORDER BY ch.id DESC LIMIT ?`,
         [RECENT_CHANGES],
       );
@@ -1139,7 +1158,7 @@ export class PublicReadService {
     const canReadPublicConcept = createPublicConceptAclChecker(db, acl, visibility);
     const [publishedRows, fallbacks] = await Promise.all([
       db.all<{ id: string }>(
-        "SELECT id FROM concepts WHERE instr(id, '/') > 0 AND status = 'published'",
+        `SELECT id FROM concepts WHERE ${stringPosition(db.dialect, "id", "'/'")} > 0 AND status = 'published'`,
       ),
       fallbackPublicConcepts(db),
     ]);
@@ -1166,7 +1185,7 @@ export class PublicReadService {
     let cursorId: number | undefined;
     const recent_changes: OrientResult["recent_changes"] = [];
     while (recent_changes.length < RECENT_CHANGES) {
-      const clauses = [PUBLIC_CHANGE_EXISTS_SQL];
+      const clauses = [publicChangeExistsSql(db.dialect, "ch")];
       const params: number[] = [];
       if (cursorId !== undefined) {
         clauses.push("ch.id < ?");
@@ -1278,7 +1297,7 @@ export class PublicReadService {
             `SELECT DISTINCT concept_id FROM concept_revisions
              WHERE change_id <= ?
                AND snapshot IS NOT NULL
-               AND json_extract(snapshot, '$.status') = 'draft'`,
+               AND ${snapshotStatus(db.dialect, "snapshot")} = 'draft'`,
             [changeId],
           ),
         ]);
@@ -1525,7 +1544,7 @@ export class PublicReadService {
           bodyLinks.filter((l) => !resolvesToDraft(l.url, id, currentDraftCtx)).map((l) => l.dst),
         );
         const links = await db.all<{ dst: string }>(
-          "SELECT dst FROM links WHERE src = ? ORDER BY rowid",
+          `SELECT dst FROM links WHERE src = ? ORDER BY ${linksOrderColumn(db.dialect)}`,
           [id],
         );
         publicLinks = uniqueInOrder(
@@ -1710,7 +1729,7 @@ export class PublicReadService {
       has_hidden: number;
     }>(
       `SELECT r.version, r.change_id, r.snapshot, ch.at, ch.actor, ch.kind, ch.message,
-              CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden
+              CASE WHEN ${hasHiddenRevisionSql(this.#storage.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden
        FROM concept_revisions r
        JOIN changes ch ON ch.id = r.change_id
        WHERE r.concept_id = ?
@@ -2020,7 +2039,7 @@ export class PublicReadService {
     const db = this.#storage;
     const acl = await loadAnonymousAcl(db);
     const ctx = await loadRedactionContext(db, acl);
-    const baseClauses: string[] = [PUBLIC_CHANGE_EXISTS_SQL];
+    const baseClauses: string[] = [publicChangeExistsSql(db.dialect, "ch")];
     const baseParams: (string | number)[] = [];
     if (query.actor !== undefined) {
       baseClauses.push("ch.actor = ?");
@@ -2067,9 +2086,9 @@ export class PublicReadService {
         reverts_public: number;
       }>(
         `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
-                CASE WHEN ${HAS_HIDDEN_REVISION_SQL} THEN 1 ELSE 0 END AS has_hidden,
+                CASE WHEN ${hasHiddenRevisionSql(db.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden,
                 CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
-                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
+                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql(db.dialect, "rev")}
                 ) THEN 1 ELSE 0 END AS reverts_public
          FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
         params,
@@ -2145,7 +2164,7 @@ export class PublicReadService {
       }>(
         `SELECT ch.id, ch.at, ch.actor, ch.kind, ch.message, ch.reverts,
                 CASE WHEN ch.reverts IS NOT NULL AND EXISTS (
-                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql("rev")}
+                  SELECT 1 FROM changes rev WHERE rev.id = ch.reverts AND ${publicChangeExistsSql(db.dialect, "rev")}
                 ) THEN 1 ELSE 0 END AS reverts_public
          FROM changes ch ${where} ORDER BY ch.id DESC LIMIT ?`,
         params,
@@ -2211,11 +2230,12 @@ export class PublicReadService {
       return [];
     }
 
+    const dialect = db.dialect;
     const baseClauses: string[] = [
       `e.kind IN (${PUBLIC_EVENT_KINDS_SQL})`,
-      "NOT (e.kind = 'concept.written' AND json_extract(e.payload, '$.status') = 'draft')",
-      "NOT (e.kind = 'concept.status_changed' AND (json_extract(e.payload, '$.from') = 'draft' OR json_extract(e.payload, '$.to') = 'draft'))",
-      `(e.concept_id IS NULL OR ${CONCEPT_HAS_PUBLIC_REVISION_SQL})`,
+      `NOT (e.kind = 'concept.written' AND ${payloadField(dialect, "e.payload", "status")} = 'draft')`,
+      `NOT (e.kind = 'concept.status_changed' AND (${payloadField(dialect, "e.payload", "from")} = 'draft' OR ${payloadField(dialect, "e.payload", "to")} = 'draft'))`,
+      `(e.concept_id IS NULL OR ${conceptHasPublicRevisionSql(dialect)})`,
     ];
     const baseParams: (string | number)[] = [];
     if (query.concept_id !== undefined) {
@@ -2252,7 +2272,7 @@ export class PublicReadService {
         if (cached !== undefined) return cached;
         const hit = await db.get<{ x: number }>(
           `SELECT 1 AS x FROM concept_revisions r
-           WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql("r")}
+           WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql(dialect, "r")}
            LIMIT 1`,
           [conceptId, version],
         );
@@ -2266,7 +2286,7 @@ export class PublicReadService {
         const cached = publicChangeCache.get(changeId);
         if (cached !== undefined) return cached;
         const hit = await db.get<{ x: number }>(
-          `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${PUBLIC_CHANGE_EXISTS_SQL} LIMIT 1`,
+          `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${publicChangeExistsSql(dialect, "ch")} LIMIT 1`,
           [changeId],
         );
         const ok = hit !== undefined;
@@ -2318,7 +2338,7 @@ export class PublicReadService {
       if (cached !== undefined) return cached;
       const rev = await db.get<{ snapshot: string | null }>(
         `SELECT r.snapshot FROM concept_revisions r
-         WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql("r")}
+         WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql(dialect, "r")}
          LIMIT 1`,
         [conceptId, version],
       );
@@ -2333,7 +2353,7 @@ export class PublicReadService {
         const prev = await db.get<{ snapshot: string }>(
           `SELECT snapshot FROM concept_revisions
            WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
-             AND COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'
+             AND ${snapshotNotDraftSql(dialect, "snapshot")}
            ORDER BY version DESC LIMIT 1`,
           [conceptId, version],
         );

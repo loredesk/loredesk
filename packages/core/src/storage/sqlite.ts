@@ -68,6 +68,7 @@ export function openSqliteStorage(options: SqliteStorageOptions = {}): Storage {
 
   function txHandle(): Storage {
     const handle: Storage = {
+      dialect: "sqlite",
       run: async (sql, params) => runSync(sql, params),
       all: async <T>(sql: string, params?: readonly SqlValue[]) => allSync<T>(sql, params),
       get: async <T>(sql: string, params?: readonly SqlValue[]) => getSync<T>(sql, params),
@@ -96,6 +97,7 @@ export function openSqliteStorage(options: SqliteStorageOptions = {}): Storage {
   }
 
   return {
+    dialect: "sqlite",
     run: (sql, params) => enqueue(() => runSync(sql, params)),
     all: <T>(sql: string, params?: readonly SqlValue[]) => enqueue(() => allSync<T>(sql, params)),
     get: <T>(sql: string, params?: readonly SqlValue[]) => enqueue(() => getSync<T>(sql, params)),

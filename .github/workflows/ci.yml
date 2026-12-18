@@ -27,7 +27,7 @@ jobs:
       - run: pnpm check
 
   postgres-contract:
-    name: postgres contract (Node 22)
+    name: postgres core & server (Node 22)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -51,6 +51,6 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm vitest run packages/core/src/storage/postgres.contract.test.ts
+      - run: pnpm vitest run --config vitest.postgres.config.ts
         env:
           LOREDESK_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/loredesk_test

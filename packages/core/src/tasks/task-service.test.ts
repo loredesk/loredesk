@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
+import { jsonExtractText } from "../storage/dialect.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
 import { InboxService } from "./inbox-service.js";
 import { ProjectService } from "./project-service.js";
@@ -764,7 +765,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
 
     // Auto-completion emits task.done with auto: true for story1, story2 and epic.
     const autoDone = await desk.storage.all<{ concept_id: string; payload: string }>(
-      "SELECT concept_id, payload FROM events WHERE kind = 'task.done' AND json_extract(payload, '$.auto') = 1 ORDER BY seq",
+      `SELECT concept_id, payload FROM events WHERE kind = 'task.done' AND CAST(${jsonExtractText(desk.storage.dialect, "payload", "auto")} AS TEXT) IN ('1', 'true') ORDER BY seq`,
     );
     expect(autoDone.map((e) => [e.concept_id, JSON.parse(e.payload)])).toEqual([
       [story1.id, { title: "Login story", auto: true }],

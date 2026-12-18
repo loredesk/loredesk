@@ -12,6 +12,7 @@ import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId } from "../ids.js";
 import { extractLinks, extractLinksWithUrls } from "../links.js";
+import { jsonExtractText, linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import {
   applyGraphHealthFix,
@@ -501,13 +502,14 @@ export class GraphService {
       }
     }
 
+    const ordCol = linksOrderColumn(this.#storage.dialect);
     const linkRows = await this.#storage.all<{
       src: string;
       dst: string;
       label: string | null;
       weight: number;
       kind: string | null;
-    }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
+    }>(`SELECT src, dst, label, weight, kind FROM links ORDER BY ${ordCol}`);
 
     for (const row of linkRows) {
       if (fallbackIds.has(row.src)) continue;
@@ -545,8 +547,9 @@ export class GraphService {
 
     // concept_stats are current operational counters, not historically versioned;
     // as_of nodes show current stats when the concept still exists and defaults (0.5 / 0) if deleted.
+    const snapshotStatus = jsonExtractText(this.#storage.dialect, "snapshot", "status");
     const draftFilter = excludeDrafts
-      ? "AND (snapshot IS NULL OR COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft')"
+      ? `AND (snapshot IS NULL OR COALESCE(${snapshotStatus}, 'published') <> 'draft')`
       : "";
     const revRows = await this.#storage.all<{
       concept_id: string;
@@ -607,13 +610,14 @@ export class GraphService {
 
     // Reuse indexed links (including weight & kind) for concepts unchanged since as_of.
     if (unchangedIds.size > 0) {
+      const ordCol = linksOrderColumn(this.#storage.dialect);
       const linkRows = await this.#storage.all<{
         src: string;
         dst: string;
         label: string | null;
         weight: number;
         kind: string | null;
-      }>("SELECT src, dst, label, weight, kind FROM links ORDER BY rowid");
+      }>(`SELECT src, dst, label, weight, kind FROM links ORDER BY ${ordCol}`);
       for (const row of linkRows) {
         if (!unchangedIds.has(row.src)) continue;
         if (isHiddenLink?.(`/${row.dst}`, row.src)) continue;

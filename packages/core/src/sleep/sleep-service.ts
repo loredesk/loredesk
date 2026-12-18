@@ -32,6 +32,7 @@ import {
   hashScratchValue,
   scratchNoteKey,
 } from "../scratch/scratch-service.js";
+import { stringPosition } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import {
   renderDreamJournalBody,
@@ -940,7 +941,7 @@ export class SleepService {
               const inboundWikiRows = await tx.all<{ src: string }>(
                 `SELECT id AS src FROM concepts
                  WHERE id <> ? AND id <> ? AND status <> 'draft' AND status <> 'archived'
-                   AND instr(body, '[[') > 0
+                   AND ${stringPosition(tx.dialect, "body", "'[['")} > 0
                  ORDER BY id ASC`,
                 [op.from, op.into],
               );
