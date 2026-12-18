@@ -8,3 +8,4 @@ coverage/
 *.db.server.json
 .DS_Store
 packages/cli/README.md
+.loredesk-slack-receiver.json

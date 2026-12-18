@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Example Slack receiver in `examples/slack-receiver` (#56): zero-dependency TypeScript bridge (`receiver.ts`, runnable with `node --experimental-strip-types`, plus setup guide in `examples/slack-receiver/README.md`) running outside Loredesk core that verifies signed Loredesk `task.created` webhooks, posts open blocking human tasks to Slack (`chat.postMessage`) with escaped mrkdwn, verifies signed Slack Events API callbacks (`url_verification` and thread replies) with optional user/team allowlists and deduplication in an atomic JSON state file, enforces request size limits and outbound SSRF checks, and claims/completes the task via REST with the reply text as `result` so the blocked agent receives `task.unblocked` in its inbox.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
