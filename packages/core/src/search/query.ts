@@ -115,6 +115,35 @@ export function trigramMatchExpression(terms: readonly string[]): string | undef
     : undefined;
 }
 
+function quotePgTsLexeme(term: string): string {
+  return `'${term.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
+}
+
+/** PostgreSQL tsquery expression matching any exact term: `'t1' | 't2'`. */
+export function pgExactTsQuery(terms: readonly string[]): string | undefined {
+  const parts = terms.filter((t) => t.length > 0).map(quotePgTsLexeme);
+  return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+/**
+ * PostgreSQL tsquery expression matching any exact term or its stem prefix (`'stem':*`).
+ * Every exact match is also matched by this query.
+ */
+export function pgStemTsQuery(terms: readonly string[]): string | undefined {
+  const parts = terms
+    .filter((t) => t.length > 0)
+    .map((t) => {
+      const stem = stemPrefix(t);
+      return stem === undefined ? quotePgTsLexeme(t) : `${quotePgTsLexeme(stem)}:*`;
+    });
+  return parts.length > 0 ? parts.join(" | ") : undefined;
+}
+
+/** Escapes `\`, `%`, and `_` for SQL `LIKE` patterns using `\` as the escape character. */
+export function escapeLikePattern(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
 /** Reciprocal Rank Fusion: score(d) = sum over lists of 1 / (k + rank). */
 export function reciprocalRankFusion(
   lists: readonly (readonly string[])[],

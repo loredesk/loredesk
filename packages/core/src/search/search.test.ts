@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ACL_SQL_MAX_RULES, aclReadableConceptSql, createAclView } from "../acl/index.js";
 import { createDesk } from "../desk.js";
 import type { SqlValue, Storage } from "../storage/types.js";
-import { createTestDesk, isPostgresTestDialect, type TestDesk } from "../testing.js";
+import { createTestDesk, type TestDesk } from "../testing.js";
 import {
+  escapeLikePattern,
   makeSnippet,
   parseQuery,
+  pgExactTsQuery,
+  pgStemTsQuery,
   reciprocalRankFusion,
   stemPrefix,
   trigramCoverage,
@@ -47,6 +50,14 @@ describe("query helpers", () => {
   it("measures trigram coverage", () => {
     expect(trigramCoverage(["approvel"], "needs approval")).toBeCloseTo(4 / 6);
     expect(trigramCoverage(["zebra"], "needs approval")).toBe(0);
+  });
+
+  it("builds PostgreSQL tsquery and LIKE helpers", () => {
+    expect(pgExactTsQuery([])).toBeUndefined();
+    expect(pgExactTsQuery(["rabat", "vat"])).toBe("'rabat' | 'vat'");
+    expect(pgStemTsQuery([])).toBeUndefined();
+    expect(pgStemTsQuery(["rabat", "vat"])).toBe("'raba':* | 'vat'");
+    expect(escapeLikePattern("100%_a\\b")).toBe("100\\%\\_a\\\\b");
   });
 
   it("fuses ranks with RRF", () => {
@@ -132,8 +143,7 @@ describe("SearchService", () => {
     ]);
   });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())("ranks title over description over body", async () => {
+  it("ranks title over description over body", async () => {
     expect(await ids({ query: "pricing" })).toEqual([
       "company/pricing",
       "customers/acme",
@@ -141,8 +151,7 @@ describe("SearchService", () => {
     ]);
   });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())("returns README hit fields with snippets", async () => {
+  it("returns README hit fields with snippets", async () => {
     const { hits } = await search.search({ query: "approval" });
     expect(hits).toEqual([
       {
@@ -157,46 +166,36 @@ describe("SearchService", () => {
     expect(hits[0]?.score).toBeGreaterThan(0);
   });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())("hides drafts by default and archived always", async () => {
+  it("hides drafts by default and archived always", async () => {
     expect(await ids({ query: "pricing" })).not.toContain("company/draft-ideas");
     expect(await ids({ query: "pricing", include_drafts: true })).toContain("company/draft-ideas");
     expect(await ids({ query: "obsolete", include_drafts: true })).toEqual([]);
   });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())(
-    "filters by type, tags and under, and honours limit",
-    async () => {
-      expect(await ids({ query: "pricing", type: "Customer" })).toEqual(["customers/acme"]);
-      expect(await ids({ query: "pricing", tags: ["sales"] })).toEqual([
-        "company/pricing",
-        "customers/acme",
-      ]);
-      expect(await ids({ query: "pricing", tags: ["sales", "finance"] })).toEqual([
-        "company/pricing",
-      ]);
-      expect(await ids({ query: "pricing", under: "customers" })).toEqual(["customers/acme"]);
-      expect(await ids({ query: "pricing", under: "customers/" })).toEqual(["customers/acme"]);
-      expect(await ids({ query: "pricing", under: "custom" })).toEqual([]);
-      expect(await ids({ query: "pricing", limit: 1 })).toEqual(["company/pricing"]);
-      expect((await search.search({ query: "pricing", limit: 500 })).hits.length).toBe(3);
-    },
-  );
+  it("filters by type, tags and under, and honours limit", async () => {
+    expect(await ids({ query: "pricing", type: "Customer" })).toEqual(["customers/acme"]);
+    expect(await ids({ query: "pricing", tags: ["sales"] })).toEqual([
+      "company/pricing",
+      "customers/acme",
+    ]);
+    expect(await ids({ query: "pricing", tags: ["sales", "finance"] })).toEqual([
+      "company/pricing",
+    ]);
+    expect(await ids({ query: "pricing", under: "customers" })).toEqual(["customers/acme"]);
+    expect(await ids({ query: "pricing", under: "customers/" })).toEqual(["customers/acme"]);
+    expect(await ids({ query: "pricing", under: "custom" })).toEqual([]);
+    expect(await ids({ query: "pricing", limit: 1 })).toEqual(["company/pricing"]);
+    expect((await search.search({ query: "pricing", limit: 500 })).hits.length).toBe(3);
+  });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())(
-    "matches partial words and typos through trigrams",
-    async () => {
-      expect(await ids({ query: "approvel" })).toEqual(["company/pricing"]);
-      expect(await ids({ query: "negotiat" })).toEqual(["customers/acme"]);
-      expect(await ids({ query: "zebra" })).toEqual([]);
-      expect(await ids({ query: "" })).toEqual([]);
-    },
-  );
+  it("matches partial words and typos through trigrams", async () => {
+    expect(await ids({ query: "approvel" })).toEqual(["company/pricing"]);
+    expect(await ids({ query: "negotiat" })).toEqual(["customers/acme"]);
+    expect(await ids({ query: "zebra" })).toEqual([]);
+    expect(await ids({ query: "" })).toEqual([]);
+  });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())("does not find deleted or replaced text", async () => {
+  it("does not find deleted or replaced text", async () => {
     await desk.changes.delete(A, { id: "customers/acme" });
     expect(await ids({ query: "negotiations" })).toEqual([]);
     await desk.changes.write(A, {
@@ -232,8 +231,7 @@ describe("SearchService", () => {
   });
 });
 
-// Deferred to #63 (PostgreSQL FTS)
-describe.skipIf(isPostgresTestDialect())("Polish fixture", () => {
+describe("Polish fixture", () => {
   beforeEach(async () => {
     await desk.changes.writeBatch(A, [
       {
@@ -282,8 +280,7 @@ describe.skipIf(isPostgresTestDialect())("Polish fixture", () => {
   });
 });
 
-// Deferred to #63 (PostgreSQL FTS)
-describe.skipIf(isPostgresTestDialect())("salience-aware ranking", () => {
+describe("salience-aware ranking", () => {
   it("matches v0.1 boost-disabled lexical order for uniform ages at default salience and zero reads, and with mixed ages reorders equal base scores only", async () => {
     await desk.changes.writeBatch(A, [
       {
@@ -617,215 +614,211 @@ describe.skipIf(isPostgresTestDialect())("salience-aware ranking", () => {
   });
 });
 
-// Deferred to #63 (PostgreSQL FTS)
-describe.skipIf(isPostgresTestDialect())(
-  "lexical dominance regressions (Probierz QA fixtures)",
-  () => {
-    async function setExtremeSignals(weakenedId: string, favoredId: string): Promise<void> {
-      await desk.changes.transact(A, "sleep", "extreme salience", async (scope) => {
-        await scope.setSalience(weakenedId, 0.0);
-        await scope.setSalience(favoredId, 1.0);
+describe("lexical dominance regressions (Probierz QA fixtures)", () => {
+  async function setExtremeSignals(weakenedId: string, favoredId: string): Promise<void> {
+    await desk.changes.transact(A, "sleep", "extreme salience", async (scope) => {
+      await scope.setSalience(weakenedId, 0.0);
+      await scope.setSalience(favoredId, 1.0);
+    });
+    for (let i = 0; i < 50; i++) {
+      await desk.changes.read({ ids: [favoredId] });
+    }
+    await desk.changes.flushReadStats();
+  }
+
+  for (const withBackground of [false, true]) {
+    const suffix = withBackground ? " (+ 6 background docs)" : "";
+
+    it(`pair 1: title match "Invoice process" stays ahead of body-only "Weekly notes"${suffix}`, async () => {
+      desk.clock.set("2026-06-01T09:00:00.000Z");
+      await desk.changes.write(A, {
+        id: "x/invoice-process",
+        type: "Policy",
+        title: "Invoice process",
+        description: "How to process an invoice",
+        body: "Every invoice goes through finance review.",
       });
-      for (let i = 0; i < 50; i++) {
-        await desk.changes.read({ ids: [favoredId] });
+      desk.clock.set("2026-12-01T09:00:00.000Z");
+      const batch = [
+        ...(withBackground
+          ? Array.from({ length: 6 }, (_, i) => ({
+              id: `f/invoice-${i}`,
+              type: "Note",
+              title: `Finance log ${i}`,
+              body: `Invoice logged for batch ${i}.`,
+            }))
+          : []),
+        {
+          id: "y/weekly-notes",
+          type: "Note",
+          title: "Weekly notes",
+          body: "Long notes about many topics, an invoice was mentioned once in passing among other things like hiring, roadmap and travel.",
+        },
+      ];
+      await desk.changes.writeBatch(A, batch);
+
+      // Default salience 0.5 vs 1.0 first
+      await desk.changes.transact(A, "sleep", "salience 0.5 vs 1.0", async (scope) => {
+        await scope.setSalience("y/weekly-notes", 1.0);
+      });
+      const midOn = await search.search({ query: "invoice", limit: 50 });
+      const midOff = await search.search(
+        { query: "invoice", limit: 50 },
+        { applyRankingBoost: false },
+      );
+      expect(midOn.hits.map((h) => h.id)).toEqual(midOff.hits.map((h) => h.id));
+      expect(midOn.hits[0]?.id).toBe("x/invoice-process");
+
+      // Extreme opposing signals: old + salience 0 + 0 reads vs fresh + salience 1 + 50 reads
+      await setExtremeSignals("x/invoice-process", "y/weekly-notes");
+      const on = await search.search({ query: "invoice", limit: 50 });
+      const off = await search.search(
+        { query: "invoice", limit: 50 },
+        { applyRankingBoost: false },
+      );
+      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
+      expect(on.hits[0]?.id).toBe("x/invoice-process");
+      expect(on.hits.map((h) => h.id).indexOf("x/invoice-process")).toBeLessThan(
+        on.hits.map((h) => h.id).indexOf("y/weekly-notes"),
+      );
+    });
+
+    it(`pair 2: two-term "Discount approval" stays ahead of single-term memo${suffix}`, async () => {
+      desk.clock.set("2026-06-01T09:00:00.000Z");
+      await desk.changes.write(A, {
+        id: "x/discount-approval",
+        type: "Policy",
+        title: "Discount approval",
+        description: "Discount approval rules",
+        body: "Discount approval is required above 10%.",
+      });
+      desk.clock.set("2026-12-01T09:00:00.000Z");
+      const batch = [
+        ...(withBackground
+          ? Array.from({ length: 6 }, (_, i) => ({
+              id: `f/discount-${i}`,
+              type: "Note",
+              title: `Discount case ${i}`,
+              body: `Discount applied for account ${i}.`,
+            }))
+          : []),
+        {
+          id: "y/discount-memo",
+          type: "Note",
+          title: "Memo",
+          body: "A discount was given to ACME.",
+        },
+      ];
+      await desk.changes.writeBatch(A, batch);
+
+      await setExtremeSignals("x/discount-approval", "y/discount-memo");
+      const on = await search.search({ query: "discount approval", limit: 50 });
+      const off = await search.search(
+        { query: "discount approval", limit: 50 },
+        { applyRankingBoost: false },
+      );
+      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
+      expect(on.hits[0]?.id).toBe("x/discount-approval");
+      expect(on.hits.map((h) => h.id).indexOf("x/discount-approval")).toBeLessThan(
+        on.hits.map((h) => h.id).indexOf("y/discount-memo"),
+      );
+    });
+
+    it(`pair 3: "Refund policy" keeps base position ahead of body-only "Misc"${suffix}`, async () => {
+      desk.clock.set("2026-06-01T09:00:00.000Z");
+      await desk.changes.write(A, {
+        id: "x/refund-policy",
+        type: "Policy",
+        title: "Refund policy",
+        description: "Official refund policy",
+        body: "Refund within 30 days.",
+      });
+      desk.clock.set("2026-12-01T09:00:00.000Z");
+      const batch = [
+        ...(withBackground
+          ? Array.from({ length: 6 }, (_, i) => ({
+              id: `f/refund-${i}`,
+              type: "Note",
+              title: `Refund case ${i}`,
+              body: `Refund handled for case ${i}.`,
+            }))
+          : []),
+        {
+          id: "y/misc",
+          type: "Note",
+          title: "Misc",
+          body: "Something about a refund.",
+        },
+      ];
+      await desk.changes.writeBatch(A, batch);
+
+      await setExtremeSignals("x/refund-policy", "y/misc");
+      const on = await search.search({ query: "refund policy", limit: 50 });
+      const off = await search.search(
+        { query: "refund policy", limit: 50 },
+        { applyRankingBoost: false },
+      );
+      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
+      expect(on.hits[0]?.id).toBe("x/refund-policy");
+      expect(on.hits[on.hits.length - 1]?.id).toBe("y/misc");
+    });
+
+    it(`pair 4: 90-day-old "Discount policy" never drops below fresh weak memo${suffix}`, async () => {
+      desk.clock.set("2026-09-01T09:00:00.000Z");
+      await desk.changes.write(A, {
+        id: "old/discount-policy",
+        type: "Policy",
+        title: "Discount policy",
+        description: "Discount approval rules",
+        body: "Every discount needs approval.",
+      });
+      desk.clock.set("2026-12-01T09:00:00.000Z");
+      await desk.changes.writeBatch(A, [
+        ...(withBackground
+          ? Array.from({ length: 6 }, (_, i) => ({
+              id: `f/bg-${i}`,
+              type: "Note",
+              title: `Discount log ${i}`,
+              body: `Routine discount entry ${i}.`,
+            }))
+          : []),
+        {
+          id: "new/memo",
+          type: "Note",
+          title: "Weekly memo",
+          body: "We talked about a discount today.",
+        },
+        {
+          id: "new/discount-faq",
+          type: "Note",
+          title: "Discount FAQ",
+          body: "Short discount questions.",
+        },
+      ]);
+
+      // Recency alone (salience 0.5, reads 0)
+      for (const query of ["discount", "discount approval"]) {
+        const on = await search.search({ query, limit: 50 });
+        const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
+        const onIds = on.hits.map((h) => h.id);
+        const offIds = off.hits.map((h) => h.id);
+        expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
+        expect(onIds).toEqual(offIds);
       }
-      await desk.changes.flushReadStats();
-    }
 
-    for (const withBackground of [false, true]) {
-      const suffix = withBackground ? " (+ 6 background docs)" : "";
-
-      it(`pair 1: title match "Invoice process" stays ahead of body-only "Weekly notes"${suffix}`, async () => {
-        desk.clock.set("2026-06-01T09:00:00.000Z");
-        await desk.changes.write(A, {
-          id: "x/invoice-process",
-          type: "Policy",
-          title: "Invoice process",
-          description: "How to process an invoice",
-          body: "Every invoice goes through finance review.",
-        });
-        desk.clock.set("2026-12-01T09:00:00.000Z");
-        const batch = [
-          ...(withBackground
-            ? Array.from({ length: 6 }, (_, i) => ({
-                id: `f/invoice-${i}`,
-                type: "Note",
-                title: `Finance log ${i}`,
-                body: `Invoice logged for batch ${i}.`,
-              }))
-            : []),
-          {
-            id: "y/weekly-notes",
-            type: "Note",
-            title: "Weekly notes",
-            body: "Long notes about many topics, an invoice was mentioned once in passing among other things like hiring, roadmap and travel.",
-          },
-        ];
-        await desk.changes.writeBatch(A, batch);
-
-        // Default salience 0.5 vs 1.0 first
-        await desk.changes.transact(A, "sleep", "salience 0.5 vs 1.0", async (scope) => {
-          await scope.setSalience("y/weekly-notes", 1.0);
-        });
-        const midOn = await search.search({ query: "invoice", limit: 50 });
-        const midOff = await search.search(
-          { query: "invoice", limit: 50 },
-          { applyRankingBoost: false },
-        );
-        expect(midOn.hits.map((h) => h.id)).toEqual(midOff.hits.map((h) => h.id));
-        expect(midOn.hits[0]?.id).toBe("x/invoice-process");
-
-        // Extreme opposing signals: old + salience 0 + 0 reads vs fresh + salience 1 + 50 reads
-        await setExtremeSignals("x/invoice-process", "y/weekly-notes");
-        const on = await search.search({ query: "invoice", limit: 50 });
-        const off = await search.search(
-          { query: "invoice", limit: 50 },
-          { applyRankingBoost: false },
-        );
-        expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
-        expect(on.hits[0]?.id).toBe("x/invoice-process");
-        expect(on.hits.map((h) => h.id).indexOf("x/invoice-process")).toBeLessThan(
-          on.hits.map((h) => h.id).indexOf("y/weekly-notes"),
-        );
-      });
-
-      it(`pair 2: two-term "Discount approval" stays ahead of single-term memo${suffix}`, async () => {
-        desk.clock.set("2026-06-01T09:00:00.000Z");
-        await desk.changes.write(A, {
-          id: "x/discount-approval",
-          type: "Policy",
-          title: "Discount approval",
-          description: "Discount approval rules",
-          body: "Discount approval is required above 10%.",
-        });
-        desk.clock.set("2026-12-01T09:00:00.000Z");
-        const batch = [
-          ...(withBackground
-            ? Array.from({ length: 6 }, (_, i) => ({
-                id: `f/discount-${i}`,
-                type: "Note",
-                title: `Discount case ${i}`,
-                body: `Discount applied for account ${i}.`,
-              }))
-            : []),
-          {
-            id: "y/discount-memo",
-            type: "Note",
-            title: "Memo",
-            body: "A discount was given to ACME.",
-          },
-        ];
-        await desk.changes.writeBatch(A, batch);
-
-        await setExtremeSignals("x/discount-approval", "y/discount-memo");
-        const on = await search.search({ query: "discount approval", limit: 50 });
-        const off = await search.search(
-          { query: "discount approval", limit: 50 },
-          { applyRankingBoost: false },
-        );
-        expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
-        expect(on.hits[0]?.id).toBe("x/discount-approval");
-        expect(on.hits.map((h) => h.id).indexOf("x/discount-approval")).toBeLessThan(
-          on.hits.map((h) => h.id).indexOf("y/discount-memo"),
-        );
-      });
-
-      it(`pair 3: "Refund policy" keeps base position ahead of body-only "Misc"${suffix}`, async () => {
-        desk.clock.set("2026-06-01T09:00:00.000Z");
-        await desk.changes.write(A, {
-          id: "x/refund-policy",
-          type: "Policy",
-          title: "Refund policy",
-          description: "Official refund policy",
-          body: "Refund within 30 days.",
-        });
-        desk.clock.set("2026-12-01T09:00:00.000Z");
-        const batch = [
-          ...(withBackground
-            ? Array.from({ length: 6 }, (_, i) => ({
-                id: `f/refund-${i}`,
-                type: "Note",
-                title: `Refund case ${i}`,
-                body: `Refund handled for case ${i}.`,
-              }))
-            : []),
-          {
-            id: "y/misc",
-            type: "Note",
-            title: "Misc",
-            body: "Something about a refund.",
-          },
-        ];
-        await desk.changes.writeBatch(A, batch);
-
-        await setExtremeSignals("x/refund-policy", "y/misc");
-        const on = await search.search({ query: "refund policy", limit: 50 });
-        const off = await search.search(
-          { query: "refund policy", limit: 50 },
-          { applyRankingBoost: false },
-        );
-        expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
-        expect(on.hits[0]?.id).toBe("x/refund-policy");
-        expect(on.hits[on.hits.length - 1]?.id).toBe("y/misc");
-      });
-
-      it(`pair 4: 90-day-old "Discount policy" never drops below fresh weak memo${suffix}`, async () => {
-        desk.clock.set("2026-09-01T09:00:00.000Z");
-        await desk.changes.write(A, {
-          id: "old/discount-policy",
-          type: "Policy",
-          title: "Discount policy",
-          description: "Discount approval rules",
-          body: "Every discount needs approval.",
-        });
-        desk.clock.set("2026-12-01T09:00:00.000Z");
-        await desk.changes.writeBatch(A, [
-          ...(withBackground
-            ? Array.from({ length: 6 }, (_, i) => ({
-                id: `f/bg-${i}`,
-                type: "Note",
-                title: `Discount log ${i}`,
-                body: `Routine discount entry ${i}.`,
-              }))
-            : []),
-          {
-            id: "new/memo",
-            type: "Note",
-            title: "Weekly memo",
-            body: "We talked about a discount today.",
-          },
-          {
-            id: "new/discount-faq",
-            type: "Note",
-            title: "Discount FAQ",
-            body: "Short discount questions.",
-          },
-        ]);
-
-        // Recency alone (salience 0.5, reads 0)
-        for (const query of ["discount", "discount approval"]) {
-          const on = await search.search({ query, limit: 50 });
-          const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
-          const onIds = on.hits.map((h) => h.id);
-          const offIds = off.hits.map((h) => h.id);
-          expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
-          expect(onIds).toEqual(offIds);
-        }
-
-        // Extreme opposing signals (old + sal 0 + 0 reads vs fresh + sal 1 + 50 reads)
-        await setExtremeSignals("old/discount-policy", "new/memo");
-        for (const query of ["discount", "discount approval"]) {
-          const on = await search.search({ query, limit: 50 });
-          const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
-          const onIds = on.hits.map((h) => h.id);
-          const offIds = off.hits.map((h) => h.id);
-          expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
-          expect(onIds).toEqual(offIds);
-        }
-      });
-    }
-  },
-);
+      // Extreme opposing signals (old + sal 0 + 0 reads vs fresh + sal 1 + 50 reads)
+      await setExtremeSignals("old/discount-policy", "new/memo");
+      for (const query of ["discount", "discount approval"]) {
+        const on = await search.search({ query, limit: 50 });
+        const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
+        const onIds = on.hits.map((h) => h.id);
+        const offIds = off.hits.map((h) => h.id);
+        expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
+        expect(onIds).toEqual(offIds);
+      }
+    });
+  }
+});
 
 interface RecordedQuery {
   method: "all" | "get";
@@ -861,8 +854,13 @@ function spyStorage(storage: Storage): { storage: Storage; queries: RecordedQuer
   return { storage: wrapped, queries };
 }
 
-// Deferred to #63 (PostgreSQL FTS)
-describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", () => {
+function isFtsQuerySql(sql: string): boolean {
+  return (
+    sql.includes("concepts_fts") || sql.includes("concepts_fts_tri") || sql.includes("concept_fts")
+  );
+}
+
+describe("SQL ACL filtering in SearchService", () => {
   it("filters hidden concepts inside SQL before LIMIT without returning hidden ids or bodies to JS", async () => {
     const hiddenDocs = Array.from({ length: 60 }, (_, i) => ({
       id: `secret/doc-${String(i).padStart(2, "0")}`,
@@ -900,9 +898,7 @@ describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", (
     expect(res.hits.map((h) => h.id)).toEqual(["pub/strong", "pub/weak"]);
 
     // Every FTS query must include LIMIT and never return any hidden concept id or body to JS
-    const ftsQueries = spied.queries.filter(
-      (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
-    );
+    const ftsQueries = spied.queries.filter((q) => isFtsQuerySql(q.sql));
     expect(ftsQueries.length).toBe(2);
     for (const q of ftsQueries) {
       expect(q.sql).toMatch(/\bLIMIT\s+\?/i);
@@ -1029,10 +1025,7 @@ describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", (
 
     // FTS queries and concepts queries must never return the D3-hidden task id or body
     const ftsAndConceptQueries = spied.queries.filter(
-      (q) =>
-        q.sql.includes("concepts_fts") ||
-        q.sql.includes("concepts_fts_tri") ||
-        q.sql.includes("FROM concepts"),
+      (q) => isFtsQuerySql(q.sql) || q.sql.includes("FROM concepts"),
     );
     for (const q of ftsAndConceptQueries) {
       const serialized = JSON.stringify(q.rows);
@@ -1169,9 +1162,7 @@ describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", (
       { acl: atThresholdAcl },
     );
     expect(atWord).toEqual(smallWord);
-    const atFts = spied.queries.filter(
-      (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
-    );
+    const atFts = spied.queries.filter((q) => isFtsQuerySql(q.sql));
     expect(atFts).toHaveLength(2);
     for (const q of atFts) {
       expect(q.sql).toContain("CASE WHEN");
@@ -1194,9 +1185,7 @@ describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", (
       expect(largeWord, `word hits mismatch for pad=${padCount}`).toEqual(smallWord);
       expect(largeWord.hits.some((h) => h.id.startsWith("secret/"))).toBe(false);
 
-      const wordFts = spied.queries.filter(
-        (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
-      );
+      const wordFts = spied.queries.filter((q) => isFtsQuerySql(q.sql));
       expect(wordFts).toHaveLength(2);
       for (const q of wordFts) {
         expect(q.sql).not.toMatch(/\bLIMIT\b/i);
@@ -1214,9 +1203,7 @@ describe.skipIf(isPostgresTestDialect())("SQL ACL filtering in SearchService", (
         { acl: largeAcl },
       );
       expect(largeTri, `trigram hits mismatch for pad=${padCount}`).toEqual(smallTri);
-      const triFts = spied.queries.filter(
-        (q) => q.sql.includes("concepts_fts") || q.sql.includes("concepts_fts_tri"),
-      );
+      const triFts = spied.queries.filter((q) => isFtsQuerySql(q.sql));
       for (const q of triFts) {
         expect(q.sql).not.toMatch(/\bLIMIT\b/i);
       }

@@ -22,14 +22,18 @@ import type { ConceptStatus } from "../frontmatter.js";
 import { type Dialect, jsonArrayContains } from "../storage/dialect.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import {
+  escapeLikePattern,
   makeSnippet,
   normalizeText,
   parseQuery,
+  pgExactTsQuery,
+  pgStemTsQuery,
   reciprocalRankFusion,
   stemPrefix,
   TRIGRAM_MIN_COVERAGE,
   trigramCoverage,
   trigramMatchExpression,
+  trigramsOf,
   wordMatchExpression,
 } from "./query.js";
 import { DEFAULT_RANK_SALIENCE, type RankedEntry, rankBoost, sortRanked } from "./ranking.js";
@@ -43,6 +47,16 @@ const SIGNAL_QUERY_CHUNK_SIZE = 500;
 /** Title and description weigh more than body (id, title, description, tags, body). */
 const FIELD_WEIGHTS = [2, 10, 5, 3, 1] as const;
 const BM25_WEIGHTS = FIELD_WEIGHTS.join(", ");
+/** PostgreSQL `concept_fts` text columns aligned with `FIELD_WEIGHTS`. */
+const PG_TRIGRAM_COLUMNS = [
+  "f.id_text",
+  "f.title_text",
+  "f.description_text",
+  "f.tags_text",
+  "f.body_text",
+] as const;
+/** PostgreSQL `ts_rank_cd` weights `{D, C, B, A}` matching `body(1) : tags/id(3) : description(5) : title(10)`. */
+const PG_TS_RANK_WEIGHTS = "{0.1,0.3,0.5,1.0}";
 
 /** README `search` input, plus as_of. */
 export interface SearchInput {
@@ -150,13 +164,72 @@ function docText(doc: {
   );
 }
 
-/** Whole-word index (unicode61, diacritics removed) with stem prefixes for inflection. */
+function pgTrigramRankExpr(terms: readonly string[]): { sql: string; params: SqlValue[] } {
+  const parts: string[] = [];
+  const params: SqlValue[] = [];
+  for (const term of terms) {
+    const fieldExprs = PG_TRIGRAM_COLUMNS.map((col, idx) => {
+      params.push(term);
+      // Subtract 0.2 floor to discard pg_trgm single-letter leading-space padding coincidences
+      // (e.g. `"approval"` vs `"alpha"` = 1/9) while keeping 3-char interior matches (>= 0.25).
+      return `${FIELD_WEIGHTS[idx]} * GREATEST(public.word_similarity(?, ${col}) - 0.2, 0)`;
+    });
+    parts.push(`(${fieldExprs.join(" + ")})`);
+  }
+  // Logarithmic document-length normalization mirrors `ts_rank_cd(..., 1)` and SQLite FTS5 BM25
+  // so focused shorter documents rank ahead of longer documents with equal trigram similarity.
+  return { sql: `(${parts.join(" + ")}) / (1.0 + ln(1.0 + length(f.full_text)))`, params };
+}
+
+/** Whole-word index (unicode61 / PostgreSQL `simple` tsvector, diacritics removed) with stem prefixes for inflection. */
 export function ftsWordRetriever(storage: Storage): Retriever {
   return {
     name: "fts-word",
     async retrieve({ terms, filters, limit, aclSql, isVisible }) {
-      // PostgreSQL FTS retrievers are deferred to #63.
-      if (storage.dialect === "postgres") return [];
+      if (storage.dialect === "postgres") {
+        const exactQuery = pgExactTsQuery(terms);
+        const stemQuery = pgStemTsQuery(terms);
+        if (exactQuery === undefined || stemQuery === undefined) return [];
+        const where = filterSql(storage.dialect, filters);
+        const orderBy = `(
+          ts_rank_cd('${PG_TS_RANK_WEIGHTS}', f.search_tsv, to_tsquery('simple', ?), 1)
+          + ts_rank_cd('${PG_TS_RANK_WEIGHTS}', f.search_tsv, to_tsquery('simple', ?), 1)
+        ) DESC, c.id ASC`;
+        if (isVisible && !aclSql) {
+          const rows = await storage.all<{ id: string }>(
+            `SELECT c.id FROM concept_fts f
+             JOIN concepts c ON c.id = f.concept_id
+             WHERE f.search_tsv @@ to_tsquery('simple', ?) AND ${where.sql}
+             ORDER BY ${orderBy}`,
+            [stemQuery, ...where.params, exactQuery, stemQuery],
+          );
+          const out: string[] = [];
+          for (const row of rows) {
+            if (!isVisible(row.id)) continue;
+            out.push(row.id);
+            if (out.length >= limit) break;
+          }
+          return out;
+        }
+        const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+        const params: SqlValue[] = [
+          stemQuery,
+          ...where.params,
+          ...(aclSql ? aclSql.params : []),
+          exactQuery,
+          stemQuery,
+          limit,
+        ];
+        const rows = await storage.all<{ id: string }>(
+          `SELECT c.id FROM concept_fts f
+           JOIN concepts c ON c.id = f.concept_id
+           WHERE f.search_tsv @@ to_tsquery('simple', ?) AND ${where.sql}${aclClause}
+           ORDER BY ${orderBy} LIMIT ?`,
+          params,
+        );
+        const ids = rows.map((r) => r.id);
+        return isVisible ? ids.filter((id) => isVisible(id)) : ids;
+      }
       const match = wordMatchExpression(terms);
       if (match === undefined) return [];
       const where = filterSql(storage.dialect, filters);
@@ -198,9 +271,59 @@ export function ftsTrigramRetriever(storage: Storage): Retriever {
   return {
     name: "fts-trigram",
     async retrieve({ terms, filters, limit, aclSql, isVisible }) {
-      // PostgreSQL FTS retrievers are deferred to #63.
-      if (storage.dialect === "postgres") return [];
       const long = terms.filter((t) => [...t].length >= 3);
+      if (storage.dialect === "postgres") {
+        const grams = [...new Set(long.flatMap(trigramsOf))];
+        if (grams.length === 0) return [];
+        const where = filterSql(storage.dialect, filters);
+        const likeClause = `(${grams.map(() => "f.full_text LIKE ? ESCAPE '\\'").join(" OR ")})`;
+        const likeParams: SqlValue[] = grams.map((g) => `%${escapeLikePattern(g)}%`);
+        const rank = pgTrigramRankExpr(long);
+        const orderBy = `${rank.sql} DESC, c.id ASC`;
+        if (isVisible && !aclSql) {
+          const rows = await storage.all<{ id: string; full_text: string }>(
+            `SELECT c.id, f.full_text FROM concept_fts f
+             JOIN concepts c ON c.id = f.concept_id
+             WHERE ${likeClause} AND ${where.sql}
+             ORDER BY ${orderBy}`,
+            [...likeParams, ...where.params, ...rank.params],
+          );
+          const out: string[] = [];
+          let visibleScanned = 0;
+          const scanCap = limit * 2;
+          for (const row of rows) {
+            if (!isVisible(row.id)) continue;
+            visibleScanned++;
+            if (trigramCoverage(long, row.full_text) >= TRIGRAM_MIN_COVERAGE) {
+              out.push(row.id);
+              if (out.length >= limit) break;
+            }
+            if (visibleScanned >= scanCap) break;
+          }
+          return out;
+        }
+        const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+        const rows = await storage.all<{ id: string; full_text: string }>(
+          `SELECT c.id, f.full_text FROM concept_fts f
+           JOIN concepts c ON c.id = f.concept_id
+           WHERE ${likeClause} AND ${where.sql}${aclClause}
+           ORDER BY ${orderBy} LIMIT ?`,
+          [
+            ...likeParams,
+            ...where.params,
+            ...(aclSql ? aclSql.params : []),
+            ...rank.params,
+            limit * 2,
+          ],
+        );
+        return rows
+          .filter((row) => {
+            if (isVisible && !isVisible(row.id)) return false;
+            return trigramCoverage(long, row.full_text) >= TRIGRAM_MIN_COVERAGE;
+          })
+          .slice(0, limit)
+          .map((r) => r.id);
+      }
       const match = trigramMatchExpression(long);
       if (match === undefined) return [];
       const where = filterSql(storage.dialect, filters);

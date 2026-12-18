@@ -20,6 +20,14 @@ afterEach(async () => {
 const AGENT = "agent:sales";
 
 async function ftsIds(query: string): Promise<string[]> {
+  if (desk.storage.dialect === "postgres") {
+    const rows = await desk.storage.all<{ concept_id: string }>(
+      `SELECT concept_id FROM concept_fts
+       WHERE search_tsv @@ to_tsquery('simple', ?) ORDER BY concept_id`,
+      [`'${query}'`],
+    );
+    return rows.map((r) => r.concept_id);
+  }
   const rows = await desk.storage.all<{ concept_id: string }>(
     `SELECT cs.concept_id FROM concepts_fts f JOIN concept_search cs ON cs.rid = f.rowid
      WHERE concepts_fts MATCH ? ORDER BY cs.concept_id`,
@@ -272,8 +280,7 @@ describe("links and backlinks", () => {
   });
 });
 
-// Deferred to #63 (PostgreSQL FTS)
-describe.skipIf(isPostgresTestDialect())("full-text index", () => {
+describe("full-text index", () => {
   it("finds updated text and not removed text", async () => {
     await desk.changes.write(AGENT, {
       id: "company/pricing",

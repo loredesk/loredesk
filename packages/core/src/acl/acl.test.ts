@@ -9,7 +9,6 @@ import { loadBundledMigrations, migrate } from "../storage/migrate.js";
 import { openDatabase } from "../storage/open.js";
 import { openSqliteStorage } from "../storage/sqlite.js";
 import type { Storage } from "../storage/types.js";
-import { isPostgresTestDialect } from "../testing.js";
 import {
   type AclRule,
   ANONYMOUS_ACL_ACTOR,
@@ -1048,30 +1047,27 @@ describe("Optional ACL body redaction for read-only actors (issue #93 point 5)",
     expect(unrestrictedRead.concepts[0]?.body).toBe(rawBodyV2);
 
     // 2d. Search (current and as_of): read-only snippets redacted; probing hidden id doesn't match read-only doc
-    // Deferred to #63 (PostgreSQL FTS) — current-state search uses SQLite FTS5; as_of search runs in memory.
-    if (!isPostgresTestDialect()) {
-      const searchCurrent = await desk.search.search(
-        { query: "UniqueMarkerAlpha", limit: 10 },
-        { acl: mixedAcl },
-      );
-      const guideHit = searchCurrent.hits.find((h) => h.id === "pub/guide");
-      const writableHit = searchCurrent.hits.find((h) => h.id === "notes/writable");
-      expect(guideHit).toBeDefined();
-      expect(guideHit?.snippet).not.toContain("finance/budget");
-      expect(guideHit?.snippet).not.toContain(hiddenTask.id);
-      expect(guideHit?.snippet).toContain("[redacted]");
-      expect(writableHit).toBeDefined();
-      expect(writableHit?.snippet).toContain("finance/budget");
+    const searchCurrent = await desk.search.search(
+      { query: "UniqueMarkerAlpha", limit: 10 },
+      { acl: mixedAcl },
+    );
+    const guideHit = searchCurrent.hits.find((h) => h.id === "pub/guide");
+    const writableHit = searchCurrent.hits.find((h) => h.id === "notes/writable");
+    expect(guideHit).toBeDefined();
+    expect(guideHit?.snippet).not.toContain("finance/budget");
+    expect(guideHit?.snippet).not.toContain(hiddenTask.id);
+    expect(guideHit?.snippet).toContain("[redacted]");
+    expect(writableHit).toBeDefined();
+    expect(writableHit?.snippet).toContain("finance/budget");
 
-      const hiddenTaskSuffix = hiddenTask.id.slice("tasks/t-".length);
-      const searchHiddenProbe = await desk.search.search(
-        { query: hiddenTaskSuffix, limit: 10 },
-        { acl: mixedAcl },
-      );
-      expect(searchHiddenProbe.hits.some((h) => h.id === "pub/guide")).toBe(false);
-      expect(searchHiddenProbe.hits.some((h) => h.id === roTask.id)).toBe(false);
-      expect(searchHiddenProbe.hits.some((h) => h.id === "notes/writable")).toBe(true);
-    }
+    const hiddenTaskSuffix = hiddenTask.id.slice("tasks/t-".length);
+    const searchHiddenProbe = await desk.search.search(
+      { query: hiddenTaskSuffix, limit: 10 },
+      { acl: mixedAcl },
+    );
+    expect(searchHiddenProbe.hits.some((h) => h.id === "pub/guide")).toBe(false);
+    expect(searchHiddenProbe.hits.some((h) => h.id === roTask.id)).toBe(false);
+    expect(searchHiddenProbe.hits.some((h) => h.id === "notes/writable")).toBe(true);
 
     const searchAsOf = await desk.search.search(
       { query: "UniqueMarkerAlpha", as_of: "v1-snap", limit: 10 },
@@ -1455,11 +1451,7 @@ describe("Optional ACL body redaction for read-only actors (issue #93 point 5)",
     // 2. Search (current and as_of): snippet drawn from description must be redacted;
     // probing for hidden id mentioned ONLY in title/description must not match read-only doc.
     const hiddenSuffix = hiddenTask.id.slice("tasks/t-".length);
-    // Deferred to #63 (PostgreSQL FTS) — skip current-state FTS search on Postgres, keep as_of search active.
-    const searchAsOfTargets = isPostgresTestDialect()
-      ? (["meta-v1"] as const)
-      : ([undefined, "meta-v1"] as const);
-    for (const asOf of searchAsOfTargets) {
+    for (const asOf of [undefined, "meta-v1"] as const) {
       const titleSearch = await desk.search.search(
         { query: "UniqueTitleAnchor", limit: 10, ...(asOf ? { as_of: asOf } : {}) },
         { acl: mixedAcl },

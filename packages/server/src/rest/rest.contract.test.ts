@@ -41,8 +41,6 @@ import { createApp } from "../app.js";
 import { startNodeServer } from "../node-server.js";
 import { PROXY_HEADERS } from "../security.js";
 
-const IS_POSTGRES_TEST = process.env.LOREDESK_TEST_DIALECT === "postgres";
-
 function req(
   app: ReturnType<typeof createApp>,
   method: string,
@@ -195,18 +193,15 @@ describe("REST API contract tests", () => {
     expect(diff.patch).toContain("Patryk approval");
 
     // 3. GET /api/v1/search?q=
-    // Deferred to #63 (PostgreSQL FTS)
-    if (!IS_POSTGRES_TEST) {
-      const searchRes = await req(
-        app,
-        "GET",
-        "/api/v1/search?q=discount&type=Policy&tags=sales,pricing&under=company&limit=5",
-        { actor: "agent:sales" },
-      );
-      expect(searchRes.status).toBe(200);
-      const search = SearchOutputSchema.parse(await searchRes.json());
-      expect(search.hits.map((h) => h.id)).toEqual(["company/pricing"]);
-    }
+    const searchRes = await req(
+      app,
+      "GET",
+      "/api/v1/search?q=discount&type=Policy&tags=sales,pricing&under=company&limit=5",
+      { actor: "agent:sales" },
+    );
+    expect(searchRes.status).toBe(200);
+    const search = SearchOutputSchema.parse(await searchRes.json());
+    expect(search.hits.map((h) => h.id)).toEqual(["company/pricing"]);
 
     // 4. POST /api/v1/projects
     const projRes = await req(app, "POST", "/api/v1/projects", {
