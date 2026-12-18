@@ -672,4 +672,72 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(await page.locator("body").innerText()).not.toContain("No changes recorded yet.");
     await page.unrouteAll();
   }, 120_000);
+
+  it("shows the concept salience bar once 3 committed sleeps have updated salience", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-salience-e2e-work-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "salience.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    runNpx(
+      packed.tarball,
+      ["actor", "add", "agent:night", "--role", "sleeper", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const sleeperClient = createClient({ baseUrl: server.url, actor: "agent:night" });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    // Fresh desk: salience bar stays hidden
+    await page.goto(`${server.url}/concepts/company/pricing-policy`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page.locator(".prop-key", { hasText: "Reads" }).waitFor({ state: "visible" });
+    expect(await page.locator(".prop-key", { hasText: "Salience" }).count()).toBe(0);
+
+    // Run 3 committed sleeps that each effectively update salience
+    for (const [idx, val] of [0.64, 0.76, 0.87].entries()) {
+      await sleeperClient.write({
+        id: `notes/salience-work-${idx + 1}`,
+        type: "Note",
+        body: `Work before sleep #${idx + 1}.`,
+      });
+      const started = await sleeperClient.sleepBegin({ lease_seconds: 600 });
+      const applied = await sleeperClient.sleepApply({
+        sleep_id: started.sleep_id,
+        ops: [{ op: "salience", id: "company/pricing-policy", value: val }],
+      });
+      expect(applied.rejected).toEqual([]);
+      const ended = await sleeperClient.sleepEnd({
+        sleep_id: started.sleep_id,
+        commit: true,
+        summary: `Salience sleep #${idx + 1}`,
+      });
+      expect(ended.change_id).toBeDefined();
+    }
+
+    // Reload concept page: salience bar now appears with value 0.87 and width 87%
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator(".prop-key", { hasText: "Salience" }).waitFor({ state: "visible" });
+    const salienceRow = page.locator(".prop-row", { hasText: "Salience" });
+    expect(await salienceRow.innerText()).toContain("0.87");
+    const fillStyle = await salienceRow.locator(".salience-fill").getAttribute("style");
+    expect(fillStyle).toContain("width: 87%");
+  }, 60_000);
 });

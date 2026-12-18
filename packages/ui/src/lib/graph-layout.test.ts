@@ -69,6 +69,7 @@ describe("graph-layout", () => {
       total_nodes: 3,
       folders: ["company", "customers", "projects"],
       types: ["Customer", "Policy", "Project"],
+      salience_ready: false,
     };
 
     const g = buildLocalGraph(data, "company/pricing");
@@ -117,6 +118,7 @@ describe("graph-layout", () => {
       total_nodes: 5000,
       folders,
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const t0 = performance.now();
@@ -141,6 +143,7 @@ describe("graph-layout", () => {
       total_nodes: 5000,
       folders,
       types: ["Concept"],
+      salience_ready: false,
     };
     const earlierGraph = buildExploreGraph(earlierData, { stableFolders: folders });
     expect(earlierGraph.getNodeAttribute("company/n-0", "x")).toBe(
@@ -187,6 +190,7 @@ describe("graph-layout", () => {
       total_nodes: 6,
       folders: ["a", "b"],
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const g1 = buildLocalGraph(data1Hop, "a/one");
@@ -222,6 +226,7 @@ describe("graph-layout", () => {
       total_nodes: nodes.length,
       folders: ["a", "b", "c", "d", "e"],
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const g2 = buildLocalGraph(data2Hop, "a/one");
@@ -283,6 +288,7 @@ describe("graph-layout", () => {
       total_nodes: ids.length,
       folders: ["a", "b"],
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const g = buildExploreGraph(data);
@@ -319,6 +325,7 @@ describe("graph-layout", () => {
       total_nodes: nodes.length,
       folders: ["company"],
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const bySalience = buildExploreGraph(data, { sizeBy: "salience", maxLabels: 5 });
@@ -560,6 +567,7 @@ describe("graph-layout", () => {
       total_nodes: 7,
       folders: ["clients", "company", "decisions", "offer", "processes"],
       types: ["Client", "Decision", "Offer", "Policy", "Process"],
+      salience_ready: false,
     };
 
     const g1 = buildExploreGraph(data);
@@ -775,6 +783,7 @@ describe("graph-layout", () => {
         total_nodes: nodes.length,
         folders: ["a", "b", "c", "company"],
         types: ["Note"],
+        salience_ready: false,
       },
       "company/root",
       { compact: true, isDark: true },
@@ -884,6 +893,7 @@ describe("graph-layout", () => {
       total_nodes: 12,
       folders: ["clients", "company", "decisions", "offer", "processes", "projects", "tasks"],
       types: ["Concept"],
+      salience_ready: false,
     };
 
     const g = buildLocalGraph(data, "company/pricing-policy", { compact: true });

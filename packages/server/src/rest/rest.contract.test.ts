@@ -629,6 +629,7 @@ describe("REST API contract tests", () => {
     expect(graphAllRes.status).toBe(200);
     const graphAll = GraphOutputSchema.parse(await graphAllRes.json());
     expect(graphAll.truncated).toBe(false);
+    expect(graphAll.salience_ready).toBe(false);
     expect(graphAll.nodes.map((n) => n.id)).toContain("company/pricing");
     expect(graphAll.nodes.map((n) => n.id)).toContain("customers/acme");
 

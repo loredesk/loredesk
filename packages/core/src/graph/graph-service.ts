@@ -18,6 +18,44 @@ export const DEFAULT_LOCAL_DEPTH = 1;
 export const MAX_LOCAL_DEPTH = 3;
 export const DEFAULT_SALIENCE = 0.5;
 export const DEFAULT_EDGE_WEIGHT = 0.5;
+export const SALIENCE_READY_MIN_SLEEPS = 3;
+
+/**
+ * Returns `true` when at least {@link SALIENCE_READY_MIN_SLEEPS} committed sleep runs
+ * have each effectively changed at least one concept's salience and have not been reverted.
+ *
+ * A committed sleep counts iff:
+ * - `sleeps.state = 'committed'` and `sleeps.change_id IS NOT NULL`,
+ * - its commit change has at least one `change_meta` row with `kind = 'salience'` whose
+ *   effective value changed (`COALESCE(before_salience, 0.5) <> COALESCE(after_salience, 0.5)`),
+ * - no `changes` row `r` exists with `r.reverts = sleeps.change_id` (a later revert-of-revert
+ *   does not re-count the sleep).
+ *
+ * Desk-wide signal: identical for every concept, caller, and `as_of` query.
+ */
+export async function isSalienceReady(storage: Storage): Promise<boolean> {
+  const rows = await storage.all<{ id: number }>(
+    `SELECT s.id
+     FROM sleeps s
+     WHERE s.state = 'committed'
+       AND s.change_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM change_meta m
+         WHERE m.change_id = s.change_id
+           AND m.kind = 'salience'
+           AND COALESCE(m.before_salience, ?) <> COALESCE(m.after_salience, ?)
+       )
+       AND NOT EXISTS (
+         SELECT 1
+         FROM changes r
+         WHERE r.reverts = s.change_id
+       )
+     LIMIT ?`,
+    [DEFAULT_SALIENCE, DEFAULT_SALIENCE, SALIENCE_READY_MIN_SLEEPS],
+  );
+  return rows.length >= SALIENCE_READY_MIN_SLEEPS;
+}
 
 export interface GraphQuery {
   center?: string;
@@ -57,6 +95,7 @@ export interface GraphResult {
   as_of?: string;
   folders: string[];
   types: string[];
+  salience_ready: boolean;
 }
 
 interface RawNode {
@@ -263,6 +302,9 @@ export class GraphService {
       edges.push(out);
     }
 
+    // Always report the current desk-wide salience readiness, including for `as_of` queries.
+    const salienceReady = await isSalienceReady(this.#storage);
+
     const result: GraphResult = {
       nodes,
       edges,
@@ -270,6 +312,7 @@ export class GraphService {
       total_nodes: totalNodes,
       folders: [...folderSet].sort(),
       types: [...typeSet].sort(),
+      salience_ready: salienceReady,
     };
     if (resolvedAsOf !== undefined) result.as_of = resolvedAsOf;
     return result;
