@@ -1,12 +1,15 @@
 import { parseArgs } from "node:util";
 import {
   type AgentWriteMode,
+  CONCEPT_STATUSES,
+  type ConceptStatus,
   DEFAULT_SLEEP_MAX_OPS,
   DEFAULT_SLEEP_PROTECT,
   type ImportFromFormat,
   isImportFromFormat,
   LoredeskError,
   MAX_RETENTION_DAYS,
+  MAX_SEARCH_LIMIT,
   parseSleepDuration,
   type SleepConfig,
   type SleepProtectMode,
@@ -52,6 +55,7 @@ export interface ParsedCli {
     mine: boolean;
     includeDrafts: boolean;
     status: boolean;
+    conceptStatus: ConceptStatus | undefined;
     explicitDb: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
@@ -61,6 +65,12 @@ export interface ParsedCli {
     name: string | undefined;
     template: string | undefined;
     role: string | undefined;
+    limit: number | undefined;
+    type: string | undefined;
+    title: string | undefined;
+    body: string | undefined;
+    file: string | undefined;
+    tags: string[] | undefined;
     dryRun: boolean;
     apply: boolean;
     versionDays: number | undefined;
@@ -174,6 +184,104 @@ function parseImportFromFlag(raw: string | undefined): ImportFromFormat | undefi
   throw new Error(`Invalid --from value: '${raw}' (expected okf, obsidian, notion, or confluence)`);
 }
 
+function parseSearchLimitFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid --limit value: '${raw}' (expected integer between 1 and ${MAX_SEARCH_LIMIT})`,
+    );
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_SEARCH_LIMIT) {
+    throw new Error(
+      `Invalid --limit value: '${raw}' (expected integer between 1 and ${MAX_SEARCH_LIMIT})`,
+    );
+  }
+  return value;
+}
+
+function parseConceptStatusFlag(raw: string | undefined): ConceptStatus | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim();
+  if ((CONCEPT_STATUSES as readonly string[]).includes(normalized)) {
+    return normalized as ConceptStatus;
+  }
+  throw new Error(
+    `Invalid --status value: '${raw}' (expected 'draft', 'published', or 'archived')`,
+  );
+}
+
+function parseCommaTagsFlag(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed !== "" && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      tags.push(trimmed);
+    }
+  }
+  return tags;
+}
+
+const STRING_OPTION_NAMES = new Set([
+  "db",
+  "port",
+  "host",
+  "as",
+  "agent-writes",
+  "url",
+  "token",
+  "public-rate-limit",
+  "public-url",
+  "sleep-every",
+  "sleep-after",
+  "sleep-max-ops",
+  "sleep-protect",
+  "as-of",
+  "default-type",
+  "from",
+  "on-existing",
+  "log",
+  "name",
+  "template",
+  "role",
+  "limit",
+  "type",
+  "title",
+  "body",
+  "file",
+  "tags",
+  "version-days",
+  "event-days",
+  "archive-dir",
+  "archive-file",
+]);
+
+function detectCommand(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
+    if (arg === "--") {
+      return argv[i + 1];
+    }
+    if (arg.startsWith("--")) {
+      if (arg.includes("=")) continue;
+      if (STRING_OPTION_NAMES.has(arg.slice(2))) {
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      continue;
+    }
+    return arg;
+  }
+  return undefined;
+}
+
 function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string): Error {
   const target = raw !== undefined ? `${source} value '${raw}'` : `${source} value`;
   const example = raw?.startsWith("-") ? `./${raw}` : "./-x";
@@ -183,6 +291,7 @@ function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string)
 }
 
 function parseRawArgs(argv: readonly string[]) {
+  const isSleepCommand = detectCommand(argv) === "sleep";
   try {
     return parseArgs({
       args: [...argv],
@@ -208,7 +317,8 @@ function parseRawArgs(argv: readonly string[]) {
         "sleep-max-ops": { type: "string" },
         "sleep-protect": { type: "string" },
         "sleep-reads-scratch": { type: "boolean", default: false },
-        status: { type: "boolean", default: false },
+        // `sleep --status` is a boolean switch while `write --status <status>` takes a value.
+        status: isSleepCommand ? { type: "boolean", default: false } : { type: "string" },
         rotate: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         "print-token": { type: "boolean", default: false },
@@ -222,6 +332,12 @@ function parseRawArgs(argv: readonly string[]) {
         name: { type: "string" },
         template: { type: "string" },
         role: { type: "string" },
+        limit: { type: "string" },
+        type: { type: "string" },
+        title: { type: "string" },
+        body: { type: "string" },
+        file: { type: "string" },
+        tags: { type: "string" },
         "dry-run": { type: "boolean", default: false },
         apply: { type: "boolean", default: false },
         "version-days": { type: "string" },
@@ -328,7 +444,9 @@ export function parseCliArgs(
       rotate: values.rotate,
       mine: values.mine,
       includeDrafts: values["include-drafts"],
-      status: values.status,
+      status: typeof values.status === "boolean" ? values.status : false,
+      conceptStatus:
+        typeof values.status === "string" ? parseConceptStatusFlag(values.status) : undefined,
       explicitDb,
       asOf: values["as-of"],
       defaultType: values["default-type"],
@@ -338,6 +456,12 @@ export function parseCliArgs(
       name: values.name,
       template: values.template,
       role: values.role,
+      limit: parseSearchLimitFlag(values.limit),
+      type: values.type,
+      title: values.title,
+      body: values.body,
+      file: values.file,
+      tags: parseCommaTagsFlag(values.tags),
       dryRun: values["dry-run"],
       apply: values.apply,
       versionDays: parseStrictPositiveIntFlag("--version-days", values["version-days"]),
