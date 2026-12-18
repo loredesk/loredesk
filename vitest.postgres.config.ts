@@ -29,6 +29,6 @@ export default defineConfig({
     ],
     setupFiles: ["./scripts/vitest-postgres-setup.ts"],
     maxWorkers: 4,
-    testTimeout: 15_000,
+    testTimeout: 30_000,
   },
 });

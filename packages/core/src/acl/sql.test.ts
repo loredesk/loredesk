@@ -142,7 +142,9 @@ describe("SQL ACL predicate compiler (aclReadableIdSql & aclReadableConceptSql)"
     const storage = await openDatabase({ path: ":memory:", clock });
     cleanups.push(() => storage.close());
 
-    await storage.exec("CREATE TEMP TABLE test_ids (id TEXT PRIMARY KEY)");
+    const idCol =
+      storage.dialect === "postgres" ? 'id TEXT COLLATE "C" PRIMARY KEY' : "id TEXT PRIMARY KEY";
+    await storage.exec(`CREATE TABLE test_ids (${idCol})`);
     for (const id of candidateIds) {
       await storage.run("INSERT INTO test_ids (id) VALUES (?)", [id]);
     }
