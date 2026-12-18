@@ -7,8 +7,6 @@ import { build } from "esbuild";
 const cliDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = resolve(cliDir, "../..");
 const distDir = join(cliDir, "dist");
-const migrationsSrc = resolve(cliDir, "../core/src/storage/migrations");
-const migrationsDst = join(distDir, "migrations");
 const uiDistSrc = resolve(cliDir, "../ui/dist");
 const uiDistDst = join(distDir, "ui");
 const templatesSrc = resolve(repoRoot, "templates");
@@ -33,7 +31,7 @@ await build({
   target: "node22",
 });
 
-// 3. Bundle CLI + server + core into dist/cli.js (migrations + built UI sit alongside it).
+// 3. Bundle CLI + server + core (including SQL migrations) into dist/cli.js (built UI + templates sit alongside it).
 await build({
   entryPoints: [join(cliDir, "src/cli.ts")],
   outfile: join(distDir, "cli.js"),
@@ -42,6 +40,7 @@ await build({
   platform: "node",
   target: "node22",
   packages: "bundle",
+  loader: { ".sql": "text" },
   banner: {
     js: 'import { createRequire as __loredeskCreateRequire } from "node:module"; const require = __loredeskCreateRequire(import.meta.url);',
   },
@@ -49,7 +48,6 @@ await build({
 });
 
 await chmod(join(distDir, "bin.js"), 0o755);
-await cp(migrationsSrc, migrationsDst, { recursive: true });
 await cp(uiDistSrc, uiDistDst, { recursive: true });
 await cp(templatesSrc, templatesDst, { recursive: true });
 
@@ -59,5 +57,5 @@ execFileSync(process.execPath, [join(cliDir, "scripts/copy-readme.mjs")], {
 });
 
 console.log(
-  `Built ${join(distDir, "bin.js")} + cli.js, copied SQL migrations, built Web UI, and templates.`,
+  `Built ${join(distDir, "bin.js")} + cli.js (with bundled SQL migrations), built Web UI, and templates.`,
 );
