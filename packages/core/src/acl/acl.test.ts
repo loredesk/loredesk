@@ -1145,4 +1145,410 @@ describe("Optional ACL body redaction for read-only actors (issue #93 point 5)",
     const readOffAgain = await desk.changes.read({ ids: ["pub/guide"] }, { acl: mixedAcl });
     expect(readOffAgain.concepts[0]?.body).toBe(rawBodyV2);
   });
+
+  it("redacts deleted D3-hidden task ids in as_of read, search, export, and diff (blocker B1)", async () => {
+    const clock = createFakeClock("2026-12-18T12:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    await desk.actors.addActor("agent:mixed");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Writable project",
+    });
+
+    const deletedHiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Deleted Hidden D3 Task",
+      body: "Inside secret-proj before delete",
+      project: "projects/secret-proj",
+    });
+    const recreatedTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Recreated Task",
+      body: "Started in secret-proj",
+      project: "projects/secret-proj",
+    });
+    const deletedOpenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Deleted Open Task",
+      body: "Inside open-proj before delete",
+      project: "projects/open-proj",
+    });
+
+    const bodyV1 = [
+      "DeletedD3MarkerAlpha",
+      `Ref ${deletedHiddenTask.id} and [Link](../${deletedHiddenTask.id}.md) and [[${deletedHiddenTask.id}]].`,
+      `Recreated ${recreatedTask.id} and Open ${deletedOpenTask.id}.`,
+    ].join("\n");
+
+    await desk.changes.write("human:owner", {
+      id: "pub/guide",
+      type: "Note",
+      title: "Public Guide",
+      body: bodyV1,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/writable",
+      type: "Note",
+      title: "Writable Doc",
+      body: bodyV1,
+    });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "before-delete");
+    clock.advance(1000);
+
+    // Delete the D3-hidden tasks and the open task.
+    await desk.changes.delete("human:owner", { id: deletedHiddenTask.id });
+    await desk.changes.delete("human:owner", { id: recreatedTask.id });
+    await desk.changes.delete("human:owner", { id: deletedOpenTask.id });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "after-delete");
+    clock.advance(1000);
+
+    // Update pub/guide to v2 to verify diff after deletion.
+    const bodyV2 = `${bodyV1}\nFollow-up referencing ${deletedHiddenTask.id}.`;
+    await desk.changes.write("human:owner", {
+      id: "pub/guide",
+      type: "Note",
+      title: "Public Guide",
+      body: bodyV2,
+      expected_version: 1,
+    });
+
+    // Recreate `recreatedTask` under the readable open project after `after-delete`:
+    // at `after-delete`, its latest revision was D3-hidden, so as_of="after-delete" must still redact it.
+    await desk.changes.transact("human:owner", "task", "recreate task", async (scope) => {
+      await scope.put(recreatedTask.id, {
+        type: "Task",
+        title: "Now Public Task",
+        tags: [],
+        extra: {},
+        status: "published",
+        body: "Restored in open-proj",
+        task: {
+          kind: "dev",
+          state: "open",
+          created_by: "human:owner",
+          project: "projects/open-proj",
+          depends_on: [],
+          priority: 2,
+          refs: [],
+        },
+      });
+    });
+
+    await desk.acl.set("agent:mixed", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed", "pub/", "read");
+    const mixedAcl = await desk.acl.viewFor("agent:mixed");
+    await desk.acl.setBodyRedaction(true);
+
+    const hiddenSuffix = deletedHiddenTask.id.slice("tasks/t-".length);
+    const recreatedSuffix = recreatedTask.id.slice("tasks/t-".length);
+
+    for (const asOf of ["before-delete", "after-delete"] as const) {
+      // Read as_of
+      const readRes = await desk.changes.read(
+        { ids: ["pub/guide", "notes/writable"], as_of: asOf },
+        { acl: mixedAcl },
+      );
+      const guideBody = readRes.concepts.find((c) => c.id === "pub/guide")?.body ?? "";
+      const writableBody = readRes.concepts.find((c) => c.id === "notes/writable")?.body ?? "";
+
+      expect(guideBody).toContain("[redacted]");
+      expect(guideBody).not.toContain(deletedHiddenTask.id);
+      expect(guideBody).not.toContain(recreatedTask.id);
+      // Deleted readable task under open-proj must NOT be falsely redacted
+      expect(guideBody).toContain(deletedOpenTask.id);
+      // Writable concept stays completely unchanged
+      expect(writableBody).toBe(bodyV1);
+
+      // Search as_of: snippet redacted, hidden id probe cannot match read-only doc
+      const markerSearch = await desk.search.search(
+        { query: "DeletedD3MarkerAlpha", as_of: asOf, limit: 10 },
+        { acl: mixedAcl },
+      );
+      const guideHit = markerSearch.hits.find((h) => h.id === "pub/guide");
+      const writableHit = markerSearch.hits.find((h) => h.id === "notes/writable");
+      expect(guideHit?.snippet).toContain("[redacted]");
+      expect(guideHit?.snippet).not.toContain(deletedHiddenTask.id);
+      expect(guideHit?.snippet).not.toContain(recreatedTask.id);
+      expect(writableHit?.snippet).toContain(deletedHiddenTask.id);
+
+      const probeDeleted = await desk.search.search(
+        { query: hiddenSuffix, as_of: asOf, limit: 10 },
+        { acl: mixedAcl },
+      );
+      expect(probeDeleted.hits.some((h) => h.id === "pub/guide")).toBe(false);
+      expect(probeDeleted.hits.some((h) => h.id === "notes/writable")).toBe(true);
+
+      const probeRecreated = await desk.search.search(
+        { query: recreatedSuffix, as_of: asOf, limit: 10 },
+        { acl: mixedAcl },
+      );
+      expect(probeRecreated.hits.some((h) => h.id === "pub/guide")).toBe(false);
+      expect(probeRecreated.hits.some((h) => h.id === "notes/writable")).toBe(true);
+
+      // Export as_of
+      const bundle = await renderBundle(storage, { clock, acl: mixedAcl, asOf });
+      const guideMd = bundle.files.get("pub/guide.md") ?? "";
+      const writableMd = bundle.files.get("notes/writable.md") ?? "";
+      expect(guideMd).toContain("[redacted]");
+      expect(guideMd).not.toContain(deletedHiddenTask.id);
+      expect(guideMd).not.toContain(recreatedTask.id);
+      expect(guideMd).toContain(deletedOpenTask.id);
+      expect(writableMd).toContain(deletedHiddenTask.id);
+    }
+
+    // Diff also redacts the deleted D3-hidden task id on read-only concepts
+    const diffRes = await desk.changes.diff("pub/guide", 1, 2, { acl: mixedAcl });
+    expect(diffRes.patch).toContain("[redacted]");
+    expect(diffRes.patch).not.toContain(deletedHiddenTask.id);
+  });
+
+  it("redacts title, description, and resource for read-only concepts only (never write) across read, search, export, diff, lists, and task_claim", async () => {
+    const clock = createFakeClock("2026-12-18T13:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    await desk.actors.addActor("agent:mixed");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "RO Project about finance/budget",
+      goal: "Readonly project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project about finance/budget",
+      goal: "Writable project",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "finance/budget",
+      type: "Note",
+      title: "Q4 Budget",
+      body: "Confidential.",
+    });
+    const hiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task",
+      body: "Secret task body",
+      project: "projects/secret-proj",
+    });
+
+    const titleV1 = `UniqueTitleAnchor see finance/budget and ${hiddenTask.id}`;
+    const descV1 = `Summary referencing finance/budget and /p/finance%2Fbudget and ${hiddenTask.id}`;
+    const resourceV1 = "concepts/finance/budget";
+    const plainBody = "Short neutral body without anchor or hidden ids.";
+
+    await desk.changes.write("human:owner", {
+      id: "pub/meta-doc",
+      type: "Note",
+      title: titleV1,
+      description: descV1,
+      resource: resourceV1,
+      body: plainBody,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/meta-writable",
+      type: "Note",
+      title: titleV1,
+      description: descV1,
+      resource: resourceV1,
+      body: plainBody,
+    });
+
+    const roTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RO task for finance/budget and ${hiddenTask.id}`,
+      body: "Neutral task body.",
+      project: "projects/ro-proj",
+    });
+    const rwTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RW task for finance/budget and ${hiddenTask.id}`,
+      body: "Context links [RO](../pub/meta-doc.md) and [RW](../notes/meta-writable.md).",
+      project: "projects/open-proj",
+      assignee: "agent:mixed",
+    });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "meta-v1");
+    clock.advance(1000);
+
+    const titleV2 = `UniqueTitleAnchor v2 finance/budget and ${hiddenTask.id}`;
+    const descV2 = `Updated desc mentioning finance/budget and ${hiddenTask.id}`;
+    const resourceV2 = `/${hiddenTask.id}`;
+    await desk.changes.write("human:owner", {
+      id: "pub/meta-doc",
+      type: "Note",
+      title: titleV2,
+      description: descV2,
+      resource: resourceV2,
+      body: plainBody,
+      expected_version: 1,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/meta-writable",
+      type: "Note",
+      title: titleV2,
+      description: descV2,
+      resource: resourceV2,
+      body: plainBody,
+      expected_version: 1,
+    });
+
+    await desk.acl.set("agent:mixed", "finance/", "none");
+    await desk.acl.set("agent:mixed", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed", "pub/", "read");
+    await desk.acl.set("agent:mixed", "projects/ro-proj", "read");
+    const mixedAcl = await desk.acl.viewFor("agent:mixed");
+
+    // Default OFF: unchanged
+    const offRead = await desk.changes.read({ ids: ["pub/meta-doc"] }, { acl: mixedAcl });
+    expect(offRead.concepts[0]?.title).toBe(titleV2);
+    expect(offRead.concepts[0]?.description).toBe(descV2);
+    expect(offRead.concepts[0]?.resource).toBe(resourceV2);
+
+    // Enable acl_body_redaction
+    await desk.acl.setBodyRedaction(true);
+
+    // 1. Read (current and as_of)
+    for (const asOf of [undefined, "meta-v1"] as const) {
+      const readRes = await desk.changes.read(
+        { ids: ["pub/meta-doc", "notes/meta-writable"], ...(asOf ? { as_of: asOf } : {}) },
+        { acl: mixedAcl },
+      );
+      const ro = readRes.concepts.find((c) => c.id === "pub/meta-doc");
+      const rw = readRes.concepts.find((c) => c.id === "notes/meta-writable");
+      expect(ro?.title).toContain("[redacted]");
+      expect(ro?.title).not.toContain("finance/budget");
+      expect(ro?.title).not.toContain(hiddenTask.id);
+      expect(ro?.description).toContain("[redacted]");
+      expect(ro?.description).not.toContain("finance/budget");
+      expect(ro?.description).not.toContain("finance%2Fbudget");
+      expect(ro?.description).not.toContain(hiddenTask.id);
+      expect(ro?.resource).toBe("[redacted]");
+
+      expect(rw?.title).toBe(asOf ? titleV1 : titleV2);
+      expect(rw?.description).toBe(asOf ? descV1 : descV2);
+      expect(rw?.resource).toBe(asOf ? resourceV1 : resourceV2);
+    }
+
+    // 2. Search (current and as_of): snippet drawn from description must be redacted;
+    // probing for hidden id mentioned ONLY in title/description must not match read-only doc.
+    const hiddenSuffix = hiddenTask.id.slice("tasks/t-".length);
+    for (const asOf of [undefined, "meta-v1"] as const) {
+      const titleSearch = await desk.search.search(
+        { query: "UniqueTitleAnchor", limit: 10, ...(asOf ? { as_of: asOf } : {}) },
+        { acl: mixedAcl },
+      );
+      const roHit = titleSearch.hits.find((h) => h.id === "pub/meta-doc");
+      const rwHit = titleSearch.hits.find((h) => h.id === "notes/meta-writable");
+      expect(roHit).toBeDefined();
+      expect(roHit?.title).toContain("[redacted]");
+      expect(roHit?.title).not.toContain("finance/budget");
+      expect(roHit?.title).not.toContain(hiddenTask.id);
+      expect(roHit?.description).toContain("[redacted]");
+      expect(roHit?.description).not.toContain("finance/budget");
+      expect(roHit?.description).not.toContain(hiddenTask.id);
+      // Snippet fell back to description because query matched title, not body
+      expect(roHit?.snippet).toContain("[redacted]");
+      expect(roHit?.snippet).not.toContain("finance/budget");
+      expect(roHit?.snippet).not.toContain(hiddenTask.id);
+
+      expect(rwHit?.title).toBe(asOf ? titleV1 : titleV2);
+      expect(rwHit?.description).toBe(asOf ? descV1 : descV2);
+      expect(rwHit?.snippet).toContain("finance/budget");
+
+      const probe = await desk.search.search(
+        { query: hiddenSuffix, limit: 10, ...(asOf ? { as_of: asOf } : {}) },
+        { acl: mixedAcl },
+      );
+      expect(probe.hits.some((h) => h.id === "pub/meta-doc")).toBe(false);
+      expect(probe.hits.some((h) => h.id === roTask.id)).toBe(false);
+      expect(probe.hits.some((h) => h.id === "notes/meta-writable")).toBe(true);
+    }
+
+    // 3. Export (current and as_of): frontmatter title/description/resource and index.md
+    for (const asOf of [undefined, "meta-v1"] as const) {
+      const bundle = await renderBundle(storage, {
+        clock,
+        acl: mixedAcl,
+        ...(asOf ? { asOf } : {}),
+      });
+      const roMd = bundle.files.get("pub/meta-doc.md") ?? "";
+      const rwMd = bundle.files.get("notes/meta-writable.md") ?? "";
+      expect(roMd).toContain("[redacted]");
+      expect(roMd).not.toContain("finance/budget");
+      expect(roMd).not.toContain("finance%2Fbudget");
+      expect(roMd).not.toContain(hiddenTask.id);
+      expect(rwMd).toContain("finance/budget");
+      expect(rwMd).toContain(hiddenTask.id);
+    }
+
+    // 4. Diff frontmatter changes redacted for read-only concept, unchanged for writable
+    const roDiff = await desk.changes.diff("pub/meta-doc", 1, 2, { acl: mixedAcl });
+    const roDiffJson = JSON.stringify(roDiff.frontmatter);
+    expect(roDiffJson).toContain("[redacted]");
+    expect(roDiffJson).not.toContain("finance/budget");
+    expect(roDiffJson).not.toContain(hiddenTask.id);
+
+    const rwDiff = await desk.changes.diff("notes/meta-writable", 1, 2, { acl: mixedAcl });
+    const rwDiffJson = JSON.stringify(rwDiff.frontmatter);
+    expect(rwDiffJson).toContain("finance/budget");
+    expect(rwDiffJson).toContain(hiddenTask.id);
+
+    // 5. task_list, concept_list, project_list
+    const tasksList = await desk.tasks.listTasks({}, { acl: mixedAcl });
+    expect(tasksList.find((t) => t.id === roTask.id)?.title).toBe(
+      "RO task for [redacted] and [redacted]",
+    );
+    expect(tasksList.find((t) => t.id === rwTask.id)?.title).toContain("finance/budget");
+    expect(tasksList.find((t) => t.id === rwTask.id)?.title).toContain(hiddenTask.id);
+
+    const conceptsList = await desk.changes.listConcepts({}, { acl: mixedAcl });
+    const roConceptItem = conceptsList.find((c) => c.id === "pub/meta-doc");
+    const rwConceptItem = conceptsList.find((c) => c.id === "notes/meta-writable");
+    expect(roConceptItem?.title).toContain("[redacted]");
+    expect(roConceptItem?.title).not.toContain("finance/budget");
+    expect(roConceptItem?.description).toContain("[redacted]");
+    expect(roConceptItem?.description).not.toContain(hiddenTask.id);
+    expect(rwConceptItem?.title).toBe(titleV2);
+    expect(rwConceptItem?.description).toBe(descV2);
+
+    const projectsList = await desk.projects.listProjects({ acl: mixedAcl });
+    expect(projectsList.find((p) => p.id === "projects/ro-proj")?.title).toBe(
+      "RO Project about [redacted]",
+    );
+    expect(projectsList.find((p) => p.id === "projects/open-proj")?.title).toBe(
+      "Open Project about finance/budget",
+    );
+
+    // 6. task_claim context goes through read -> redacted for read-only, unchanged for write
+    const claimed = await desk.tasks.taskClaim("agent:mixed", { id: rwTask.id }, { acl: mixedAcl });
+    expect(claimed.task.title).toContain("finance/budget");
+    const ctxRo = claimed.context.find((c) => c.id === "pub/meta-doc");
+    const ctxRw = claimed.context.find((c) => c.id === "notes/meta-writable");
+    expect(ctxRo?.title).toContain("[redacted]");
+    expect(ctxRo?.title).not.toContain("finance/budget");
+    expect(ctxRo?.description).not.toContain(hiddenTask.id);
+    expect(ctxRo?.resource).toBe("[redacted]");
+    expect(ctxRw?.title).toBe(titleV2);
+    expect(ctxRw?.description).toBe(descV2);
+    expect(ctxRw?.resource).toBe(resourceV2);
+  });
 });

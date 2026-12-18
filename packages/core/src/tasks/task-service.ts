@@ -877,10 +877,10 @@ export class TaskService {
       return effectiveRows.map(({ row, live, effectiveState }) => {
         const dependsOn = depsByTask.get(row.concept_id) ?? [];
         const ready = row.ready === 1;
-        const body =
-          bodyRedactor && effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read"
-            ? bodyRedactor.redactBody(row.body, row.concept_id)
-            : row.body;
+        const isReadOnlyTask =
+          bodyRedactor !== undefined &&
+          effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
+        const body = isReadOnlyTask ? bodyRedactor.redactBody(row.body, row.concept_id) : row.body;
         const item: TaskListItem = {
           id: row.concept_id,
           body,
@@ -892,7 +892,9 @@ export class TaskService {
           ready,
           updated_at: row.updated_at,
         };
-        if (row.title !== null) item.title = row.title;
+        if (row.title !== null) {
+          item.title = isReadOnlyTask ? bodyRedactor.redactText(row.title) : row.title;
+        }
         if (row.assignee !== null) item.assignee = row.assignee;
         if (row.project_id !== null && (!visibility || visibility.canReadId(row.project_id))) {
           item.project = row.project_id;

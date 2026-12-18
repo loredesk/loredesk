@@ -4693,4 +4693,210 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       expect(rwMd).toContain(hiddenTask.id);
     }
   });
+
+  it("redacts deleted D3-hidden tasks with as_of and title/description/resource for read-only concepts across REST and MCP", async () => {
+    const clock = createFakeClock("2026-12-18T14:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    const mixedActor = await desk.actors.addActor("agent:mixed-r1", { withToken: true });
+    const mixedTok = requireToken(mixedActor);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "RO Project",
+      goal: "Read-only",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Writable",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "finance/secret-plan",
+      type: "Note",
+      title: "Secret Plan",
+      body: "Confidential.",
+    });
+    const deletedHiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Soon Deleted D3 Task",
+      body: "Hidden task body",
+      project: "projects/secret-proj",
+    });
+
+    const titleText = `R1TitleAnchor about finance/secret-plan and ${deletedHiddenTask.id}`;
+    const descText = `Summary citing finance/secret-plan and ${deletedHiddenTask.id}`;
+    const resText = `concepts/${deletedHiddenTask.id}`;
+    const bodyText = `Body mentioning ${deletedHiddenTask.id} and [[${deletedHiddenTask.id}]].`;
+
+    await desk.changes.write("human:owner", {
+      id: "pub/ro-meta",
+      type: "Note",
+      title: titleText,
+      description: descText,
+      resource: resText,
+      body: bodyText,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/rw-meta",
+      type: "Note",
+      title: titleText,
+      description: descText,
+      resource: resText,
+      body: bodyText,
+    });
+    const roTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RO task title citing ${deletedHiddenTask.id}`,
+      body: "Neutral body.",
+      project: "projects/ro-proj",
+    });
+    const rwTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RW task title citing ${deletedHiddenTask.id}`,
+      body: "Links [RO](../pub/ro-meta.md) and [RW](../notes/rw-meta.md).",
+      project: "projects/open-proj",
+      assignee: "agent:mixed-r1",
+    });
+
+    // Delete the D3-hidden task and tag after deletion
+    await desk.changes.delete("human:owner", { id: deletedHiddenTask.id });
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "after-d3-delete");
+
+    await desk.acl.set("agent:mixed-r1", "finance/", "none");
+    await desk.acl.set("agent:mixed-r1", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed-r1", "pub/", "read");
+    await desk.acl.set("agent:mixed-r1", "projects/ro-proj", "read");
+    await desk.acl.setBodyRedaction(true);
+
+    const app = createApp({ desk, authMode: "token" });
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const mixedMcp = new Client({ name: "mixed-r1-mcp", version: "0.0.1" });
+    await mixedMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${mixedTok}` } },
+      }),
+    );
+    cleanups.push(() => mixedMcp.close());
+
+    const deletedSuffix = deletedHiddenTask.id.slice("tasks/t-".length);
+
+    // 1. REST & MCP read with as_of after deleting the D3-hidden task
+    const roRest = (await (
+      await req(app, "GET", "/api/v1/concepts/pub/ro-meta?as_of=after-d3-delete", {
+        token: mixedTok,
+      })
+    ).json()) as Concept;
+    const rwRest = (await (
+      await req(app, "GET", "/api/v1/concepts/notes/rw-meta?as_of=after-d3-delete", {
+        token: mixedTok,
+      })
+    ).json()) as Concept;
+    const mcpRead = (await callOk(mixedMcp, "read", {
+      ids: ["pub/ro-meta", "notes/rw-meta"],
+      as_of: "after-d3-delete",
+    })) as ReadResult;
+
+    for (const ro of [roRest, mcpRead.concepts.find((c) => c.id === "pub/ro-meta")]) {
+      expect(ro?.title).toContain("[redacted]");
+      expect(ro?.title).not.toContain("finance/secret-plan");
+      expect(ro?.title).not.toContain(deletedHiddenTask.id);
+      expect(ro?.description).toContain("[redacted]");
+      expect(ro?.description).not.toContain("finance/secret-plan");
+      expect(ro?.description).not.toContain(deletedHiddenTask.id);
+      expect(ro?.resource).toBe("[redacted]");
+      expect(ro?.body).toContain("[redacted]");
+      expect(ro?.body).not.toContain(deletedHiddenTask.id);
+    }
+    for (const rw of [rwRest, mcpRead.concepts.find((c) => c.id === "notes/rw-meta")]) {
+      expect(rw?.title).toBe(titleText);
+      expect(rw?.description).toBe(descText);
+      expect(rw?.resource).toBe(resText);
+      expect(rw?.body).toBe(bodyText);
+    }
+
+    // 2. REST & MCP search with as_of: snippet from description redacted, probe returns no ro hit
+    const restSearch = (await (
+      await req(app, "GET", "/api/v1/search?q=R1TitleAnchor&as_of=after-d3-delete&limit=10", {
+        token: mixedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpSearch = (await callOk(mixedMcp, "search", {
+      query: "R1TitleAnchor",
+      as_of: "after-d3-delete",
+      limit: 10,
+    })) as SearchResult;
+    for (const res of [restSearch, mcpSearch]) {
+      const roHit = res.hits.find((h) => h.id === "pub/ro-meta");
+      const rwHit = res.hits.find((h) => h.id === "notes/rw-meta");
+      expect(roHit?.title).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.description).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.snippet).toContain("[redacted]");
+      expect(roHit?.snippet).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.snippet).not.toContain("finance/secret-plan");
+      expect(rwHit?.title).toBe(titleText);
+      expect(rwHit?.description).toBe(descText);
+    }
+
+    const restProbe = (await (
+      await req(app, "GET", `/api/v1/search?q=${deletedSuffix}&as_of=after-d3-delete&limit=10`, {
+        token: mixedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpProbe = (await callOk(mixedMcp, "search", {
+      query: deletedSuffix,
+      as_of: "after-d3-delete",
+      limit: 10,
+    })) as SearchResult;
+    for (const probe of [restProbe, mcpProbe]) {
+      expect(probe.hits.some((h) => h.id === "pub/ro-meta")).toBe(false);
+      expect(probe.hits.some((h) => h.id === roTask.id)).toBe(false);
+      expect(probe.hits.some((h) => h.id === "notes/rw-meta")).toBe(true);
+    }
+
+    // 3. REST & MCP export with as_of after deleting D3-hidden task
+    const restExpRes = await req(app, "GET", "/api/v1/export?as_of=after-d3-delete", {
+      token: mixedTok,
+    });
+    expect(restExpRes.status).toBe(200);
+    const restFiles = extractTarGzEntries(new Uint8Array(await restExpRes.arrayBuffer()));
+    const mcpExpRes = (await callOk(mixedMcp, "export", { as_of: "after-d3-delete" })) as {
+      data: string;
+    };
+    const mcpFiles = extractTarGzEntries(Buffer.from(mcpExpRes.data, "base64"));
+    for (const files of [restFiles, mcpFiles]) {
+      const roMd = files.get("pub/ro-meta.md") ?? "";
+      const rwMd = files.get("notes/rw-meta.md") ?? "";
+      expect(roMd).toContain("[redacted]");
+      expect(roMd).not.toContain("finance/secret-plan");
+      expect(roMd).not.toContain(deletedHiddenTask.id);
+      expect(rwMd).toContain("finance/secret-plan");
+      expect(rwMd).toContain(deletedHiddenTask.id);
+    }
+
+    // 4. task_list title and task_claim context metadata
+    const mcpTasks = ((await callOk(mixedMcp, "task_list", {})) as { tasks: TaskListItem[] }).tasks;
+    expect(mcpTasks.find((t) => t.id === roTask.id)?.title).toBe("RO task title citing [redacted]");
+    expect(mcpTasks.find((t) => t.id === rwTask.id)?.title).toContain(deletedHiddenTask.id);
+
+    const mcpClaim = (await callOk(mixedMcp, "task_claim", {
+      id: rwTask.id,
+    })) as unknown as TaskClaimResult;
+    const ctxRo = mcpClaim.context.find((c) => c.id === "pub/ro-meta");
+    const ctxRw = mcpClaim.context.find((c) => c.id === "notes/rw-meta");
+    expect(ctxRo?.title).not.toContain(deletedHiddenTask.id);
+    expect(ctxRo?.description).not.toContain(deletedHiddenTask.id);
+    expect(ctxRo?.resource).toBe("[redacted]");
+    expect(ctxRw?.title).toBe(titleText);
+    expect(ctxRw?.description).toBe(descText);
+    expect(ctxRw?.resource).toBe(resText);
+  });
 });

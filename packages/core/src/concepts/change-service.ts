@@ -949,8 +949,8 @@ export class ChangeService {
         to,
       });
     }
-    let bodyA = a?.body ?? "";
-    let bodyB = b?.body ?? "";
+    let stateA = a;
+    let stateB = b;
     if (
       acl !== null &&
       hasReadOnlyAndHiddenRules(acl) &&
@@ -959,15 +959,17 @@ export class ChangeService {
     ) {
       const bodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl);
       if (bodyRedactor) {
-        if (a !== null) bodyA = bodyRedactor.redactBodyIfReadOnly(id, a, a.body);
-        if (b !== null) bodyB = bodyRedactor.redactBodyIfReadOnly(id, b, b.body);
+        if (a !== null) stateA = bodyRedactor.redactStateIfReadOnly(id, a);
+        if (b !== null) stateB = bodyRedactor.redactStateIfReadOnly(id, b);
       }
     }
+    const bodyA = stateA?.body ?? "";
+    const bodyB = stateB?.body ?? "";
     return {
       id,
       from,
       to,
-      frontmatter: frontmatterChanges(a, b),
+      frontmatter: frontmatterChanges(stateA, stateB),
       patch:
         bodyA === bodyB ? "" : createTwoFilesPatch(`${id}@${from}`, `${id}@${to}`, bodyA, bodyB),
     };
@@ -1638,6 +1640,7 @@ export class ChangeService {
     }
 
     const visibility = await loadCurrentAclVisibility(this.#storage, acl);
+    const bodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl, visibility);
     const rows = await this.#storage.all<{
       id: string;
       type: string;
@@ -1663,6 +1666,7 @@ export class ChangeService {
     );
     const visibleRows = rows.filter((row) => visibility.canReadId(row.id)).slice(0, limit);
     return visibleRows.map((row) => {
+      const redact = bodyRedactor?.isReadOnlyLive(row.id) ?? false;
       const item: ConceptListItem = {
         id: row.id,
         type: row.type,
@@ -1671,8 +1675,13 @@ export class ChangeService {
         version: row.version,
         updated_at: row.updated_at,
       };
-      if (row.title !== null) item.title = row.title;
-      if (row.description !== null) item.description = row.description;
+      if (row.title !== null) {
+        item.title = redact && bodyRedactor ? bodyRedactor.redactText(row.title) : row.title;
+      }
+      if (row.description !== null) {
+        item.description =
+          redact && bodyRedactor ? bodyRedactor.redactText(row.description) : row.description;
+      }
       if (row.author !== null) item.author = row.author;
       return item;
     });
@@ -2055,7 +2064,12 @@ export async function readConcepts(
       bodyRedactionChecked = true;
       if (!hasReadOnlyAndHiddenRules(acl)) return undefined;
       if (!(await loadAclBodyRedaction(db))) return undefined;
-      historicalBodyRedactor = await loadHistoricalAclBodyRedactor(db, acl, await allRawAt());
+      historicalBodyRedactor = await loadHistoricalAclBodyRedactor(
+        db,
+        acl,
+        await allRawAt(),
+        changeId,
+      );
       return historicalBodyRedactor;
     };
     let backlinks: Map<string, Set<string>> | undefined;
@@ -2112,7 +2126,7 @@ export async function readConcepts(
       ) {
         const bodyRedactor = await getHistoricalBodyRedactor();
         if (bodyRedactor) {
-          exposedState = { ...found.state, body: bodyRedactor.redactBody(found.state.body, id) };
+          exposedState = bodyRedactor.redactStateIfReadOnly(id, found.state);
         }
       }
       const concept = conceptFromState(
@@ -2182,9 +2196,7 @@ export async function readConcepts(
       );
     }
     const author = await readAuthorOfRevision(db, id, row.version, row.author);
-    const exposedState = bodyRedactor?.isReadOnlyState(id, state)
-      ? { ...state, body: bodyRedactor.redactBody(state.body, id) }
-      : state;
+    const exposedState = bodyRedactor ? bodyRedactor.redactStateIfReadOnly(id, state) : state;
     const concept = conceptFromState(
       id,
       exposedState,

@@ -290,7 +290,7 @@ export async function renderBundle(
     const historical = asOfChangeId === 0 ? [] : await conceptsAt(storage, asOfChangeId);
     const histVisibility = acl ? createHistoricalAclVisibility(acl, historical) : undefined;
     const bodyRedactor = acl
-      ? await loadHistoricalAclBodyRedactor(storage, acl, historical)
+      ? await loadHistoricalAclBodyRedactor(storage, acl, historical, asOfChangeId)
       : undefined;
     for (const item of historical) {
       if (acl && !canReadConceptState(acl, item.id, item.state)) {
@@ -300,8 +300,8 @@ export async function renderBundle(
         hiddenDraftIds.add(item.id);
         continue;
       }
-      const exportState = bodyRedactor?.isReadOnlyState(item.id, item.state)
-        ? { ...item.state, body: bodyRedactor.redactBody(item.state.body, item.id) }
+      const exportState = bodyRedactor
+        ? bodyRedactor.redactStateIfReadOnly(item.id, item.state)
         : item.state;
       const concept = conceptFromState(
         item.id,
@@ -362,9 +362,7 @@ export async function renderBundle(
         continue;
       }
       const author = await readAuthorOfRevision(storage, row.id, row.version, row.author);
-      const exportState = bodyRedactor?.isReadOnlyState(row.id, state)
-        ? { ...state, body: bodyRedactor.redactBody(state.body, row.id) }
-        : state;
+      const exportState = bodyRedactor ? bodyRedactor.redactStateIfReadOnly(row.id, state) : state;
       const concept = conceptFromState(
         row.id,
         exportState,

@@ -432,7 +432,12 @@ export class SearchService {
         : await conceptsAt(this.#storage, changeId);
       const past = acl ? rawPast.filter((c) => canReadConceptState(acl, c.id, c.state)) : rawPast;
       if (!sanitizeDoc && acl) {
-        aclBodyRedactor = await loadHistoricalAclBodyRedactor(this.#storage, acl, rawPast);
+        aclBodyRedactor = await loadHistoricalAclBodyRedactor(
+          this.#storage,
+          acl,
+          rawPast,
+          changeId,
+        );
       }
       retrievers = memoryRetrievers(past);
       const byId = new Map(past.map((c) => [c.id, c.state]));
@@ -547,8 +552,20 @@ export class SearchService {
         if (!docMatchesTerms(id, doc, terms)) continue;
       } else if (aclBodyRedactor?.isReadOnlyLive(id)) {
         const redactedBody = aclBodyRedactor.redactBody(rawDoc.body, id);
-        if (redactedBody !== rawDoc.body) {
+        const redactedTitle =
+          rawDoc.title !== undefined ? aclBodyRedactor.redactText(rawDoc.title) : undefined;
+        const redactedDescription =
+          rawDoc.description !== undefined
+            ? aclBodyRedactor.redactText(rawDoc.description)
+            : undefined;
+        if (
+          redactedBody !== rawDoc.body ||
+          redactedTitle !== rawDoc.title ||
+          redactedDescription !== rawDoc.description
+        ) {
           doc = { ...rawDoc, body: redactedBody };
+          if (redactedTitle !== undefined) doc.title = redactedTitle;
+          if (redactedDescription !== undefined) doc.description = redactedDescription;
           if (!docMatchesTerms(id, doc, terms)) continue;
         }
       }
