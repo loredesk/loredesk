@@ -18,13 +18,13 @@ Inspected all runtime code and SQL migrations (excluding unit/contract tests):
 | Category | Runtime Sites | Migrations | Severity for #61 | Primary PostgreSQL Strategy |
 | --- | --- | --- | --- | --- |
 | `rowid` (`links` + FTS5) | 15 | 1 (`003`) | Blocker | Add explicit identity/order column on `links`; remove FTS5 `rowid` via PG search backend |
-| `json_each` / `json_extract` | 18 | 1 (`003`) | Blocker | `JSONB` (or `::jsonb`) with `->>`, `#>>`, `jsonb_array_elements_text()` |
+| `json_each` / `json_extract` | 22 (1 `json_each`, 21 `json_extract` occurrences on 20 lines) | 1 (`003`) | Blocker | `JSONB` (or `::jsonb`) with `->>`, `#>>`, `jsonb_array_elements_text()` |
 | `INSERT OR IGNORE` | 7 | 2 (`007`) | Easy win | Rewrite to portable `INSERT INTO ... ON CONFLICT DO NOTHING` |
 | `LIKE` semantics | 4 | 0 | Low risk | Case-sensitive in PG; existing literals are canonical lowercase, prefer `substr()` or explicit `ESCAPE` |
 | `lastInsertRowid` | 2 callers + `Storage` | — | Blocker | Migrate `openChange` to `RETURNING id`; support `RETURNING` / `LASTVAL()` in `PostgresStorage.run()` |
 | FTS5 (`MATCH`, `bm25`, virtual tables) | 10 + `open.ts` | 2 (`001`, `003`) | Blocker | Pluggable PG search backend: `tsvector` + GIN (`ts_rank_cd`) and `pg_trgm` + GIN |
-| SQLite-only scalar/aggregate functions | 6 (`instr`, `CAST AS BLOB`) | 1 (`group_concat` in `003`) | Blocker | `strpos()`, `octet_length()`, `string_agg()` |
-| `GROUP BY` / `SELECT DISTINCT` strictness | 4 | 0 | Blocker | Include LEFT JOIN columns in `GROUP BY`; rewrite `SELECT DISTINCT ... ORDER BY` |
+| SQLite-only scalar/aggregate functions | 7 (5 `instr`, 2 `CAST AS BLOB`) | 1 (`group_concat` in `003`) | Blocker | `strpos()`, `octet_length()`, `string_agg()` |
+| `GROUP BY` / `SELECT DISTINCT` strictness | 4 failing (2 `GROUP BY`, 2 `SELECT DISTINCT`) + 2 PK-covered `GROUP BY` | 0 | Blocker | Include LEFT JOIN columns in `GROUP BY`; rewrite `SELECT DISTINCT ... ORDER BY` |
 | `?` placeholders -> `$1..$n` | All parameterized queries | — | Blocker | Lexer-based `?` -> `$n` rewriter in `PostgresStorage` |
 | `PRAGMA` & direct `DatabaseSync` | 2 files (`sqlite.ts`, `desk-id.ts`) | — | Backend-only | `pg.Pool` connection setup (`lock_timeout`, `statement_timeout`); keep `desk-id.ts` file reader SQLite-only |
 | Transactions (`BEGIN IMMEDIATE`, `SAVEPOINT`, aborted state) | `sqlite.ts` | — | High | Dedicated `PoolClient` per transaction; `SAVEPOINT`; guard against PG `25P02` aborted-tx state |
@@ -98,7 +98,7 @@ Also note an important semantic subtlety with `json_extract`: in SQLite, `json_e
 | `packages/core/src/search/search-service.ts` | `filterSql` (L115) | `EXISTS (SELECT 1 FROM json_each(c.tags) WHERE json_each.value = ?)` |
 | `packages/core/src/storage/migrations/003_search_trigram.sql` | Backfill (L14) | `(SELECT COALESCE(group_concat(value, ' '), '') FROM json_each(c.tags))` |
 
-**`json_extract` (17 runtime sites):**
+**`json_extract` (21 runtime occurrences on 20 lines):**
 
 | File | Symbol / Location | SQL Snippet |
 | --- | --- | --- |
@@ -113,7 +113,7 @@ Also note an important semantic subtlety with `json_extract`: in SQLite, `json_e
 | `packages/core/src/public-read.ts` | `createPublicConceptAclChecker` (L1085) | `COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'` |
 | `packages/core/src/public-read.ts` | `classifyPublicChangesForAcl` (L1188) | `COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'` |
 | `packages/core/src/public-read.ts` | `PublicReadService.#readWithAcl` (`getAsOfDraftCtx`, L1873) | `json_extract(snapshot, '$.status') = 'draft'` |
-| `packages/core/src/public-read.ts` | `PublicReadService.listEvents` (L2808, L2809) | `json_extract(e.payload, '$.status') = 'draft'`, `json_extract(e.payload, '$.from') = 'draft'`, `json_extract(e.payload, '$.to') = 'draft'` |
+| `packages/core/src/public-read.ts` | `PublicReadService.listEvents` (L2808, L2809 [2 occurrences]) | `json_extract(e.payload, '$.status') = 'draft'`, `json_extract(e.payload, '$.from') = 'draft'`, `json_extract(e.payload, '$.to') = 'draft'` |
 | `packages/core/src/public-read.ts` | `PublicReadService.listEvents` (L2928) | `COALESCE(json_extract(snapshot, '$.status'), 'published') <> 'draft'` |
 
 ### PostgreSQL Strategy for #61
@@ -248,7 +248,7 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 
 | File | Symbol / Location | Construct |
 | --- | --- | --- |
-| `packages/core/src/storage/open.ts` | `openDatabase` (L67-73) | Matches `/no such module: fts5/` to emit a Node 22.16+ diagnostic error |
+| `packages/core/src/storage/open.ts` | `openDatabase` (L205-211) | Matches `/no such module: fts5/` to emit a Node 22.16+ diagnostic error |
 
 ### PostgreSQL Strategy for #61
 
@@ -290,6 +290,7 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 | File | Symbol / Location | SQL Snippet |
 | --- | --- | --- |
 | `packages/core/src/scratch/scratch-service.ts` | `queryUsage` (L177) | `COALESCE(SUM(LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB))), 0) AS bytes` |
+| `packages/core/src/scratch/scratch-service.ts` | `ScratchService.scratch` (L500) | `SELECT LENGTH(CAST(key AS BLOB)) + LENGTH(CAST(value AS BLOB)) AS bytes` |
 
 **Why it is SQLite-specific**: PostgreSQL has no `BLOB` data type (`CAST(key AS BLOB)` is a syntax/type error) and `LENGTH(bytea)` / `octet_length(text)` is how UTF-8 byte length is measured in PostgreSQL.
 
@@ -307,11 +308,12 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 
 | File | Symbol / Location | SQL Snippet |
 | --- | --- | --- |
-| `packages/core/src/sleep/packet.ts` | `computeDreamPacket` (L666-710) | `SELECT c.id, c.type, c.title, c.status, COALESCE(cs.salience, ?), COALESCE(cs.reads_since_sleep, 0), c.updated_at FROM concepts c ... LEFT JOIN concept_stats cs ON cs.concept_id = c.id ... GROUP BY c.id` |
+| `packages/core/src/sleep/packet.ts` | `computeDreamPacket` (`changedRows`, L682, L706) | `SELECT c.id, c.type, c.title, c.status, COALESCE(cs.salience, ?), COALESCE(cs.reads_since_sleep, 0), c.updated_at FROM concepts c ... LEFT JOIN concept_stats cs ON cs.concept_id = c.id ... GROUP BY c.id` |
+| `packages/core/src/sleep/packet.ts` | `computeDreamPacket` (`near_duplicates` `seedRows`, L727, L745) | `SELECT c.id, c.title, c.description, c.body, c.status FROM concepts c JOIN concept_revisions r ... JOIN changes ch ... GROUP BY c.id` |
 
-**Why it fails in PostgreSQL**: PostgreSQL infers functional dependency for columns of `concepts` from `GROUP BY c.id` (since `c.id` is `concepts`'s primary key), **but does not infer functional dependency across the nullable side of a `LEFT JOIN`**. Selecting `cs.salience` and `cs.reads_since_sleep` without including `cs.concept_id` (or `cs.salience, cs.reads_since_sleep`) in `GROUP BY` fails with `ERROR: column "cs.salience" must appear in the GROUP BY clause or be used in an aggregate function`.
+**Why it fails in PostgreSQL**: PostgreSQL infers functional dependency for columns of `concepts` from `GROUP BY c.id` (since `c.id` is `concepts`'s primary key), **but does not infer functional dependency across the nullable side of a `LEFT JOIN`**. Selecting `cs.salience` and `cs.reads_since_sleep` in the 2 `changedRows` queries (L682, L706) without including `cs.concept_id` (or `cs.salience, cs.reads_since_sleep`) in `GROUP BY` fails with `ERROR: column "cs.salience" must appear in the GROUP BY clause or be used in an aggregate function`. By contrast, the 2 `near_duplicates` `seedRows` queries (L727, L745) select only `c.*` columns with no `LEFT JOIN` columns, so PostgreSQL's primary-key functional dependency on `concepts(id)` already covers them without changes.
 
-**PostgreSQL strategy**: Change `GROUP BY c.id` to `GROUP BY c.id, cs.salience, cs.reads_since_sleep` (valid in both SQLite and PostgreSQL, zero behavior change).
+**PostgreSQL strategy**: Change `GROUP BY c.id` to `GROUP BY c.id, cs.salience, cs.reads_since_sleep` on the 2 `changedRows` queries (L682, L706 — valid in both SQLite and PostgreSQL, zero behavior change). Keep the 2 `seedRows` queries (L727, L745) as-is (covered by PK functional dependency).
 
 ### Already-Portable Expressions Verified During Audit
 
@@ -347,7 +349,7 @@ All runtime queries across `packages/core/src` and `packages/cli/src/connect.ts`
 | --- | --- | --- |
 | `packages/core/src/storage/sqlite.ts` | `openSqliteStorage` (L30-34) | `new DatabaseSync(path)`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = ${busyTimeoutMs}`, `PRAGMA journal_mode = WAL` |
 | `packages/core/src/storage/desk-id.ts` | `queryDeskIdReadOnly`, `readDeskIdFromFile` (L3, L86-173) | `new DatabaseSync(location, { readOnly: true })`, `PRAGMA busy_timeout = 1000`, `?immutable=1` URI, `-wal`/`-shm` companion checks |
-| `packages/core/src/storage/open.ts` | `openDatabase` (L51-83) | Always calls `openSqliteStorage()` and checks SQLite lock/FTS5 errors |
+| `packages/core/src/storage/open.ts` | `openDatabase` (L189-221) | Always calls `openSqliteStorage()` and checks SQLite lock/FTS5 errors |
 
 ### PostgreSQL Strategy for #61
 
@@ -452,8 +454,8 @@ In SQLite, `PRIMARY KEY (src, dst, label)` allows `label` to be `NULL` (SQLite a
 
 | File | Symbol / Location | SQLite Error Check |
 | --- | --- | --- |
-| `packages/core/src/storage/open.ts` | `isSqliteLockError` (L41-48) | `error.errcode & 0xff` in `{5, 6}` (`SQLITE_BUSY`, `SQLITE_LOCKED`) or message contains `"database is locked"` |
-| `packages/core/src/storage/open.ts` | `openDatabase` (L68-73) | `/no such module: fts5/` |
+| `packages/core/src/storage/open.ts` | `isSqliteLockError` (L179-186) | `error.errcode & 0xff` in `{5, 6}` (`SQLITE_BUSY`, `SQLITE_LOCKED`) or message contains `"database is locked"` |
+| `packages/core/src/storage/open.ts` | `openDatabase` (L206-211) | `/no such module: fts5/` |
 | `packages/core/src/storage/desk-id.ts` | `isNoSuchTableError` (L73-75) | `/no such table:\s*desk_settings/i` |
 | `packages/core/src/storage/desk-id.ts` | `isReadonlySqliteError` (L77-84) | `error.errcode & 0xff` in `{8, 14}` (`SQLITE_READONLY`, `SQLITE_CANTOPEN`) or message regex |
 | `packages/core/src/concepts/change-service.ts` | `flushReadStats` (L512) | Catches and swallows best-effort write errors (comment cites `readonly DB, SQLITE_BUSY, closed`) |

@@ -1,4 +1,6 @@
-import { resolve } from "node:path";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type Clock, systemClock } from "../clock.js";
 import { ensureDeskId } from "./desk-id.js";
 import { loadBundledMigrations, migrate } from "./migrate.js";
@@ -14,9 +16,145 @@ import type { Storage } from "./types.js";
  */
 const pendingOpenMigrations = new Map<string, Promise<unknown>>();
 
+const MAX_SYMLINK_HOPS = 40;
+
+function isErrnoCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
+function safePercentDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function isInMemoryPath(rawPath: string): boolean {
+  if (rawPath === ":memory:" || rawPath === "") return true;
+  if (!rawPath.startsWith("file:")) return false;
+  const withoutScheme = rawPath.slice("file:".length);
+  const hashIdx = withoutScheme.indexOf("#");
+  const withoutHash = hashIdx === -1 ? withoutScheme : withoutScheme.slice(0, hashIdx);
+  const queryIdx = withoutHash.indexOf("?");
+  const target = queryIdx === -1 ? withoutHash : withoutHash.slice(0, queryIdx);
+  if (target === ":memory:" || target === "") return true;
+  if (queryIdx !== -1) {
+    const params = new URLSearchParams(withoutHash.slice(queryIdx + 1));
+    if (params.get("mode") === "memory") return true;
+  }
+  return false;
+}
+
+function fileUriToLocalPath(rawPath: string): string {
+  if (!rawPath.startsWith("file:")) return rawPath;
+  // SQLite supports relative URIs like `file:desk.db` (no slash after `file:`).
+  // `fileURLToPath("file:desk.db")` resolves against `/` instead of cwd, so only
+  // delegate absolute `file:/...` URLs to `fileURLToPath`.
+  if (rawPath.startsWith("file:/")) {
+    try {
+      return fileURLToPath(rawPath);
+    } catch {
+      // Fall through to manual stripping for malformed `file:` URIs.
+    }
+  }
+  const withoutScheme = rawPath.slice("file:".length);
+  const hashIdx = withoutScheme.indexOf("#");
+  const withoutHash = hashIdx === -1 ? withoutScheme : withoutScheme.slice(0, hashIdx);
+  const queryIdx = withoutHash.indexOf("?");
+  let target = queryIdx === -1 ? withoutHash : withoutHash.slice(0, queryIdx);
+  if (/^\/\/localhost\//i.test(target)) {
+    target = target.slice("//localhost".length);
+  }
+  return safePercentDecode(target);
+}
+
+function canonicalizePath(absPath: string, hops = 0): string {
+  if (hops >= MAX_SYMLINK_HOPS) return absPath;
+
+  // 1. Existing path: resolves the file and all parent directory symlinks.
+  try {
+    return realpathSync(absPath);
+  } catch (error) {
+    if (!isErrnoCode(error, "ENOENT")) {
+      return absPath;
+    }
+  }
+
+  // 2. Check whether `absPath` itself is a dangling symlink BEFORE parent canonicalization.
+  try {
+    if (lstatSync(absPath).isSymbolicLink()) {
+      const target = readlinkSync(absPath);
+      const parentDir = dirname(absPath);
+      let baseDir = parentDir;
+      try {
+        baseDir = realpathSync(parentDir);
+      } catch {
+        baseDir = parentDir;
+      }
+      return canonicalizePath(resolve(baseDir, target), hops + 1);
+    }
+  } catch (error) {
+    if (!isErrnoCode(error, "ENOENT")) {
+      return absPath;
+    }
+  }
+
+  // 3. Non-existent file under existing or non-existent/symlinked parents:
+  //    walk up to the nearest existing ancestor, canonicalize it, then join remaining segments.
+  const trailingSegments: string[] = [];
+  let current = absPath;
+  while (true) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return absPath;
+    }
+    trailingSegments.push(basename(current));
+    current = parent;
+    try {
+      const realAncestor = realpathSync(current);
+      return join(realAncestor, ...trailingSegments.reverse());
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) {
+        return absPath;
+      }
+      // If an intermediate ancestor is itself a dangling symlink, canonicalize it recursively.
+      try {
+        if (lstatSync(current).isSymbolicLink()) {
+          const canonicalAncestor = canonicalizePath(current, hops + 1);
+          return join(canonicalAncestor, ...trailingSegments.reverse());
+        }
+      } catch (lstatError) {
+        if (!isErrnoCode(lstatError, "ENOENT")) {
+          return absPath;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Computes the canonical filesystem key used to serialize same-process startup migrations.
+ * Returns `undefined` for in-memory or anonymous temporary databases that need no file gate.
+ */
+export function resolveMigrationGateKey(path: string): string | undefined {
+  if (isInMemoryPath(path)) return undefined;
+  const absPath = resolve(fileUriToLocalPath(path));
+  try {
+    return canonicalizePath(absPath);
+  } catch {
+    return absPath;
+  }
+}
+
 function withSameProcessFileGate<T>(path: string, op: () => Promise<T>): Promise<T> {
-  if (path === ":memory:" || path === "") return op();
-  const key = path.startsWith("file:") ? path : resolve(path);
+  const key = resolveMigrationGateKey(path);
+  if (key === undefined) return op();
   const prev = pendingOpenMigrations.get(key) ?? Promise.resolve();
   const result = prev.then(op, op);
   const settled = result.then(
