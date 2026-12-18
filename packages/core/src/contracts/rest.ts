@@ -134,6 +134,7 @@ export const GraphOutputSchema = z.object({
   as_of: z.string().optional(),
   folders: z.array(z.string()),
   types: z.array(z.string()),
+  salience_ready: z.boolean(),
 });
 
 export const GRAPH_DEFAULT_LIMIT = DEFAULT_GRAPH_LIMIT;

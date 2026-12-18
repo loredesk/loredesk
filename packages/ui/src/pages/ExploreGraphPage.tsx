@@ -171,6 +171,7 @@ export function ExploreGraphPage({
               total_nodes: 0,
               folders: stableFoldersRef.current,
               types: [],
+              salience_ready: false,
             },
       );
       setLoading(false);

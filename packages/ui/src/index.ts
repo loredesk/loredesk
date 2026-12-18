@@ -29,4 +29,10 @@ export {
   resolveMarkdownConceptLink,
   tasksHref,
 } from "./lib/router.js";
+export {
+  clampSalience,
+  formatSaliencePercent,
+  formatSalienceValue,
+  shouldShowSalienceBar,
+} from "./lib/salience.js";
 export const packageName = "@loredesk/ui";
