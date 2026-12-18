@@ -38,6 +38,15 @@ npx loredesk connect agent:assistant --url https://desk.example.com
 
 - Local stdio: merge [`zed/settings.json`](zed/settings.json) into your Zed `settings.json`.
 
+## Agent frameworks
+
+Standalone examples showing how to connect popular agent frameworks to a Loredesk desk over Streamable HTTP MCP (`/mcp`). Each example supports both local mode (`X-Loredesk-Actor`) and token/remote mode (`LOREDESK_TOKEN`), demonstrates `orient`, `search`, `read`, `write`, and task/inbox workflows (`task_list`, `task_claim`, `inbox`), and includes a no-LLM smoke script so you can verify connectivity without a model API key:
+
+- **Vercel AI SDK (TypeScript):** [`vercel-ai-sdk/`](vercel-ai-sdk/README.md) — `ai` + `@ai-sdk/mcp` (`createMCPClient` + `generateText`)
+- **OpenAI Agents SDK (TypeScript):** [`openai-agents/`](openai-agents/README.md) — `@openai/agents` (`MCPServerStreamableHttp` + `Agent`)
+- **LangGraph / LangChain (Python):** [`langgraph/`](langgraph/README.md) — `langchain-mcp-adapters` (`MultiServerMCPClient` + `create_agent`)
+- **CrewAI (Python):** [`crewai/`](crewai/README.md) — `crewai` (`MCPServerHTTP` + `Agent`/`Crew`)
+
 ## Polling runtime
 
 [`polling-runtime/runtime.ts`](polling-runtime/runtime.ts) is an about 60-line zero-dependency TypeScript agent loop that speaks newline-delimited JSON-RPC 2.0 to `loredesk mcp` over stdio. It demonstrates the agent–human handoff loop:
