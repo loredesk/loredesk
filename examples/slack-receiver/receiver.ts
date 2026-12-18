@@ -205,15 +205,27 @@ export function loadConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Receive
   const loredeskActor =
     explicitActor ?? (loredeskToken === undefined ? DEFAULT_LOREDESK_ACTOR : undefined);
   const slackApiUrl = nonEmpty(env.SLACK_API_URL) ?? DEFAULT_SLACK_API_URL;
-  const slackTeamId = nonEmpty(env.SLACK_TEAM_ID);
-  const rawAllowedUsers = nonEmpty(env.SLACK_ALLOWED_USERS);
-  const slackAllowedUsers =
-    rawAllowedUsers !== undefined
-      ? rawAllowedUsers
-          .split(",")
-          .map((u) => u.trim())
-          .filter((u) => u !== "")
-      : undefined;
+  // A configured allowlist that parses to nothing must never silently allow everyone.
+  const rawTeamId = env.SLACK_TEAM_ID;
+  const slackTeamId = nonEmpty(rawTeamId);
+  if (rawTeamId !== undefined && rawTeamId !== "" && slackTeamId === undefined) {
+    throw new Error(
+      "Invalid SLACK_TEAM_ID: set but blank; unset it or provide a Slack workspace ID",
+    );
+  }
+  const rawAllowedUsers = env.SLACK_ALLOWED_USERS;
+  let slackAllowedUsers: string[] | undefined;
+  if (rawAllowedUsers !== undefined && rawAllowedUsers !== "") {
+    slackAllowedUsers = rawAllowedUsers
+      .split(",")
+      .map((u) => u.trim())
+      .filter((u) => u !== "");
+    if (slackAllowedUsers.length === 0) {
+      throw new Error(
+        "Invalid SLACK_ALLOWED_USERS: set but contains no Slack user IDs; unset it or provide a comma-separated list",
+      );
+    }
+  }
 
   const config: ReceiverConfig = {
     loredeskUrl,

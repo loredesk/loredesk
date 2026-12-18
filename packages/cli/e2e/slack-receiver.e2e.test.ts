@@ -11,6 +11,7 @@ import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   assertSafeOutboundUrl,
+  loadConfigFromEnv,
   type ReceiverLogger,
   resolveTokenActor,
   startReceiver,
@@ -867,5 +868,46 @@ describe("examples/slack-receiver", () => {
     expect(await resolveTokenActor({ ...base, loredeskActor: "human:local" })).toMatchObject({
       loredeskActor: "human:local",
     });
+  });
+
+  it("fails fast when SLACK_ALLOWED_USERS or SLACK_TEAM_ID is set but yields no IDs", () => {
+    const required = {
+      LOREDESK_WEBHOOK_SECRET: "whsec_e2e_test_signing_secret_0123456789",
+      SLACK_BOT_TOKEN: "xoxb-e2e-test-token",
+      SLACK_SIGNING_SECRET: "slack_e2e_signing_secret_9876543210",
+      SLACK_CHANNEL: "C0123456789",
+    };
+    for (const value of [",", " , ", ",,,", "\t"]) {
+      expect(() => loadConfigFromEnv({ ...required, SLACK_ALLOWED_USERS: value })).toThrow(
+        /Invalid SLACK_ALLOWED_USERS/,
+      );
+    }
+    for (const value of [" ", "\t"]) {
+      expect(() => loadConfigFromEnv({ ...required, SLACK_TEAM_ID: value })).toThrow(
+        /Invalid SLACK_TEAM_ID/,
+      );
+    }
+    // Unset or empty values keep the allowlists disabled; valid lists are parsed and trimmed.
+    expect(loadConfigFromEnv({ ...required }).slackAllowedUsers).toBeUndefined();
+    expect(
+      loadConfigFromEnv({ ...required, SLACK_ALLOWED_USERS: "" }).slackAllowedUsers,
+    ).toBeUndefined();
+    expect(
+      loadConfigFromEnv({ ...required, SLACK_ALLOWED_USERS: " U01, ,U02," }).slackAllowedUsers,
+    ).toEqual(["U01", "U02"]);
+    expect(loadConfigFromEnv({ ...required, SLACK_TEAM_ID: " T01 " }).slackTeamId).toBe("T01");
+
+    // The CLI entry point exits 1 with the variable name and without starting the server.
+    const receiverScript = resolve(
+      import.meta.dirname,
+      "../../../examples/slack-receiver/receiver.ts",
+    );
+    const run = spawnSync(process.execPath, ["--experimental-strip-types", receiverScript], {
+      env: { PATH: process.env.PATH ?? "", ...required, SLACK_ALLOWED_USERS: " , " },
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("Invalid SLACK_ALLOWED_USERS");
   });
 });
