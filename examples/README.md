@@ -97,3 +97,9 @@ Once the agent prints that it asked `human:patryk`, open `http://localhost:4747`
 [`slack-receiver/receiver.ts`](slack-receiver/receiver.ts) is a zero-dependency TypeScript receiver that runs outside Loredesk core (`node --experimental-strip-types examples/slack-receiver/receiver.ts`). It listens for signed Loredesk `task.created` webhooks, posts blocking human tasks to a Slack channel via `chat.postMessage`, and handles signed Slack thread replies by claiming and completing the task via Loredesk REST so the waiting agent sees `task.unblocked` in its inbox.
 
 See [`slack-receiver/README.md`](slack-receiver/README.md) for Slack app setup, environment variables, webhook registration, and security notes.
+
+## GitHub webhook receiver
+
+[`github-webhook/receiver.ts`](github-webhook/receiver.ts) is a zero-dependency TypeScript receiver that runs outside Loredesk core (`node --experimental-strip-types examples/github-webhook/receiver.ts`). It verifies signed GitHub `X-Hub-Signature-256` webhooks (`POST /github/webhook`), upserts issues, pull requests, and default-branch pushes as versioned OKF concepts under `github/<owner>/<repo>/...` over Loredesk REST, and claims and completes linked Loredesk tasks (mentioned as `tasks/t-xxxxxx` in the PR or referencing the PR URL in `task.refs`) when a pull request merges.
+
+See [`github-webhook/README.md`](github-webhook/README.md) and [`docs/github-webhook.md`](../docs/github-webhook.md) for GitHub webhook setup, environment variables, event mapping, and security notes.
