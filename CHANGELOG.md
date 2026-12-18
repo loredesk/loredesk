@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
 ### Added
 
 - Graph modes (`last-night`, `health` with versioned fixes, `agent-view`, and `heat`) (#53): added shared Zod REST contracts and core `GraphService` + `PublicReadService` implementations powering five REST-only endpoints — `GET /api/v1/graph/last-night` (latest committed non-reverted sleep revisions, salience deltas, and link changes filtered strictly by ACL/public-read with hidden report/metadata redaction), `GET /api/v1/graph/health` + `POST /api/v1/graph/health/fix` (`O(V+E)` BFS island detection, `O(N)` inverted-index duplicate detection, orphan listing, and versioned `link`/`archive`/`merge_duplicate` fixes through `ChangeService`), `GET /api/v1/graph/agent-view` (D7/D3 path-prefix ACL overlay including `agent:anonymous`, denied anonymously with `403 PUBLIC_READ_ONLY` and restricted to self-only for `agent:*`), and `GET /api/v1/graph/heat` (`7d`/`30d`/`90d`/`all` normalized usage heat over visible concepts and public-allow-listed events) — plus the `/graph` web UI mode switcher (`?mode=`), `O(V+E)` Sigma graph overlays, interactive Health fix controls, 5,000-node performance test, public-read/ACL redaction contract tests, and Playwright E2E coverage.
