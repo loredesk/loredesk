@@ -1,4 +1,8 @@
-import { BUNDLED_SQL_MIGRATIONS } from "./bundled-migrations.js";
+import {
+  BUNDLED_POSTGRES_SQL_MIGRATIONS,
+  BUNDLED_SQL_MIGRATIONS,
+  type BundledSqlMigration,
+} from "./bundled-migrations.js";
 import { MIGRATION_STEPS, type MigrationStep } from "./migration-steps.js";
 import type { Storage } from "./types.js";
 
@@ -12,17 +16,31 @@ export interface Migration {
   afterSql?: MigrationStep;
 }
 
-/** Returns the bundled SQL migrations in order with any programmatic steps attached. */
-export function getBundledMigrations(): Migration[] {
-  return BUNDLED_SQL_MIGRATIONS.map(({ id, sql }) => {
+function attachMigrationSteps(bundled: readonly BundledSqlMigration[]): Migration[] {
+  return bundled.map(({ id, sql }) => {
     const afterSql = MIGRATION_STEPS[id];
     return afterSql ? { id, sql, afterSql } : { id, sql };
   });
 }
 
+/** Returns the bundled SQLite SQL migrations in order with any programmatic steps attached. */
+export function getBundledMigrations(): Migration[] {
+  return attachMigrationSteps(BUNDLED_SQL_MIGRATIONS);
+}
+
 /** Async wrapper around `getBundledMigrations()` kept for backwards compatibility. */
 export async function loadBundledMigrations(): Promise<Migration[]> {
   return getBundledMigrations();
+}
+
+/** Returns the bundled PostgreSQL SQL migrations in order with any programmatic steps attached. */
+export function getBundledPostgresMigrations(): Migration[] {
+  return attachMigrationSteps(BUNDLED_POSTGRES_SQL_MIGRATIONS);
+}
+
+/** Async wrapper around `getBundledPostgresMigrations()`. */
+export async function loadBundledPostgresMigrations(): Promise<Migration[]> {
+  return getBundledPostgresMigrations();
 }
 
 /**

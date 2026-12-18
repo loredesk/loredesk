@@ -2,7 +2,13 @@ import { readdir, readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { DESK_ID_PATTERN, readDeskId } from "./desk-id.js";
-import { getBundledMigrations, loadBundledMigrations, migrate } from "./migrate.js";
+import {
+  getBundledMigrations,
+  getBundledPostgresMigrations,
+  loadBundledMigrations,
+  loadBundledPostgresMigrations,
+  migrate,
+} from "./migrate.js";
 import { MIGRATION_STEPS } from "./migration-steps.js";
 import { openSqliteStorage } from "./sqlite.js";
 import type { Storage } from "./types.js";
@@ -25,8 +31,18 @@ describe("bundled migrations", () => {
     expect(bundledSrc).not.toMatch(/\bfrom\s+["']fs(?:\/promises)?["']/);
   });
 
-  it("matches every .sql file on disk in migrations/ 1:1 in order and byte-for-byte", async () => {
-    const migrationsDir = new URL("./migrations/", import.meta.url);
+  it("contains only sqlite/ and postgres/ subdirectories inside migrations/", async () => {
+    const migrationsRoot = new URL("./migrations/", import.meta.url);
+    const entries = await readdir(migrationsRoot, { withFileTypes: true });
+    const names = entries.map((e) => e.name).sort();
+    expect(names).toEqual(["postgres", "sqlite"]);
+    for (const entry of entries) {
+      expect(entry.isDirectory()).toBe(true);
+    }
+  });
+
+  it("matches every .sql file on disk in migrations/sqlite/ 1:1 in order and byte-for-byte", async () => {
+    const migrationsDir = new URL("./migrations/sqlite/", import.meta.url);
     const entries = (await readdir(migrationsDir)).filter((name) => name.endsWith(".sql")).sort();
     expect(entries.length).toBeGreaterThan(0);
     for (const name of entries) {
@@ -55,6 +71,67 @@ describe("bundled migrations", () => {
       const expectedStep = disk ? MIGRATION_STEPS[disk.id] : undefined;
       expect(bundled?.afterSql).toBe(expectedStep);
       expect(syncItem?.afterSql).toBe(expectedStep);
+    }
+  });
+
+  it("matches every .sql file on disk in migrations/postgres/ 1:1 with sqlite ids, order, and byte-for-byte content", async () => {
+    const sqliteDir = new URL("./migrations/sqlite/", import.meta.url);
+    const postgresDir = new URL("./migrations/postgres/", import.meta.url);
+    const sqliteFiles = (await readdir(sqliteDir)).sort();
+    const postgresFiles = (await readdir(postgresDir)).sort();
+
+    expect(postgresFiles).toEqual(sqliteFiles);
+    expect(postgresFiles).toHaveLength(17);
+    for (const name of postgresFiles) {
+      expect(name).toMatch(MIGRATION_FILE);
+    }
+
+    const expected = await Promise.all(
+      postgresFiles.map(async (name) => ({
+        id: name.slice(0, -".sql".length),
+        sql: await readFile(new URL(name, postgresDir), "utf8"),
+      })),
+    );
+
+    const sqliteBundled = getBundledMigrations();
+    const pgSyncBundled = getBundledPostgresMigrations();
+    const pgAsyncBundled = await loadBundledPostgresMigrations();
+
+    expect(pgSyncBundled).toHaveLength(17);
+    expect(pgSyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
+    expect(pgAsyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
+
+    expect(pgSyncBundled.find((m) => m.id === "010_content_author")?.afterSql).toBe(
+      MIGRATION_STEPS["010_content_author"],
+    );
+    expect(pgSyncBundled.find((m) => m.id === "016_desk_id")?.afterSql).toBe(
+      MIGRATION_STEPS["016_desk_id"],
+    );
+
+    for (let i = 0; i < expected.length; i++) {
+      const disk = expected[i];
+      const syncItem = pgSyncBundled[i];
+      const asyncItem = pgAsyncBundled[i];
+      expect(syncItem?.sql).toBe(disk?.sql);
+      expect(asyncItem?.sql).toBe(disk?.sql);
+      const expectedStep = disk ? MIGRATION_STEPS[disk.id] : undefined;
+      expect(syncItem?.afterSql).toBe(expectedStep);
+      expect(asyncItem?.afterSql).toBe(expectedStep);
+    }
+  });
+
+  it("contains no SQLite-only constructs or placeholders in bundled PostgreSQL migrations", () => {
+    const pgMigrations = getBundledPostgresMigrations();
+    expect(pgMigrations).toHaveLength(17);
+
+    for (const { id, sql } of pgMigrations) {
+      expect(sql, `${id} must not reference fts5`).not.toMatch(/fts5/i);
+      expect(sql, `${id} must not use VIRTUAL TABLE`).not.toMatch(/\bVIRTUAL\s+TABLE\b/i);
+      expect(sql, `${id} must not use AUTOINCREMENT`).not.toMatch(/\bAUTOINCREMENT\b/i);
+      expect(sql, `${id} must not use INSERT OR`).not.toMatch(/\bINSERT\s+OR\b/i);
+      expect(sql, `${id} must not use BLOB type`).not.toMatch(/\bBLOB\b/i);
+      expect(sql, `${id} must not use bare REAL column type`).not.toMatch(/\sREAL\b/i);
+      expect(sql, `${id} must not contain ? characters`).not.toContain("?");
     }
   });
 

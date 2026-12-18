@@ -88,7 +88,7 @@ A task is done only when `pnpm check` passes and `docs/spec.md` matches the beha
 - **Three task relations, never merged:** `parent_id` = structure (roll-up), `task_deps` = order (ready queue), `blocks` = someone waiting for an answer. `tasks.ready` is derived data: update it only inside `ChangeService` in the same transaction as the change that affects it.
 - **Permissions (v0.2):** every query path goes through one `visibleTo(actor)` filter. Hidden concepts return `NOT_FOUND`, never `FORBIDDEN`.
 - **Frontmatter mapping**: OKF fields ↔ columns; Loredesk metadata in `loredesk:`; task fields in `task:`; project fields in `project:`; everything else in `extra`.
-- **Migrations**: numbered SQL files in `core/src/storage/migrations/`, applied at startup, never edited after release.
+- **Migrations**: numbered SQL files in `core/src/storage/migrations/sqlite/` (and matching PostgreSQL files in `core/src/storage/migrations/postgres/`), applied at startup, never edited after release.
 
 ## Things not to do
 

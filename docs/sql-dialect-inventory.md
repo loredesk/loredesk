@@ -7,7 +7,7 @@ This document catalogs every SQLite-specific SQL construct, schema DDL detail, a
 Inspected all runtime code and SQL migrations (excluding unit/contract tests):
 
 - `packages/core/src/**/*.ts`
-- `packages/core/src/storage/migrations/001_init.sql` through `017_retention_indexes.sql`
+- `packages/core/src/storage/migrations/sqlite/001_init.sql` through `017_retention_indexes.sql`
 - `packages/server/src/**/*.ts` — **0 direct SQL queries** (thin HTTP/MCP adapters over `@loredesk/core` services)
 - `packages/cli/src/**/*.ts` — **only portable SQL** (`SELECT`, `UPDATE`, `DELETE` with `?` placeholders in `packages/cli/src/connect.ts:164-200`; comment at line 143 mentions `BEGIN IMMEDIATE`)
 
@@ -68,7 +68,7 @@ Additionally, two `links` queries combine `SELECT DISTINCT` with `ORDER BY l.row
 | `packages/core/src/search/search-service.ts` | `ftsWordRetriever` (L160, L178) | `JOIN concept_search cs ON cs.rid = f.rowid` |
 | `packages/core/src/search/search-service.ts` | `ftsTrigramRetriever` (L202, L232) | `JOIN concept_search cs ON cs.rid = f.rowid` |
 | `packages/core/src/sleep/packet.ts` | `findNearDuplicatePartners` (L253, L269, L301, L317) | `JOIN concept_search cs ON cs.rid = f.rowid` |
-| `packages/core/src/storage/migrations/003_search_trigram.sql` | Backfill (L12) | `INSERT INTO concepts_fts_tri (rowid, id, title, description, tags, body) ...` |
+| `packages/core/src/storage/migrations/sqlite/003_search_trigram.sql` | Backfill (L12) | `INSERT INTO concepts_fts_tri (rowid, id, title, description, tags, body) ...` |
 
 ### PostgreSQL Strategy for #61
 
@@ -96,7 +96,7 @@ Also note an important semantic subtlety with `json_extract`: in SQLite, `json_e
 | File | Symbol / Location | SQL Snippet |
 | --- | --- | --- |
 | `packages/core/src/search/search-service.ts` | `filterSql` (L115) | `EXISTS (SELECT 1 FROM json_each(c.tags) WHERE json_each.value = ?)` |
-| `packages/core/src/storage/migrations/003_search_trigram.sql` | Backfill (L14) | `(SELECT COALESCE(group_concat(value, ' '), '') FROM json_each(c.tags))` |
+| `packages/core/src/storage/migrations/sqlite/003_search_trigram.sql` | Backfill (L14) | `(SELECT COALESCE(group_concat(value, ' '), '') FROM json_each(c.tags))` |
 
 **`json_extract` (21 runtime occurrences on 20 lines):**
 
@@ -147,8 +147,8 @@ Audit finding: there are **0 occurrences of `INSERT OR REPLACE`** (or `OR ABORT`
 | `packages/core/src/actors.ts` | `ActorService.grantRole` (L335) | `INSERT OR IGNORE INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?)` |
 | `packages/core/src/actors.ts` | `ActorService.grantRole` (L338) | `INSERT OR IGNORE INTO actor_roles (actor, role, granted_at) VALUES (?, ?, ?)` |
 | `packages/core/src/retention/retention-service.ts` | `RetentionService.run` (L743) | `INSERT OR IGNORE INTO blobs (hash, data) VALUES (?, ?)` |
-| `packages/core/src/storage/migrations/007_stats.sql` | Backfill (L32) | `INSERT OR IGNORE INTO concept_stats (concept_id, cited_by_tasks) SELECT ...` |
-| `packages/core/src/storage/migrations/007_stats.sql` | Backfill (L44) | `INSERT OR IGNORE INTO link_meta (src, dst, weight, kind) SELECT ...` |
+| `packages/core/src/storage/migrations/sqlite/007_stats.sql` | Backfill (L32) | `INSERT OR IGNORE INTO concept_stats (concept_id, cited_by_tasks) SELECT ...` |
+| `packages/core/src/storage/migrations/sqlite/007_stats.sql` | Backfill (L44) | `INSERT OR IGNORE INTO link_meta (src, dst, weight, kind) SELECT ...` |
 
 ### PostgreSQL Strategy for #61
 
@@ -223,8 +223,8 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 
 | File | Location | Construct |
 | --- | --- | --- |
-| `packages/core/src/storage/migrations/001_init.sql` | L71-80 | `concept_search` rid-mapping table + `CREATE VIRTUAL TABLE concepts_fts USING fts5(id, title, description, tags, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2')` |
-| `packages/core/src/storage/migrations/003_search_trigram.sql` | L4-15 | `CREATE VIRTUAL TABLE concepts_fts_tri USING fts5(..., content='', contentless_delete=1, tokenize='trigram remove_diacritics 1')` + backfill via `rowid`, `group_concat`, `json_each` |
+| `packages/core/src/storage/migrations/sqlite/001_init.sql` | L71-80 | `concept_search` rid-mapping table + `CREATE VIRTUAL TABLE concepts_fts USING fts5(id, title, description, tags, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2')` |
+| `packages/core/src/storage/migrations/sqlite/003_search_trigram.sql` | L4-15 | `CREATE VIRTUAL TABLE concepts_fts_tri USING fts5(..., content='', contentless_delete=1, tokenize='trigram remove_diacritics 1')` + backfill via `rowid`, `group_concat`, `json_each` |
 
 **Indexing:**
 
@@ -300,7 +300,7 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 
 | File | Location | SQL Snippet |
 | --- | --- | --- |
-| `packages/core/src/storage/migrations/003_search_trigram.sql` | L14 | `(SELECT COALESCE(group_concat(value, ' '), '') FROM json_each(c.tags))` |
+| `packages/core/src/storage/migrations/sqlite/003_search_trigram.sql` | L14 | `(SELECT COALESCE(group_concat(value, ' '), '') FROM json_each(c.tags))` |
 
 **PostgreSQL strategy**: Only used in the FTS5 trigram backfill migration; replaced by `string_agg(value, ' ')` if needed or superseded by the PostgreSQL search index migration.
 
