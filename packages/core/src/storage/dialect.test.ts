@@ -5,7 +5,6 @@ import {
   jsonExtractText,
   likeInsensitive,
   linksOrderColumn,
-  onConflictTarget,
   stringPosition,
   sumInt,
   utf8ByteLength,
@@ -161,20 +160,6 @@ describe("storage dialect helpers", () => {
     it("casts coalesced SUM to BIGINT on both dialects", () => {
       expect(sumInt("sqlite", "size_bytes")).toBe("CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT)");
       expect(sumInt("postgres", "size_bytes")).toBe("CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT)");
-    });
-  });
-
-  describe("onConflictTarget", () => {
-    it("formats single and composite conflict targets with leading tenant_id on postgres", () => {
-      expect(onConflictTarget("sqlite", "key")).toBe("(key)");
-      expect(onConflictTarget("postgres", "key")).toBe("(tenant_id, key)");
-      expect(onConflictTarget("sqlite", "actor", "prefix")).toBe("(actor, prefix)");
-      expect(onConflictTarget("postgres", "actor", "prefix")).toBe("(tenant_id, actor, prefix)");
-    });
-
-    it("rejects empty column lists", () => {
-      expect(() => onConflictTarget("sqlite")).toThrow();
-      expect(() => onConflictTarget("postgres")).toThrow();
     });
   });
 });

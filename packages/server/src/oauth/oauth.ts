@@ -6,12 +6,23 @@ import {
   parseActorId,
   type Storage,
 } from "@loredesk/core";
-import type { CloudDeskRouteResult } from "./routing.js";
-import type { CloudOAuthAuthorizeContext, CloudOAuthOptions, WorkerEnv } from "./types.js";
+import type {
+  AuthorizationServerMetadata,
+  HandleOAuthEndpointContext,
+  OAuthAuthorizeContext,
+  OAuthOptions,
+  OAuthScope,
+  OAuthUrls,
+  ProtectedResourceMetadata,
+  ResolvedOAuthAccessToken,
+} from "./types.js";
 
-/** Supported OAuth 2.1 scopes for Loredesk Cloud remote MCP endpoints. */
-export const OAUTH_SCOPES = ["mcp:read", "mcp:write", "offline_access"] as const;
-export type OAuthScope = (typeof OAUTH_SCOPES)[number];
+/** Supported OAuth 2.1 scopes for Loredesk remote MCP endpoints. */
+export const OAUTH_SCOPES: readonly OAuthScope[] = [
+  "mcp:read",
+  "mcp:write",
+  "offline_access",
+] as const;
 
 const OAUTH_SCOPE_SET: ReadonlySet<string> = new Set(OAUTH_SCOPES);
 const DEFAULT_OAUTH_SCOPES: readonly OAuthScope[] = ["mcp:read", "mcp:write"];
@@ -34,42 +45,6 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
 const DISCOVERY_CACHE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "public, max-age=300",
 };
-
-/** Canonical OAuth 2.1 URLs resolved for a Cloud desk request. */
-export interface OAuthUrls {
-  readonly issuer: string;
-  readonly resource: string;
-  readonly resourceMetadataUrl: string;
-  readonly authorizationServerMetadataUrl: string;
-}
-
-/** RFC 9728 OAuth Protected Resource Metadata document. */
-export interface ProtectedResourceMetadata {
-  readonly resource: string;
-  readonly authorization_servers: string[];
-  readonly bearer_methods_supported: ["header"];
-  readonly scopes_supported: string[];
-}
-
-/** RFC 8414 OAuth Authorization Server Metadata document. */
-export interface AuthorizationServerMetadata {
-  readonly issuer: string;
-  readonly authorization_endpoint: string;
-  readonly token_endpoint: string;
-  readonly registration_endpoint: string;
-  readonly revocation_endpoint: string;
-  readonly response_types_supported: ["code"];
-  readonly grant_types_supported: ["authorization_code", "refresh_token"];
-  readonly code_challenge_methods_supported: ["S256"];
-  readonly token_endpoint_auth_methods_supported: ["none"];
-  readonly scopes_supported: string[];
-}
-
-/** Resolved OAuth access token principal. */
-export interface ResolvedOAuthAccessToken {
-  readonly actor: string;
-  readonly scopes: readonly OAuthScope[];
-}
 
 /** Returns the SHA-256 hex digest of an OAuth secret (authorization code, access token, or refresh token). */
 export function hashOAuthSecret(secret: string): string {
@@ -161,7 +136,11 @@ export function normalizeOAuthResource(raw: string): string | null {
   return `${parsed.origin}${pathname}${parsed.search}`;
 }
 
-function resolveCanonicalOrigin(request: Request, publicUrl?: string): string {
+function resolveCanonicalOrigin(
+  request: Request,
+  options?: { readonly publicUrl?: string; readonly trustProxy?: boolean },
+): string {
+  const publicUrl = options?.publicUrl;
   if (publicUrl !== undefined && publicUrl.trim() !== "") {
     try {
       const parsed = new URL(publicUrl.trim());
@@ -169,42 +148,43 @@ function resolveCanonicalOrigin(request: Request, publicUrl?: string): string {
         return parsed.origin;
       }
     } catch {
-      // Invalid publicUrl falls back to request origin here so createApp handles validation consistently.
+      // Invalid publicUrl falls back to request origin so createApp handles validation consistently.
     }
   }
-  return new URL(request.url).origin;
+  const parsed = new URL(request.url);
+  if (options?.trustProxy === true && parsed.protocol === "http:") {
+    const forwardedProto = request.headers.get("x-forwarded-proto");
+    const firstProto = forwardedProto?.split(",")[0]?.trim().toLowerCase();
+    if (firstProto === "https") {
+      parsed.protocol = "https:";
+      return parsed.origin;
+    }
+  }
+  return parsed.origin;
 }
 
 /**
- * Resolves canonical OAuth 2.1 issuer, resource, and `.well-known` metadata URLs
- * for subdomain, path-prefix (`/desks/<slug>`), and single-tenant Cloud deployments.
+ * Resolves canonical OAuth 2.1 issuer, resource, `.well-known` metadata, and protocol endpoint URLs
+ * for a single-tenant Loredesk deployment.
  */
 export function resolveOAuthUrls(
   request: Request,
-  route: CloudDeskRouteResult,
-  publicUrl?: string,
+  options?: { readonly publicUrl?: string; readonly trustProxy?: boolean },
 ): OAuthUrls {
-  const origin = resolveCanonicalOrigin(request, publicUrl);
-
-  if (route.kind === "desk" && route.source === "path") {
-    const prefix = `/desks/${route.deskSlug}`;
-    return {
-      issuer: `${origin}${prefix}`,
-      resource: `${origin}${prefix}/mcp`,
-      resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource${prefix}/mcp`,
-      authorizationServerMetadataUrl: `${origin}${prefix}/.well-known/oauth-authorization-server`,
-    };
-  }
-
+  const origin = resolveCanonicalOrigin(request, options);
   return {
     issuer: origin,
     resource: `${origin}/mcp`,
     resourceMetadataUrl: `${origin}/.well-known/oauth-protected-resource`,
     authorizationServerMetadataUrl: `${origin}/.well-known/oauth-authorization-server`,
+    authorizationEndpoint: `${origin}/oauth/authorize`,
+    tokenEndpoint: `${origin}/oauth/token`,
+    registrationEndpoint: `${origin}/oauth/register`,
+    revocationEndpoint: `${origin}/oauth/revoke`,
   };
 }
 
-/** Builds RFC 9728 OAuth Protected Resource Metadata JSON for a Cloud desk. */
+/** Builds RFC 9728 OAuth Protected Resource Metadata JSON. */
 export function buildProtectedResourceMetadata(
   urls: OAuthUrls,
   options?: {
@@ -226,7 +206,7 @@ export function buildProtectedResourceMetadata(
   };
 }
 
-/** Builds RFC 8414 OAuth Authorization Server Metadata JSON for a Cloud desk. */
+/** Builds RFC 8414 OAuth Authorization Server Metadata JSON. */
 export function buildAuthorizationServerMetadata(
   urls: OAuthUrls,
   options?: { readonly scopesSupported?: readonly string[] },
@@ -235,10 +215,10 @@ export function buildAuthorizationServerMetadata(
     options?.scopesSupported !== undefined ? [...options.scopesSupported] : [...OAUTH_SCOPES];
   return {
     issuer: urls.issuer,
-    authorization_endpoint: `${urls.issuer}/oauth/authorize`,
-    token_endpoint: `${urls.issuer}/oauth/token`,
-    registration_endpoint: `${urls.issuer}/oauth/register`,
-    revocation_endpoint: `${urls.issuer}/oauth/revoke`,
+    authorization_endpoint: urls.authorizationEndpoint,
+    token_endpoint: urls.tokenEndpoint,
+    registration_endpoint: urls.registrationEndpoint,
+    revocation_endpoint: urls.revocationEndpoint,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
@@ -268,7 +248,7 @@ export function sanitizeOAuthScopes(raw: string | readonly string[] | undefined)
   return out;
 }
 
-/** Returns true when `pathname` is an OAuth 2.1 protocol endpoint handled by the Cloud Worker. */
+/** Returns true when `pathname` is an OAuth 2.1 protocol endpoint. */
 export function isOAuthEndpointPath(pathname: string): boolean {
   return (
     pathname === "/oauth/register" ||
@@ -282,7 +262,7 @@ export function isOAuthEndpointPath(pathname: string): boolean {
 export function handleOAuthDiscoveryRequest(
   request: Request,
   urls: OAuthUrls,
-  oauthOptions?: CloudOAuthOptions,
+  oauthOptions?: OAuthOptions,
 ): Response | null {
   const pathname = new URL(request.url).pathname;
   const isPrMeta =
@@ -583,7 +563,7 @@ async function handleOAuthRegister(
 }
 
 async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Response> {
-  const { request, originalRequest, env, storage, desk, tenantId, deskSlug, urls, options } = ctx;
+  const { request, storage, desk, urls, options } = ctx;
   if (request.method !== "GET" && request.method !== "POST") {
     return Response.json(
       {
@@ -652,7 +632,7 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
     );
   }
 
-  // 4) Validate optional RFC 8707 resource parameter; always bind code to canonical desk MCP resource.
+  // 4) Validate optional RFC 8707 resource parameter; always bind code to canonical MCP resource.
   const canonicalResource = normalizeOAuthResource(urls.resource) ?? urls.resource;
   const rawResource = params.resource;
   if (rawResource !== undefined && rawResource.trim() !== "") {
@@ -661,7 +641,7 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
       return oauthError(
         400,
         "invalid_target",
-        "Requested resource does not match this desk's canonical MCP resource.",
+        "Requested resource does not match this server's canonical MCP resource.",
       );
     }
   }
@@ -689,11 +669,8 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
     );
   }
 
-  const authorizeContext: CloudOAuthAuthorizeContext = {
-    request: originalRequest ?? request,
-    env,
-    tenantId,
-    ...(deskSlug !== undefined ? { deskSlug } : {}),
+  const authorizeContext: OAuthAuthorizeContext = {
+    request,
     clientId: client.client_id,
     clientName: client.client_name,
     redirectUri,
@@ -727,7 +704,7 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
     return oauthError(403, "access_denied", "Mapped actor does not exist in this desk.");
   }
 
-  // 6) Consent check & strict scope clamping.
+  // 6) Consent check & strict scope clamping to intersection with requestedScopes.
   let grantedScopes: OAuthScope[] = requestedScopes;
   if (options.approveConsent) {
     const decision = await options.approveConsent({ ...authorizeContext, identity });
@@ -743,9 +720,16 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
       return oauthRedirect(deniedUrl.toString());
     }
     if (decision.scopes !== undefined) {
-      grantedScopes = sanitizeOAuthScopes(decision.scopes);
+      const requestedSet = new Set<OAuthScope>(requestedScopes);
+      grantedScopes = sanitizeOAuthScopes(decision.scopes).filter((scope) =>
+        requestedSet.has(scope),
+      );
       if (grantedScopes.length === 0) {
-        return oauthError(400, "invalid_scope", "Consent decision granted no supported scopes.");
+        return oauthError(
+          400,
+          "invalid_scope",
+          "Consent decision granted no scopes within the requested scope set.",
+        );
       }
     }
   }
@@ -796,7 +780,7 @@ async function handleOAuthToken(ctx: {
   request: Request;
   storage: Storage;
   clock: Clock;
-  options?: CloudOAuthOptions;
+  options?: OAuthOptions;
 }): Promise<Response> {
   const { request, storage, clock, options } = ctx;
   if (request.method !== "POST") {
@@ -908,6 +892,28 @@ async function handleOAuthToken(ctx: {
         };
       }
 
+      const clientRow = await tx.get<{ grant_types: string }>(
+        "SELECT grant_types FROM oauth_clients WHERE client_id = ?",
+        [row.client_id],
+      );
+      if (!clientRow) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_client",
+          errorDescription: "Associated OAuth client no longer exists.",
+        };
+      }
+      const clientGrantTypes = parseJsonStringArray(clientRow.grant_types);
+      if (!clientGrantTypes.includes("authorization_code")) {
+        return {
+          ok: false,
+          status: 400,
+          error: "unauthorized_client",
+          errorDescription: "Client is not authorized for grant_type='authorization_code'.",
+        };
+      }
+
       const consumed = await tx.run(
         "UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
         [nowIso, codeHash],
@@ -921,7 +927,6 @@ async function handleOAuthToken(ctx: {
         };
       }
 
-      // Query actors via tx (never outer storage) to avoid deadlocking max: 1 per-request pools.
       const actorRow = await tx.get<{ id: string }>("SELECT id FROM actors WHERE id = ?", [
         row.actor_id,
       ]);
@@ -935,7 +940,11 @@ async function handleOAuthToken(ctx: {
       }
 
       const grantedScopes = sanitizeOAuthScopes(row.scope);
-      const effectiveScope = grantedScopes.join(" ");
+      const allowRefreshToken = clientGrantTypes.includes("refresh_token");
+      const effectiveScopes = allowRefreshToken
+        ? grantedScopes
+        : grantedScopes.filter((scope) => scope !== "offline_access");
+      const effectiveScope = effectiveScopes.join(" ");
       const familyId = randomUUID();
 
       const accessToken = `ld_oat_${randomBytes(32).toString("base64url")}`;
@@ -960,7 +969,7 @@ async function handleOAuthToken(ctx: {
       );
 
       let refreshToken: string | undefined;
-      if (grantedScopes.includes("offline_access")) {
+      if (allowRefreshToken && effectiveScopes.includes("offline_access")) {
         refreshToken = `ld_ort_${randomBytes(32).toString("base64url")}`;
         const refreshTokenHash = hashOAuthSecret(refreshToken);
         const refreshExpiresAt = new Date(nowMs + refreshTokenTtlSeconds * 1000).toISOString();
@@ -1021,18 +1030,9 @@ async function handleOAuthToken(ctx: {
         [tokenHash],
       );
 
-      if (!row) {
-        return {
-          ok: false,
-          status: 400,
-          error: "invalid_grant",
-          errorDescription: "Invalid refresh token.",
-        };
-      }
-
       // Reuse detection: any presentation of a rotated or revoked refresh token revokes the entire family.
       // Return normally (do NOT throw) so the transaction commits the family revocation.
-      if (row.rotated_at !== null || row.revoked_at !== null) {
+      if (row && (row.rotated_at !== null || row.revoked_at !== null)) {
         await tx.run(
           "UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL",
           [nowIso, row.family_id],
@@ -1045,12 +1045,43 @@ async function handleOAuthToken(ctx: {
         };
       }
 
+      const clientRow = await tx.get<{ grant_types: string }>(
+        "SELECT grant_types FROM oauth_clients WHERE client_id = ?",
+        [clientId],
+      );
+      if (clientRow && !parseJsonStringArray(clientRow.grant_types).includes("refresh_token")) {
+        return {
+          ok: false,
+          status: 400,
+          error: "unauthorized_client",
+          errorDescription: "Client is not authorized for grant_type='refresh_token'.",
+        };
+      }
+
+      if (!row) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_grant",
+          errorDescription: "Invalid refresh token.",
+        };
+      }
+
       if (row.client_id !== clientId) {
         return {
           ok: false,
           status: 400,
           error: "invalid_grant",
           errorDescription: "Refresh token does not belong to this client.",
+        };
+      }
+
+      if (!clientRow) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_client",
+          errorDescription: "Associated OAuth client no longer exists.",
         };
       }
 
@@ -1258,20 +1289,7 @@ async function handleOAuthRevoke(
   return oauthJson({ ok: true }, 200);
 }
 
-/** Context passed to `handleOAuthEndpointRequest` by the Cloud Worker. */
-export interface HandleOAuthEndpointContext {
-  readonly request: Request;
-  readonly originalRequest?: Request;
-  readonly env: WorkerEnv;
-  readonly storage: Storage;
-  readonly desk: Desk;
-  readonly tenantId: string;
-  readonly deskSlug?: string;
-  readonly urls: OAuthUrls;
-  readonly options?: CloudOAuthOptions;
-}
-
-/** Dispatches `/oauth/*` protocol endpoints using the per-request RLS-scoped storage and desk. */
+/** Dispatches `/oauth/*` protocol endpoints against the desk's storage. */
 export async function handleOAuthEndpointRequest(
   ctx: HandleOAuthEndpointContext,
 ): Promise<Response> {
@@ -1296,7 +1314,7 @@ export async function handleOAuthEndpointRequest(
 }
 
 /**
- * Resolves an OAuth 2.1 Bearer access token against the RLS-scoped `oauth_tokens` table.
+ * Resolves an OAuth 2.1 Bearer access token against `oauth_tokens`.
  * Enforces SHA-256 hash lookup, `token_type = 'access'`, non-revoked, unexpired, exact
  * RFC 8707 `resource` audience match, and live non-anonymous actor verification.
  */

@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ANONYMOUS_ACL_ACTOR } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
 import { createDesk, type Desk } from "../desk.js";
-import { onConflictTarget } from "../storage/dialect.js";
 import { openDatabase } from "../storage/open.js";
 import { relativeConceptLink } from "./graph-modes.js";
 
@@ -571,7 +570,7 @@ describe("Mode 4: Usage heat (getHeat)", () => {
     await storage.run(
       `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
        VALUES (?, 40, 0, ?, 0, 0.5)
-       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET reads = 40, last_read_at = excluded.last_read_at`,
+       ON CONFLICT(concept_id) DO UPDATE SET reads = 40, last_read_at = excluded.last_read_at`,
       ["docs/old-hot", "2026-12-01T10:00:00.000Z"],
     );
 
@@ -580,7 +579,7 @@ describe("Mode 4: Usage heat (getHeat)", () => {
     await storage.run(
       `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
        VALUES (?, 20, 0, ?, 3, 0.5)
-       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET reads = 20, last_read_at = excluded.last_read_at, cited_by_tasks = 3`,
+       ON CONFLICT(concept_id) DO UPDATE SET reads = 20, last_read_at = excluded.last_read_at, cited_by_tasks = 3`,
       ["docs/recent-hot", clock.now()],
     );
     await desk.changes.write("human:owner", {

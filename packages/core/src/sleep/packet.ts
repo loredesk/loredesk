@@ -782,7 +782,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
              AND r.change_id > ?
              AND r.change_id <= ?
              AND ch.kind <> 'sleep'
-           GROUP BY c.id, c.type, c.title, c.status, c.updated_at, cs.salience, cs.reads_since_sleep
+           GROUP BY c.id, cs.salience, cs.reads_since_sleep
            ORDER BY MAX(r.change_id) DESC, c.id ASC`,
           [DEFAULT_SALIENCE, sinceChange, headChange],
         )
@@ -806,7 +806,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
            AND r.change_id > ?
            AND r.change_id <= ?
            AND ch.kind <> 'sleep'
-         GROUP BY c.id, c.type, c.title, c.status, c.updated_at, cs.salience, cs.reads_since_sleep
+         GROUP BY c.id, cs.salience, cs.reads_since_sleep
          ORDER BY MAX(r.change_id) DESC, c.id ASC
          LIMIT ?`,
         [DEFAULT_SALIENCE, sinceChange, headChange, maxCandidates],
@@ -827,7 +827,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
              AND r.change_id > ?
              AND r.change_id <= ?
              AND ch.kind <> 'sleep'
-           GROUP BY c.id, c.title, c.description, c.body, c.status
+           GROUP BY c.id
            ORDER BY MAX(r.change_id) DESC, c.id ASC`,
           [sinceChange, headChange],
         )
@@ -845,7 +845,7 @@ export async function computeDreamPacket(input: ComputeDreamPacketInput): Promis
            AND r.change_id > ?
            AND r.change_id <= ?
            AND ch.kind <> 'sleep'
-         GROUP BY c.id, c.title, c.description, c.body, c.status
+         GROUP BY c.id
          ORDER BY MAX(r.change_id) DESC, c.id ASC
          LIMIT ?`,
         [sinceChange, headChange, NEAR_DUPLICATE_SEED_LIMIT],

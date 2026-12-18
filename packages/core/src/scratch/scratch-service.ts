@@ -10,7 +10,7 @@ import { decodeMeta } from "../concepts/revisions.js";
 import { ensureActor } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
-import { likeInsensitive, onConflictTarget, sumInt, utf8ByteLength } from "../storage/dialect.js";
+import { likeInsensitive, sumInt, utf8ByteLength } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 
 export const SCRATCH_SCOPES = ["agent", "task"] as const;
@@ -538,7 +538,7 @@ export class ScratchService {
           await tx.run(
             `INSERT INTO scratch (actor, scope, task_id, key, value, expires_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT ${onConflictTarget(tx.dialect, "actor", "scope", "task_id", "key")} DO UPDATE SET
+             ON CONFLICT (actor, scope, task_id, key) DO UPDATE SET
                value = excluded.value,
                expires_at = excluded.expires_at,
                updated_at = excluded.updated_at`,

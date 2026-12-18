@@ -29,7 +29,7 @@ const activeStorages = new Set<Storage>();
 
 function getAdminStorage(): Storage {
   if (adminStorage === undefined) {
-    adminStorage = openPostgresStorage({ connectionString, max: 2, tenantId: null });
+    adminStorage = openPostgresStorage({ connectionString, max: 2 });
   }
   return adminStorage;
 }
