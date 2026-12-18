@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { openPostgresStorage } from "./postgres.js";
 import {
   countPlaceholders,
   hasReturningClause,
@@ -262,5 +263,13 @@ describe("stripTrailingSemicolon", () => {
     expect(stripTrailingSemicolon("-- comment only")).toBe("");
     expect(stripTrailingSemicolon(";")).toBe("");
     expect(stripTrailingSemicolon("  ;  -- end")).toBe("");
+  });
+});
+
+describe("openPostgresStorage tenantId validation", () => {
+  it("synchronously rejects empty, whitespace-only, and NUL-containing tenantId without connecting", () => {
+    for (const invalidTenantId of ["", "   ", "\t\n", "a\0b"]) {
+      expect(() => openPostgresStorage({ tenantId: invalidTenantId })).toThrow(RangeError);
+    }
   });
 });

@@ -40,7 +40,7 @@ export interface PostgresStorageOptions {
    * Optional tenant identifier applied via transaction-local `set_config('app.tenant_id', $1, true)`.
    * - `undefined` defaults to `"default"` for single-tenant compatibility.
    * - `null` skips setting `app.tenant_id` (for admin DDL handles or fail-closed RLS tests).
-   * - non-empty string (without NUL bytes) scopes all queries and transactions to that tenant.
+   * - non-empty, non-whitespace string (without NUL bytes) scopes all queries and transactions to that tenant.
    */
   tenantId?: string | null;
 }
@@ -48,8 +48,10 @@ export interface PostgresStorageOptions {
 function normalizeTenantId(tenantId: string | null | undefined): string | null {
   if (tenantId === undefined) return "default";
   if (tenantId === null) return null;
-  if (tenantId.length === 0 || tenantId.includes("\0")) {
-    throw new RangeError("PostgreSQL tenantId must be non-empty and contain no NUL bytes");
+  if (tenantId.trim().length === 0 || tenantId.includes("\0")) {
+    throw new RangeError(
+      "PostgreSQL tenantId must be non-empty (not whitespace-only) and contain no NUL bytes",
+    );
   }
   return tenantId;
 }

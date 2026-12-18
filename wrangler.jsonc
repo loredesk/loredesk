@@ -1,0 +1,28 @@
+{
+  // Cloudflare Worker configuration for Loredesk Cloud (REST /api/v1/* + MCP /mcp).
+  //
+  // Operational notes:
+  // - Migrations are NEVER run inside Worker requests; apply PostgreSQL migrations out-of-band
+  //   from deploy/CI via `scripts/migrate-cloud-postgres.ts` using a direct connection string
+  //   before rolling out a new Worker build.
+  // - Hyperdrive runs in transaction pooling mode. Loredesk opens a short-lived per-request
+  //   PostgresStorage (`max: 1`, `idleTimeoutMillis: 0`) and scopes every query/transaction via
+  //   transaction-local `SELECT set_config('app.tenant_id', $1, true)` (`SET LOCAL`), so pooled
+  //   PostgreSQL backends never retain tenant context across transactions or requests.
+  // - Do not put secrets or database credentials in this file. Configure Hyperdrive bindings
+  //   and Worker secrets via Cloudflare / Wrangler secrets management.
+  "name": "loredesk-cloud",
+  "main": "packages/server/src/cloud/worker-entry.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "REPLACE_WITH_HYPERDRIVE_CONFIG_ID"
+    }
+  ],
+  "vars": {
+    "LOREDESK_AUTH_MODE": "token",
+    "LOREDESK_TRUST_PROXY": "true"
+  }
+}
