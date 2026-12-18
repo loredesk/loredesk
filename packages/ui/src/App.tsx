@@ -730,7 +730,8 @@ export function App() {
     try {
       const health = await createApiClient({}).health();
       if (initSeqRef.current !== seq) return;
-      const deskName = deriveDeskName(health.db);
+      const legacyDb = "db" in health && typeof health.db === "string" ? health.db : undefined;
+      const deskName = deriveDeskName(legacyDb);
       if (health.auth !== "token" && health.auth !== "public-read") {
         setAuthState({ status: "local", deskName });
         return;
@@ -749,14 +750,11 @@ export function App() {
 
       try {
         const authedApi = createApiClient({ token: savedToken });
-        const [orient, authedHealth] = await Promise.all([
-          authedApi.orient(),
-          authedApi.health().catch(() => health),
-        ]);
+        const orient = await authedApi.orient();
         if (initSeqRef.current !== seq) return;
         setAuthState({
           status: "token_ready",
-          deskName: deriveDeskName(authedHealth.db ?? health.db),
+          deskName,
           serverAuth,
           token: savedToken,
           actor: orient.actor,
@@ -810,14 +808,11 @@ export function App() {
       setVerifyingToken(true);
       try {
         const authedApi = createApiClient({ token });
-        const [orient, authedHealth] = await Promise.all([
-          authedApi.orient(),
-          authedApi.health().catch(() => undefined),
-        ]);
+        const orient = await authedApi.orient();
         writeSessionToken(token);
         setAuthState({
           status: "token_ready",
-          deskName: authedHealth?.db ? deriveDeskName(authedHealth.db) : deskName,
+          deskName,
           serverAuth,
           token,
           actor: orient.actor,

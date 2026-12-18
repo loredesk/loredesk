@@ -573,6 +573,8 @@ describe("loredesk CLI", () => {
     const dir = await mkdtemp(join(tmpdir(), "loredesk-connect-remote-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const dbPath = join(dir, "lore.db");
+    // #100: connect --url never creates a missing local DB, so create it first.
+    await captureCli(["actor", "list", "--db", dbPath], { env: {} });
 
     // 1. First connect --url issues a token and normalizes trailing slashes
     const first = await captureCli(

@@ -1,12 +1,7 @@
 import { type Desk, LoredeskError, mapError } from "@loredesk/core";
 import { type Context, Hono, type Next } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import {
-  type AuthMode,
-  DEFAULT_LOCAL_ACTOR,
-  resolveHttpPrincipal,
-  tryResolveBearerActor,
-} from "./actor.js";
+import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveHttpPrincipal } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
 import { normalizePublicUrl, registerPublicPageRoutes } from "./pages/index.js";
 import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
@@ -16,7 +11,7 @@ import { registerStaticUi } from "./static-ui.js";
 
 export interface CreateAppOptions {
   desk: Desk;
-  /** Database path reported by `/api/v1/health` for single-writer discovery. */
+  /** @deprecated No longer exposed by `/api/v1/health` (which returns opaque `desk_id` instead). */
   dbPath?: string;
   defaultActor?: string;
   /** Authentication mode for REST and `/mcp` (defaults to `"local"`). */
@@ -45,7 +40,6 @@ export interface CreateAppOptions {
  */
 export function createApp(options: CreateAppOptions): Hono {
   const app = new Hono();
-  const dbLabel = options.dbPath ?? ":memory:";
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
   const publicRateLimit = options.publicRateLimit ?? DEFAULT_PUBLIC_RATE_LIMIT;
@@ -110,18 +104,10 @@ export function createApp(options: CreateAppOptions): Hono {
   }
 
   app.get("/api/v1/health", async (c) => {
-    if (authMode === "public-read") {
-      const actor = await tryResolveBearerActor(c.req.raw, options.desk);
-      if (actor === undefined) {
-        return c.json({
-          ok: true,
-          auth: authMode,
-        });
-      }
-    }
+    const deskId = await options.desk.getDeskId();
     return c.json({
       ok: true,
-      db: dbLabel,
+      desk_id: deskId,
       auth: authMode,
     });
   });

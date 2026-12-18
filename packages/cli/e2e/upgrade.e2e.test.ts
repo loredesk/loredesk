@@ -219,6 +219,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.1)", () => {
   beforeAll(async () => {
     expectedMigrations = await listExpectedMigrationIds();
     expect(expectedMigrations).toContain("015_acl");
+    expect(expectedMigrations).toContain("016_desk_id");
 
     const preflightRoot = await mkdtemp(join(tmpdir(), "loredesk-upgrade-preflight-"));
     try {
@@ -370,7 +371,9 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.1)", () => {
 
       // Health & orient
       const health = await humanClient.health();
-      expect(health).toMatchObject({ ok: true, auth: "local", db: dbPath });
+      expect(health).toMatchObject({ ok: true, auth: "local" });
+      expect(health.desk_id).toMatch(/^desk_[0-9a-f]{32}$/);
+      expect("db" in health).toBe(false);
 
       const orient = await agentClient.orient();
       expect(orient.actor).toBe("agent:coder");

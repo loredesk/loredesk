@@ -9,6 +9,7 @@ import { Scheduler, type SleepConfig } from "./scheduler/index.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
 import { SleepService } from "./sleep/sleep-service.js";
+import { ensureDeskId } from "./storage/desk-id.js";
 import { openDatabase } from "./storage/open.js";
 import type { Storage } from "./storage/types.js";
 import { InboxService } from "./tasks/inbox-service.js";
@@ -57,6 +58,7 @@ export interface Desk {
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
   readonly webhooks: WebhookService;
+  getDeskId(): Promise<string>;
   flushReadStats(): Promise<void>;
   close(): Promise<void>;
 }
@@ -140,6 +142,7 @@ export function createDesk(options: DeskOptions): Desk {
     graph,
     publicRead,
     webhooks,
+    getDeskId: () => ensureDeskId(options.storage, clock, options.random),
     flushReadStats: () => changes.flushReadStats(),
     close: async () => {
       scheduler.stop();

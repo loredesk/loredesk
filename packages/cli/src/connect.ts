@@ -1,4 +1,3 @@
-import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Storage } from "@loredesk/core";
 
@@ -46,50 +45,6 @@ function quoteShellArg(arg: string): string {
 }
 
 /**
- * Compares the database path this CLI command would open against the path
- * reported by a running desk's `/api/v1/health`.
- * `:memory:` never matches any database path (two processes never share an in-memory DB).
- * When both paths exist on disk, resolves symlinks via `realpath` and checks `stat`
- * (`dev` + `ino`) so symlinked files/parent directories and case-insensitive filesystems
- * do not trigger false mismatches.
- */
-export async function isSameDatabasePath(
-  localDbPath: string,
-  serverDbPath: string,
-): Promise<boolean> {
-  if (localDbPath === ":memory:" || serverDbPath === ":memory:") {
-    return false;
-  }
-  const resolvedLocal = resolve(localDbPath);
-  const resolvedServer = resolve(serverDbPath);
-  if (resolvedLocal === resolvedServer) {
-    return true;
-  }
-  try {
-    const [realLocal, realServer] = await Promise.all([
-      realpath(resolvedLocal),
-      realpath(resolvedServer),
-    ]);
-    if (realLocal === realServer) {
-      return true;
-    }
-  } catch {
-    // Fall through to stat check (or return false if either file does not exist).
-  }
-  try {
-    const [statLocal, statServer] = await Promise.all([
-      stat(resolvedLocal, { bigint: true }),
-      stat(resolvedServer, { bigint: true }),
-    ]);
-    return (
-      statLocal.ino !== 0n && statLocal.dev === statServer.dev && statLocal.ino === statServer.ino
-    );
-  } catch {
-    return false;
-  }
-}
-
-/**
  * Verifies a newly issued Bearer token against `<baseUrl>/api/v1/orient` without following redirects
  * (cross-origin redirects strip `Authorization` and would produce a false 401).
  * Returns `"ok"` on HTTP 2xx, `"unauthorized"` on HTTP 401 (token is not in the desk's database),
@@ -128,26 +83,31 @@ export async function verifyConnectToken(
   }
 }
 
+export type DbMismatchReason = "memory" | "missing" | "mismatch" | "unreadable";
+
 export function formatDbMismatchError(options: {
   actor: string;
   baseUrl: string;
   localDbPath: string;
-  serverDbPath: string;
+  reason: DbMismatchReason;
+  detail?: string;
   rotate?: boolean;
   role?: string;
 }): string {
-  if (options.serverDbPath === ":memory:") {
-    return `Database mismatch: the desk at ${options.baseUrl} uses ${options.serverDbPath}, but this command would open ${options.localDbPath}. Run the desk with a file-backed database and run 'loredesk connect' on the desk host with --db <path>.`;
-  }
-  const flags: string[] = [
-    "--url",
-    quoteShellArg(options.baseUrl),
-    "--db",
-    quoteShellArg(options.serverDbPath),
-  ];
+  const flags: string[] = ["--url", quoteShellArg(options.baseUrl), "--db", "<desk-db-path>"];
   if (options.rotate) flags.push("--rotate");
   if (options.role !== undefined) flags.push("--role", quoteShellArg(options.role));
-  return `Database mismatch: the desk at ${options.baseUrl} uses ${options.serverDbPath}, but this command would open ${options.localDbPath}. Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host instead.`;
+  const hint = `Run 'loredesk connect ${quoteShellArg(options.actor)} ${flags.join(" ")}' on the desk host with the desk's database file.`;
+  switch (options.reason) {
+    case "memory":
+      return `Cannot connect against an in-memory database (':memory:'). ${hint}`;
+    case "missing":
+      return `Database mismatch: local database ${options.localDbPath} does not exist, so it cannot match the desk at ${options.baseUrl} (no database file was created). ${hint}`;
+    case "unreadable":
+      return `Cannot inspect local database ${options.localDbPath}${options.detail ? ` (${options.detail})` : ""}: refusing to open it writable before verifying against ${options.baseUrl}. ${hint}`;
+    case "mismatch":
+      return `Database mismatch: ${options.localDbPath} does not match the desk at ${options.baseUrl} (different desk_id). ${hint}`;
+  }
 }
 
 /**

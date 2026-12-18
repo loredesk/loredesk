@@ -212,10 +212,12 @@ export async function startNodeServer(
   const discoveryUrl = `http://${discoveryHostFor(host)}:${actualPort}`;
   const useDiscovery = (options.writeDiscovery ?? true) && dbPath !== ":memory:";
   if (useDiscovery) {
+    const deskId = await desk.getDeskId();
     await writeServerDiscovery(dbPath, {
       url: discoveryUrl,
       pid: process.pid,
       db: dbPath,
+      desk_id: deskId,
       auth: authMode,
     });
   }

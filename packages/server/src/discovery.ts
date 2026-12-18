@@ -1,17 +1,19 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { readDeskIdFromFile } from "@loredesk/core";
 import type { AuthMode } from "./actor.js";
 
 export interface ServerDiscoveryInfo {
   url: string;
   pid: number;
   db: string;
+  desk_id?: string;
   auth?: AuthMode;
 }
 
 export interface ServerHealthInfo {
   ok: true;
-  db?: string;
+  desk_id?: string;
   auth?: AuthMode;
 }
 
@@ -65,11 +67,14 @@ export async function removeServerDiscovery(dbPath: string, expectedUrl?: string
 export interface ProbeServerOptions {
   /** Override fetch redirect handling (default follows redirects as standard `fetch`). */
   redirect?: "follow" | "error" | "manual";
+  /** Expected opaque `desk_id`; when set, health must report an identical `desk_id`. */
+  expectedDeskId?: string;
 }
 
 /**
- * Checks `/api/v1/health`, returning non-sensitive server info (`db`, `auth`)
- * and optionally verifying the server owns the expected database file.
+ * Checks `/api/v1/health`, returning non-sensitive server info (`desk_id`, `auth`)
+ * and optionally verifying the server serves the expected database by comparing `desk_id`
+ * read strictly read-only from `expectedDb` (without creating or migrating any file).
  */
 export async function probeServerInfo(
   url: string,
@@ -77,6 +82,16 @@ export async function probeServerInfo(
   timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
   options?: ProbeServerOptions,
 ): Promise<ServerHealthInfo | undefined> {
+  let expectedDeskId = options?.expectedDeskId;
+  if (expectedDeskId === undefined && expectedDb !== undefined) {
+    const local = readDeskIdFromFile(expectedDb);
+    if (local.status !== "found") {
+      // Never proxy to an unverified server when the target DB is :memory:, missing, or lacks desk_id.
+      return undefined;
+    }
+    expectedDeskId = local.deskId;
+  }
+
   const base = url.replace(/\/+$/, "");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -92,17 +107,19 @@ export async function probeServerInfo(
       await res.body?.cancel().catch(() => {});
       return undefined;
     }
-    const data = (await res.json()) as { ok?: unknown; db?: unknown; auth?: unknown } | null;
+    const data = (await res.json()) as { ok?: unknown; desk_id?: unknown; auth?: unknown } | null;
     if (!data || typeof data !== "object" || data.ok !== true) return undefined;
-    if (expectedDb !== undefined && expectedDb !== ":memory:") {
-      if (typeof data.db !== "string" || resolve(data.db) !== resolve(expectedDb)) {
-        return undefined;
-      }
+    const deskId =
+      typeof data.desk_id === "string" && data.desk_id.trim().length > 0
+        ? data.desk_id.trim()
+        : undefined;
+    if (expectedDeskId !== undefined && deskId !== expectedDeskId) {
+      return undefined;
     }
     const auth = parseAuthMode(data.auth);
     return {
       ok: true,
-      ...(typeof data.db === "string" ? { db: data.db } : {}),
+      ...(deskId !== undefined ? { desk_id: deskId } : {}),
       ...(auth !== undefined ? { auth } : {}),
     };
   } catch {
@@ -112,7 +129,7 @@ export async function probeServerInfo(
   }
 }
 
-/** Checks `/api/v1/health` and optionally verifies the server owns the expected database file. */
+/** Checks `/api/v1/health` and optionally verifies the server serves the expected database via `desk_id`. */
 export async function probeServerHealth(
   url: string,
   expectedDb?: string,
@@ -142,22 +159,29 @@ export async function findRunningServerInfo(
   }
 
   const dbPath = options.dbPath;
-  if (dbPath && dbPath !== ":memory:") {
+  if (dbPath === ":memory:") {
+    return undefined;
+  }
+
+  let expectedDeskId: string | undefined;
+  if (dbPath !== undefined) {
+    // Read local desk_id strictly read-only without creating or migrating the file.
+    // If the file doesn't exist or lacks desk_id yet, no current server can be serving it.
+    const local = readDeskIdFromFile(dbPath);
+    if (local.status !== "found") {
+      return undefined;
+    }
+    expectedDeskId = local.deskId;
+
     const sidecar = discoveryFilePath(dbPath);
     if (sidecar) {
       try {
         const parsed = JSON.parse(await readFile(sidecar, "utf8")) as Partial<ServerDiscoveryInfo>;
         if (typeof parsed.url === "string") {
           const normalized = parsed.url.replace(/\/+$/, "");
-          // In public-read mode `/api/v1/health` omits `db` for anonymous probes; if the sidecar
-          // already matches `dbPath`, probe without requiring `data.db` on the public health response.
-          const sidecarMatchesDb =
-            typeof parsed.db === "string" && resolve(parsed.db) === resolve(dbPath);
-          const info = await probeServerInfo(
-            normalized,
-            parsed.auth === "public-read" && sidecarMatchesDb ? undefined : dbPath,
-            timeoutMs,
-          );
+          const info = await probeServerInfo(normalized, undefined, timeoutMs, {
+            expectedDeskId,
+          });
           if (info) {
             const auth = info.auth ?? parseAuthMode(parsed.auth);
             return {
@@ -174,7 +198,12 @@ export async function findRunningServerInfo(
 
   if (options.port !== undefined) {
     const candidate = `http://127.0.0.1:${options.port}`;
-    const info = await probeServerInfo(candidate, dbPath, timeoutMs);
+    const info = await probeServerInfo(
+      candidate,
+      undefined,
+      timeoutMs,
+      expectedDeskId !== undefined ? { expectedDeskId } : undefined,
+    );
     if (info) {
       return {
         url: candidate,

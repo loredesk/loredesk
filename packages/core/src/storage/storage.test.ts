@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,7 +8,16 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { encodeMeta } from "../concepts/revisions.js";
-import { createDesk } from "../desk.js";
+import { createDesk, openDesk } from "../desk.js";
+import { exportBundle } from "../okf/export.js";
+import { importBundle } from "../okf/import.js";
+import {
+  DESK_ID_PATTERN,
+  DESK_ID_SETTING_KEY,
+  ensureDeskId,
+  readDeskId,
+  readDeskIdFromFile,
+} from "./desk-id.js";
 import { loadBundledMigrations, migrate } from "./migrate.js";
 import { openDatabase } from "./open.js";
 import { openSqliteStorage } from "./sqlite.js";
@@ -791,7 +801,7 @@ describe("migrations", () => {
     // 2. Migrate to head and verify idempotence.
     const applied = await migrate(s, all, now);
     expect(applied).toEqual(all.filter((m) => m.id >= "007").map((m) => m.id));
-    expect(applied[applied.length - 1]).toBe("015_acl");
+    expect(applied[applied.length - 1]).toBe("016_desk_id");
     expect(await migrate(s, all, now)).toEqual([]);
 
     // 3. Verify acl table exists and is empty, and all v0.1.0 data survived intact.
@@ -869,9 +879,10 @@ describe("migrations", () => {
       [t0],
     );
 
-    const applied = await migrate(s, all, now);
+    const upTo015 = all.filter((m) => m.id <= "015_acl");
+    const applied = await migrate(s, upTo015, now);
     expect(applied).toEqual(["015_acl"]);
-    expect(await migrate(s, all, now)).toEqual([]);
+    expect(await migrate(s, upTo015, now)).toEqual([]);
 
     // Empty acl table, pre-existing data preserved
     expect(await s.all("SELECT * FROM acl")).toEqual([]);
@@ -1060,6 +1071,198 @@ describe("migrations", () => {
           blocker.close();
         }
       }
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("016_desk_id generates a persistent opaque desk_id, stays stable across reopens, and converges under concurrency", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-016-desk-id-"));
+    try {
+      const dbPath = join(dir, "lore.db");
+      const all = await loadBundledMigrations();
+      const clock = createFakeClock("2026-12-18T00:00:00.000Z");
+
+      // 1. Upgrade from 015 -> 016 populates desk_id in desk_settings
+      const pre = openSqliteStorage({ path: dbPath });
+      try {
+        await migrate(
+          pre,
+          all.filter((m) => m.id < "016"),
+          clock.now,
+        );
+        expect(await readDeskId(pre)).toBeUndefined();
+      } finally {
+        await pre.close();
+      }
+
+      // 2. Two concurrent openers racing 016_desk_id converge on the same desk_id
+      const [s1, s2] = await Promise.all([
+        openDatabase({ path: dbPath, clock }),
+        openDatabase({ path: dbPath, clock }),
+      ]);
+      let deskId: string;
+      try {
+        const id1 = await readDeskId(s1);
+        const id2 = await readDeskId(s2);
+        expect(id1).toMatch(DESK_ID_PATTERN);
+        expect(id2).toBe(id1);
+        deskId = id1 as string;
+      } finally {
+        await s1.close();
+        await s2.close();
+      }
+
+      // 3. Stable across reopens and distinct across separate databases
+      const reopened = await openDesk({ path: dbPath, clock });
+      try {
+        expect(await reopened.getDeskId()).toBe(deskId);
+      } finally {
+        await reopened.close();
+      }
+
+      const otherDb = await openDesk({ path: join(dir, "other.db"), clock });
+      try {
+        const otherId = await otherDb.getDeskId();
+        expect(otherId).toMatch(DESK_ID_PATTERN);
+        expect(otherId).not.toBe(deskId);
+      } finally {
+        await otherDb.close();
+      }
+
+      // 4. Lazy race-safe recreation on writable open if desk_id row is somehow missing
+      const raw = new DatabaseSync(dbPath);
+      try {
+        raw.prepare("DELETE FROM desk_settings WHERE key = ?").run(DESK_ID_SETTING_KEY);
+      } finally {
+        raw.close();
+      }
+      expect(readDeskIdFromFile(dbPath)).toEqual({ status: "no_desk_id" });
+
+      const [r1, r2] = await Promise.all([
+        openDatabase({ path: dbPath, clock }),
+        openDatabase({ path: dbPath, clock }),
+      ]);
+      try {
+        const recreated1 = await ensureDeskId(r1, clock);
+        const recreated2 = await ensureDeskId(r2, clock);
+        expect(recreated1).toMatch(DESK_ID_PATTERN);
+        expect(recreated2).toBe(recreated1);
+        expect(recreated1).not.toBe(deskId);
+      } finally {
+        await r1.close();
+        await r2.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("readDeskIdFromFile reads strictly read-only without creating files, changing mtime, or failing on WAL/symlinks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-ro-desk-id-"));
+    try {
+      // 1. Missing file -> status "missing" and nothing created
+      const missingPath = join(dir, "missing.db");
+      expect(readDeskIdFromFile(missingPath)).toEqual({ status: "missing" });
+      expect(existsSync(missingPath)).toBe(false);
+      expect(await readdir(dir)).toEqual([]);
+
+      // 2. :memory: -> status "memory"
+      expect(readDeskIdFromFile(":memory:")).toEqual({ status: "memory" });
+
+      // 3. Directory and invalid SQLite file -> status "error" without modifying them
+      expect(readDeskIdFromFile(dir).status).toBe("error");
+      const notSqlite = join(dir, "plain.txt");
+      await writeFile(notSqlite, "not a sqlite database", "utf8");
+      const beforeInvalidStat = await stat(notSqlite);
+      expect(readDeskIdFromFile(notSqlite).status).toBe("error");
+      expect((await stat(notSqlite)).mtimeMs).toBe(beforeInvalidStat.mtimeMs);
+
+      // 4. Pre-016 DB -> status "no_desk_id", files and mtime untouched
+      const pre016Dir = join(dir, "pre016");
+      const pre016Path = join(pre016Dir, "lore.db");
+      await rm(pre016Dir, { recursive: true, force: true });
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(pre016Dir, { recursive: true });
+      const preStorage = openSqliteStorage({ path: pre016Path });
+      try {
+        const all = await loadBundledMigrations();
+        await migrate(
+          preStorage,
+          all.filter((m) => m.id < "016"),
+          createFakeClock().now,
+        );
+      } finally {
+        await preStorage.close();
+      }
+      const preFiles = (await readdir(pre016Dir)).sort();
+      const preMtime = (await stat(pre016Path)).mtimeMs;
+      expect(readDeskIdFromFile(pre016Path)).toEqual({ status: "no_desk_id" });
+      expect((await readdir(pre016Dir)).sort()).toEqual(preFiles);
+      expect((await stat(pre016Path)).mtimeMs).toBe(preMtime);
+
+      // 5. Migrated closed WAL DB -> found, no -wal/-shm created, mtime unchanged
+      const closedDir = join(dir, "closed");
+      await mkdir(closedDir, { recursive: true });
+      const closedPath = join(closedDir, "lore.db");
+      const closedDesk = await openDesk({ path: closedPath });
+      const expectedId = await closedDesk.getDeskId();
+      await closedDesk.close();
+
+      const closedFilesBefore = (await readdir(closedDir)).sort();
+      const closedMtimeBefore = (await stat(closedPath)).mtimeMs;
+      expect(readDeskIdFromFile(closedPath)).toEqual({ status: "found", deskId: expectedId });
+      expect((await readdir(closedDir)).sort()).toEqual(closedFilesBefore);
+      expect((await stat(closedPath)).mtimeMs).toBe(closedMtimeBefore);
+
+      // 6. Active WAL DB (open writer + symlink) -> found without modifying files
+      const liveDesk = await openDesk({ path: closedPath });
+      try {
+        const symPath = join(dir, "linked-lore.db");
+        await symlink(closedPath, symPath);
+        const liveFilesBefore = (await readdir(closedDir)).sort();
+        expect(readDeskIdFromFile(closedPath)).toEqual({ status: "found", deskId: expectedId });
+        expect(readDeskIdFromFile(symPath)).toEqual({ status: "found", deskId: expectedId });
+        expect((await readdir(closedDir)).sort()).toEqual(liveFilesBefore);
+      } finally {
+        await liveDesk.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("OKF export and import do not carry or overwrite desk_id", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-okf-desk-id-"));
+    try {
+      const exportDir = join(dir, "bundle");
+      const srcDesk = await openDesk({ path: join(dir, "src.db") });
+      const dstDesk = await openDesk({ path: join(dir, "dst.db") });
+      try {
+        const srcId = await srcDesk.getDeskId();
+        const dstId = await dstDesk.getDeskId();
+        expect(srcId).not.toBe(dstId);
+
+        await srcDesk.changes.write("human:owner", {
+          id: "company/overview",
+          type: "Note",
+          title: "Overview",
+          body: "Hello world.",
+        });
+        const exported = await exportBundle(srcDesk.storage, { dir: exportDir });
+        for (const rel of exported.files) {
+          const content = await readFile(join(exportDir, rel), "utf8");
+          expect(content).not.toContain(srcId);
+          expect(content).not.toContain("desk_id");
+        }
+
+        await importBundle(dstDesk.changes, "human:owner", { dir: exportDir });
+        expect(await dstDesk.getDeskId()).toBe(dstId);
+        expect(await dstDesk.getDeskId()).not.toBe(srcId);
+      } finally {
+        await srcDesk.close();
+        await dstDesk.close();
+      }
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
