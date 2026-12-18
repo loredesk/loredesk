@@ -1,4 +1,5 @@
 import { type Clock, systemClock } from "../clock.js";
+import { ensureDeskId } from "./desk-id.js";
 import { loadBundledMigrations, migrate } from "./migrate.js";
 import { normalizeBusyTimeoutMs, openSqliteStorage } from "./sqlite.js";
 import type { Storage } from "./types.js";
@@ -30,6 +31,7 @@ export async function openDatabase(options: OpenDatabaseOptions = {}): Promise<S
       busyTimeoutMs,
     });
     await migrate(storage, await loadBundledMigrations(), () => clock.now());
+    await ensureDeskId(storage, clock);
   } catch (error) {
     if (storage) await storage.close();
     // Node 22.13–22.15 ship node:sqlite without FTS5; say so instead of a bare SQL error.

@@ -1,14 +1,25 @@
 import { existsSync } from "node:fs";
-import { link, mkdtemp, rm, symlink } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { openDesk } from "@loredesk/core";
+import {
+  createFakeClock,
+  loadBundledMigrations,
+  migrate,
+  openDesk,
+  openSqliteStorage,
+} from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
-import { isSameDatabasePath } from "./connect.js";
 import { type ConnectOutput, runCli } from "./index.js";
+
+async function ensureDb(path: string): Promise<void> {
+  if (existsSync(path)) return;
+  const desk = await openDesk({ path });
+  await desk.close();
+}
 
 function captureCli(
   argv: string[],
@@ -82,16 +93,16 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     });
     cleanups.push(() => server.close());
 
-    // Explicit --db pointing to dirB (--json)
+    // Explicit --db pointing to missing dbB (--json): refused without creating file or leaking server path
     const mismatchJson = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--db", dbB, "--json"],
       { env: {} },
     );
     expect(mismatchJson.code).toBe(1);
     expect(mismatchJson.stdout).toBe("");
-    expect(mismatchJson.stderr).toContain(resolve(dbA));
+    expect(mismatchJson.stderr).not.toContain(resolve(dbA));
     expect(mismatchJson.stderr).toContain(resolve(dbB));
-    expect(mismatchJson.stderr).toContain(`--db ${resolve(dbA)}`);
+    expect(mismatchJson.stderr).toContain("--db");
     expect(mismatchJson.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     expect(existsSync(dbB)).toBe(false);
 
@@ -104,7 +115,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       });
       expect(mismatchCwd.code).toBe(1);
       expect(mismatchCwd.stdout).toBe("");
-      expect(mismatchCwd.stderr).toContain(resolve(dbA));
+      expect(mismatchCwd.stderr).not.toContain(resolve(dbA));
       expect(mismatchCwd.stderr).toContain(resolve(dbB));
       expect(mismatchCwd.stderr).toContain("--db");
       expect(mismatchCwd.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
@@ -112,6 +123,26 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     } finally {
       process.chdir(prevCwd);
     }
+
+    // Existing distinct DB at dbB (simulates same-path-different-host: two different desks with distinct desk_ids):
+    // refused before writing, leaving dbB mtime and directory files completely unchanged
+    const distinctDesk = await openDesk({ path: dbB });
+    await distinctDesk.close();
+    const filesBBefore = (await readdir(dirB)).sort();
+    const mtimeBBefore = (await stat(dbB)).mtimeMs;
+
+    const mismatchExisting = await captureCli(
+      ["connect", "agent:y", "--url", server.url, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(mismatchExisting.code).toBe(1);
+    expect(mismatchExisting.stdout).toBe("");
+    expect(mismatchExisting.stderr).not.toContain(resolve(dbA));
+    expect(mismatchExisting.stderr).toContain(resolve(dbB));
+    expect(mismatchExisting.stderr).toContain("desk_id");
+    expect(mismatchExisting.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+    expect((await readdir(dirB)).sort()).toEqual(filesBBefore);
+    expect((await stat(dbB)).mtimeMs).toBe(mtimeBBefore);
   });
 
   it("succeeds with matching --db (including via symlink), prints no warning, and issues a working token", async () => {
@@ -132,6 +163,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     cleanups.push(() => server.close());
 
     // Exact matching --db
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const ok = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--db", dbA, "--json"],
       { env: {} },
@@ -187,11 +220,6 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       headers: { authorization: `Bearer ${parentParsed.token ?? ""}` },
     });
     expect(parentRes.status).toBe(200);
-
-    // Hard link has a distinct realpath but identical dev+ino (same check used for case-insensitive filesystems)
-    const hardLinkedDb = join(dirA, "lore-hardlink.db");
-    await link(dbA, hardLinkedDb);
-    expect(await isSameDatabasePath(hardLinkedDb, dbA)).toBe(true);
   });
 
   it("refuses mismatch when local or server database is :memory:", async () => {
@@ -217,7 +245,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(localMem.code).toBe(1);
     expect(localMem.stdout).toBe("");
     expect(localMem.stderr).toContain(":memory:");
-    expect(localMem.stderr).toContain(resolve(dbA));
+    expect(localMem.stderr).not.toContain(resolve(dbA));
     expect(localMem.stderr).toContain("--db");
 
     const memServer = await startNodeServer({
@@ -236,9 +264,24 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(serverMem.code).toBe(1);
     expect(serverMem.stdout).toBe("");
-    expect(serverMem.stderr).toContain(":memory:");
     expect(serverMem.stderr).toContain(resolve(dbB));
     expect(existsSync(dbB)).toBe(false);
+  });
+
+  it("refuses connect --url when the local DB is missing even if --url is unreachable, without creating it (#100)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-c100-missing-unreachable-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    const res = await captureCli(
+      ["connect", "agent:y", "--url", "https://desk.example.com", "--db", dbPath, "--json"],
+      { env: {} },
+    );
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("does not exist");
+    expect(res.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+    expect(await readdir(dir)).toEqual([]);
   });
 
   it("prints unverified note on stderr with exit 0 and valid JSON stdout when --url is unreachable", async () => {
@@ -246,6 +289,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const dbPath = join(dir, "lore.db");
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbPath);
     const res = await captureCli(
       ["connect", "agent:y", "--url", "https://desk.example.com", "--db", dbPath, "--json"],
       { env: {} },
@@ -260,7 +305,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(parsed.token).toMatch(/^ld_/);
   });
 
-  it("refuses mismatch against a local-mode server via /api/v1/health db", async () => {
+  it("refuses mismatch against a local-mode server via /api/v1/health desk_id", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-local-a-"));
     const dirB = await mkdtemp(join(tmpdir(), "loredesk-c8-local-b-"));
     cleanups.push(() => rm(dirA, { recursive: true, force: true }));
@@ -284,14 +329,31 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(res.code).toBe(1);
     expect(res.stdout).toBe("");
-    expect(res.stderr).toContain(resolve(dbA));
+    expect(res.stderr).not.toContain(resolve(dbA));
     expect(res.stderr).toContain(resolve(dbB));
-    expect(res.stderr).toContain(`--db ${resolve(dbA)}`);
+    expect(res.stderr).toContain("--db");
     expect(res.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
     expect(existsSync(dbB)).toBe(false);
+
+    // Existing distinct DB at dbB is also refused before writing and stays unmodified
+    const deskB = await openDesk({ path: dbB });
+    await deskB.close();
+    const filesBBefore = (await readdir(dirB)).sort();
+    const mtimeBBefore = (await stat(dbB)).mtimeMs;
+
+    const resExisting = await captureCli(
+      ["connect", "agent:y", "--url", server.url, "--db", dbB, "--json"],
+      { env: {} },
+    );
+    expect(resExisting.code).toBe(1);
+    expect(resExisting.stdout).toBe("");
+    expect(resExisting.stderr).not.toContain(resolve(dbA));
+    expect(resExisting.stderr).toContain(resolve(dbB));
+    expect((await readdir(dirB)).sort()).toEqual(filesBBefore);
+    expect((await stat(dbB)).mtimeMs).toBe(mtimeBBefore);
   });
 
-  it("rolls back public-read 401 mismatches (created DB preserved and noted; existing DB preserved with actor/token restored)", async () => {
+  it("refuses public-read mismatches before writing anything (missing DB, distinct DB, existing actor with token, and --rotate)", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-a-"));
     const dirBNew = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-bnew-"));
     const dirBExisting = await mkdtemp(join(tmpdir(), "loredesk-c8-pub-bexist-"));
@@ -313,7 +375,7 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     });
     cleanups.push(() => server.close());
 
-    // 1. DB did NOT exist before: rejected with 401, no token printed, DB file preserved and noted on stderr
+    // 1. DB did NOT exist before: refused before creating any file
     const mismatchNewDb = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--db", dbBNew, "--role", "sleeper", "--json"],
       { env: {} },
@@ -321,24 +383,13 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(mismatchNewDb.code).toBe(1);
     expect(mismatchNewDb.stdout).toBe("");
     expect(mismatchNewDb.stderr).toContain(resolve(dbBNew));
+    expect(mismatchNewDb.stderr).not.toContain(resolve(dbA));
     expect(mismatchNewDb.stderr).toContain(server.url);
-    expect(mismatchNewDb.stderr).toContain("401");
     expect(mismatchNewDb.stderr).toContain("--db");
-    expect(mismatchNewDb.stderr).toContain("was rolled back");
-    expect(mismatchNewDb.stderr).toMatch(/created the local database/i);
-    expect(mismatchNewDb.stderr).not.toMatch(/was removed/i);
     expect(mismatchNewDb.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    expect(existsSync(dbBNew)).toBe(true);
+    expect(existsSync(dbBNew)).toBe(false);
 
-    const newDbCheck = await openDesk({ path: dbBNew });
-    try {
-      expect(await newDbCheck.actors.getActor("agent:y")).toBeUndefined();
-      expect(await newDbCheck.actors.hasRole("agent:y", "sleeper")).toBe(false);
-    } finally {
-      await newDbCheck.close();
-    }
-
-    // 2. DB DID exist before: prepare an existing actor without token and an existing actor with token
+    // 2. DB DID exist before with distinct desk_id: prepare actors without and with a token
     let originalToken = "";
     const setupDesk = await openDesk({ path: dbBExisting });
     try {
@@ -352,7 +403,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     }
     expect(originalToken).toMatch(/^ld_/);
 
-    // 2a. Actor created by this run in existing DB is deleted, role not granted, DB file preserved
+    const filesBefore = (await readdir(dirBExisting)).sort();
+    const mtimeBefore = (await stat(dbBExisting)).mtimeMs;
+
+    // 2a. New actor -> refused before writing
     const mismatchCreatedActor = await captureCli(
       [
         "connect",
@@ -369,31 +423,41 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(mismatchCreatedActor.code).toBe(1);
     expect(mismatchCreatedActor.stdout).toBe("");
-    expect(mismatchCreatedActor.stderr).toContain("was rolled back");
+    expect(mismatchCreatedActor.stderr).not.toContain(resolve(dbA));
+    expect(mismatchCreatedActor.stderr).toContain(resolve(dbBExisting));
     expect(mismatchCreatedActor.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    expect(existsSync(dbBExisting)).toBe(true);
 
-    // 2b. Actor existed without a token: token_hash restored to NULL, DB file preserved
+    // 2b. Actor existed without a token -> refused before writing
     const mismatchNoTok = await captureCli(
       ["connect", "agent:no-tok", "--url", server.url, "--db", dbBExisting, "--json"],
       { env: {} },
     );
     expect(mismatchNoTok.code).toBe(1);
     expect(mismatchNoTok.stdout).toBe("");
-    expect(mismatchNoTok.stderr).toContain("was rolled back");
     expect(mismatchNoTok.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    expect(existsSync(dbBExisting)).toBe(true);
 
-    // 2c. Actor existed with a token and --rotate passed: previous token_hash restored so old token still works locally
+    // 2c. Actor existed with a token and --rotate passed -> refused before rotating
     const mismatchRotate = await captureCli(
       ["connect", "agent:has-tok", "--url", server.url, "--rotate", "--db", dbBExisting, "--json"],
       { env: {} },
     );
     expect(mismatchRotate.code).toBe(1);
     expect(mismatchRotate.stdout).toBe("");
-    expect(mismatchRotate.stderr).toContain("was rolled back");
     expect(mismatchRotate.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    expect(existsSync(dbBExisting)).toBe(true);
+
+    // 2d. Existing actor with token WITHOUT --rotate -> ALSO caught and refused via desk_id!
+    const existingNoRotate = await captureCli(
+      ["connect", "agent:has-tok", "--url", server.url, "--db", dbBExisting, "--json"],
+      { env: {} },
+    );
+    expect(existingNoRotate.code).toBe(1);
+    expect(existingNoRotate.stdout).toBe("");
+    expect(existingNoRotate.stderr).toContain(resolve(dbBExisting));
+    expect(existingNoRotate.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    // Read-only pre-checks must not have modified dbBExisting or created any files
+    expect((await readdir(dirBExisting)).sort()).toEqual(filesBefore);
+    expect((await stat(dbBExisting)).mtimeMs).toBe(mtimeBefore);
 
     const deskBCheck = await openDesk({ path: dbBExisting });
     try {
@@ -412,20 +476,9 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       await deskBCheck.close();
     }
 
-    // 2d. Existing actor with token WITHOUT --rotate while db is hidden: exit 0, no token issued, unverified note
-    const existingNoRotate = await captureCli(
-      ["connect", "agent:has-tok", "--url", server.url, "--db", dbBExisting, "--json"],
-      { env: {} },
-    );
-    expect(existingNoRotate.code).toBe(0);
-    expect(existingNoRotate.stderr).toContain("note: could not verify");
-    expect(existingNoRotate.stderr).toContain("no new token was issued");
-    expect(existingNoRotate.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
-    const existingParsed = JSON.parse(existingNoRotate.stdout) as ConnectOutput;
-    expect(existingParsed.tokenIssued).toBe(false);
-    expect(existingParsed.token).toBeNull();
-
     // 3. Matching DB with public-read server succeeds, grants --role, prints no unverified note, and token works (200)
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const matching = await captureCli(
       ["connect", "agent:pub-ok", "--url", server.url, "--db", dbA, "--role", "sleeper", "--json"],
       { env: {} },
@@ -437,7 +490,9 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(matchingParsed.token).toMatch(/^ld_/);
     expect(matchingParsed.role).toBe("sleeper");
 
-    // Matching DB with public-read server WITHOUT --role produces completely empty stderr (verification 2xx confirms match)
+    // Matching DB with public-read server WITHOUT --role produces completely empty stderr (desk_id + 2xx confirm match)
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const matchingNoRole = await captureCli(
       ["connect", "agent:pub-ok-2", "--url", server.url, "--db", dbA, "--json"],
       { env: {} },
@@ -488,16 +543,20 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     });
     cleanups.push(() => server.close());
 
-    // --rotate on mismatch must refuse before opening dbB and leave originalTokenInB intact
+    // --rotate on mismatch must refuse before opening dbB writable and leave originalTokenInB intact
+    const filesBBefore = (await readdir(dirB)).sort();
+    const mtimeBBefore = (await stat(dbB)).mtimeMs;
     const rotateMismatch = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--rotate", "--db", dbB, "--json"],
       { env: {} },
     );
     expect(rotateMismatch.code).toBe(1);
     expect(rotateMismatch.stdout).toBe("");
-    expect(rotateMismatch.stderr).toContain(resolve(dbA));
+    expect(rotateMismatch.stderr).not.toContain(resolve(dbA));
     expect(rotateMismatch.stderr).toContain(resolve(dbB));
     expect(rotateMismatch.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+    expect((await readdir(dirB)).sort()).toEqual(filesBBefore);
+    expect((await stat(dbB)).mtimeMs).toBe(mtimeBBefore);
 
     const deskBCheck = await openDesk({ path: dbB });
     try {
@@ -507,6 +566,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     }
 
     // Matching DB: issue then --rotate works end-to-end
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const first = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--db", dbA, "--json"],
       { env: {} },
@@ -516,6 +577,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     const firstToken = (JSON.parse(first.stdout) as ConnectOutput).token ?? "";
     expect(firstToken).toMatch(/^ld_/);
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const rotated = await captureCli(
       ["connect", "agent:y", "--url", server.url, "--rotate", "--db", dbA, "--json"],
       { env: {} },
@@ -576,6 +639,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       });
 
       const actorId = `agent:redir-${statusCode}`;
+      // #100: connect --url never creates a missing local DB, so pre-create it
+      await ensureDb(dbA);
       const issued = await captureCli(
         ["connect", actorId, "--url", redirectUrl, "--db", dbA, "--json"],
         { env: {} },
@@ -594,6 +659,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       expect(checkRes.status).toBe(200);
 
       // With --rotate, connect must exit 0 and print the newly rotated token (not lose it!)
+      // #100: connect --url never creates a missing local DB, so pre-create it
+      await ensureDb(dbA);
       const rotated = await captureCli(
         ["connect", actorId, "--url", redirectUrl, "--rotate", "--db", dbA, "--json"],
         { env: {} },
@@ -624,6 +691,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbB);
     const healthRedir = await captureCli(
       ["connect", "agent:health-redir", "--url", healthRedirectUrl, "--db", dbB, "--json"],
       { env: {} },
@@ -665,6 +734,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+
+    await ensureDb(dbB);
+
     const result = await captureCli(
       ["connect", "agent:y", "--url", stubUrl, "--db", dbB, "--json"],
       { env: {} },
@@ -673,7 +746,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("401");
     expect(result.stderr).toContain(resolve(dbB));
-    expect(result.stderr).toMatch(/created the local database/i);
+    // #100: the local DB existed before this run (connect --url never creates it)
+    expect(result.stderr).not.toMatch(/created the local database/i);
     expect(result.stderr).not.toMatch(/was removed/i);
     expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
 
@@ -730,6 +804,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
 
     // Case 1: new actor created by this run, concurrently rotated during /orient
     targetActor = "agent:y";
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbB);
     const resNew = await captureCli(
       ["connect", "agent:y", "--url", stubUrl, "--db", dbB, "--json"],
       { env: {} },
@@ -781,6 +857,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+
+    await ensureDb(dbFresh);
+
     const resFresh = await captureCli(
       ["connect", "agent:fresh-y", "--url", freshStubUrl, "--db", dbFresh, "--json"],
       { env: {} },
@@ -790,7 +870,9 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(resFresh.stderr).toContain("401");
     expect(resFresh.stderr).toMatch(/rollback.*skipped.*changed concurrently.*left as is/i);
     expect(resFresh.stderr).not.toContain("was rolled back");
-    expect(resFresh.stderr).toContain(`this run created the local database at ${resolve(dbFresh)}`);
+    expect(resFresh.stderr).not.toContain(
+      `this run created the local database at ${resolve(dbFresh)}`,
+    );
     expect(resFresh.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
 
     const freshDeskCheck = await openDesk({ path: dbFresh });
@@ -841,6 +923,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+
+    await ensureDb(dbB);
+
     const result = await captureCli(
       ["connect", "agent:role-race", "--url", stubUrl, "--db", dbB, "--json"],
       { env: {} },
@@ -889,6 +975,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.writeHead(404);
       res.end();
     });
+
+    // #100: connect --url never creates a missing local DB, so pre-create it
+
+    await ensureDb(dbB);
 
     const result = await captureCli(
       ["connect", "agent:scratch-race", "--url", stubUrl, "--db", dbB, "--json"],
@@ -944,6 +1034,10 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+
+    await ensureDb(dbB);
+
     const result = await captureCli(
       ["connect", "agent:rb-err", "--url", stubUrl, "--db", dbB, "--json"],
       { env: {} },
@@ -955,8 +1049,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     );
     expect(result.stderr).toContain("simulated rollback failure");
     expect(result.stderr).toContain("401");
-    expect(result.stderr).toContain("the local rollback failed");
-    expect(result.stderr).toContain(`this run created the local database at ${resolve(dbB)}`);
+    expect(result.stderr).toContain(`the local rollback in ${resolve(dbB)} failed`);
+    expect(result.stderr).not.toContain(`this run created the local database at ${resolve(dbB)}`);
     expect(result.stderr).toContain(stubUrl);
     expect(result.stderr).not.toContain("previous token no longer works");
     expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
@@ -1081,15 +1175,19 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     expect(result.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
   });
 
-  it("prints no unverified note when health confirms matching db even if /orient returns 302 redirect", async () => {
+  it("prints no unverified note when health confirms matching desk_id even if /orient returns 302 redirect", async () => {
     const dirA = await mkdtemp(join(tmpdir(), "loredesk-c8-confirmed-302-"));
     cleanups.push(() => rm(dirA, { recursive: true, force: true }));
     const dbA = join(dirA, "lore.db");
 
+    const setupDesk = await openDesk({ path: dbA });
+    const deskIdA = await setupDesk.getDeskId();
+    await setupDesk.close();
+
     const stubUrl = await startStubHttpServer((req, res) => {
       if (req.url === "/api/v1/health") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, auth: "token", db: resolve(dbA) }));
+        res.end(JSON.stringify({ ok: true, auth: "token", desk_id: deskIdA }));
         return;
       }
       if (req.url === "/api/v1/orient") {
@@ -1101,6 +1199,8 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
       res.end();
     });
 
+    // #100: connect --url never creates a missing local DB, so pre-create it
+    await ensureDb(dbA);
     const result = await captureCli(
       ["connect", "agent:confirmed-redir", "--url", stubUrl, "--db", dbA, "--json"],
       { env: {} },
@@ -1110,5 +1210,109 @@ describe("loredesk connect --url database mismatch protection (issue #8)", () =>
     const parsed = JSON.parse(result.stdout) as ConnectOutput;
     expect(parsed.tokenIssued).toBe(true);
     expect(parsed.token).toMatch(/^ld_/);
+  });
+
+  it("refuses pre-016 or unreadable local DB without modifying it when server reports desk_id", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "loredesk-c100-srv-"));
+    const dirPre = await mkdtemp(join(tmpdir(), "loredesk-c100-pre016-"));
+    const dirBad = await mkdtemp(join(tmpdir(), "loredesk-c100-bad-"));
+    cleanups.push(() => rm(dirA, { recursive: true, force: true }));
+    cleanups.push(() => rm(dirPre, { recursive: true, force: true }));
+    cleanups.push(() => rm(dirBad, { recursive: true, force: true }));
+
+    const dbA = join(dirA, "lore.db");
+    const dbPre = join(dirPre, "lore.db");
+    const dbBad = join(dirBad, "lore.db");
+
+    const server = await startNodeServer({
+      dbPath: dbA,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Pre-016 DB (no desk_id row)
+    const preStorage = openSqliteStorage({ path: dbPre });
+    try {
+      const all = await loadBundledMigrations();
+      await migrate(
+        preStorage,
+        all.filter((m) => m.id < "016"),
+        createFakeClock().now,
+      );
+    } finally {
+      await preStorage.close();
+    }
+    const preFilesBefore = (await readdir(dirPre)).sort();
+    const preMtimeBefore = (await stat(dbPre)).mtimeMs;
+
+    const preRes = await captureCli(
+      ["connect", "agent:y", "--url", server.url, "--db", dbPre, "--json"],
+      { env: {} },
+    );
+    expect(preRes.code).toBe(1);
+    expect(preRes.stdout).toBe("");
+    expect(preRes.stderr).toContain(resolve(dbPre));
+    expect(preRes.stderr).not.toContain(resolve(dbA));
+    expect((await readdir(dirPre)).sort()).toEqual(preFilesBefore);
+    expect((await stat(dbPre)).mtimeMs).toBe(preMtimeBefore);
+
+    // Non-SQLite file
+    await writeFile(dbBad, "not a sqlite file", "utf8");
+    const badMtimeBefore = (await stat(dbBad)).mtimeMs;
+    const badRes = await captureCli(
+      ["connect", "agent:y", "--url", server.url, "--db", dbBad, "--json"],
+      { env: {} },
+    );
+    expect(badRes.code).toBe(1);
+    expect(badRes.stdout).toBe("");
+    expect(badRes.stderr).toContain(resolve(dbBad));
+    expect((await stat(dbBad)).mtimeMs).toBe(badMtimeBefore);
+  });
+
+  it("still catches a copied DB (same desk_id, separate file) via post-issue 401 verification and rolls back", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "loredesk-c100-copy-a-"));
+    const dirCopy = await mkdtemp(join(tmpdir(), "loredesk-c100-copy-b-"));
+    cleanups.push(() => rm(dirA, { recursive: true, force: true }));
+    cleanups.push(() => rm(dirCopy, { recursive: true, force: true }));
+
+    const dbA = join(dirA, "lore.db");
+    const dbCopy = join(dirCopy, "lore.db");
+
+    const setup = await openDesk({ path: dbA });
+    const deskIdA = await setup.getDeskId();
+    await setup.close();
+    await copyFile(dbA, dbCopy);
+
+    const server = await startNodeServer({
+      dbPath: dbA,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+    expect(await server.desk.getDeskId()).toBe(deskIdA);
+
+    const res = await captureCli(
+      ["connect", "agent:copied", "--url", server.url, "--db", dbCopy, "--json"],
+      { env: {} },
+    );
+    expect(res.code).toBe(1);
+    expect(res.stdout).toBe("");
+    expect(res.stderr).toContain("401");
+    expect(res.stderr).toContain("was rolled back");
+    expect(res.stderr).not.toMatch(/ld_[A-Za-z0-9_-]+/);
+
+    const checkCopy = await openDesk({ path: dbCopy });
+    try {
+      expect(await checkCopy.actors.getActor("agent:copied")).toBeUndefined();
+    } finally {
+      await checkCopy.close();
+    }
   });
 });

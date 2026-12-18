@@ -1,7 +1,8 @@
 import { loadRevisionStateKeysUpTo } from "../concepts/revisions.js";
+import { ensureDeskId } from "./desk-id.js";
 import type { Storage } from "./types.js";
 
-export type MigrationStep = (tx: Storage) => Promise<void>;
+export type MigrationStep = (tx: Storage, now: () => string) => Promise<void>;
 
 interface ConceptRevisionMetaRow {
   version: number;
@@ -196,7 +197,16 @@ export async function backfillContentAuthorReverts(tx: Storage): Promise<void> {
   }
 }
 
+/**
+ * Post-SQL step for `016_desk_id`: generates and persists a random opaque `desk_id`
+ * in `desk_settings` inside the migration transaction.
+ */
+export async function populateDeskId(tx: Storage, now: () => string): Promise<void> {
+  await ensureDeskId(tx, { now });
+}
+
 /** Programmatic post-SQL migration steps keyed by migration id, run inside the same transaction. */
 export const MIGRATION_STEPS: Readonly<Record<string, MigrationStep>> = {
   "010_content_author": backfillContentAuthorReverts,
+  "016_desk_id": populateDeskId,
 };

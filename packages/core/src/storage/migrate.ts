@@ -55,7 +55,7 @@ export async function migrate(
       if (existing) return false;
       await tx.exec(migration.sql);
       if (migration.afterSql) {
-        await migration.afterSql(tx);
+        await migration.afterSql(tx, now);
       }
       await tx.run("INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)", [
         migration.id,
