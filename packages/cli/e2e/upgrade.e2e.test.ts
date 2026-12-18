@@ -220,6 +220,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.2.1)", () => {
     expectedMigrations = await listExpectedMigrationIds();
     expect(expectedMigrations).toContain("015_acl");
     expect(expectedMigrations).toContain("016_desk_id");
+    expect(expectedMigrations).toContain("017_retention_indexes");
 
     const preflightRoot = await mkdtemp(join(tmpdir(), "loredesk-upgrade-preflight-"));
     try {

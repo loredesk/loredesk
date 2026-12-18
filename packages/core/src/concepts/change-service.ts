@@ -995,10 +995,26 @@ export class ChangeService {
           [changeId],
         );
         for (const t of touched) {
+          const prevRev = await tx.get<{ v: number | null }>(
+            "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ? AND version < ?",
+            [t.concept_id, t.min_v],
+          );
+          const prevVersion = prevRev?.v ?? undefined;
+          if (prevVersion === undefined && t.min_v > 1) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              `Cannot revert ${target}: predecessor revision of '${t.concept_id}' before version ${t.min_v} was squashed by history retention; reverting to a specific retained version via '${t.concept_id}@<version>' is still possible`,
+              { target, id: t.concept_id, min_v: t.min_v },
+            );
+          }
           const before =
-            t.min_v > 1 ? await loadRevisionState(tx, t.concept_id, t.min_v - 1) : undefined;
+            prevVersion !== undefined
+              ? await loadRevisionState(tx, t.concept_id, prevVersion)
+              : undefined;
           const restoredAuthor =
-            t.min_v > 1 ? await contentAuthorOfRevision(tx, t.concept_id, t.min_v - 1) : undefined;
+            prevVersion !== undefined
+              ? await contentAuthorOfRevision(tx, t.concept_id, prevVersion)
+              : undefined;
           wanted.push({
             id: t.concept_id,
             state: before ?? null,

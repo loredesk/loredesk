@@ -5,6 +5,7 @@ import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js
 import { GraphService } from "./graph/graph-service.js";
 import type { RandomBytes } from "./ids.js";
 import { PublicReadService } from "./public-read.js";
+import { RetentionService } from "./retention/index.js";
 import { Scheduler, type SleepConfig } from "./scheduler/index.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import { SearchService } from "./search/search-service.js";
@@ -58,6 +59,7 @@ export interface Desk {
   readonly scheduler: Scheduler;
   readonly graph: GraphService;
   readonly publicRead: PublicReadService;
+  readonly retention: RetentionService;
   readonly webhooks: WebhookService;
   getDeskId(): Promise<string>;
   getTimezone(): Promise<string | undefined>;
@@ -124,6 +126,10 @@ export function createDesk(options: DeskOptions): Desk {
     search,
     graph,
   });
+  const retention = new RetentionService({
+    storage: options.storage,
+    clock,
+  });
   const webhooks = new WebhookService({
     storage: options.storage,
     clock,
@@ -147,6 +153,7 @@ export function createDesk(options: DeskOptions): Desk {
     scheduler,
     graph,
     publicRead,
+    retention,
     webhooks,
     getDeskId: () => ensureDeskId(options.storage, clock, options.random),
     getTimezone: () => loadDeskTimezone(options.storage),

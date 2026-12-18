@@ -80,7 +80,12 @@ export {
   type PutOptions,
   readConcepts,
 } from "./concepts/change-service.js";
-export { SNAPSHOT_EVERY } from "./concepts/revisions.js";
+export {
+  hashAndCompressBody,
+  type RevisionBodyRow,
+  reconstructRevisionBodies,
+  SNAPSHOT_EVERY,
+} from "./concepts/revisions.js";
 export { computeTaskRollup, type Lease } from "./concepts/structured.js";
 export type {
   Concept,
@@ -258,6 +263,32 @@ export {
   renderSitemapXml,
 } from "./public-pages/index.js";
 export { type PublicActorSummary, PublicReadService } from "./public-read.js";
+export {
+  type ArchivedEventRecord,
+  DEFAULT_RETENTION_EVENT_DAYS,
+  DEFAULT_RETENTION_VERSION_DAYS,
+  defaultEventsArchiveFilename,
+  defaultRetentionConfig,
+  type EventsArchiveWriter,
+  formatArchivedEvent,
+  MAX_RETENTION_DAYS,
+  RETENTION_CONFIG_SETTING_KEY,
+  RETENTION_LAST_RUN_SETTING_KEY,
+  type RetentionConfig,
+  type RetentionConfigPatch,
+  type RetentionPlanOptions,
+  type RetentionRunOptions,
+  RetentionService,
+  type RetentionServiceOptions,
+  type RetentionStatus,
+  type RetentionSummary,
+  resolveEventsArchivePath,
+  validateRetentionDays,
+  validateRetentionPath,
+  type WriteEventsArchiveInput,
+  type WriteEventsArchiveResult,
+  writeEventsArchiveFile,
+} from "./retention/index.js";
 export {
   DEFAULT_SCHEDULER_TICK_MS,
   type PersistedSleepConfig,
