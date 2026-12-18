@@ -14,6 +14,7 @@ export {
   DEFAULT_RETENTION_VERSION_DAYS,
   defaultRetentionConfig,
   type EventsArchiveWriter,
+  MAX_RETENTION_DAYS,
   RETENTION_CONFIG_SETTING_KEY,
   RETENTION_LAST_RUN_SETTING_KEY,
   type RetentionConfig,

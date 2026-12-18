@@ -12,6 +12,9 @@ export const DEFAULT_RETENTION_VERSION_DAYS = 30;
 /** Default retention window (days) before events are archived to JSONL and pruned from SQLite. */
 export const DEFAULT_RETENTION_EVENT_DAYS = 90;
 
+/** Maximum allowed retention window in days (100 years). */
+export const MAX_RETENTION_DAYS = 36500;
+
 export interface RetentionConfig {
   enabled: boolean;
   version_days: number;
@@ -105,11 +108,16 @@ export function defaultRetentionConfig(): RetentionConfig {
 }
 
 export function validateRetentionDays(value: number, field = "days"): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_RETENTION_DAYS
+  ) {
     throw new LoredeskError(
       "INVALID_INPUT",
-      `Invalid ${field}: expected positive integer >= 1, got ${String(value)}`,
-      { field, value },
+      `Invalid ${field}: expected integer between 1 and ${MAX_RETENTION_DAYS}, got ${String(value)}`,
+      { field, value, max: MAX_RETENTION_DAYS },
     );
   }
   return value;

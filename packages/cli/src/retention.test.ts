@@ -287,4 +287,61 @@ describe("loredesk retention CLI", () => {
     expect(disableText.code).toBe(0);
     expect(disableText.stdout).toContain("Disabled history retention");
   });
+
+  it("enforces MAX_RETENTION_DAYS (36500) on --version-days and --event-days", async () => {
+    const dir = await makeTempDir();
+    const dbPath = join(dir, "bounds.db");
+
+    const desk = await openDesk({ path: dbPath });
+    await desk.close();
+
+    for (const badValue of ["36501", "9007199254740991"]) {
+      for (const flag of ["--version-days", "--event-days"]) {
+        const enableBad = await captureCli(["retention", "enable", flag, badValue, "--db", dbPath]);
+        expect(enableBad.code).toBe(1);
+        expect(enableBad.stderr).toContain("INVALID_INPUT");
+        expect(enableBad.stderr).toContain("36500");
+
+        const runBad = await captureCli(["retention", "run", flag, badValue, "--db", dbPath]);
+        expect(runBad.code).toBe(1);
+        expect(runBad.stderr).toContain("INVALID_INPUT");
+        expect(runBad.stderr).toContain("36500");
+      }
+    }
+
+    const enableMax = await captureCli([
+      "retention",
+      "enable",
+      "--version-days",
+      "36500",
+      "--event-days",
+      "36500",
+      "--db",
+      dbPath,
+      "--json",
+    ]);
+    expect(enableMax.code).toBe(0);
+    expect(JSON.parse(enableMax.stdout)).toMatchObject({
+      enabled: true,
+      version_days: 36500,
+      event_days: 36500,
+    });
+
+    const runMax = await captureCli([
+      "retention",
+      "run",
+      "--version-days",
+      "36500",
+      "--event-days",
+      "36500",
+      "--db",
+      dbPath,
+      "--json",
+    ]);
+    expect(runMax.code).toBe(0);
+    const summary = JSON.parse(runMax.stdout) as RetentionSummary;
+    expect(summary.applied).toBe(false);
+    expect(summary.version_days).toBe(36500);
+    expect(summary.event_days).toBe(36500);
+  });
 });

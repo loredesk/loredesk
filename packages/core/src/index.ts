@@ -225,6 +225,7 @@ export {
   defaultRetentionConfig,
   type EventsArchiveWriter,
   formatArchivedEvent,
+  MAX_RETENTION_DAYS,
   RETENTION_CONFIG_SETTING_KEY,
   RETENTION_LAST_RUN_SETTING_KEY,
   type RetentionConfig,

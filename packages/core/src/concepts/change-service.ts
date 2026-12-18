@@ -1000,6 +1000,13 @@ export class ChangeService {
             [t.concept_id, t.min_v],
           );
           const prevVersion = prevRev?.v ?? undefined;
+          if (prevVersion === undefined && t.min_v > 1) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              `Cannot revert ${target}: predecessor revision of '${t.concept_id}' before version ${t.min_v} was squashed by history retention; reverting to a specific retained version via '${t.concept_id}@<version>' is still possible`,
+              { target, id: t.concept_id, min_v: t.min_v },
+            );
+          }
           const before =
             prevVersion !== undefined
               ? await loadRevisionState(tx, t.concept_id, prevVersion)

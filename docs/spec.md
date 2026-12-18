@@ -1070,7 +1070,7 @@ Undo a whole change (`c-<n>`) or restore a single concept version (`<concept-id>
   overwritten: string[] }
 ```
 
-Errors: `INVALID_ID`, `NOT_FOUND`, `FORBIDDEN` (agent tried to restore a `published` revision via `c-<n>` or `<concept-id>@<version>` in `--agent-writes draft` mode).
+Errors: `INVALID_ID`, `NOT_FOUND`, `INVALID_INPUT` (reverting `c-<n>` when a touched concept has `min_v > 1` and its predecessor revision `< min_v` was squashed by history retention; reverting to a specific retained version via `<concept-id>@<version>` remains possible), `FORBIDDEN` (agent tried to restore a `published` revision via `c-<n>` or `<concept-id>@<version>` in `--agent-writes draft` mode).
 
 ### `tag`
 
@@ -1465,8 +1465,8 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `obsidian`, `notion`, or `confluence` (folder or `.zip`) |
 | `--dry-run` | – | `true` (for `retention run`) | Preview `loredesk retention run` without writing files or modifying SQLite (default when neither `--dry-run` nor `--apply` is given; cannot be combined with `--apply`) |
 | `--apply` | – | `false` | Execute `loredesk retention run` (requires retention to be enabled first) |
-| `--version-days <n>` | – | `30` | Positive integer day cutoff for squashing non-protected concept revisions to daily points |
-| `--event-days <n>` | – | `90` | Positive integer day cutoff for archiving events to JSONL and pruning them from `events` |
+| `--version-days <n>` | – | `30` | Integer day cutoff (`1..36500`) for squashing non-protected concept revisions to daily points |
+| `--event-days <n>` | – | `90` | Integer day cutoff (`1..36500`) for archiving events to JSONL and pruning them from `events` |
 | `--archive-dir <dir>` | – | – | Host directory where `loredesk retention run --apply` writes `events-archive-<YYYY-MM-DD>-seq-<first>-<last>.jsonl` |
 | `--archive-file <path>` | – | – | Explicit JSONL output path for `loredesk retention run --apply` (overrides `--archive-dir`; never overwrites an existing file) |
 | `--json` | – | `false` | Machine-readable JSON output |
@@ -1481,7 +1481,7 @@ CLI flags always override `LOREDESK_*` environment variables:
 
 Optional host-only maintenance (`loredesk retention`, refuses `--url`, never exposed over REST, MCP, or anonymous `public-read`) that bounds SQLite growth without losing significant history. **Off by default** (`enabled: false`): `loredesk retention run --apply` fails with `INVALID_INPUT` until enabled via `loredesk retention enable`, while `loredesk retention run` (defaulting to `--dry-run`) works read-only at any time without modifying the database or writing files.
 
-Configuration is persisted in `desk_settings` under key `retention_config` (`{ enabled: false, version_days: 30, event_days: 90, archive_dir: null }` by default; `version_days` and `event_days` must be positive integers `>= 1`, and `archive_dir` must be `null` or a non-empty path without NUL bytes), and the last applied run summary is stored under `retention_last_run`.
+Configuration is persisted in `desk_settings` under key `retention_config` (`{ enabled: false, version_days: 30, event_days: 90, archive_dir: null }` by default; `version_days` and `event_days` must be integers in `1..36500` (`MAX_RETENTION_DAYS = 36500`), and `archive_dir` must be `null` or a non-empty path without NUL bytes), and the last applied run summary is stored under `retention_last_run`.
 
 - **Version squashing (`> version_days`, default 30 days):**
   - A concept revision is **protected (never removed)** if any of the following holds:
@@ -1491,8 +1491,9 @@ Configuration is persisted in `desk_settings` under key `retention_config` (`{ e
     4. It is a tombstone revision (`snapshot IS NULL`), preserving creation/deletion incarnation boundaries.
     5. Its `change_id` is referenced by `tags(change_id)`, **or** for any tag `T(change_id = tc)` it is the latest revision of that concept with `change_id <= tc` (preserving exact byte-for-byte `as_of(<tag>)` reconstruction for every concept on the desk).
     6. Its `change_id` is referenced by `sleeps(change_id)`, `change_meta(change_id)`, `scratch_promotions(change_id)`, or `changes(reverts)` (both reverted changes and revert changes with `kind = 'revert'`).
-  - For revisions strictly older than `version_cutoff`, revisions are grouped per concept per UTC day (`changes.at[0..9]`): each UTC day keeps its **highest-version revision** (the daily retained point) plus every protected revision on that day; all other revisions on that day are squashed.
-  - **Delta-chain re-anchoring:** before deleting any squashed revisions of a concept, all bodies of that concept are reconstructed in one forward pass, and every retained delta revision whose delta chain was broken by a deletion is materialized into `blobs` (`INSERT OR IGNORE`) and updated to `body_hash = <sha256>, body_delta = NULL`. `revert` (`c-<n>` and `<id>@<v>`) and sleep dream-packet revert resolution handle non-contiguous retained version numbers seamlessly.
+  - For revisions strictly older than `version_cutoff`, revisions are grouped per concept per UTC day (`changes.at[0..9]`): each UTC day keeps its **highest-version revision** (the daily retained point) plus every protected revision on that day; all other revisions on that day are initially marked for squashing.
+  - **Atomic `change_id` retention closure:** after per-concept classification, if any revision of a `change_id` is kept for any reason (latest, within-window, published, tombstone, daily retained point, tag, sleep, revert, `change_meta`, `scratch_promotions`), all revisions of that `change_id` across every concept it touched are un-squashed (iterated to a fixpoint). Multi-concept changes therefore stay complete for `as_of(c-<n>)` and `revert c-<n>`, and concepts whose squash set becomes empty after closure are not counted as affected.
+  - **Delta-chain re-anchoring & revert safety:** after closure, before deleting any squashed revisions of a concept, all bodies of that concept are reconstructed in one forward pass, and every retained delta revision whose delta chain was broken by a deletion is materialized into `blobs` (`INSERT OR IGNORE`) and updated to `body_hash = <sha256>, body_delta = NULL`. Sleep dream-packet revert resolution and `<id>@<v>` reverts handle non-contiguous retained version numbers seamlessly. For `revert c-<n>`, restoring "did not exist" (writing a tombstone) is permitted only when `min_v === 1` (the concept was created in `c-<n>`); if `min_v > 1` and no retained revision with `version < min_v` exists because the predecessor was squashed by history retention, `revert c-<n>` refuses with `INVALID_INPUT` without writing anything (while reverting to any retained version via `<id>@<version>` remains possible).
   - Inside the same transaction, orphaned `changes` rows from squashed revisions with zero remaining references across `concept_revisions`, `tags`, `sleeps`, `change_meta`, `scratch_promotions`, and `changes.reverts`, and orphaned `blobs` rows unreferenced by any `concept_revisions.body_hash`, are pruned.
 - **Events archiving (`> event_days`, default 90 days):**
   - Selects events with `events.at < event_cutoff` ordered by `seq ASC`, skipping any event that has an active `webhook_deliveries` row (`status IN ('pending', 'delivering')`, reported as `events_skipped_active_webhooks`).

@@ -11,8 +11,10 @@ import { computeDreamPacket } from "../sleep/packet.js";
 import {
   DEFAULT_RETENTION_EVENT_DAYS,
   DEFAULT_RETENTION_VERSION_DAYS,
+  MAX_RETENTION_DAYS,
   RETENTION_CONFIG_SETTING_KEY,
   RETENTION_LAST_RUN_SETTING_KEY,
+  validateRetentionDays,
 } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -124,6 +126,8 @@ describe("RetentionService", () => {
     expect(revCount?.c).toBe(3);
 
     // Validation errors on invalid config values
+    expect(MAX_RETENTION_DAYS).toBe(36500);
+    expect(validateRetentionDays(36500, "version_days")).toBe(36500);
     await expect(desk.retention.setConfig({ version_days: 0 })).rejects.toMatchObject({
       code: "INVALID_INPUT",
     });
@@ -133,6 +137,38 @@ describe("RetentionService", () => {
     await expect(desk.retention.setConfig({ event_days: 1.5 })).rejects.toMatchObject({
       code: "INVALID_INPUT",
     });
+    for (const tooLarge of [36501, Number.MAX_SAFE_INTEGER]) {
+      expect(() => validateRetentionDays(tooLarge, "version_days")).toThrow(LoredeskError);
+      await expect(desk.retention.setConfig({ version_days: tooLarge })).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+      await expect(desk.retention.enable({ event_days: tooLarge })).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+      await expect(desk.retention.plan({ version_days: tooLarge })).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+      await expect(desk.retention.run({ event_days: tooLarge })).rejects.toMatchObject({
+        code: "INVALID_INPUT",
+      });
+    }
+    // Upper boundary 36500 is accepted across config, plan, and run
+    const maxPlan = await desk.retention.plan({ version_days: 36500, event_days: 36500 });
+    expect(maxPlan.version_days).toBe(36500);
+    expect(maxPlan.event_days).toBe(36500);
+    const maxConfig = await desk.retention.setConfig({ version_days: 36500, event_days: 36500 });
+    expect(maxConfig.version_days).toBe(36500);
+    expect(maxConfig.event_days).toBe(36500);
+
+    // Defensive computeCutoffIso guard when subtracting days underflows JS Date range
+    const extremeClock = createFakeClock("-271821-04-20T00:00:00.000Z");
+    const extremeDesk = await openDesk({ path: ":memory:", clock: extremeClock });
+    cleanups.push(() => extremeDesk.close());
+    await expect(extremeDesk.retention.plan({ version_days: 1 })).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("cutoff date"),
+    });
+
     await expect(desk.retention.setConfig({ archive_dir: "" })).rejects.toMatchObject({
       code: "INVALID_INPUT",
     });
@@ -645,10 +681,108 @@ describe("RetentionService", () => {
     expect(packet).toBeDefined();
   });
 
-  it("preserves shared multi-concept changes while pruning unreferenced orphaned changes and blobs", async () => {
+  it("refuses revert c-<n> when a concept's min_v > 1 predecessor was squashed, while preserving min_v === 1 and <id>@<version> reverts (B1)", async () => {
     const { desk, storage, clock, writeNext } = await createTestDesk("2026-01-01T08:00:00.000Z");
 
-    // Multi-concept change touching both a (will squash) and b (published -> protected)
+    // Drafts v1, v2, v3 on 2026-01-01
+    await writeNext("agent:bot", {
+      id: "notes/r",
+      type: "note",
+      status: "draft",
+      body: "draft v1",
+    });
+    clock.advance(HOUR_MS);
+    await writeNext("agent:bot", {
+      id: "notes/r",
+      type: "note",
+      status: "draft",
+      body: "draft v2",
+    });
+    clock.advance(HOUR_MS);
+    const w3 = await writeNext("agent:bot", {
+      id: "notes/r",
+      type: "note",
+      status: "draft",
+      body: "draft v3 (day 1 daily max)",
+    });
+
+    // Draft v4 on 2026-01-03
+    clock.set("2026-01-03T08:00:00.000Z");
+    const w4 = await writeNext("agent:bot", {
+      id: "notes/r",
+      type: "note",
+      status: "draft",
+      body: "draft v4 (day 3 latest)",
+    });
+
+    // Separate concept whose v1 creation change stays retained
+    const wCreate = await writeNext("human:alice", {
+      id: "notes/created",
+      type: "note",
+      status: "published",
+      body: "created v1",
+    });
+
+    // Advance >30 days so both 2026-01-01 and 2026-01-03 are outside version_days
+    clock.set("2026-02-15T08:00:00.000Z");
+    await desk.retention.enable();
+    const summary = await desk.retention.run({ apply: true });
+    expect(summary.revisions_squashed).toBe(2);
+
+    const retainedVersions = (
+      await storage.all<{ version: number }>(
+        "SELECT version FROM concept_revisions WHERE concept_id = 'notes/r' ORDER BY version",
+      )
+    ).map((r) => r.version);
+    expect(retainedVersions).toEqual([3, 4]);
+
+    const changesBefore = await storage.get<{ c: number }>("SELECT COUNT(*) AS c FROM changes");
+
+    // Reverting c-3 (min_v = 3, predecessor v1/v2 squashed) MUST fail with INVALID_INPUT
+    // and leave notes/r completely intact (no tombstone, no new change).
+    await expect(desk.changes.revert("human:alice", w3.change)).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("squashed by history retention"),
+      details: { target: w3.change, id: "notes/r", min_v: 3 },
+    });
+
+    const changesAfterFailedRevert = await storage.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM changes",
+    );
+    expect(changesAfterFailedRevert).toEqual(changesBefore);
+
+    const stillIntact = await desk.changes.read({ ids: ["notes/r"] });
+    expect(stillIntact.concepts).toHaveLength(1);
+    expect(stillIntact.concepts[0]?.version).toBe(4);
+    expect(stillIntact.concepts[0]?.body).toBe("draft v4 (day 3 latest)");
+
+    // Reverting c-4 (predecessor v3 is retained) still restores v3 content
+    const revert4 = await desk.changes.revert("human:alice", w4.change);
+    expect(revert4.reverted).toEqual([{ id: "notes/r", version: 5, deleted: false }]);
+    const afterRevert4 = await desk.changes.read({ ids: ["notes/r"] });
+    expect(afterRevert4.concepts[0]?.body).toBe("draft v3 (day 1 daily max)");
+
+    // Direct <id>@<version> revert to a retained version still works
+    await desk.changes.revert("human:alice", "notes/r@4");
+    const afterAt4 = await desk.changes.read({ ids: ["notes/r"] });
+    expect(afterAt4.concepts[0]?.body).toBe("draft v4 (day 3 latest)");
+
+    await desk.changes.revert("human:alice", "notes/r@3");
+    const afterAt3 = await desk.changes.read({ ids: ["notes/r"] });
+    expect(afterAt3.concepts[0]?.body).toBe("draft v3 (day 1 daily max)");
+
+    // Reverting a v1 creation change (min_v === 1) still tombstones the concept
+    const revertCreate = await desk.changes.revert("human:alice", wCreate.change);
+    expect(revertCreate.reverted).toEqual([{ id: "notes/created", version: 2, deleted: true }]);
+    const afterRevertCreate = await desk.changes.read({ ids: ["notes/created"] });
+    expect(afterRevertCreate.concepts).toEqual([]);
+    expect(afterRevertCreate.missing).toEqual(["notes/created"]);
+  });
+
+  it("applies atomic change_id closure for multi-concept changes while pruning fully-squashed changes (B2)", async () => {
+    const { desk, storage, clock, writeNext } = await createTestDesk("2026-01-01T08:00:00.000Z");
+
+    // Multi-concept change c-1 touching both shared-a (draft) and shared-b (published -> protected)
     const batch = await desk.changes.writeBatch("human:alice", [
       { id: "notes/shared-a", type: "note", status: "draft", body: "shared a v1" },
       { id: "notes/shared-b", type: "note", status: "published", body: "shared b v1" },
@@ -669,14 +803,139 @@ describe("RetentionService", () => {
     });
 
     await desk.retention.enable();
+
+    // Closure un-squashes shared-a@1 because c-1 is kept via shared-b@1, leaving shared-a's
+    // squash set empty -> concepts_affected MUST be 0 and dry-run must match apply identically.
+    const plan = await desk.retention.plan();
+    expect(plan.concepts_affected).toBe(0);
+    expect(plan.revisions_squashed).toBe(0);
+    expect(plan.revisions_reanchored).toBe(0);
+    expect(plan.changes_pruned).toBe(0);
+    expect(plan.blobs_pruned).toBe(0);
+
     const summary = await desk.retention.run({ apply: true });
-    expect(summary.revisions_squashed).toBe(1);
-    // Shared batch change must NOT be pruned because notes/shared-b@1 still references it!
-    expect(summary.changes_pruned).toBe(0);
+    expect(summary.concepts_affected).toBe(plan.concepts_affected);
+    expect(summary.revisions_squashed).toBe(plan.revisions_squashed);
+    expect(summary.revisions_reanchored).toBe(plan.revisions_reanchored);
+    expect(summary.changes_pruned).toBe(plan.changes_pruned);
+    expect(summary.blobs_pruned).toBe(plan.blobs_pruned);
+
     expect(batch.change).toBeDefined();
-    const batchChangeId = Number.parseInt((batch.change ?? "").slice(2), 10);
-    const changeRow = await storage.get("SELECT id FROM changes WHERE id = ?", [batchChangeId]);
-    expect(changeRow).toBeDefined();
+    const batchChange = batch.change as string;
+    const batchChangeId = Number.parseInt(batchChange.slice(2), 10);
+    expect(await storage.get("SELECT id FROM changes WHERE id = ?", [batchChangeId])).toBeDefined();
+
+    // Both notes/shared-a@1 and notes/shared-b@1 remain at c-1
+    const batchRevs = await storage.all<{ concept_id: string; version: number }>(
+      "SELECT concept_id, version FROM concept_revisions WHERE change_id = ? ORDER BY concept_id",
+      [batchChangeId],
+    );
+    expect(batchRevs).toEqual([
+      { concept_id: "notes/shared-a", version: 1 },
+      { concept_id: "notes/shared-b", version: 1 },
+    ]);
+
+    // as_of(c-1) returns BOTH concepts with their v1 state
+    const asOfBatch = await desk.changes.read({
+      ids: ["notes/shared-a", "notes/shared-b"],
+      as_of: batchChange,
+    });
+    expect(asOfBatch.missing).toEqual([]);
+    expect(asOfBatch.concepts.map((c) => ({ id: c.id, body: c.body }))).toEqual([
+      { id: "notes/shared-a", body: "shared a v1" },
+      { id: "notes/shared-b", body: "shared b v1" },
+    ]);
+
+    // revert c-1 cleanly restores pre-c-1 state (tombstones both creations) without error
+    const reverted = await desk.changes.revert("human:alice", batchChange);
+    expect(reverted.reverted).toEqual([
+      { id: "notes/shared-a", version: 4, deleted: true },
+      { id: "notes/shared-b", version: 2, deleted: true },
+    ]);
+    const liveAfterRevert = await desk.changes.read({
+      ids: ["notes/shared-a", "notes/shared-b"],
+    });
+    expect(liveAfterRevert.concepts).toEqual([]);
+    expect(liveAfterRevert.missing).toEqual(["notes/shared-a", "notes/shared-b"]);
+  });
+
+  it("prunes fully-squashed multi-concept changes and keeps accurate dry-run/apply counts alongside partial closure", async () => {
+    const { desk, storage, clock, writeNext } = await createTestDesk("2026-01-01T08:00:00.000Z");
+
+    // c-1: multi-concept draft+draft where BOTH will be squashed on Day 1
+    const allSquashBatch = await desk.changes.writeBatch("agent:bot", [
+      { id: "notes/pair-x", type: "note", status: "draft", body: "pair x v1 (squash)" },
+      { id: "notes/pair-y", type: "note", status: "draft", body: "pair y v1 (squash)" },
+    ]);
+    clock.advance(HOUR_MS);
+    // c-2: multi-concept where pair-x@2 would squash (v3 is daily max) while pair-y@2 IS daily max -> closure keeps both!
+    const keptViaDailyBatch = await desk.changes.writeBatch("agent:bot", [
+      {
+        id: "notes/pair-x",
+        type: "note",
+        status: "draft",
+        body: "pair x v2 (kept via pair-y)",
+        expected_version: 1,
+      },
+      {
+        id: "notes/pair-y",
+        type: "note",
+        status: "draft",
+        body: "pair y v2 (day 1 daily max)",
+        expected_version: 1,
+      },
+    ]);
+    clock.advance(HOUR_MS);
+    await writeNext("agent:bot", {
+      id: "notes/pair-x",
+      type: "note",
+      status: "draft",
+      body: "pair x v3 (day 1 daily max)",
+    });
+
+    // Advance 45 days and add recent drafts so none of Day 1 revisions are latest
+    clock.advance(45 * DAY_MS);
+    await writeNext("agent:bot", {
+      id: "notes/pair-x",
+      type: "note",
+      status: "draft",
+      body: "pair x v4 (recent)",
+    });
+    await writeNext("agent:bot", {
+      id: "notes/pair-y",
+      type: "note",
+      status: "draft",
+      body: "pair y v3 (recent)",
+    });
+
+    await desk.retention.enable();
+    const plan = await desk.retention.plan();
+    // Both pair-x@1 and pair-y@1 squash (1 shared change pruned); c-2 survives for both pair-x@2 and pair-y@2
+    expect(plan.concepts_affected).toBe(2);
+    expect(plan.revisions_squashed).toBe(2);
+    expect(plan.revisions_reanchored).toBe(2); // pair-x@2 and pair-y@2 re-anchored (pair-x@3 stays valid delta on pair-x@2)
+    expect(plan.changes_pruned).toBe(1);
+
+    const applied = await desk.retention.run({ apply: true });
+    expect(applied.concepts_affected).toBe(plan.concepts_affected);
+    expect(applied.revisions_squashed).toBe(plan.revisions_squashed);
+    expect(applied.revisions_reanchored).toBe(plan.revisions_reanchored);
+    expect(applied.changes_pruned).toBe(plan.changes_pruned);
+    expect(applied.blobs_pruned).toBe(plan.blobs_pruned);
+
+    // c-1 was fully squashed and pruned
+    const allSquashId = Number.parseInt((allSquashBatch.change as string).slice(2), 10);
+    expect(await storage.get("SELECT id FROM changes WHERE id = ?", [allSquashId])).toBeUndefined();
+
+    // c-2 survived atomically for both concepts and reconstructs cleanly
+    const asOfC2 = await desk.changes.read({
+      ids: ["notes/pair-x", "notes/pair-y"],
+      as_of: keptViaDailyBatch.change as string,
+    });
+    expect(asOfC2.concepts.map((c) => ({ id: c.id, body: c.body }))).toEqual([
+      { id: "notes/pair-x", body: "pair x v2 (kept via pair-y)" },
+      { id: "notes/pair-y", body: "pair y v2 (day 1 daily max)" },
+    ]);
   });
 
   it("archives events >90d to JSONL, keeps events <=90d, skips active webhooks, and prunes terminal webhooks", async () => {

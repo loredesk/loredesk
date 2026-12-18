@@ -11,6 +11,7 @@ import {
   type ArchivedEventRecord,
   defaultRetentionConfig,
   type EventsArchiveWriter,
+  MAX_RETENTION_DAYS,
   RETENTION_CONFIG_SETTING_KEY,
   RETENTION_LAST_RUN_SETTING_KEY,
   type RetentionConfig,
@@ -95,7 +96,16 @@ function computeCutoffIso(now: string, days: number): string {
   if (Number.isNaN(nowMs)) {
     throw new LoredeskError("INVALID_INPUT", `Invalid clock timestamp: '${now}'`);
   }
-  return new Date(nowMs - days * MS_PER_DAY).toISOString();
+  const cutoffMs = nowMs - days * MS_PER_DAY;
+  const cutoffDate = new Date(cutoffMs);
+  if (!Number.isFinite(cutoffMs) || Number.isNaN(cutoffDate.getTime())) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid retention cutoff date for ${days} days before '${now}'`,
+      { now, days },
+    );
+  }
+  return cutoffDate.toISOString();
 }
 
 function parseEventPayload(raw: string): unknown {
@@ -130,13 +140,15 @@ function parseStoredConfig(raw: string): RetentionConfig {
     const version_days =
       typeof parsed.version_days === "number" &&
       Number.isSafeInteger(parsed.version_days) &&
-      parsed.version_days >= 1
+      parsed.version_days >= 1 &&
+      parsed.version_days <= MAX_RETENTION_DAYS
         ? parsed.version_days
         : fallback.version_days;
     const event_days =
       typeof parsed.event_days === "number" &&
       Number.isSafeInteger(parsed.event_days) &&
-      parsed.event_days >= 1
+      parsed.event_days >= 1 &&
+      parsed.event_days <= MAX_RETENTION_DAYS
         ? parsed.event_days
         : fallback.event_days;
     const archive_dir =
@@ -207,13 +219,14 @@ async function computeVersionSquashPlan(
     list.push(row);
   }
 
-  let conceptsAffected = 0;
-  let revisionsProtected = 0;
-  let revisionsSquashed = 0;
-  let revisionsReanchored = 0;
-  const conceptPlans: ConceptSquashPlan[] = [];
-  const candidateOrphanChangeIds = new Set<number>();
-  const remainingChangeIds = new Set<number>();
+  interface InitialConceptSquash {
+    conceptId: string;
+    rows: JoinedRevisionRow[];
+    squashedVersions: Set<number>;
+    protectedVersions: Set<number>;
+  }
+
+  const initialPlans: InitialConceptSquash[] = [];
 
   for (const [conceptId, rows] of byConcept) {
     const lastRow = rows.at(-1);
@@ -271,7 +284,7 @@ async function computeVersionSquashPlan(
     }
 
     const squashedVersions = new Set<number>();
-    let protectedCount = 0;
+    const protectedVersions = new Set<number>();
 
     for (const rev of rows) {
       const isPublished = rev.snapshot !== null && decodeMeta(rev.snapshot).status === "published";
@@ -287,30 +300,85 @@ async function computeVersionSquashPlan(
         rev.reverts !== null;
 
       if (isProtected) {
-        protectedCount++;
-        remainingChangeIds.add(rev.change_id);
+        protectedVersions.add(rev.version);
         continue;
       }
 
       const day = rev.at.slice(0, 10);
-      if (dailyMaxVersion.get(day) === rev.version) {
-        remainingChangeIds.add(rev.change_id);
-      } else {
+      if (dailyMaxVersion.get(day) !== rev.version) {
         squashedVersions.add(rev.version);
+      }
+    }
+
+    initialPlans.push({
+      conceptId,
+      rows,
+      squashedVersions,
+      protectedVersions,
+    });
+  }
+
+  // Atomic change_id closure: if ANY revision of a change_id is kept for any reason
+  // (latest, recent, published, tombstone, daily point, tag, sleep, revert, change_meta,
+  // scratch promotion, etc.), un-squash all revisions of that change_id across every concept
+  // it touched so multi-concept changes stay complete for as_of(c-<n>) and revert(c-<n>).
+  const keptChangeIds = new Set<number>(referencedChangeIds);
+  for (const cp of initialPlans) {
+    for (const rev of cp.rows) {
+      if (!cp.squashedVersions.has(rev.version)) {
+        keptChangeIds.add(rev.change_id);
+      }
+    }
+  }
+
+  let closureChanged = true;
+  while (closureChanged) {
+    closureChanged = false;
+    for (const cp of initialPlans) {
+      if (cp.squashedVersions.size === 0) continue;
+      for (const rev of cp.rows) {
+        if (cp.squashedVersions.has(rev.version) && keptChangeIds.has(rev.change_id)) {
+          cp.squashedVersions.delete(rev.version);
+          cp.protectedVersions.add(rev.version);
+          closureChanged = true;
+        }
+      }
+      for (const rev of cp.rows) {
+        if (!cp.squashedVersions.has(rev.version) && !keptChangeIds.has(rev.change_id)) {
+          keptChangeIds.add(rev.change_id);
+          closureChanged = true;
+        }
+      }
+    }
+  }
+
+  let conceptsAffected = 0;
+  let revisionsProtected = 0;
+  let revisionsSquashed = 0;
+  let revisionsReanchored = 0;
+  const conceptPlans: ConceptSquashPlan[] = [];
+  const candidateOrphanChangeIds = new Set<number>();
+  const remainingChangeIds = new Set<number>();
+
+  for (const cp of initialPlans) {
+    for (const rev of cp.rows) {
+      if (cp.squashedVersions.has(rev.version)) {
         candidateOrphanChangeIds.add(rev.change_id);
+      } else {
+        remainingChangeIds.add(rev.change_id);
       }
     }
 
     const reanchoredVersions: number[] = [];
-    if (squashedVersions.size > 0) {
+    if (cp.squashedVersions.size > 0) {
       conceptsAffected++;
-      revisionsSquashed += squashedVersions.size;
+      revisionsSquashed += cp.squashedVersions.size;
 
       // Determine every retained delta revision whose anchor chain was broken by a deletion.
       let hasAnchor = false;
       let chainBroken = false;
-      for (const rev of rows) {
-        if (squashedVersions.has(rev.version)) {
+      for (const rev of cp.rows) {
+        if (cp.squashedVersions.has(rev.version)) {
           chainBroken = true;
           continue;
         }
@@ -333,11 +401,12 @@ async function computeVersionSquashPlan(
       revisionsReanchored += reanchoredVersions.length;
     }
 
+    const protectedCount = cp.protectedVersions.size;
     revisionsProtected += protectedCount;
     conceptPlans.push({
-      conceptId,
-      rows,
-      squashedVersions,
+      conceptId: cp.conceptId,
+      rows: cp.rows,
+      squashedVersions: cp.squashedVersions,
       reanchoredVersions,
       protectedCount,
     });

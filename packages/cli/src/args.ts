@@ -6,6 +6,7 @@ import {
   type ImportFromFormat,
   isImportFromFormat,
   LoredeskError,
+  MAX_RETENTION_DAYS,
   parseSleepDuration,
   type SleepConfig,
   type SleepProtectMode,
@@ -154,8 +155,8 @@ function parseStrictPositiveIntFlag(flagName: string, raw: string | undefined): 
   if (!/^\d+$/.test(trimmed)) {
     throw new LoredeskError(
       "INVALID_INPUT",
-      `Invalid ${flagName} value: '${raw}' (expected positive integer >= 1)`,
-      { flag: flagName, value: raw },
+      `Invalid ${flagName} value: '${raw}' (expected integer between 1 and ${MAX_RETENTION_DAYS})`,
+      { flag: flagName, value: raw, max: MAX_RETENTION_DAYS },
     );
   }
   return validateRetentionDays(Number.parseInt(trimmed, 10), flagName);
