@@ -15,6 +15,8 @@ import {
   LoredeskError,
   openDesk,
   parseActorId,
+  type RetentionStatus,
+  type RetentionSummary,
   readDeskIdFromFile,
   type SleepStatus,
   validateAclAccess,
@@ -117,6 +119,10 @@ export function formatHelp(): string {
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
     "  loredesk tag <name>           Tag the current state",
     "  loredesk sleep --status       Show recent sleeps, running sleep, triggers, and next due",
+    "  loredesk retention [status]   Show history retention & events archive config and last run",
+    "  loredesk retention enable     Enable retention (--version-days, --event-days, --archive-dir)",
+    "  loredesk retention disable    Disable history retention",
+    "  loredesk retention run        Run retention (--dry-run default | --apply, --archive-dir, --archive-file)",
     "",
     "Options (or LOREDESK_* env vars):",
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
@@ -140,6 +146,12 @@ export function formatHelp(): string {
     "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
     "  --from <source>               Import source format: okf (default) | obsidian | notion | confluence",
+    "  --dry-run                     Preview `retention run` without writing files or modifying DB (default)",
+    "  --apply                       Execute `retention run` (requires retention to be enabled)",
+    "  --version-days <n>            Revision squash cutoff in days (default 30)",
+    "  --event-days <n>              Events archive cutoff in days (default 90)",
+    "  --archive-dir <dir>           Directory for archived events JSONL files",
+    "  --archive-file <path>         Explicit JSONL output path for `retention run`",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
@@ -354,6 +366,42 @@ function formatSleepStatusText(status: SleepStatus): string {
         `  #${s.id}  [${s.state}]  ${s.actor}  started=${s.started_at}${ended}  ops=${s.ops_count}  head=${s.head_change}${change}${journal}${scratchFlag}`,
       );
     }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatRetentionStatusText(status: RetentionStatus): string {
+  const { config, last_run } = status;
+  const lines = [
+    `Enabled:      ${config.enabled ? "yes" : "no (off by default)"}`,
+    `Version days: ${config.version_days}`,
+    `Event days:   ${config.event_days}`,
+    `Archive dir:  ${config.archive_dir ?? "(not set)"}`,
+  ];
+  if (last_run === null) {
+    lines.push("Last run:     never");
+  } else {
+    lines.push(
+      `Last run:     ${last_run.ran_at} (squashed ${last_run.revisions_squashed} rev(s), pruned ${last_run.changes_pruned} change(s) / ${last_run.blobs_pruned} blob(s), archived ${last_run.events_archived} event(s))`,
+    );
+    if (last_run.archive_path !== null) {
+      lines.push(`Last archive: ${last_run.archive_path} (${last_run.archive_bytes} bytes)`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function formatRetentionSummaryText(summary: RetentionSummary): string {
+  const lines = [
+    `Mode:         ${summary.applied ? "applied" : "dry-run (no changes made)"}`,
+    `Cutoffs:      versions < ${summary.version_cutoff} (${summary.version_days}d), events < ${summary.event_cutoff} (${summary.event_days}d)`,
+    `Concepts:     ${summary.concepts_scanned} scanned, ${summary.concepts_affected} affected`,
+    `Revisions:    ${summary.revisions_scanned} scanned, ${summary.revisions_protected} protected, ${summary.revisions_squashed} ${summary.applied ? "squashed" : "to squash"}, ${summary.revisions_reanchored} ${summary.applied ? "re-anchored" : "to re-anchor"}`,
+    `Cleanup:      ${summary.changes_pruned} change(s), ${summary.blobs_pruned} blob(s)`,
+    `Events:       ${summary.events_scanned} scanned, ${summary.events_archived} ${summary.applied ? "archived" : "to archive"}, ${summary.events_skipped_active_webhooks} skipped (active webhooks), ${summary.webhook_deliveries_pruned} terminal webhook deliveries`,
+  ];
+  if (summary.archive_path !== null) {
+    lines.push(`Archive file: ${summary.archive_path} (${summary.archive_bytes} bytes)`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -1369,6 +1417,100 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           io.stdout(formatSleepStatusText(status));
         });
         return 0;
+      }
+
+      case "retention": {
+        if (config.url !== undefined) {
+          throw new Error(
+            "History retention can only be managed on the desk host with --db; --url is not supported",
+          );
+        }
+        const action = positionals[0] ?? "status";
+        if (action === "status") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk retention [status] [--db <path>] [--json]");
+          }
+          await runWithDesk(config, async (desk) => {
+            const status = await desk.retention.getStatus();
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(status, null, 2)}\n`);
+              return;
+            }
+            io.stdout(formatRetentionStatusText(status));
+          });
+          return 0;
+        }
+        if (action === "enable") {
+          if (positionals.length > 1) {
+            throw new Error(
+              "Usage: loredesk retention enable [--version-days <n>] [--event-days <n>] [--archive-dir <dir>] [--db <path>] [--json]",
+            );
+          }
+          if (flags.dryRun || flags.apply || flags.archiveFile !== undefined) {
+            throw new Error(
+              "Flags --dry-run, --apply, and --archive-file are only valid with 'loredesk retention run'",
+            );
+          }
+          await runWithDesk(config, async (desk) => {
+            const updated = await desk.retention.enable({
+              ...(flags.versionDays !== undefined ? { version_days: flags.versionDays } : {}),
+              ...(flags.eventDays !== undefined ? { event_days: flags.eventDays } : {}),
+              ...(flags.archiveDir !== undefined ? { archive_dir: flags.archiveDir } : {}),
+            });
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(updated, null, 2)}\n`);
+              return;
+            }
+            io.stdout(
+              `Enabled history retention (version_days=${updated.version_days}, event_days=${updated.event_days}, archive_dir=${updated.archive_dir ?? "(not set)"}).\n`,
+            );
+          });
+          return 0;
+        }
+        if (action === "disable") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk retention disable [--db <path>] [--json]");
+          }
+          await runWithDesk(config, async (desk) => {
+            const updated = await desk.retention.disable();
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(updated, null, 2)}\n`);
+              return;
+            }
+            io.stdout("Disabled history retention.\n");
+          });
+          return 0;
+        }
+        if (action === "run") {
+          if (positionals.length > 1) {
+            throw new Error(
+              "Usage: loredesk retention run [--dry-run | --apply] [--version-days <n>] [--event-days <n>] [--archive-dir <dir>] [--archive-file <path>] [--db <path>] [--json]",
+            );
+          }
+          if (flags.dryRun && flags.apply) {
+            throw new Error(
+              "Cannot combine --dry-run and --apply. Pass one or omit both for --dry-run.",
+            );
+          }
+          await runWithDesk(config, async (desk) => {
+            const summary = await desk.retention.run({
+              apply: flags.apply,
+              ...(flags.versionDays !== undefined ? { version_days: flags.versionDays } : {}),
+              ...(flags.eventDays !== undefined ? { event_days: flags.eventDays } : {}),
+              ...(flags.archiveDir !== undefined ? { archive_dir: flags.archiveDir } : {}),
+              ...(flags.archiveFile !== undefined ? { archive_file: flags.archiveFile } : {}),
+            });
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(summary, null, 2)}\n`);
+              return;
+            }
+            io.stdout(formatRetentionSummaryText(summary));
+          });
+          return 0;
+        }
+        throw new Error(
+          "Usage: loredesk retention [status | enable | disable | run] [--db <path>] [--json]",
+        );
       }
 
       default:

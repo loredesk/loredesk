@@ -801,7 +801,7 @@ describe("migrations", () => {
     // 2. Migrate to head and verify idempotence.
     const applied = await migrate(s, all, now);
     expect(applied).toEqual(all.filter((m) => m.id >= "007").map((m) => m.id));
-    expect(applied[applied.length - 1]).toBe("016_desk_id");
+    expect(applied[applied.length - 1]).toBe("017_retention_indexes");
     expect(await migrate(s, all, now)).toEqual([]);
 
     // 3. Verify acl table exists and is empty, and all v0.1.0 data survived intact.

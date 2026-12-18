@@ -125,10 +125,18 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/** Computes the content-addressed blob hash and gzip payload for a concept body. */
+export function hashAndCompressBody(body: string): { hash: string; data: Buffer } {
+  return {
+    hash: sha256(body),
+    data: gzipSync(Buffer.from(body, "utf8")),
+  };
+}
+
 /**
  * Appends one revision. `null` is a tombstone: deletes are revisions too.
- * previousBody is the body of version - 1, undefined when there is none (create,
- * or re-create after a tombstone).
+ * previousBody is the body of the immediately preceding revision, undefined when
+ * there is none (create, or re-create after a tombstone).
  */
 export async function appendRevision(
   tx: Storage,
@@ -150,15 +158,12 @@ export async function appendRevision(
     return;
   }
   const meta = encodeMeta(state);
-  const hash = sha256(state.body);
+  const { hash, data } = hashAndCompressBody(state.body);
   const known = await tx.get("SELECT 1 AS x FROM blobs WHERE hash = ?", [hash]);
   // A body seen before costs nothing to reference, so it is always stored in full.
   if (known || previousBody === undefined || version % SNAPSHOT_EVERY === 1) {
     if (!known) {
-      await tx.run("INSERT INTO blobs (hash, data) VALUES (?, ?)", [
-        hash,
-        gzipSync(Buffer.from(state.body, "utf8")),
-      ]);
+      await tx.run("INSERT INTO blobs (hash, data) VALUES (?, ?)", [hash, data]);
     }
     await insert(meta, hash, null);
     return;
@@ -167,7 +172,7 @@ export async function appendRevision(
   await insert(meta, null, delta);
 }
 
-interface RevisionRow {
+export interface RevisionBodyRow {
   version: number;
   snapshot: string | null;
   body_hash: string | null;
@@ -177,7 +182,7 @@ interface RevisionRow {
 async function applyRevisionBodyStep(
   db: Storage,
   conceptId: string,
-  row: RevisionRow,
+  row: RevisionBodyRow,
   previousBody: string,
   blobCache?: Map<string, string>,
 ): Promise<string> {
@@ -201,6 +206,28 @@ async function applyRevisionBodyStep(
 }
 
 /**
+ * Reconstructs the body for every non-tombstone revision in `rows` (which must be
+ * ordered by `version ASC` for `conceptId`) in a single forward pass.
+ */
+export async function reconstructRevisionBodies(
+  db: Storage,
+  conceptId: string,
+  rows: readonly RevisionBodyRow[],
+): Promise<Map<number, string>> {
+  const blobCache = new Map<string, string>();
+  const bodies = new Map<number, string>();
+  let body = "";
+  for (const row of rows) {
+    if (row.snapshot === null) {
+      continue;
+    }
+    body = await applyRevisionBodyStep(db, conceptId, row, body, blobCache);
+    bodies.set(row.version, body);
+  }
+  return bodies;
+}
+
+/**
  * Computes a deterministic digest of a reconstructed revision state (`null` for tombstones),
  * allowing revision states to be compared without keeping every historical body in memory.
  */
@@ -218,7 +245,7 @@ export async function loadRevisionStateKeysUpTo(
   conceptId: string,
   maxVersion: number,
 ): Promise<Map<number, string | null>> {
-  const rows = await db.all<RevisionRow>(
+  const rows = await db.all<RevisionBodyRow>(
     `SELECT version, snapshot, body_hash, body_delta FROM concept_revisions
      WHERE concept_id = ? AND version <= ?
      ORDER BY version ASC`,
@@ -246,7 +273,7 @@ export async function loadRevisionState(
   version: number,
 ): Promise<ConceptState | null | undefined> {
   // From the nearest full revision (blob, or a legacy snapshot with body) up to version.
-  const rows = await db.all<RevisionRow>(
+  const rows = await db.all<RevisionBodyRow>(
     `SELECT version, snapshot, body_hash, body_delta FROM concept_revisions
      WHERE concept_id = ? AND version <= ? AND version >= COALESCE((
        SELECT MAX(version) FROM concept_revisions

@@ -995,10 +995,19 @@ export class ChangeService {
           [changeId],
         );
         for (const t of touched) {
+          const prevRev = await tx.get<{ v: number | null }>(
+            "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ? AND version < ?",
+            [t.concept_id, t.min_v],
+          );
+          const prevVersion = prevRev?.v ?? undefined;
           const before =
-            t.min_v > 1 ? await loadRevisionState(tx, t.concept_id, t.min_v - 1) : undefined;
+            prevVersion !== undefined
+              ? await loadRevisionState(tx, t.concept_id, prevVersion)
+              : undefined;
           const restoredAuthor =
-            t.min_v > 1 ? await contentAuthorOfRevision(tx, t.concept_id, t.min_v - 1) : undefined;
+            prevVersion !== undefined
+              ? await contentAuthorOfRevision(tx, t.concept_id, prevVersion)
+              : undefined;
           wanted.push({
             id: t.concept_id,
             state: before ?? null,

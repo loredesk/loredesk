@@ -444,7 +444,15 @@ async function resolveConceptIncarnationOrigin(
       if (rev.reverts !== null) {
         const minV = minVersionByChange.get(rev.reverts);
         if (minV !== undefined && minV > 1) {
-          resolvedRoot = rootByVersion.get(minV - 1);
+          let prevV: number | undefined;
+          for (const v of rootByVersion.keys()) {
+            if (v < minV && (prevV === undefined || v > prevV)) {
+              prevV = v;
+            }
+          }
+          if (prevV !== undefined) {
+            resolvedRoot = rootByVersion.get(prevV);
+          }
         }
       } else if (stateKeys?.has(rev.version)) {
         const key = stateKeys.get(rev.version) ?? null;

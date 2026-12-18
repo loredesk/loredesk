@@ -9,6 +9,7 @@ import {
   parseSleepDuration,
   type SleepConfig,
   type SleepProtectMode,
+  validateRetentionDays,
   validateSleepAfter,
   validateSleepMaxOps,
   validateSleepProtect,
@@ -59,6 +60,12 @@ export interface ParsedCli {
     name: string | undefined;
     template: string | undefined;
     role: string | undefined;
+    dryRun: boolean;
+    apply: boolean;
+    versionDays: number | undefined;
+    eventDays: number | undefined;
+    archiveDir: string | undefined;
+    archiveFile: string | undefined;
   };
 }
 
@@ -141,6 +148,19 @@ function parsePositiveIntFlag(
   return validator(Number.parseInt(trimmed, 10));
 }
 
+function parseStrictPositiveIntFlag(flagName: string, raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected positive integer >= 1)`,
+      { flag: flagName, value: raw },
+    );
+  }
+  return validateRetentionDays(Number.parseInt(trimmed, 10), flagName);
+}
+
 function parseSleepProtectFlag(raw: string | undefined): SleepProtectMode {
   if (raw === undefined || raw.trim() === "") return DEFAULT_SLEEP_PROTECT;
   return validateSleepProtect(raw.trim());
@@ -201,6 +221,12 @@ function parseRawArgs(argv: readonly string[]) {
         name: { type: "string" },
         template: { type: "string" },
         role: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        apply: { type: "boolean", default: false },
+        "version-days": { type: "string" },
+        "event-days": { type: "string" },
+        "archive-dir": { type: "string" },
+        "archive-file": { type: "string" },
       },
     });
   } catch (error) {
@@ -311,6 +337,12 @@ export function parseCliArgs(
       name: values.name,
       template: values.template,
       role: values.role,
+      dryRun: values["dry-run"],
+      apply: values.apply,
+      versionDays: parseStrictPositiveIntFlag("--version-days", values["version-days"]),
+      eventDays: parseStrictPositiveIntFlag("--event-days", values["event-days"]),
+      archiveDir: values["archive-dir"],
+      archiveFile: values["archive-file"],
     },
   };
 }

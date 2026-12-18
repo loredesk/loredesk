@@ -235,6 +235,7 @@ While every desk-level decision (reading, writing, publishing drafts, answering 
 - **Granting or revoking actor roles** (`loredesk actor role grant|revoke|list`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`): writes `actor_roles` directly in the local SQLite database; never exposed over REST or MCP. `actor role` commands and `actor add` require `--db` on the desk host and refuse `--url`; `connect --url ... --role sleeper` remains supported and prints a stderr warning naming the local database path that received the role because `--url` only sets the server address in the printed client snippets.
 - **Managing path-prefix ACL rules** (`loredesk acl set <actor> <prefix> <none|read|write>`, `loredesk acl unset <actor> <prefix>`, `loredesk acl list [<actor>]`): writes `acl` directly in the local SQLite database on the desk host and refuses `--url` (read-only inspection is available via `GET /api/v1/acl` and the `acl` field of `actors`). Because the host CLI bypasses ACL, the desk owner can never lock themselves out.
 - **Configuring the optional desk timezone** (`loredesk timezone`, `loredesk timezone set <IANA>`, `loredesk timezone unset`): reads and writes `desk_settings` key `desk.timezone` directly in the local SQLite database on the desk host and refuses `--url` (not exposed via REST, MCP, or the web UI). Controls how date-only and zoneless task `remind_at`/`due` values and local-calendar recurrence are interpreted; when unset, all task times default to UTC.
+- **Managing history retention and events archiving** (`loredesk retention [status|enable|disable|run]`): host-only CLI (`--db` required, refuses `--url`, never exposed over REST, MCP, or the web UI). Off by default (`enabled: false`); stores configuration in `desk_settings` under `retention_config` (`{ enabled, version_days: 30, event_days: 90, archive_dir: null }`) and last applied run summary under `retention_last_run`.
 - **Inspecting sleep status** (`loredesk sleep --status [--db <path>] [--json]`): reads recent sleeps, running sleep, last persisted server triggers, and next-due estimate from the local database on the desk host; refuses `--url`.
 - **Importing from a local folder or archive** (`loredesk import <path> [--from okf|obsidian|notion|confluence]`): reads OKF bundles (folder) or Obsidian vaults, Notion Markdown & CSV exports, and Confluence HTML space exports (folder or `.zip`) from the desk host filesystem.
 - **Exporting to a local directory** (`loredesk export <dir>`): writes an OKF bundle to the desk host filesystem. (Remote agents with a token can still fetch the same OKF bundle as a `.tar.gz` archive via the MCP `export` tool or `GET /api/v1/export`.)
@@ -393,7 +394,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 
 ## Data model
 
-SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status; `012_sleep_scratch` adds `sleeps.reads_scratch` and `scratch_promotions` for opt-in scratchpad promotion; `013_scratch_promotion_version` adds `scratch_promotions.concept_version` backfilled from the promoted revision so markers stay tied to the promoted incarnation across reverts; `014_webhooks` adds `webhooks` and `webhook_deliveries` for outbound webhook registrations and durable delivery state; `015_acl` adds `acl` for per-actor path-prefix access control; `016_desk_id` populates a persistent random opaque `desk_id` (`desk_<32 lowercase hex chars>`, 128 bits from CSPRNG) in `desk_settings` under key `'desk_id'` via a transactional post-SQL step so migrations stay portable to D1 — if a migrated database ever lacks the key on writable open, Loredesk lazily creates it race-safely via `INSERT ... ON CONFLICT(key) DO NOTHING` then re-reads, never writing on read-only opens and never carrying `desk_id` in OKF export/import). Pending migrations are applied at open, each in its own `BEGIN IMMEDIATE` transaction that re-checks `schema_migrations`, so concurrent processes apply each migration once; connections use `busy_timeout = 5000` ms and a lock held longer fails with a readable error.
+SQLite schema (also runs unchanged on Cloudflare D1). It is built by add-only numbered SQL migrations in `packages/core/src/storage/migrations` (with optional transactional post-SQL steps in `packages/core/src/storage/migration-steps.ts`): v0.1.0 shipped `001_init` through `006_event_lease_owner`, `007_stats` shipped in v0.1.1 (adding `concept_stats`, `sections`, and `link_meta` with backfill), and v0.2 migrations start at `008_` (`008_sleep` adds `sleeps` and `actor_roles`; `009_sleep_meta` adds `change_meta` for atomic revert of link weights/kinds, salience, and section descriptions; `010_content_author` adds `concept_revisions.content_author` and backfills existing revisions per concept in ascending version order (using each earlier revision's already-resolved `content_author`) so human protection follows content authorship across revert chains: `c-<n>` reverts (`changes.reverts IS NOT NULL`) deterministically restore `(MIN(version) in the reverted change) - 1` (keeping the revert actor when `min_v - 1 == 0`, which deletes a newly created concept as a tombstone); `<id>@<v>` reverts (`changes.reverts IS NULL`) first parse the default `"revert <id>@<v>"` message strictly and use `v` when `v < current version` exists with an identical reconstructed state, otherwise (custom `--log` or failed check) match earlier revisions with an identical reconstructed state (tombstone matching tombstone) and conservatively pick the earliest `human:*` candidate if any exists or the earliest identical candidate otherwise; finally, when no target can be matched (empty candidate set for `<id>@<v>`, or `c-<n>` whose reverted change did not touch the concept, excluding the `min_v - 1 == 0` tombstone), an agent revert with any earlier `human:*` revision on that concept takes the earliest such human author while human reverts and agent-only histories keep the revert actor; `011_scheduler` adds `sleeps.max_ops`, `sleeps.protect`, and `desk_settings` for durable scheduler state and host-side sleep status; `012_sleep_scratch` adds `sleeps.reads_scratch` and `scratch_promotions` for opt-in scratchpad promotion; `013_scratch_promotion_version` adds `scratch_promotions.concept_version` backfilled from the promoted revision so markers stay tied to the promoted incarnation across reverts; `014_webhooks` adds `webhooks` and `webhook_deliveries` for outbound webhook registrations and durable delivery state; `015_acl` adds `acl` for per-actor path-prefix access control; `016_desk_id` populates a persistent random opaque `desk_id` (`desk_<32 lowercase hex chars>`, 128 bits from CSPRNG) in `desk_settings` under key `'desk_id'` via a transactional post-SQL step so migrations stay portable to D1 — if a migrated database ever lacks the key on writable open, Loredesk lazily creates it race-safely via `INSERT ... ON CONFLICT(key) DO NOTHING` then re-reads, never writing on read-only opens and never carrying `desk_id` in OKF export/import; `017_retention_indexes` adds portable `events_at` (`events(at)`) and `changes_at` (`changes(at)`) indexes for history retention and events archive cutoffs). Pending migrations are applied at open, each in its own `BEGIN IMMEDIATE` transaction that re-checks `schema_migrations`, so concurrent processes apply each migration once; connections use `busy_timeout = 5000` ms and a lock held longer fails with a readable error.
 
 ```sql
 -- Applied migrations ('001_init', '002_revision_storage', …), recorded on open
@@ -448,6 +449,7 @@ CREATE TABLE changes (
   message     TEXT,
   reverts     INTEGER REFERENCES changes(id)     -- set when kind = 'revert'
 );
+CREATE INDEX changes_at ON changes(at);
 
 -- Full history, append-only. The concepts table is just the latest revision
 CREATE TABLE concept_revisions (
@@ -534,9 +536,9 @@ CREATE TABLE sleeps (
 );
 CREATE INDEX sleeps_state_id ON sleeps(state, id);
 
--- Durable key-value settings for persistent desk metadata (`desk_id`), host-side runtime config (e.g. 'desk.timezone'), and scheduler state
+-- Durable key-value settings for persistent desk metadata (`desk_id`), host-side runtime config (e.g. 'desk.timezone', 'retention_config', 'retention_last_run'), and scheduler state
 CREATE TABLE desk_settings (
-  key          TEXT PRIMARY KEY,                -- e.g. 'desk_id' ('desk_<32 hex>'), 'sleep.config', 'task_time:*'
+  key          TEXT PRIMARY KEY,                -- e.g. 'desk_id' ('desk_<32 hex>'), 'sleep.config', 'task_time:*', 'retention_config', 'retention_last_run'
   value        TEXT NOT NULL,
   updated_at   TEXT NOT NULL
 );
@@ -638,6 +640,7 @@ CREATE TABLE events (
   payload     TEXT NOT NULL DEFAULT '{}',
   lease_owner TEXT                               -- live lease holder on concept_id at event time, if any
 );
+CREATE INDEX events_at ON events(at);
 
 -- Private short-term memory per actor; outside OKF, not versioned
 CREATE TABLE scratch (
@@ -1425,6 +1428,10 @@ loredesk diff <id> <v1> <v2>  # what changed
 loredesk revert <c-id|id@v>   # undo a change or restore a concept version
 loredesk tag <name>           # name the current state
 loredesk sleep --status       # recent sleeps, running sleep, persisted triggers, next due, dream journal slugs
+loredesk retention [status]   # show history retention & events archive config and last run (desk host --db only)
+loredesk retention enable [--version-days <n>] [--event-days <n>] [--archive-dir <dir>]  # enable retention (off by default)
+loredesk retention disable    # disable history retention
+loredesk retention run [--dry-run | --apply] [--version-days <n>] [--event-days <n>] [--archive-dir <dir>] [--archive-file <path>]  # preview (default --dry-run) or apply retention
 ```
 
 ### Flags and environment variables
@@ -1449,6 +1456,12 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `research`, `sales`, `support`; see `docs/templates.md`) |
 | `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `obsidian`, `notion`, or `confluence` (folder or `.zip`) |
+| `--dry-run` | – | `true` (for `retention run`) | Preview `loredesk retention run` without writing files or modifying SQLite (default when neither `--dry-run` nor `--apply` is given; cannot be combined with `--apply`) |
+| `--apply` | – | `false` | Execute `loredesk retention run` (requires retention to be enabled first) |
+| `--version-days <n>` | – | `30` | Positive integer day cutoff for squashing non-protected concept revisions to daily points |
+| `--event-days <n>` | – | `90` | Positive integer day cutoff for archiving events to JSONL and pruning them from `events` |
+| `--archive-dir <dir>` | – | – | Host directory where `loredesk retention run --apply` writes `events-archive-<YYYY-MM-DD>-seq-<first>-<last>.jsonl` |
+| `--archive-file <path>` | – | – | Explicit JSONL output path for `loredesk retention run --apply` (overrides `--archive-dir`; never overwrites an existing file) |
 | `--json` | – | `false` | Machine-readable JSON output |
 | `--sleep-every <duration>` | `LOREDESK_SLEEP_EVERY` | off | Emit `sleep.due` when this duration (e.g. `30m`, `6h`, `24h`, `7d`) has elapsed since the last committed sleep (or desk creation/first tick) |
 | `--sleep-after <n>` | `LOREDESK_SLEEP_AFTER` | off | Emit `sleep.due` when at least `N` non-sleep changes have occurred since the last committed sleep |
@@ -1456,6 +1469,29 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
 | `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | Opt-in: allow the sleeper to read non-expired `agent:*` (`agent` and `task` scope) scratchpads as `scratch_candidates` and stage `promote` ops creating new `draft` concepts; off by default, recorded on each `sleeps` row and persisted for `loredesk sleep --status` |
 | – | `LOREDESK_WEBHOOK_ALLOW_PRIVATE` | `0` (off) | Opt-in: permit loopback and private network webhook targets (for local runtimes); link-local/metadata, unspecified, and multicast/reserved targets remain blocked |
+
+### History retention & events archive (`loredesk retention`)
+
+Optional host-only maintenance (`loredesk retention`, refuses `--url`, never exposed over REST, MCP, or anonymous `public-read`) that bounds SQLite growth without losing significant history. **Off by default** (`enabled: false`): `loredesk retention run --apply` fails with `INVALID_INPUT` until enabled via `loredesk retention enable`, while `loredesk retention run` (defaulting to `--dry-run`) works read-only at any time without modifying the database or writing files.
+
+Configuration is persisted in `desk_settings` under key `retention_config` (`{ enabled: false, version_days: 30, event_days: 90, archive_dir: null }` by default; `version_days` and `event_days` must be positive integers `>= 1`, and `archive_dir` must be `null` or a non-empty path without NUL bytes), and the last applied run summary is stored under `retention_last_run`.
+
+- **Version squashing (`> version_days`, default 30 days):**
+  - A concept revision is **protected (never removed)** if any of the following holds:
+    1. It is the latest/current revision of the concept (`version = MAX(version)`).
+    2. Its change timestamp is within the retention window (`changes.at >= version_cutoff`).
+    3. It is a `published` revision (`snapshot IS NOT NULL` and `status = 'published'`).
+    4. It is a tombstone revision (`snapshot IS NULL`), preserving creation/deletion incarnation boundaries.
+    5. Its `change_id` is referenced by `tags(change_id)`, **or** for any tag `T(change_id = tc)` it is the latest revision of that concept with `change_id <= tc` (preserving exact byte-for-byte `as_of(<tag>)` reconstruction for every concept on the desk).
+    6. Its `change_id` is referenced by `sleeps(change_id)`, `change_meta(change_id)`, `scratch_promotions(change_id)`, or `changes(reverts)` (both reverted changes and revert changes with `kind = 'revert'`).
+  - For revisions strictly older than `version_cutoff`, revisions are grouped per concept per UTC day (`changes.at[0..9]`): each UTC day keeps its **highest-version revision** (the daily retained point) plus every protected revision on that day; all other revisions on that day are squashed.
+  - **Delta-chain re-anchoring:** before deleting any squashed revisions of a concept, all bodies of that concept are reconstructed in one forward pass, and every retained delta revision whose delta chain was broken by a deletion is materialized into `blobs` (`INSERT OR IGNORE`) and updated to `body_hash = <sha256>, body_delta = NULL`. `revert` (`c-<n>` and `<id>@<v>`) and sleep dream-packet revert resolution handle non-contiguous retained version numbers seamlessly.
+  - Inside the same transaction, orphaned `changes` rows from squashed revisions with zero remaining references across `concept_revisions`, `tags`, `sleeps`, `change_meta`, `scratch_promotions`, and `changes.reverts`, and orphaned `blobs` rows unreferenced by any `concept_revisions.body_hash`, are pruned.
+- **Events archiving (`> event_days`, default 90 days):**
+  - Selects events with `events.at < event_cutoff` ordered by `seq ASC`, skipping any event that has an active `webhook_deliveries` row (`status IN ('pending', 'delivering')`, reported as `events_skipped_active_webhooks`).
+  - When archivable events exist, requires an archive destination (`--archive-file`, `--archive-dir`, or configured `archive_dir`) and writes a UTF-8 JSONL archive **before** starting the database transaction. Each line is `{ seq, at, actor, kind, concept_id, payload, lease_owner? }` (`payload` parsed as JSON when valid, otherwise raw string; `lease_owner` included only when non-null).
+  - The filesystem writer rejects NUL bytes, symlink targets or symlink parent components (`lstat`), and existing target files (never overwriting an existing archive), writes via `fsync` to a temporary file, and publishes atomically (`link`/`unlink`). Default filename in `archive_dir`: `events-archive-<YYYY-MM-DD>-seq-<firstSeq>-<lastSeq>.jsonl`.
+  - If archive writing fails, the database transaction never runs and SQLite remains untouched. Once archive writing succeeds, a single transaction applies version squashing, deletes terminal `webhook_deliveries` (`delivered`/`failed`) for the archived `event_seq`s, deletes the archived `events` rows, and records `retention_last_run`.
 
 ### Importers (`--from`)
 
