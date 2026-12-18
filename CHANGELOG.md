@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Standalone agent framework examples for [Vercel AI SDK](examples/vercel-ai-sdk/README.md), [OpenAI Agents SDK](examples/openai-agents/README.md), [LangGraph / LangChain](examples/langgraph/README.md), and [CrewAI](examples/crewai/README.md) connecting over Streamable HTTP MCP (`/mcp`) with shared local/token header configuration (`LOREDESK_URL`, `LOREDESK_TOKEN`, `LOREDESK_ACTOR`), `orient` / `search` / `read` / `write` and task/inbox guidance, no-LLM smoke scripts, and automated verification in `scripts/framework-examples.test.mjs` (#58).
 - Optional IANA desk timezone (`desk.timezone` in `desk_settings`) managed on the desk host via `loredesk timezone [set <IANA> | unset]` (`--db` only, refuses `--url`, supports `--json`): when configured, date-only and zoneless task `remind_at`/`due` values evaluate as local wall time in the scheduler and markers (with Temporal `"compatible"` DST gap/overlap semantics, while explicit `Z`/offset timestamps keep their exact instant and absent/invalid settings fall back to UTC unchanged) and recurring tasks with local anchors step on the local calendar/wall-clock across DST transitions (preserving wall-clock reminder offsets and evaluating date-only/zoneless `UNTIL` in the desk timezone); spawned local occurrences of zoneless timestamp `due`/`remind_at` are stored as zoneless local wall-clock timestamps so multi-step series keep the local calendar across DST) (#85).
 
 ### Changed
