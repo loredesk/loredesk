@@ -75,7 +75,7 @@ export class LoredeskClientError extends Error {
 
 export interface HealthResult {
   ok: boolean;
-  db?: string;
+  desk_id?: string;
   auth?: "local" | "token" | "public-read";
 }
 
