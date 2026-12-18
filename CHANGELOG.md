@@ -21,6 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Replaced the filesystem `db` path in `GET /api/v1/health` with a persistent, opaque `desk_id` (`desk_<32 lowercase hex chars>`, stored in `desk_settings` under key `'desk_id'` by migration `016_desk_id`, lazily recreated race-safely on writable open if missing, and never exported/imported in OKF bundles). `/api/v1/health` now returns `{ ok: true, desk_id, auth }` in all modes (`local`, `token`, and `public-read`, for both anonymous and authenticated callers) without disclosing host filesystem paths. `loredesk connect --url` and stdio MCP single-writer discovery now read the local database strictly read-only (never creating or modifying files) and verify `desk_id`, catching mismatches across all modes — including `public-read`, missing local files, existing actors with tokens, and same-path-different-host desks — before opening writable or issuing/rotating tokens (#100).
 
+### Fixed
+
+- Web UI `/graph` Last night mode no longer briefly shows the "No committed sleep run yet." empty state before `/api/v1/graph/last-night` responds (right after switching to the mode or opening `/graph?mode=last-night` directly); it shows the loading placeholder until the response arrives, and the graph modes browser e2e test now waits for the loaded mode content before asserting, fixing the intermittent CI failure of `ui.e2e.test.ts` (#53).
+
 ## [0.2.1] - 2026-12-18
 
 ### Added

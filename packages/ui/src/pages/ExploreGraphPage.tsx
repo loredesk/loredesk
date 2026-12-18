@@ -718,7 +718,7 @@ export function ExploreGraphPage({
 
   const renderModePanel = () => {
     if (mode === "last-night") {
-      if (modeLoading && !lastNightData) {
+      if (!lastNightData && !modeError) {
         return (
           <div class="muted" style={{ fontSize: "12.5px" }}>
             Loading last night's sleep...
