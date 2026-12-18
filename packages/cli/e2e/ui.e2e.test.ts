@@ -815,6 +815,11 @@ describeUi("loredesk Web UI browser e2e", () => {
     // 1. Switch to Last night mode
     await page.getByTestId("graph-mode-last-night").click();
     await page.getByTestId("graph-last-night-panel").waitFor({ state: "visible" });
+    await page
+      .getByTestId("graph-last-night-panel")
+      .getByText("company/pricing-policy")
+      .first()
+      .waitFor({ state: "visible" });
     expect(page.url()).toContain("mode=last-night");
     expect(await page.getByTestId("graph-last-night-panel").innerText()).toContain(
       "company/pricing-policy",
@@ -846,7 +851,15 @@ describeUi("loredesk Web UI browser e2e", () => {
     await page.getByTestId("graph-mode-heat").click();
     await page.getByTestId("graph-heat-panel").waitFor({ state: "visible" });
     expect(page.url()).toContain("mode=heat");
+    const heat7dResponse = page.waitForResponse(
+      (res) => res.url().includes("/api/v1/graph/heat") && res.url().includes("window=7d"),
+    );
     await page.getByTestId("heat-window-7d").click();
+    await heat7dResponse;
+    await page
+      .getByTestId("graph-heat-panel")
+      .getByText("Hottest concepts")
+      .waitFor({ state: "visible" });
     expect(await page.getByTestId("graph-heat-panel").innerText()).toContain("Hottest concepts");
 
     // 5. Switch back to Explore mode -> ?mode param removed
