@@ -18,6 +18,7 @@ import {
   readDeskIdFromFile,
   type SleepStatus,
   validateAclAccess,
+  validateDeskTimezone,
 } from "@loredesk/core";
 import {
   type AuthMode,
@@ -107,6 +108,9 @@ export function formatHelp(): string {
     "  loredesk acl set <actor> <prefix> <none|read|write>  Set path-prefix ACL (use '' for root, e.g. acl set agent:x '' none)",
     "  loredesk acl unset <actor> <prefix>        Remove a path-prefix ACL rule",
     "  loredesk acl list [<actor>]                List path-prefix ACL rules",
+    "  loredesk timezone                          Show current desk timezone (default UTC)",
+    "  loredesk timezone set <IANA>               Set desk timezone (e.g. Europe/Warsaw)",
+    "  loredesk timezone unset                    Unset desk timezone (revert to UTC)",
     "  loredesk tasks [--mine]       Show open and claimed tasks",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
@@ -1171,6 +1175,65 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         throw new Error(
           "Usage: loredesk acl set <actor> <prefix> <none|read|write> | unset <actor> <prefix> | list [<actor>]",
         );
+      }
+
+      case "timezone": {
+        if (config.url !== undefined) {
+          throw new Error(
+            "Desk timezone can only be managed on the desk host with --db; --url is not supported",
+          );
+        }
+        const action = positionals[0];
+        if (action === undefined) {
+          await runWithDesk(config, async (desk) => {
+            const timezone = await desk.getTimezone();
+            if (flags.json) {
+              io.stdout(
+                `${JSON.stringify({ timezone: timezone ?? null, effective: timezone ?? "UTC" }, null, 2)}\n`,
+              );
+              return;
+            }
+            io.stdout(timezone !== undefined ? `${timezone}\n` : "UTC (default)\n");
+          });
+          return 0;
+        }
+        if (action === "set") {
+          const rawZone = positionals[1];
+          if (rawZone === undefined || rawZone === "" || positionals.length > 2) {
+            throw new Error("Usage: loredesk timezone set <IANA> (e.g. Europe/Warsaw)");
+          }
+          const validZone = validateDeskTimezone(rawZone);
+          await runWithDesk(config, async (desk) => {
+            const timezone = await desk.setTimezone(validZone);
+            if (flags.json) {
+              io.stdout(`${JSON.stringify({ timezone, effective: timezone }, null, 2)}\n`);
+              return;
+            }
+            io.stdout(`Set desk timezone to ${timezone}\n`);
+          });
+          return 0;
+        }
+        if (action === "unset") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk timezone unset");
+          }
+          await runWithDesk(config, async (desk) => {
+            const removed = await desk.unsetTimezone();
+            if (flags.json) {
+              io.stdout(
+                `${JSON.stringify({ timezone: null, effective: "UTC", removed }, null, 2)}\n`,
+              );
+              return;
+            }
+            if (removed) {
+              io.stdout("Unset desk timezone (reverted to UTC default)\n");
+            } else {
+              io.stdout("Desk timezone is already unset (UTC default).\n");
+            }
+          });
+          return 0;
+        }
+        throw new Error("Usage: loredesk timezone [set <IANA> | unset]");
       }
 
       case "tasks": {

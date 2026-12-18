@@ -1,6 +1,7 @@
 import type { Storage } from "../storage/types.js";
 import { isFinished } from "./state.js";
 import { sameTaskTime } from "./time.js";
+import { loadDeskTimezone } from "./timezone.js";
 import type { TaskState, TaskStateName } from "./types.js";
 
 /** `desk_settings` key prefix for emitted `task.remind` markers (`task_time:remind:<task_id>`). */
@@ -82,14 +83,23 @@ export async function syncTaskTimeMarkers(
   taskId: string,
   previous: PreviousTaskTimeFields | undefined,
   next: TaskState | undefined,
+  timeZone?: string,
 ): Promise<void> {
   if (next === undefined || isFinished(next.state)) {
     await clearTaskTimeMarkers(tx, taskId);
     return;
   }
   if (previous === undefined) return;
-  const remindChanged = !sameTaskTime(previous.remind_at, next.remind_at ?? null);
-  const dueChanged = !sameTaskTime(previous.due_at, next.due ?? null);
+  const nextRemind = next.remind_at ?? null;
+  const nextDue = next.due ?? null;
+  const rawRemindChanged = previous.remind_at !== nextRemind;
+  const rawDueChanged = previous.due_at !== nextDue;
+  if (!rawRemindChanged && !rawDueChanged) return;
+
+  const effectiveTimeZone = timeZone !== undefined ? timeZone : await loadDeskTimezone(tx);
+  const remindChanged =
+    rawRemindChanged && !sameTaskTime(previous.remind_at, nextRemind, effectiveTimeZone);
+  const dueChanged = rawDueChanged && !sameTaskTime(previous.due_at, nextDue, effectiveTimeZone);
   if (remindChanged && dueChanged) {
     await clearTaskTimeMarkers(tx, taskId);
   } else if (remindChanged) {
@@ -102,13 +112,14 @@ export async function syncTaskTimeMarkers(
 /**
  * Deletes stale `task_time:remind:*` and `task_time:due:*` markers whose task is missing/finished
  * or whose stored value no longer matches the task's current `remind_at` / `due_at` (by parsed
- * instant, falling back to string equality).
+ * instant in `timeZone` when configured, falling back to string equality).
  * Returns a map containing only live markers matching current stored values.
  */
 export async function pruneStaleTaskTimeMarkers(
   tx: Storage,
   markerRows: readonly TaskTimeMarkerRow[],
   activeValues: ReadonlyMap<string, string>,
+  timeZone?: string,
 ): Promise<Map<string, string>> {
   const live = new Map<string, string>();
   const staleKeys: string[] = [];
@@ -117,7 +128,7 @@ export async function pruneStaleTaskTimeMarkers(
       row.key.startsWith(TASK_REMIND_SETTING_PREFIX) || row.key.startsWith(TASK_DUE_SETTING_PREFIX);
     if (!isManaged) continue;
     const expected = activeValues.get(row.key);
-    if (expected !== undefined && sameTaskTime(expected, row.value)) {
+    if (expected !== undefined && sameTaskTime(expected, row.value, timeZone)) {
       live.set(row.key, row.value);
     } else {
       staleKeys.push(row.key);

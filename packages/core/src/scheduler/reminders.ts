@@ -9,6 +9,7 @@ import {
   upsertTaskTimeMarker,
 } from "../tasks/reminder-markers.js";
 import { parseTaskTime, sameTaskTime } from "../tasks/time.js";
+import { loadDeskTimezone } from "../tasks/timezone.js";
 
 export { TASK_DUE_SETTING_PREFIX, TASK_REMIND_SETTING_PREFIX };
 
@@ -62,7 +63,8 @@ export async function processTaskRemindersInScope(
     }
   }
 
-  const markers = await pruneStaleTaskTimeMarkers(scope.tx, markerRows, activeValues);
+  const timeZone = await loadDeskTimezone(scope.tx);
+  const markers = await pruneStaleTaskTimeMarkers(scope.tx, markerRows, activeValues, timeZone);
   if (rows.length === 0) {
     return { remindersEmitted: 0, dueEmittedTasks: 0 };
   }
@@ -72,10 +74,10 @@ export async function processTaskRemindersInScope(
 
   for (const row of rows) {
     if (row.remind_at !== null) {
-      const remindMs = parseTaskTime(row.remind_at);
+      const remindMs = parseTaskTime(row.remind_at, timeZone);
       if (remindMs !== undefined && remindMs <= nowMs) {
         const key = taskRemindMarkerKey(row.concept_id);
-        if (!sameTaskTime(markers.get(key), row.remind_at)) {
+        if (!sameTaskTime(markers.get(key), row.remind_at, timeZone)) {
           const payload: Record<string, unknown> = {
             title: row.title,
             remind_at: row.remind_at,
@@ -90,10 +92,10 @@ export async function processTaskRemindersInScope(
     }
 
     if (row.due_at !== null) {
-      const dueMs = parseTaskTime(row.due_at);
+      const dueMs = parseTaskTime(row.due_at, timeZone);
       if (dueMs !== undefined && dueMs <= nowMs) {
         const key = taskDueMarkerKey(row.concept_id);
-        if (!sameTaskTime(markers.get(key), row.due_at)) {
+        if (!sameTaskTime(markers.get(key), row.due_at, timeZone)) {
           const payload: Record<string, unknown> = {
             title: row.title,
             due: row.due_at,
