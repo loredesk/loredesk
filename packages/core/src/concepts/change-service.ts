@@ -41,7 +41,7 @@ import {
 } from "../ids.js";
 import { type ExtractedLink, extractLinks, extractLinksWithUrls } from "../links.js";
 import { indexConcept } from "../search/fts-index.js";
-import { linksOrderColumn } from "../storage/dialect.js";
+import { linksOrderColumn, onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "../tasks/lifecycle.js";
 import { clearTaskTimeMarkers } from "../tasks/reminder-markers.js";
@@ -317,7 +317,7 @@ async function writeSectionDescription(
   }
   await tx.run(
     `INSERT INTO sections (path, description, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(path) DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "path")} DO UPDATE SET description = excluded.description, updated_at = excluded.updated_at`,
     [normalized, trimmed, now],
   );
   return { changed: true, normalized, before, after: trimmed };
@@ -333,7 +333,7 @@ async function syncLinkMetaEntry(
   if (weight !== DEFAULT_LINK_WEIGHT || kind !== null) {
     await tx.run(
       `INSERT INTO link_meta (src, dst, weight, kind) VALUES (?, ?, ?, ?)
-       ON CONFLICT(src, dst) DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
+       ON CONFLICT ${onConflictTarget(tx.dialect, "src", "dst")} DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
       [src, dst, weight, kind],
     );
   } else {
@@ -782,7 +782,7 @@ export class ChangeService {
           change ??= await openChange(tx, this.#clock, actor, kind, message, null);
           await tx.run(
             `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
-             ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
+             ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET salience = excluded.salience`,
             [conceptId, salience],
           );
           await recordChangeMeta(tx, change.id, {
@@ -1329,7 +1329,7 @@ export class ChangeService {
             );
             await tx.run(
               `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
-               ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
+               ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET salience = excluded.salience`,
               [row.src, targetSalience],
             );
             await recordChangeMeta(tx, change.id, {
@@ -2257,7 +2257,7 @@ async function recordReadStatsBatch(
          FROM batch b
          JOIN concepts c ON c.id = b.concept_id
          WHERE true
-         ON CONFLICT(concept_id) DO UPDATE SET
+         ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET
            reads = concept_stats.reads + excluded.reads,
            reads_since_sleep = concept_stats.reads_since_sleep + excluded.reads_since_sleep,
            last_read_at = CASE
@@ -2313,7 +2313,7 @@ async function snapshotLinkMeta(
     if (meta.nonDefault) {
       await tx.run(
         `INSERT INTO link_meta (src, dst, weight, kind) VALUES (?, ?, ?, ?)
-         ON CONFLICT(src, dst) DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
+         ON CONFLICT ${onConflictTarget(tx.dialect, "src", "dst")} DO UPDATE SET weight = excluded.weight, kind = excluded.kind`,
         [src, dst, meta.weight, meta.kind],
       );
     } else {
@@ -2391,7 +2391,7 @@ async function refreshCitedByTasks(tx: Storage, targetIds: Iterable<string>): Pr
        )
        FROM concepts c
        WHERE c.id = ?
-       ON CONFLICT(concept_id) DO UPDATE SET
+       ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET
          cited_by_tasks = excluded.cited_by_tasks`,
       [targetId],
     );
@@ -2526,7 +2526,7 @@ export async function putConcept(
     `INSERT INTO concepts (id, type, title, description, resource, tags, timestamp, extra, body,
        status, author, version, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET type = excluded.type, title = excluded.title,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "id")} DO UPDATE SET type = excluded.type, title = excluded.title,
        description = excluded.description, resource = excluded.resource, tags = excluded.tags,
        timestamp = excluded.timestamp, extra = excluded.extra, body = excluded.body,
        status = excluded.status, author = excluded.author, version = excluded.version,

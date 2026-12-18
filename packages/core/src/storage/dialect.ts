@@ -128,3 +128,18 @@ export function utf8ByteLength(dialect: Dialect, expr: string): string {
 export function sumInt(_dialect: Dialect, expr: string): string {
   return `CAST(COALESCE(SUM(${expr}), 0) AS BIGINT)`;
 }
+
+/**
+ * Formats an `ON CONFLICT (...)` target column list across SQLite and PostgreSQL.
+ *
+ * PostgreSQL's multi-tenant schema (`018_multi_tenant_rls`) prefixes every PRIMARY KEY
+ * and UNIQUE constraint with `tenant_id`, so explicit conflict targets prepend
+ * `tenant_id` on PostgreSQL while leaving SQLite targets unchanged.
+ */
+export function onConflictTarget(dialect: Dialect, ...columns: readonly string[]): string {
+  if (columns.length === 0) {
+    throw new Error("ON CONFLICT target must contain at least one column");
+  }
+  const cols = dialect === "postgres" ? ["tenant_id", ...columns] : columns;
+  return `(${cols.join(", ")})`;
+}

@@ -39,7 +39,7 @@ export async function readDeskId(storage: Storage): Promise<string | undefined> 
 
 /**
  * Returns the persistent `desk_id`, lazily creating it in a race-safe way
- * (`INSERT ... ON CONFLICT(key) DO NOTHING` then re-read) if the key is missing
+ * (`INSERT ... ON CONFLICT DO NOTHING` then re-read) if the key is missing
  * on a writable storage handle. Never writes when the key already exists.
  */
 export async function ensureDeskId(
@@ -53,7 +53,7 @@ export async function ensureDeskId(
   const candidate = generateDeskId(random);
   await storage.run(
     `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO NOTHING`,
+     ON CONFLICT DO NOTHING`,
     [DESK_ID_SETTING_KEY, candidate, clock.now()],
   );
   const persisted = await readDeskId(storage);

@@ -1,6 +1,7 @@
 import { type Clock, systemClock } from "../clock.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import {
   type AclAccess,
@@ -95,7 +96,7 @@ export class AclService {
       await tx.run(
         `INSERT INTO acl (actor, prefix, access)
          VALUES (?, ?, ?)
-         ON CONFLICT (actor, prefix) DO UPDATE SET access = excluded.access`,
+         ON CONFLICT ${onConflictTarget(tx.dialect, "actor", "prefix")} DO UPDATE SET access = excluded.access`,
         [ref.id, normalizedPrefix, validAccess],
       );
       return {
@@ -201,7 +202,7 @@ export class AclService {
     const value = enabled ? "on" : "off";
     await this.#storage.run(
       `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+       ON CONFLICT ${onConflictTarget(this.#storage.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       [ACL_BODY_REDACTION_SETTING_KEY, value, this.#clock.now()],
     );
     return enabled;

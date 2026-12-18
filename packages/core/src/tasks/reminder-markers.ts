@@ -1,3 +1,4 @@
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { isFinished } from "./state.js";
 import { sameTaskTime } from "./time.js";
@@ -46,7 +47,7 @@ export async function upsertTaskTimeMarker(
 ): Promise<void> {
   await tx.run(
     `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     [key, value, now],
   );
 }

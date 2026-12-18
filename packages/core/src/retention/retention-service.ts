@@ -5,6 +5,7 @@ import {
   reconstructRevisionBodies,
 } from "../concepts/revisions.js";
 import { LoredeskError } from "../errors.js";
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { writeEventsArchiveFile } from "./archive-fs.js";
 import {
@@ -565,7 +566,7 @@ export class RetentionService {
     const now = this.#clock.now();
     await this.#storage.run(
       `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+       ON CONFLICT ${onConflictTarget(this.#storage.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
       [RETENTION_CONFIG_SETTING_KEY, JSON.stringify(next), now],
     );
     return next;
@@ -859,7 +860,7 @@ export class RetentionService {
 
       await tx.run(
         `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+         ON CONFLICT ${onConflictTarget(tx.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
         [RETENTION_LAST_RUN_SETTING_KEY, JSON.stringify(summary), now],
       );
 

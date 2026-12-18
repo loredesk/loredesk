@@ -486,6 +486,7 @@ export {
   jsonExtractText,
   likeInsensitive,
   linksOrderColumn,
+  onConflictTarget,
   stringPosition,
   sumInt,
   utf8ByteLength,
