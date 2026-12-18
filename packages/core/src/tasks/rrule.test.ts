@@ -333,8 +333,9 @@ describe("RRULE parsing and nextOccurrence", () => {
       "FREQ=DAILY;COUNT=-2",
       "FREQ=DAILY;COUNT=2;UNTIL=2026-12-31", // COUNT + UNTIL
       "FREQ=DAILY;UNTIL=20260230",
-      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00+02:00",
-      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00",
+      "FREQ=DAILY;UNTIL=2026-05-02T25:00:00Z",
+      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00+25:00",
+      "FREQ=DAILY;UNTIL=not-a-date",
       "FREQ=WEEKLY;BYDAY=1MO",
       "FREQ=WEEKLY;BYDAY=-1FR",
       "FREQ=MONTHLY;BYDAY=MO",
@@ -418,5 +419,95 @@ describe("RRULE parsing and nextOccurrence", () => {
       nextOccurrence(parseRrule("FREQ=YEARLY;INTERVAL=1000"), Date.parse("9500-01-01T00:00:00Z")),
     ).toBeUndefined();
     expect(nextOccurrence(parseRrule("FREQ=DAILY"), anchor2026, MAX_TASK_TIME_MS)).toBeUndefined();
+  });
+
+  it("supports timezone-aware UNTIL (date-only local end of day, zoneless local, explicit offset)", () => {
+    // Date-only UNTIL in Europe/Warsaw (CEST = UTC+2) means 2026-05-02 23:59:59.999 local = 21:59:59.999Z
+    const localDateUntil = parseRrule("FREQ=DAILY;UNTIL=2026-05-02", "Europe/Warsaw");
+    expect(localDateUntil.untilMs).toBe(Date.parse("2026-05-02T21:59:59.999Z"));
+    expect(
+      nextOccurrence(localDateUntil, Date.parse("2026-05-01T21:00:00Z"), undefined, "Europe/Warsaw")
+        ?.at,
+    ).toBe(Date.parse("2026-05-02T21:00:00Z"));
+    expect(
+      nextOccurrence(
+        localDateUntil,
+        Date.parse("2026-05-01T22:00:00Z"),
+        undefined,
+        "Europe/Warsaw",
+      ),
+    ).toBeUndefined();
+
+    // Zoneless UNTIL timestamp uses desk timezone when set; without one the pre-#85 grammar rejects it
+    const localTsUntil = parseRrule("FREQ=DAILY;UNTIL=2026-05-02T10:00:00", "Europe/Warsaw");
+    expect(localTsUntil.untilMs).toBe(Date.parse("2026-05-02T08:00:00.000Z"));
+    for (const rule of [
+      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00",
+      "FREQ=DAILY;UNTIL=20260502T100000",
+      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00+02:00",
+    ]) {
+      expect(() => parseRrule(rule), rule).toThrow(LoredeskError);
+    }
+
+    // Explicit offset / Z keeps its exact instant regardless of timezone
+    const offsetUntil = parseRrule(
+      "FREQ=DAILY;UNTIL=2026-05-02T10:00:00+02:00",
+      "America/New_York",
+    );
+    expect(offsetUntil.untilMs).toBe(Date.parse("2026-05-02T08:00:00.000Z"));
+    const utcUntil = parseRrule("FREQ=DAILY;UNTIL=2026-05-02T10:00:00Z", "Europe/Warsaw");
+    expect(utcUntil.untilMs).toBe(Date.parse("2026-05-02T10:00:00.000Z"));
+  });
+
+  it("computes local-calendar recurrence across spring-forward and fall-back DST transitions", () => {
+    const daily = parseRrule("FREQ=DAILY");
+
+    // Europe/Warsaw spring-forward (2026-03-29 02:00 -> 03:00): local 09:00 stays 09:00 (08:00Z -> 07:00Z)
+    expect(
+      nextOccurrence(daily, Date.parse("2026-03-28T08:00:00Z"), undefined, "Europe/Warsaw")?.at,
+    ).toBe(Date.parse("2026-03-29T07:00:00.000Z"));
+
+    // Europe/Warsaw fall-back (2026-10-25 03:00 -> 02:00): local 09:00 stays 09:00 (07:00Z -> 08:00Z)
+    expect(
+      nextOccurrence(daily, Date.parse("2026-10-24T07:00:00Z"), undefined, "Europe/Warsaw")?.at,
+    ).toBe(Date.parse("2026-10-25T08:00:00.000Z"));
+
+    // Spring-forward gap catch-up: daily at 02:30 local -> on 2026-03-29 it shifts to 03:30 CEST (01:30Z).
+    // Completing at 01:15Z (03:15 CEST) must NOT skip 2026-03-29!
+    expect(
+      nextOccurrence(
+        daily,
+        Date.parse("2026-03-28T01:30:00Z"),
+        Date.parse("2026-03-29T01:15:00Z"),
+        "Europe/Warsaw",
+      )?.at,
+    ).toBe(Date.parse("2026-03-29T01:30:00.000Z"));
+    // Completing at 01:30Z (exact shifted instant) skips to 2026-03-30 02:30 CEST (00:30Z)
+    expect(
+      nextOccurrence(
+        daily,
+        Date.parse("2026-03-28T01:30:00Z"),
+        Date.parse("2026-03-29T01:30:00Z"),
+        "Europe/Warsaw",
+      )?.at,
+    ).toBe(Date.parse("2026-03-30T00:30:00.000Z"));
+
+    // Fall-back overlap catch-up: daily at 02:30 local -> on 2026-10-25 earlier occurrence is 00:30Z (CEST).
+    // Completing during the second 02:15 (01:15Z CET) sees 00:30Z <= 01:15Z and advances to 2026-10-26 02:30 CET (01:30Z).
+    expect(
+      nextOccurrence(
+        daily,
+        Date.parse("2026-10-24T00:30:00Z"),
+        Date.parse("2026-10-25T01:15:00Z"),
+        "Europe/Warsaw",
+      )?.at,
+    ).toBe(Date.parse("2026-10-26T01:30:00.000Z"));
+
+    // WEEKLY BYDAY uses local weekday: 2026-06-01T01:00Z is Monday UTC, Sunday 21:00 in America/New_York
+    const weeklyMon = parseRrule("FREQ=WEEKLY;BYDAY=MO");
+    expect(
+      nextOccurrence(weeklyMon, Date.parse("2026-06-01T01:00:00Z"), undefined, "America/New_York")
+        ?.at,
+    ).toBe(Date.parse("2026-06-02T01:00:00.000Z"));
   });
 });

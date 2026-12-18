@@ -6,6 +6,7 @@ import {
   MAX_TASK_TIME_MS,
   makeUtcMs,
 } from "./time.js";
+import { floatingMsToUtcMs, localPartsToUtcMs, utcMsToFloatingMs } from "./timezone.js";
 
 export type RruleFreq = "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY";
 
@@ -28,6 +29,11 @@ export interface RruleNextOccurrence {
   at: number;
   /** Rule string for the next occurrence (COUNT decremented by 1 when present). */
   nextRule: string;
+}
+
+export interface RruleLocalNextOccurrence extends RruleNextOccurrence {
+  /** Floating local wall-clock timestamp (local calendar components packed into UTC ms). */
+  floatingAt: number;
 }
 
 /** Maximum accepted RRULE `INTERVAL` value (keeps normal anchor steps well within years 0000..9999). */
@@ -56,10 +62,12 @@ const WEEKDAY_TO_INDEX: Readonly<Record<string, number>> = {
 
 const COMPACT_DATE_RE = /^(\d{4})(\d{2})(\d{2})$/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const COMPACT_UTC_TS_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i;
-const ISO_UTC_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?Z$/i;
+const COMPACT_TS_RE = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/i;
+const ISO_TS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))?$/i;
 const POSITIVE_INT_RE = /^\d+$/;
 const SIGNED_INT_RE = /^-?\d+$/;
+const MAX_LOCAL_DST_SEARCH_STEPS = 10;
 
 function invalidRrule(raw: string, reason: string): LoredeskError {
   return new LoredeskError("INVALID_INPUT", `Invalid recur rule '${raw}': ${reason}`, {
@@ -67,14 +75,21 @@ function invalidRrule(raw: string, reason: string): LoredeskError {
   });
 }
 
-function parseUntil(raw: string): number | undefined {
+function parseUntil(raw: string, timeZone?: string): number | undefined {
   const compactDate = COMPACT_DATE_RE.exec(raw);
   if (compactDate) {
     const year = Number.parseInt(compactDate[1] ?? "", 10);
     const month = Number.parseInt(compactDate[2] ?? "", 10);
     const day = Number.parseInt(compactDate[3] ?? "", 10);
     if (!isValidCalendarDate(year, month, day)) return undefined;
-    return makeUtcMs(year, month, day, 23, 59, 59, 999);
+    const utcMs =
+      timeZone !== undefined
+        ? localPartsToUtcMs(
+            { year, month, day, hour: 23, minute: 59, second: 59, ms: 999 },
+            timeZone,
+          )
+        : makeUtcMs(year, month, day, 23, 59, 59, 999);
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
   const isoDate = ISO_DATE_RE.exec(raw);
@@ -83,10 +98,17 @@ function parseUntil(raw: string): number | undefined {
     const month = Number.parseInt(isoDate[2] ?? "", 10);
     const day = Number.parseInt(isoDate[3] ?? "", 10);
     if (!isValidCalendarDate(year, month, day)) return undefined;
-    return makeUtcMs(year, month, day, 23, 59, 59, 999);
+    const utcMs =
+      timeZone !== undefined
+        ? localPartsToUtcMs(
+            { year, month, day, hour: 23, minute: 59, second: 59, ms: 999 },
+            timeZone,
+          )
+        : makeUtcMs(year, month, day, 23, 59, 59, 999);
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
-  const compactTs = COMPACT_UTC_TS_RE.exec(raw);
+  const compactTs = COMPACT_TS_RE.exec(raw);
   if (compactTs) {
     const year = Number.parseInt(compactTs[1] ?? "", 10);
     const month = Number.parseInt(compactTs[2] ?? "", 10);
@@ -96,10 +118,17 @@ function parseUntil(raw: string): number | undefined {
     const second = Number.parseInt(compactTs[6] ?? "", 10);
     if (!isValidCalendarDate(year, month, day)) return undefined;
     if (hour > 23 || minute > 59 || second > 59) return undefined;
-    return makeUtcMs(year, month, day, hour, minute, second, 0);
+    const hasZone = compactTs[7] !== undefined;
+    // ASSUMPTION: without a desk timezone, UNTIL keeps the pre-#85 grammar (UTC timestamps end in Z).
+    if (!hasZone && timeZone === undefined) return undefined;
+    const utcMs =
+      !hasZone && timeZone !== undefined
+        ? localPartsToUtcMs({ year, month, day, hour, minute, second, ms: 0 }, timeZone)
+        : makeUtcMs(year, month, day, hour, minute, second, 0);
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
-  const isoTs = ISO_UTC_TS_RE.exec(raw);
+  const isoTs = ISO_TS_RE.exec(raw);
   if (isoTs) {
     const year = Number.parseInt(isoTs[1] ?? "", 10);
     const month = Number.parseInt(isoTs[2] ?? "", 10);
@@ -111,7 +140,25 @@ function parseUntil(raw: string): number | undefined {
     const ms = fracRaw !== undefined ? Number.parseInt(fracRaw.slice(0, 3).padEnd(3, "0"), 10) : 0;
     if (!isValidCalendarDate(year, month, day)) return undefined;
     if (hour > 23 || minute > 59 || second > 59) return undefined;
-    return makeUtcMs(year, month, day, hour, minute, second, ms);
+    const zoneStr = isoTs[8];
+    // ASSUMPTION: without a desk timezone, UNTIL keeps the pre-#85 grammar (zoneless and offset
+    // timestamps are rejected); with one, zoneless means local wall time and offsets keep their instant.
+    if (zoneStr?.toUpperCase() !== "Z" && timeZone === undefined) return undefined;
+    if (zoneStr === undefined && timeZone !== undefined) {
+      const utcMs = localPartsToUtcMs({ year, month, day, hour, minute, second, ms }, timeZone);
+      return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
+    }
+    let offsetMs = 0;
+    const signStr = isoTs[9];
+    if (signStr !== undefined) {
+      const offHour = Number.parseInt(isoTs[10] ?? "", 10);
+      const offMin = Number.parseInt(isoTs[11] ?? "", 10);
+      if (offHour > 23 || offMin > 59) return undefined;
+      const sign = signStr === "+" ? 1 : -1;
+      offsetMs = sign * (offHour * 60 + offMin) * 60_000;
+    }
+    const utcMs = makeUtcMs(year, month, day, hour, minute, second, ms) - offsetMs;
+    return isValidTaskTimeMs(utcMs) ? utcMs : undefined;
   }
 
   return undefined;
@@ -124,14 +171,15 @@ function parseUntil(raw: string): number | undefined {
  * - `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`
  * - `INTERVAL=<int 1..MAX_RRULE_INTERVAL>` (default 1, max 1000)
  * - `COUNT=<int 1..MAX_RRULE_COUNT>` (max 10000, mutually exclusive with `UNTIL`)
- * - `UNTIL=<date or UTC timestamp>` (date means end of that UTC day)
+ * - `UNTIL=<date or timestamp>` (date means end of that UTC day, or end of that local day when `timeZone` is set;
+ *   timestamps with `Z` or `±HH:MM` keep their instant; zoneless timestamps use `timeZone` or UTC)
  * - `BYDAY=<MO..SU list>` (only for `FREQ=WEEKLY`, up to 7 entries, no ordinal prefixes)
  * - `BYMONTHDAY=<1..31 or -31..-1 list>` (only for `FREQ=MONTHLY`, up to 62 entries)
  * - `WKST=MO` (accepted; any other value is rejected)
  *
  * Throws `LoredeskError("INVALID_INPUT", ..., { field: "recur" })` on invalid or unsupported rules.
  */
-export function parseRrule(text: string): Rrule {
+export function parseRrule(text: string, timeZone?: string): Rrule {
   if (typeof text !== "string" || text.length === 0) {
     throw invalidRrule(String(text), "RRULE must be a non-empty string");
   }
@@ -207,9 +255,9 @@ export function parseRrule(text: string): Rrule {
         break;
       }
       case "UNTIL": {
-        const parsed = parseUntil(val);
+        const parsed = parseUntil(val, timeZone);
         if (parsed === undefined) {
-          throw invalidRrule(text, `invalid UNTIL value '${val}' (expected date or UTC timestamp)`);
+          throw invalidRrule(text, `invalid UNTIL value '${val}' (expected date or timestamp)`);
         }
         untilMs = parsed;
         break;
@@ -286,9 +334,9 @@ export function parseRrule(text: string): Rrule {
 }
 
 /** Non-throwing variant of `parseRrule` for lenient paths such as imported tasks. */
-export function tryParseRrule(text: string): Rrule | undefined {
+export function tryParseRrule(text: string, timeZone?: string): Rrule | undefined {
   try {
-    return parseRrule(text);
+    return parseRrule(text, timeZone);
   } catch {
     return undefined;
   }
@@ -320,19 +368,7 @@ function resolveMonthDays(year: number, month: number, bymonthday: readonly numb
   return [...resolved].sort((a, b) => a - b);
 }
 
-/**
- * Computes the next occurrence strictly after `anchorMs` (and strictly after `afterMs` when
- * provided) in UTC milliseconds under `rule`.
- *
- * When `afterMs` is given (e.g. completion time `now`), occurrences `<= afterMs` are skipped so
- * late completions yield the first occurrence strictly in the future relative to `afterMs`.
- * Skipped occurrences do not consume `COUNT` (`COUNT` counts created tasks and decrements by 1).
- *
- * Returns `undefined` when the series has ended (`COUNT <= 1`, chosen occurrence exceeds `UNTIL`,
- * falls outside the valid 4-digit UTC year range `0000..9999`, or no valid calendar date matches
- * within bounded iteration limits).
- */
-export function nextOccurrence(
+function nextOccurrenceUtc(
   rule: Rrule,
   anchorMs: number,
   afterMs?: number,
@@ -511,4 +547,94 @@ export function nextOccurrence(
     rule.count !== undefined ? decrementCountInRaw(rule.raw, rule.count - 1) : rule.raw;
 
   return { at: nextAt, nextRule };
+}
+
+/**
+ * Computes the next occurrence on the local calendar in `timeZone` starting from a "floating"
+ * local wall-clock anchor (`anchorFloatingMs`, built with `makeUtcMs` from local components).
+ *
+ * `afterRealMs` (completion time `now`) and `rule.untilMs` are compared as real UTC instants,
+ * handling 23h spring-forward and 25h fall-back DST transitions without skipping future
+ * occurrences or double-consuming `COUNT`.
+ */
+export function nextLocalOccurrence(
+  rule: Rrule,
+  anchorFloatingMs: number,
+  afterRealMs: number | undefined,
+  timeZone: string,
+): RruleLocalNextOccurrence | undefined {
+  if (!isValidTaskTimeMs(anchorFloatingMs)) return undefined;
+  if (
+    afterRealMs !== undefined &&
+    (!Number.isFinite(afterRealMs) || afterRealMs > MAX_TASK_TIME_MS)
+  ) {
+    return undefined;
+  }
+  if (!Number.isSafeInteger(rule.interval) || rule.interval < 1) return undefined;
+  if (rule.count !== undefined && rule.count <= 1) return undefined;
+
+  // Strip untilMs for floating search; compare UNTIL against the real UTC instant once resolved.
+  const floatingRule: Rrule = {
+    raw: rule.raw,
+    freq: rule.freq,
+    interval: rule.interval,
+    ...(rule.count !== undefined ? { count: rule.count } : {}),
+    ...(rule.byday !== undefined ? { byday: rule.byday } : {}),
+    ...(rule.bymonthday !== undefined ? { bymonthday: rule.bymonthday } : {}),
+  };
+
+  let cursorFloating: number | undefined;
+  if (afterRealMs !== undefined) {
+    const afterFloating = utcMsToFloatingMs(afterRealMs, timeZone);
+    // Step back 24h in floating space so spring-forward gap shifts can never hide a future occurrence.
+    const probe = afterFloating - MS_PER_DAY;
+    if (probe > MAX_TASK_TIME_MS) return undefined;
+    cursorFloating = Math.max(anchorFloatingMs, probe);
+  }
+
+  for (let step = 0; step < MAX_LOCAL_DST_SEARCH_STEPS; step++) {
+    const candidate = nextOccurrenceUtc(floatingRule, anchorFloatingMs, cursorFloating);
+    if (!candidate) return undefined;
+    const candFloating = candidate.at;
+    const candRealMs = floatingMsToUtcMs(candFloating, timeZone);
+    if (!isValidTaskTimeMs(candRealMs)) return undefined;
+    if (afterRealMs === undefined || candRealMs > afterRealMs) {
+      if (rule.untilMs !== undefined && candRealMs > rule.untilMs) return undefined;
+      return { at: candRealMs, floatingAt: candFloating, nextRule: candidate.nextRule };
+    }
+    cursorFloating = candFloating;
+  }
+
+  return undefined;
+}
+
+/**
+ * Computes the next occurrence strictly after `anchorMs` (and strictly after `afterMs` when
+ * provided) in UTC milliseconds under `rule`.
+ *
+ * When `timeZone` is provided, recurrence steps on the local wall-clock calendar in `timeZone`
+ * (preserving local time across DST transitions and using local weekdays/dates) while comparing
+ * `afterMs` and `UNTIL` as real UTC instants.
+ *
+ * When `afterMs` is given (e.g. completion time `now`), occurrences `<= afterMs` are skipped so
+ * late completions yield the first occurrence strictly in the future relative to `afterMs`.
+ * Skipped occurrences do not consume `COUNT` (`COUNT` counts created tasks and decrements by 1).
+ *
+ * Returns `undefined` when the series has ended (`COUNT <= 1`, chosen occurrence exceeds `UNTIL`,
+ * falls outside the valid 4-digit UTC year range `0000..9999`, or no valid calendar date matches
+ * within bounded iteration limits).
+ */
+export function nextOccurrence(
+  rule: Rrule,
+  anchorMs: number,
+  afterMs?: number,
+  timeZone?: string,
+): RruleNextOccurrence | undefined {
+  if (timeZone === undefined) {
+    return nextOccurrenceUtc(rule, anchorMs, afterMs);
+  }
+  if (!isValidTaskTimeMs(anchorMs)) return undefined;
+  const anchorFloatingMs = utcMsToFloatingMs(anchorMs, timeZone);
+  const occ = nextLocalOccurrence(rule, anchorFloatingMs, afterMs, timeZone);
+  return occ ? { at: occ.at, nextRule: occ.nextRule } : undefined;
 }
