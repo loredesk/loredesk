@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Sleeper role and restrictive (`none`/`read`) path-prefix ACL rules are now mutually exclusive: `AclService.set` (`loredesk acl set ... none|read`) rejects actors holding the `sleeper` role with `INVALID_INPUT` (`write` rules remain allowed), `ActorService.grantRole` (plus `actor add --role sleeper` and `connect --role sleeper`) rejects actors with existing `none`/`read` ACL rules with `INVALID_INPUT`, and on legacy desks where a sleeper already has restrictive ACL rules, token-authenticated `sleep_begin` fails with `FORBIDDEN` instructing the host to remove the rules or revoke the role (#93).
 - Sleep `merge` now performs mechanical inbound Markdown-link and wikilink rewiring on the host across all non-draft, non-archived inbound concepts — including read-only and hidden concepts — inside the same single-transaction sleep change (preserving draft/archived skipping and draft-only mode semantics without revealing hidden inbound ids to the sleeper), while `sleep_apply` continues to reject ops directly targeting hidden (`NOT_FOUND`) or read-only (`FORBIDDEN`) concepts (#93).
 
+### Fixed
+
+- Web UI: outline icons now use a lighter, uniform stroke (1.4 instead of 2), status rings use 1.5, navigation icons render at 16 px for crisp 1:1 pixel mapping, and the Knowledge, Graph and Projects icons got small geometry adjustments.
+
 ## [0.2.2] - 2026-12-18
 
 ### Added
