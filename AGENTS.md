@@ -16,7 +16,7 @@ A tiny system of record for AI agents and humans: OKF knowledge concepts, projec
 3. **Adapters are thin.** MCP tools, REST routes and CLI commands only validate input, call a core service and map errors. Business logic lives in `packages/core` only.
 4. **One schema per contract.** Every tool/route input and output is a zod schema in `packages/core/src/contracts/`. MCP input schemas and REST validation are generated from the same schema. Never hand-write a second copy.
 5. **OKF conformance is non-negotiable.** Only `type` is required. Unknown frontmatter keys survive a round trip byte-for-byte in meaning. Broken links, unknown types and a missing `index.md` never fail an import.
-6. **Storage interface is async**, even though `node:sqlite` is sync. Cloudflare D1 (v0.3) is async and must slot in without touching core.
+6. **Storage interface is async**, even though `node:sqlite` is sync. PostgreSQL for Loredesk Cloud (v0.3) is async and must slot in without touching core.
 7. **Small dependencies.** Before adding a package, check if Node or an existing dependency already does it. Justify every new runtime dependency in the PR description.
 8. **Nothing is ever hard-deleted** from history. Deletes are tombstone revisions; archives are status changes.
 9. **Public-read redaction is mandatory.** Every new read path (REST `GET` endpoint, MCP read tool, or new field in a read response) must have a filtered anonymous version in `packages/core/src/public-read.ts` (or be explicitly denied to anonymous callers) and be covered by the table-driven anonymous contract test in `packages/server/src/public-read.contract.test.ts`.
