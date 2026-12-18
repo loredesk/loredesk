@@ -30,6 +30,20 @@ export interface WorkerEnv {
   LOREDESK_PUBLIC_RATE_LIMIT?: string;
   LOREDESK_TRUST_PROXY?: string;
   LOREDESK_TENANT_ID?: string;
+  /** Optional Cloud base domain for subdomain routing (e.g. `cloud.loredesk.dev`). */
+  LOREDESK_CLOUD_DOMAIN?: string;
+  /**
+   * Optional CORS origin policy (`"*"`, `"none"`, or comma-separated origins such as
+   * `"https://claude.ai,https://chatgpt.com"`). Defaults to `"*"`.
+   */
+  LOREDESK_CORS_ORIGINS?: string;
+  /** Enforce HTTPS on Cloud requests (`"true"` / `"false"`, defaults to `"true"`). */
+  LOREDESK_REQUIRE_HTTPS?: string;
+}
+
+/** Context passed to `TenantResolver` when per-desk routing resolved a desk slug. */
+export interface TenantResolverContext {
+  readonly deskSlug?: string;
 }
 
 /**
@@ -38,6 +52,17 @@ export interface WorkerEnv {
  * with HTTP 401 before opening any PostgreSQL connection.
  */
 export type TenantResolver = (
+  request: Request,
+  env: WorkerEnv,
+  context?: TenantResolverContext,
+) => string | null | undefined | Promise<string | null | undefined>;
+
+/**
+ * Maps a validated `desk-slug` (from subdomain or `/desks/<slug>/...`) to a `tenantId`.
+ * Ready for OAuth / control-plane desk lookup in #67; defaults to using `deskSlug` directly.
+ */
+export type DeskTenantResolver = (
+  deskSlug: string,
   request: Request,
   env: WorkerEnv,
 ) => string | null | undefined | Promise<string | null | undefined>;
@@ -57,15 +82,36 @@ export interface WorkerStorageConfig {
 export interface CreateCloudflareWorkerOptions {
   /**
    * Pluggable tenant resolver (e.g. OAuth/session/subdomain lookup in #67).
-   * Defaults to reading `env.LOREDESK_TENANT_ID` (never trusting arbitrary HTTP headers).
+   * When omitted, uses resolved `deskSlug` (via `resolveDeskTenant` or directly) or
+   * `env.LOREDESK_TENANT_ID` in single-tenant mode. Never trusts arbitrary HTTP headers.
    */
   resolveTenantId?: TenantResolver;
+  /**
+   * Optional mapper from validated `desk-slug` (from subdomain or `/desks/<slug>/...`) to `tenantId`.
+   * Used when `resolveTenantId` is not supplied.
+   */
+  resolveDeskTenant?: DeskTenantResolver;
+  /**
+   * Optional Cloud base domain enabling subdomain routing (`https://<desk-slug>.<cloudDomain>/mcp`).
+   * Overrides `env.LOREDESK_CLOUD_DOMAIN`.
+   */
+  cloudDomain?: string;
+  /**
+   * Enforce HTTPS on incoming Cloud requests (defaults to `env.LOREDESK_REQUIRE_HTTPS` or `true`).
+   * Set to `false` ONLY for local testing.
+   */
+  requireHttps?: boolean;
+  /**
+   * CORS origin policy: `"*"`, `[]` (disabled), or an allowlist of origins
+   * (e.g. `["https://claude.ai", "https://chatgpt.com"]`). Overrides `env.LOREDESK_CORS_ORIGINS`.
+   */
+  corsOrigins?: string | readonly string[];
   /** Override HTTP auth mode (defaults to `env.LOREDESK_AUTH_MODE` or `"token"`). */
   authMode?: AuthMode;
   defaultActor?: string;
   publicUrl?: string;
   publicRateLimit?: number;
-  /** Trust `CF-Connecting-IP` / `X-Forwarded-For` behind Cloudflare edge (default `true`). */
+  /** Trust `CF-Connecting-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` behind Cloudflare edge (default `true`). */
   trustProxy?: boolean;
   version?: string;
   clock?: Clock;
