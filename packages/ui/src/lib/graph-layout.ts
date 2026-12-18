@@ -1,5 +1,15 @@
 import Graph from "graphology";
-import type { GraphNode, GraphOutput } from "./types.js";
+import type {
+  AclAccess,
+  GraphAgentViewOutput,
+  GraphHealthOutput,
+  GraphHeatOutput,
+  GraphLastNightEdgeAction,
+  GraphLastNightNodeAction,
+  GraphLastNightOutput,
+  GraphNode,
+  GraphOutput,
+} from "./types.js";
 
 export interface SigmaNodeAttributes {
   label: string;
@@ -1696,4 +1706,319 @@ export function buildExploreGraph(
   }
 
   return graph;
+}
+
+// =========================================================================
+// Graph Mode Overlays (O(V + E) Map/Set passes over a cloned base graph)
+// =========================================================================
+
+export const LAST_NIGHT_NODE_COLORS: Record<GraphLastNightNodeAction, string> = {
+  added: "#10b981",
+  updated: "#3b82f6",
+  archived: "#64748b",
+  salience_up: "#f59e0b",
+  salience_down: "#f43f5e",
+};
+
+export const LAST_NIGHT_EDGE_COLORS: Record<GraphLastNightEdgeAction, string> = {
+  strengthened: "#10b981",
+  added: "#10b981",
+  weakened: "#f43f5e",
+  retyped: "#3b82f6",
+};
+
+export const HEALTH_OVERLAY_COLORS = {
+  orphan: "#f59e0b",
+  island: "#8b5cf6",
+  duplicate: "#f43f5e",
+  islandEdge: "#a78bfa",
+} as const;
+
+export const AGENT_ACCESS_COLORS: Record<AclAccess, { light: string; dark: string }> = {
+  write: { light: "#10b981", dark: "#34d399" },
+  read: { light: "#3b82f6", dark: "#60a5fa" },
+  none: { light: "#fca5a5", dark: "#7f1d1d" },
+};
+
+function lerpChannel(a: number, b: number, t: number): number {
+  return Math.round(a + (b - a) * t);
+}
+
+function rgbHex(r: number, g: number, b: number): string {
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
+/**
+ * Maps a normalized 0..1 heat score to a cool-to-hot gradient:
+ * slate (0.0) -> amber (0.35) -> orange (0.7) -> red (1.0).
+ */
+export function heatColor(heat: number, isDark = false): string {
+  const h = clamp01(heat);
+  const stops: readonly [number, [number, number, number]][] = isDark
+    ? [
+        [0, [71, 85, 105]], // slate-600
+        [0.35, [245, 158, 11]], // amber-500
+        [0.7, [249, 115, 22]], // orange-500
+        [1, [239, 68, 68]], // red-500
+      ]
+    : [
+        [0, [148, 163, 184]], // slate-400
+        [0.35, [245, 158, 11]], // amber-500
+        [0.7, [234, 88, 12]], // orange-600
+        [1, [220, 38, 38]], // red-600
+      ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const start = stops[i];
+    const end = stops[i + 1];
+    if (!start || !end) continue;
+    if (h >= start[0] && h <= end[0]) {
+      const span = end[0] - start[0] || 1;
+      const t = (h - start[0]) / span;
+      return rgbHex(
+        lerpChannel(start[1][0], end[1][0], t),
+        lerpChannel(start[1][1], end[1][1], t),
+        lerpChannel(start[1][2], end[1][2], t),
+      );
+    }
+  }
+  const last = stops[stops.length - 1];
+  return last ? rgbHex(last[1][0], last[1][1], last[1][2]) : "#dc2626";
+}
+
+function dimNodeColor(isDark: boolean): string {
+  return isDark ? "#334155" : "#d4d4dc";
+}
+
+function dimEdgeColor(isDark: boolean): string {
+  return isDark ? "#1e293b" : "#ebebf0";
+}
+
+/**
+ * Applies the "Last night" sleep overlay in O(V + E).
+ * Highlights added/updated/archived/salience-changed nodes and changed edges while dimming untouched items.
+ */
+export function applyLastNightOverlay(
+  base: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  data: GraphLastNightOutput,
+  isDark = false,
+): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const next = base.copy() as Graph<SigmaNodeAttributes, SigmaEdgeAttributes>;
+  const nodeActionById = new Map<string, GraphLastNightNodeAction>();
+  for (const item of data.nodes) {
+    nodeActionById.set(item.id, item.action);
+  }
+  const edgeActionByKey = new Map<string, GraphLastNightEdgeAction>();
+  for (const item of data.edges) {
+    edgeActionByKey.set(`${item.source}\0${item.target}`, item.action);
+    edgeActionByKey.set(`${item.target}\0${item.source}`, item.action);
+  }
+
+  const dimNode = dimNodeColor(isDark);
+  const dimEdge = dimEdgeColor(isDark);
+  const showChangedLabels = nodeActionById.size <= 150;
+
+  next.forEachNode((nodeId, attrs) => {
+    const action = nodeActionById.get(nodeId);
+    if (action) {
+      next.mergeNodeAttributes(nodeId, {
+        color: LAST_NIGHT_NODE_COLORS[action],
+        size: Math.max(attrs.size, 7),
+        zIndex: 10,
+        ...(showChangedLabels ? { showLabel: true } : {}),
+      });
+    } else {
+      next.mergeNodeAttributes(nodeId, {
+        color: dimNode,
+        zIndex: 0,
+        showLabel: false,
+      });
+    }
+  });
+
+  next.forEachEdge((edgeKey, attrs, source, target) => {
+    const action = edgeActionByKey.get(`${source}\0${target}`);
+    if (action) {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: LAST_NIGHT_EDGE_COLORS[action],
+        size: Math.max(attrs.size * 1.8, 2.2),
+      });
+    } else {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: dimEdge,
+        size: Math.min(attrs.size, 0.7),
+      });
+    }
+  });
+
+  return next;
+}
+
+/**
+ * Applies the "Health" mode overlay in O(V + E).
+ * Highlights orphans (amber dashed ring), small islands (violet), and duplicate pairs (rose).
+ */
+export function applyHealthOverlay(
+  base: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  data: GraphHealthOutput,
+  isDark = false,
+): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const next = base.copy() as Graph<SigmaNodeAttributes, SigmaEdgeAttributes>;
+  const orphanIds = new Set<string>();
+  for (const o of data.orphans) orphanIds.add(o.id);
+
+  const islandIds = new Set<string>();
+  for (const isl of data.islands) {
+    for (const n of isl.nodes) islandIds.add(n.id);
+  }
+
+  const duplicateIds = new Set<string>();
+  for (const dup of data.duplicates) {
+    duplicateIds.add(dup.a);
+    duplicateIds.add(dup.b);
+  }
+
+  const dimNode = dimNodeColor(isDark);
+  const dimEdge = dimEdgeColor(isDark);
+  const totalFlagged = orphanIds.size + islandIds.size + duplicateIds.size;
+  const labelFlagged = totalFlagged <= 150;
+
+  next.forEachNode((nodeId, attrs) => {
+    const isDup = duplicateIds.has(nodeId);
+    const isOrphan = orphanIds.has(nodeId) || attrs.orphan;
+    const isIsland = islandIds.has(nodeId);
+
+    if (isDup) {
+      next.mergeNodeAttributes(nodeId, {
+        color: HEALTH_OVERLAY_COLORS.duplicate,
+        shape: isOrphan ? "orphan" : "circle",
+        size: Math.max(attrs.size, 7.5),
+        zIndex: 12,
+        ...(labelFlagged ? { showLabel: true } : {}),
+      });
+    } else if (isOrphan) {
+      next.mergeNodeAttributes(nodeId, {
+        color: HEALTH_OVERLAY_COLORS.orphan,
+        shape: "orphan",
+        size: Math.max(attrs.size, 6.5),
+        zIndex: 10,
+        ...(labelFlagged ? { showLabel: true } : {}),
+      });
+    } else if (isIsland) {
+      next.mergeNodeAttributes(nodeId, {
+        color: HEALTH_OVERLAY_COLORS.island,
+        shape: "circle",
+        size: Math.max(attrs.size, 7),
+        zIndex: 9,
+        ...(labelFlagged ? { showLabel: true } : {}),
+      });
+    } else {
+      next.mergeNodeAttributes(nodeId, {
+        color: dimNode,
+        zIndex: 0,
+        showLabel: false,
+      });
+    }
+  });
+
+  next.forEachEdge((edgeKey, attrs, source, target) => {
+    if (islandIds.has(source) && islandIds.has(target)) {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: HEALTH_OVERLAY_COLORS.islandEdge,
+        size: Math.max(attrs.size * 1.4, 1.6),
+      });
+    } else {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: dimEdge,
+        size: Math.min(attrs.size, 0.7),
+      });
+    }
+  });
+
+  return next;
+}
+
+/**
+ * Applies the "Agent view" ACL overlay in O(V + E).
+ * Colors nodes by effective access: write (emerald), read (blue), none (muted red/dimmed).
+ */
+export function applyAgentViewOverlay(
+  base: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  data: GraphAgentViewOutput,
+  isDark = false,
+): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const next = base.copy() as Graph<SigmaNodeAttributes, SigmaEdgeAttributes>;
+  const accessById = new Map<string, AclAccess>();
+  for (const item of data.nodes) {
+    accessById.set(item.id, item.access);
+  }
+
+  const dimEdge = dimEdgeColor(isDark);
+  const liveEdge = isDark ? "#475569" : "#cbd5e1";
+
+  next.forEachNode((nodeId, attrs) => {
+    const access = accessById.get(nodeId) ?? "none";
+    const palette = AGENT_ACCESS_COLORS[access];
+    const color = isDark ? palette.dark : palette.light;
+    if (access === "none") {
+      next.mergeNodeAttributes(nodeId, {
+        color,
+        size: Math.max(3.5, attrs.size * 0.78),
+        zIndex: 0,
+        showLabel: false,
+      });
+    } else {
+      next.mergeNodeAttributes(nodeId, {
+        color,
+        zIndex: access === "write" ? 8 : 5,
+      });
+    }
+  });
+
+  next.forEachEdge((edgeKey, attrs, source, target) => {
+    const srcAccess = accessById.get(source) ?? "none";
+    const dstAccess = accessById.get(target) ?? "none";
+    if (srcAccess === "none" || dstAccess === "none") {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: dimEdge,
+        size: Math.min(attrs.size, 0.6),
+      });
+    } else {
+      next.mergeEdgeAttributes(edgeKey, {
+        color: liveEdge,
+      });
+    }
+  });
+
+  return next;
+}
+
+/**
+ * Applies the "Heat" usage overlay in O(V + E).
+ * Colors nodes on a cool-to-hot gradient and scales node size smoothly by heat score.
+ */
+export function applyHeatOverlay(
+  base: Graph<SigmaNodeAttributes, SigmaEdgeAttributes>,
+  data: GraphHeatOutput,
+  isDark = false,
+): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
+  const next = base.copy() as Graph<SigmaNodeAttributes, SigmaEdgeAttributes>;
+  const heatById = new Map<string, number>();
+  for (const item of data.nodes) {
+    heatById.set(item.id, clamp01(item.heat));
+  }
+
+  const largeGraph = next.order > 500;
+  const minSize = largeGraph ? 3.5 : 5;
+  const maxBoost = largeGraph ? 7.5 : 13;
+
+  next.forEachNode((nodeId) => {
+    const heat = heatById.get(nodeId) ?? 0;
+    next.mergeNodeAttributes(nodeId, {
+      color: heatColor(heat, isDark),
+      size: Number((minSize + heat * maxBoost).toFixed(2)),
+      zIndex: Math.round(heat * 10),
+    });
+  });
+
+  return next;
 }

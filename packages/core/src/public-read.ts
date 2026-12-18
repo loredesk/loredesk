@@ -53,6 +53,14 @@ import type {
 } from "./contracts/rest.js";
 import { LoredeskError } from "./errors.js";
 import type { ConceptStatus } from "./frontmatter.js";
+import type {
+  GraphHealthQuery,
+  GraphHealthResult,
+  GraphHeatQuery,
+  GraphHeatResult,
+  GraphLastNightQuery,
+  GraphLastNightResult,
+} from "./graph/graph-modes.js";
 import {
   folderOf,
   type GraphQuery,
@@ -3045,6 +3053,79 @@ export class PublicReadService {
       edges: result.edges.map((edge) => {
         if (edge.label === undefined) return edge;
         return { ...edge, label: ctx.redactText(edge.label) };
+      }),
+    };
+  }
+
+  async getGraphLastNight(query: GraphLastNightQuery = {}): Promise<GraphLastNightResult> {
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    const result = await this.#graph.getLastNight(query, {
+      excludeDrafts: true,
+      acl,
+      isHiddenLink: (url, fromId) => resolvesToDraft(url, fromId, ctx.draftCtx),
+    });
+    const sleep =
+      result.sleep === null
+        ? null
+        : result.sleep.report_id !== undefined && ctx.isHiddenTargetRef(result.sleep.report_id)
+          ? {
+              id: result.sleep.id,
+              change_id: result.sleep.change_id,
+              started_at: result.sleep.started_at,
+              ended_at: result.sleep.ended_at,
+            }
+          : result.sleep;
+    return {
+      ...result,
+      sleep,
+      nodes: result.nodes.map((node) => {
+        if (node.title === undefined) return node;
+        return { ...node, title: ctx.redactText(node.title) };
+      }),
+    };
+  }
+
+  async getGraphHealth(query: GraphHealthQuery = {}): Promise<GraphHealthResult> {
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    const result = await this.#graph.getHealth(query, {
+      excludeDrafts: true,
+      acl,
+      isHiddenLink: (url, fromId) => resolvesToDraft(url, fromId, ctx.draftCtx),
+    });
+    return {
+      ...result,
+      orphans: result.orphans.map((o) =>
+        o.title === undefined ? o : { ...o, title: ctx.redactText(o.title) },
+      ),
+      islands: result.islands.map((island) => ({
+        ...island,
+        nodes: island.nodes.map((n) =>
+          n.title === undefined ? n : { ...n, title: ctx.redactText(n.title) },
+        ),
+      })),
+      duplicates: result.duplicates.map((dup) => ({
+        ...dup,
+        ...(dup.a_title !== undefined ? { a_title: ctx.redactText(dup.a_title) } : {}),
+        ...(dup.b_title !== undefined ? { b_title: ctx.redactText(dup.b_title) } : {}),
+      })),
+    };
+  }
+
+  async getGraphHeat(query: GraphHeatQuery = {}): Promise<GraphHeatResult> {
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    const result = await this.#graph.getHeat(query, {
+      excludeDrafts: true,
+      acl,
+      allowedEventKindsSql: PUBLIC_EVENT_KINDS_SQL,
+    });
+    return {
+      ...result,
+      nodes: result.nodes.map((node) => {
+        if (node.title === undefined) return node;
+        return { ...node, title: ctx.redactText(node.title) };
       }),
     };
   }

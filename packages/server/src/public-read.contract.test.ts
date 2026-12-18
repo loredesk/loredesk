@@ -3,9 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  ANONYMOUS_ACL_ACTOR,
   createDesk,
   createFakeClock,
   ErrorEnvelopeSchema,
+  GraphHealthOutputSchema,
+  GraphHeatOutputSchema,
+  GraphLastNightOutputSchema,
   GraphOutputSchema,
   hashActorToken,
   openDatabase,
@@ -302,6 +306,8 @@ describe("public-read auth mode contract tests", () => {
       ["DELETE", "/api/v1/webhooks/wh_missing"],
       ["GET", "/api/v1/acl"],
       ["POST", "/api/v1/acl", { actor: "agent:writer", prefix: "", access: "none" }],
+      ["GET", "/api/v1/graph/agent-view"],
+      ["POST", "/api/v1/graph/health/fix", { action: "archive", id: "company/pricing" }],
       ["GET", "/api/v1/inbox"],
       ["GET", "/api/v1/export"],
     ];
@@ -1262,6 +1268,10 @@ describe("public-read auth mode contract tests", () => {
       "events",
       "actors",
       "graph",
+      "graph/last-night",
+      "graph/health",
+      "graph/agent-view",
+      "graph/heat",
       "inbox",
       "export",
       "webhooks",
@@ -1504,7 +1514,22 @@ describe("public-read auth mode contract tests", () => {
         expectedStatus: 404,
         echoesRequestedDraftId: true,
       },
+      { route: "graph/last-night", path: "/api/v1/graph/last-night", expectedStatus: 200 },
+      {
+        route: "graph/last-night",
+        path: "/api/v1/graph/last-night?include_archived=true",
+        expectedStatus: 200,
+      },
+      { route: "graph/health", path: "/api/v1/graph/health", expectedStatus: 200 },
+      {
+        route: "graph/health",
+        path: "/api/v1/graph/health?include_archived=true",
+        expectedStatus: 200,
+      },
+      { route: "graph/heat", path: "/api/v1/graph/heat", expectedStatus: 200 },
+      { route: "graph/heat", path: "/api/v1/graph/heat?window=all", expectedStatus: 200 },
       // explicitly denied GET routes
+      { route: "graph/agent-view", path: "/api/v1/graph/agent-view", expectedStatus: 403 },
       { route: "inbox", path: "/api/v1/inbox", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
@@ -4434,5 +4459,162 @@ describe("public-read auth mode contract tests", () => {
     const afterRevert = await fetchGraphs("?center=company/pricing");
     expect(afterRevert.anon.salience_ready).toBe(false);
     expect(afterRevert.authed.salience_ready).toBe(false);
+  });
+
+  it("enforces strict anonymous redaction on graph modes (last-night, health, heat) and denies agent-view & health/fix", async () => {
+    const clock = createFakeClock("2026-12-18T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock, sleep: { protect: "none" } });
+    cleanups.push(() => desk.close());
+
+    const owner = await desk.actors.addActor("human:owner", { name: "Owner", withToken: true });
+    await desk.actors.addActor("agent:night", { name: "Night Sleeper" });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.changes.write("human:owner", {
+      id: "public/guide",
+      type: "Guide",
+      title: "Public Guide referencing internal/secret-draft",
+      body: "Visible guide linking to [Ref](./ref.md) and [Secret](../secret/vault.md).",
+      status: "published",
+    });
+    await desk.changes.write("human:owner", {
+      id: "public/ref",
+      type: "Note",
+      title: "Public Ref",
+      body: "Visible ref.",
+      status: "published",
+    });
+    await desk.changes.write("human:owner", {
+      id: "public/orphan",
+      type: "Note",
+      title: "Public Orphan",
+      body: "Standalone public note.",
+      status: "published",
+    });
+    await desk.changes.write("human:owner", {
+      id: "internal/secret-draft",
+      type: "Note",
+      title: "Public Orphan",
+      body: "Draft duplicate with secret-draft-marker.",
+      status: "draft",
+    });
+    await desk.changes.write("human:owner", {
+      id: "secret/vault",
+      type: "Note",
+      title: "Public Orphan",
+      body: "ACL-hidden duplicate with secret-vault-marker.",
+      status: "published",
+    });
+
+    // Restrict anonymous visitors from secret/
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "secret/", "none");
+
+    // Seed private events (task.commented, sleep.due) on public/guide + high reads on secret/vault
+    await storage.run(
+      `INSERT INTO events (at, actor, kind, concept_id, payload)
+       VALUES (?, 'human:owner', 'task.commented', 'public/guide', '{"secret":"private-chatter"}')`,
+      [clock.now()],
+    );
+    await storage.run(
+      `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
+       VALUES ('secret/vault', 999, 0, ?, 50, 0.9)
+       ON CONFLICT(concept_id) DO UPDATE SET reads = 999, cited_by_tasks = 50, last_read_at = excluded.last_read_at`,
+      [clock.now()],
+    );
+    await storage.run(
+      `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
+       VALUES ('public/guide', 10, 0, ?, 0, 0.5)
+       ON CONFLICT(concept_id) DO UPDATE SET reads = 10, last_read_at = excluded.last_read_at`,
+      [clock.now()],
+    );
+
+    // Run a committed sleep touching both public and secret concepts
+    const begin = await desk.sleep.begin("agent:night");
+    await desk.sleep.apply("agent:night", {
+      sleep_id: begin.sleep_id,
+      ops: [
+        { op: "salience", id: "public/guide", value: 0.85, why: "internal-why-public" },
+        { op: "salience", id: "secret/vault", value: 0.95, why: "internal-why-secret" },
+        { op: "link", src: "public/guide", dst: "public/ref", weight: 0.9, why: "strong" },
+        { op: "link", src: "public/guide", dst: "secret/vault", weight: 0.9, why: "hidden-link" },
+      ],
+    });
+    const end = await desk.sleep.end("agent:night", {
+      sleep_id: begin.sleep_id,
+      commit: true,
+      summary: "SECRET_DREAM_NOTE_999",
+    });
+    expect(end.state).toBe("committed");
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    // 1. Denied routes return 403 PUBLIC_READ_ONLY
+    for (const [method, path, body] of [
+      ["GET", "/api/v1/graph/agent-view", undefined],
+      ["POST", "/api/v1/graph/health/fix", { action: "archive", id: "public/orphan" }],
+    ] as const) {
+      const res = await app.request(path, {
+        method,
+        ...(body !== undefined
+          ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+          : {}),
+      });
+      expect(res.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    // 2. Last night: zero leakage of secret/vault, internal/secret-draft, draft report_id, actor, or notes
+    const lnRes = await app.request("/api/v1/graph/last-night");
+    expect(lnRes.status).toBe(200);
+    const lnText = await lnRes.text();
+    expect(lnText).not.toContain("secret/vault");
+    expect(lnText).not.toContain("internal/secret-draft");
+    expect(lnText).not.toContain("SECRET_DREAM_NOTE_999");
+    expect(lnText).not.toContain("internal-why-");
+    expect(lnText).not.toContain("agent:night");
+    expect(lnText).not.toContain(end.report_id as string);
+    const lnData = GraphLastNightOutputSchema.parse(JSON.parse(lnText));
+    expect(lnData.sleep?.report_id).toBeUndefined();
+    expect(lnData.summary.salience_up).toBe(1); // only public/guide, not secret/vault
+    expect(lnData.summary.links_changed).toBe(1); // only public/guide -> public/ref
+    expect(lnData.summary.added).toBe(0); // draft dream journal excluded
+    expect(lnData.nodes.find((n) => n.id === "public/guide")?.title).toContain("[redacted]");
+
+    // 3. Health: zero leakage of draft or ACL-hidden duplicates/orphans/counts
+    const healthRes = await app.request("/api/v1/graph/health");
+    expect(healthRes.status).toBe(200);
+    const healthText = await healthRes.text();
+    expect(healthText).not.toContain("secret/vault");
+    expect(healthText).not.toContain("internal/secret-draft");
+    const healthData = GraphHealthOutputSchema.parse(JSON.parse(healthText));
+    expect(healthData.summary.total_nodes).toBe(3); // public/guide, public/ref, public/orphan
+    expect(healthData.summary.duplicate_count).toBe(0); // hidden/draft duplicates excluded
+    expect(healthData.summary.orphan_count).toBe(1);
+    expect(healthData.orphans[0]?.id).toBe("public/orphan");
+
+    // 4. Heat: max_raw & heat computed strictly over publicly visible nodes, private event kinds excluded
+    const heatRes = await app.request("/api/v1/graph/heat?window=30d");
+    expect(heatRes.status).toBe(200);
+    const heatText = await heatRes.text();
+    expect(heatText).not.toContain("secret/vault");
+    expect(heatText).not.toContain("internal/secret-draft");
+    const heatData = GraphHeatOutputSchema.parse(JSON.parse(heatText));
+    expect(heatData.total_nodes).toBe(3);
+    // Secret node's 999 reads must NOT inflate public max_raw!
+    expect(heatData.max_raw).toBeLessThan(100);
+    const publicGuideHeat = heatData.nodes.find((n) => n.id === "public/guide");
+    expect(publicGuideHeat?.heat).toBe(1);
+    expect(publicGuideHeat?.title).toContain("[redacted]");
+    // Private task.commented event is NOT counted for anonymous visitors, while owner sees it
+    const ownerHeat = GraphHeatOutputSchema.parse(
+      await (
+        await app.request("/api/v1/graph/heat?window=30d", {
+          headers: { authorization: `Bearer ${owner.token as string}` },
+        })
+      ).json(),
+    );
+    const ownerGuideHeat = ownerHeat.nodes.find((n) => n.id === "public/guide");
+    expect(ownerGuideHeat?.window_events ?? 0).toBeGreaterThan(publicGuideHeat?.window_events ?? 0);
   });
 });

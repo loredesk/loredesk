@@ -104,6 +104,9 @@ describe("anonymous ACL redaction surfaces (B2 D3 tasks, B3 /p/ routes)", () => 
       "/api/v1/tasks?limit=50",
       "/api/v1/search?q=zorblax",
       "/api/v1/concepts?limit=50",
+      "/api/v1/graph/last-night",
+      "/api/v1/graph/health",
+      "/api/v1/graph/heat",
     ]) {
       const res = await fetch(server.url + path);
       expect(res.status, path).toBe(200);

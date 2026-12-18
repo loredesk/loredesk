@@ -5,6 +5,13 @@ import type {
   ConceptListItem,
   DiffOutput,
   EventItem,
+  GraphAgentViewOutput,
+  GraphHealthFixInput,
+  GraphHealthFixOutput,
+  GraphHealthOutput,
+  GraphHeatOutput,
+  GraphHeatWindow,
+  GraphLastNightOutput,
   GraphOutput,
   HealthOutput,
   HistoryEntry,
@@ -157,6 +164,33 @@ export interface ApiClient {
     include_archived?: boolean;
     limit?: number;
   }): Promise<GraphOutput>;
+  graphLastNight(params?: {
+    sleep_id?: number;
+    include_archived?: boolean;
+    limit?: number;
+  }): Promise<GraphLastNightOutput>;
+  graphHealth(params?: {
+    folders?: string[];
+    types?: string[];
+    include_archived?: boolean;
+    limit?: number;
+    island_max_size?: number;
+  }): Promise<GraphHealthOutput>;
+  graphHealthFix(input: GraphHealthFixInput): Promise<GraphHealthFixOutput>;
+  graphAgentView(params?: {
+    actor?: string;
+    folders?: string[];
+    types?: string[];
+    include_archived?: boolean;
+    limit?: number;
+  }): Promise<GraphAgentViewOutput>;
+  graphHeat(params?: {
+    window?: GraphHeatWindow;
+    folders?: string[];
+    types?: string[];
+    include_archived?: boolean;
+    limit?: number;
+  }): Promise<GraphHeatOutput>;
 }
 
 export interface CreateApiClientOptions {
@@ -380,6 +414,73 @@ export function createApiClient(
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
       const q = qs.toString();
       return request<GraphOutput>("GET", `/api/v1/graph${q ? `?${q}` : ""}`);
+    },
+
+    graphLastNight: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.sleep_id !== undefined) qs.set("sleep_id", String(params.sleep_id));
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<GraphLastNightOutput>("GET", `/api/v1/graph/last-night${q ? `?${q}` : ""}`);
+    },
+
+    graphHealth: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.folders && params.folders.length > 0) {
+        qs.set("folders", params.folders.map((f) => (f === "" ? "(root)" : f)).join(","));
+      }
+      if (params.types && params.types.length > 0) {
+        qs.set("types", params.types.join(","));
+      }
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.island_max_size !== undefined) {
+        qs.set("island_max_size", String(params.island_max_size));
+      }
+      const q = qs.toString();
+      return request<GraphHealthOutput>("GET", `/api/v1/graph/health${q ? `?${q}` : ""}`);
+    },
+
+    graphHealthFix: (input) =>
+      request<GraphHealthFixOutput>("POST", "/api/v1/graph/health/fix", { body: input }),
+
+    graphAgentView: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.actor) qs.set("actor", params.actor);
+      if (params.folders && params.folders.length > 0) {
+        qs.set("folders", params.folders.map((f) => (f === "" ? "(root)" : f)).join(","));
+      }
+      if (params.types && params.types.length > 0) {
+        qs.set("types", params.types.join(","));
+      }
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<GraphAgentViewOutput>("GET", `/api/v1/graph/agent-view${q ? `?${q}` : ""}`);
+    },
+
+    graphHeat: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.window) qs.set("window", params.window);
+      if (params.folders && params.folders.length > 0) {
+        qs.set("folders", params.folders.map((f) => (f === "" ? "(root)" : f)).join(","));
+      }
+      if (params.types && params.types.length > 0) {
+        qs.set("types", params.types.join(","));
+      }
+      if (params.include_archived !== undefined) {
+        qs.set("include_archived", String(params.include_archived));
+      }
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<GraphHeatOutput>("GET", `/api/v1/graph/heat${q ? `?${q}` : ""}`);
     },
   };
 }

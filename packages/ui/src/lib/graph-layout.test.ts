@@ -1,15 +1,30 @@
 import { describe, expect, it } from "vitest";
 import {
+  AGENT_ACCESS_COLORS,
+  applyAgentViewOverlay,
+  applyHealthOverlay,
+  applyHeatOverlay,
+  applyLastNightOverlay,
   buildExploreGraph,
   buildFolderColorMap,
   buildLocalGraph,
   computeEdgeSize,
   computeNodeSize,
   folderColor,
+  HEALTH_OVERLAY_COLORS,
+  heatColor,
+  LAST_NIGHT_EDGE_COLORS,
+  LAST_NIGHT_NODE_COLORS,
   placeGraphLabels,
   wrapLabelText,
 } from "./graph-layout.js";
-import type { GraphOutput } from "./types.js";
+import type {
+  GraphAgentViewOutput,
+  GraphHealthOutput,
+  GraphHeatOutput,
+  GraphLastNightOutput,
+  GraphOutput,
+} from "./types.js";
 
 describe("graph-layout", () => {
   it("maps folders deterministically to colors, salience to node size, and weight to edge width", () => {
@@ -1038,5 +1053,245 @@ describe("graph-layout", () => {
         expect(overlaps).toBe(false);
       }
     }
+  });
+
+  it("applies Last night, Health, Agent view, and Heat overlays in O(V+E) without mutating the base graph", () => {
+    const baseData: GraphOutput = {
+      nodes: [
+        {
+          id: "company/a",
+          title: "Alpha",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          salience: 0.5,
+          reads: 10,
+          degree: 1,
+          orphan: false,
+        },
+        {
+          id: "company/b",
+          title: "Beta",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          salience: 0.5,
+          reads: 2,
+          degree: 1,
+          orphan: false,
+        },
+        {
+          id: "ops/orphan",
+          title: "Orphan",
+          type: "Note",
+          folder: "ops",
+          status: "published",
+          salience: 0.5,
+          reads: 0,
+          degree: 0,
+          orphan: true,
+        },
+        {
+          id: "secret/vault",
+          title: "Vault",
+          type: "Note",
+          folder: "secret",
+          status: "published",
+          salience: 0.5,
+          reads: 1,
+          degree: 0,
+          orphan: true,
+        },
+      ],
+      edges: [{ source: "company/a", target: "company/b", weight: 0.5 }],
+      truncated: false,
+      total_nodes: 4,
+      folders: ["company", "ops", "secret"],
+      types: ["Note"],
+      salience_ready: false,
+    };
+
+    const base = buildExploreGraph(baseData);
+    const origColorA = base.getNodeAttribute("company/a", "color");
+
+    // 1. Last night overlay
+    const lnData: GraphLastNightOutput = {
+      sleep: {
+        id: 1,
+        change_id: "c-5",
+        started_at: "2026-12-18T00:00:00Z",
+        ended_at: "2026-12-18T00:05:00Z",
+      },
+      nodes: [
+        {
+          id: "company/a",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          action: "added",
+          version: 1,
+        },
+        {
+          id: "company/b",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          action: "salience_up",
+          before_salience: 0.5,
+          after_salience: 0.85,
+          salience_delta: 0.35,
+        },
+      ],
+      edges: [
+        {
+          source: "company/a",
+          target: "company/b",
+          action: "strengthened",
+          before_weight: 0.5,
+          after_weight: 0.9,
+          before_kind: null,
+          after_kind: null,
+        },
+      ],
+      truncated: false,
+      total_nodes: 2,
+      summary: {
+        added: 1,
+        updated: 0,
+        archived: 0,
+        salience_up: 1,
+        salience_down: 0,
+        links_changed: 1,
+      },
+    };
+    const lnGraph = applyLastNightOverlay(base, lnData);
+    expect(lnGraph.getNodeAttribute("company/a", "color")).toBe(LAST_NIGHT_NODE_COLORS.added);
+    expect(lnGraph.getNodeAttribute("company/b", "color")).toBe(LAST_NIGHT_NODE_COLORS.salience_up);
+    expect(lnGraph.getNodeAttribute("ops/orphan", "zIndex")).toBe(0);
+    expect(lnGraph.getEdgeAttribute("company/a", "company/b", "color")).toBe(
+      LAST_NIGHT_EDGE_COLORS.strengthened,
+    );
+    // Base graph untouched
+    expect(base.getNodeAttribute("company/a", "color")).toBe(origColorA);
+
+    // 2. Health overlay
+    const healthData: GraphHealthOutput = {
+      orphans: [{ id: "ops/orphan", type: "Note", folder: "ops", status: "published", reads: 0 }],
+      islands: [
+        {
+          id: "company/a",
+          size: 2,
+          nodes: [
+            { id: "company/a", type: "Note", folder: "company", status: "published" },
+            { id: "company/b", type: "Note", folder: "company", status: "published" },
+          ],
+        },
+      ],
+      duplicates: [{ a: "company/a", b: "secret/vault", similarity: 1, reason: "same_title" }],
+      summary: {
+        total_nodes: 4,
+        orphan_count: 1,
+        island_count: 1,
+        island_node_count: 2,
+        duplicate_count: 1,
+      },
+    };
+    const healthGraph = applyHealthOverlay(base, healthData);
+    expect(healthGraph.getNodeAttribute("company/a", "color")).toBe(
+      HEALTH_OVERLAY_COLORS.duplicate,
+    );
+    expect(healthGraph.getNodeAttribute("company/b", "color")).toBe(HEALTH_OVERLAY_COLORS.island);
+    expect(healthGraph.getNodeAttribute("ops/orphan", "color")).toBe(HEALTH_OVERLAY_COLORS.orphan);
+    expect(healthGraph.getNodeAttribute("ops/orphan", "shape")).toBe("orphan");
+    expect(healthGraph.getEdgeAttribute("company/a", "company/b", "color")).toBe(
+      HEALTH_OVERLAY_COLORS.islandEdge,
+    );
+
+    // 3. Agent view overlay
+    const avData: GraphAgentViewOutput = {
+      actor: "agent:sales",
+      rules: [
+        { actor: "agent:sales", prefix: "company/", access: "write" },
+        { actor: "agent:sales", prefix: "ops/", access: "read" },
+        { actor: "agent:sales", prefix: "secret/", access: "none" },
+      ],
+      nodes: [
+        {
+          id: "company/a",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          access: "write",
+          matched_prefix: "company/",
+        },
+        {
+          id: "company/b",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          access: "write",
+          matched_prefix: "company/",
+        },
+        {
+          id: "ops/orphan",
+          type: "Note",
+          folder: "ops",
+          status: "published",
+          access: "read",
+          matched_prefix: "ops/",
+        },
+        {
+          id: "secret/vault",
+          type: "Note",
+          folder: "secret",
+          status: "published",
+          access: "none",
+          matched_prefix: "secret/",
+        },
+      ],
+      summary: { total_nodes: 4, write_count: 2, read_count: 1, none_count: 1 },
+      truncated: false,
+    };
+    const avGraph = applyAgentViewOverlay(base, avData, false);
+    expect(avGraph.getNodeAttribute("company/a", "color")).toBe(AGENT_ACCESS_COLORS.write.light);
+    expect(avGraph.getNodeAttribute("ops/orphan", "color")).toBe(AGENT_ACCESS_COLORS.read.light);
+    expect(avGraph.getNodeAttribute("secret/vault", "color")).toBe(AGENT_ACCESS_COLORS.none.light);
+
+    // 4. Heat overlay
+    const heatData: GraphHeatOutput = {
+      window: "30d",
+      since: "2026-11-18T00:00:00Z",
+      max_raw: 20,
+      nodes: [
+        {
+          id: "company/a",
+          type: "Note",
+          folder: "company",
+          status: "published",
+          heat: 1,
+          reads: 20,
+          window_events: 0,
+          cited_by_tasks: 0,
+        },
+        {
+          id: "ops/orphan",
+          type: "Note",
+          folder: "ops",
+          status: "published",
+          heat: 0,
+          reads: 0,
+          window_events: 0,
+          cited_by_tasks: 0,
+        },
+      ],
+      truncated: false,
+      total_nodes: 2,
+    };
+    const heatGraph = applyHeatOverlay(base, heatData, false);
+    expect(heatGraph.getNodeAttribute("company/a", "color")).toBe(heatColor(1, false));
+    expect(heatGraph.getNodeAttribute("ops/orphan", "color")).toBe(heatColor(0, false));
+    expect(heatGraph.getNodeAttribute("company/a", "size")).toBeGreaterThan(
+      heatGraph.getNodeAttribute("ops/orphan", "size"),
+    );
   });
 });

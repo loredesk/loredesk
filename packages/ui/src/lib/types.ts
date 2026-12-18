@@ -250,6 +250,209 @@ export interface GraphOutput {
   salience_ready: boolean;
 }
 
+export type GraphMode = "explore" | "last-night" | "health" | "agent-view" | "heat";
+
+export type GraphLastNightNodeAction =
+  "added" | "updated" | "archived" | "salience_up" | "salience_down";
+
+export type GraphLastNightEdgeAction = "strengthened" | "weakened" | "retyped" | "added";
+
+export interface GraphLastNightSleep {
+  id: number;
+  change_id: string;
+  started_at: string;
+  ended_at: string | null;
+  report_id?: string;
+}
+
+export interface GraphLastNightNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  action: GraphLastNightNodeAction;
+  version?: number;
+  before_salience?: number;
+  after_salience?: number;
+  salience_delta?: number;
+}
+
+export interface GraphLastNightEdge {
+  source: string;
+  target: string;
+  action: GraphLastNightEdgeAction;
+  before_weight: number | null;
+  after_weight: number | null;
+  before_kind: string | null;
+  after_kind: string | null;
+}
+
+export interface GraphLastNightSummary {
+  added: number;
+  updated: number;
+  archived: number;
+  salience_up: number;
+  salience_down: number;
+  links_changed: number;
+}
+
+export interface GraphLastNightOutput {
+  sleep: GraphLastNightSleep | null;
+  nodes: GraphLastNightNode[];
+  edges: GraphLastNightEdge[];
+  truncated: boolean;
+  total_nodes: number;
+  summary: GraphLastNightSummary;
+}
+
+export interface GraphHealthOrphan {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  reads: number;
+}
+
+export interface GraphHealthIslandNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+}
+
+export interface GraphHealthIsland {
+  id: string;
+  size: number;
+  nodes: GraphHealthIslandNode[];
+}
+
+export type GraphHealthDuplicateReason = "same_title" | "same_slug" | "similar_title";
+
+export interface GraphHealthDuplicate {
+  a: string;
+  b: string;
+  a_title?: string;
+  b_title?: string;
+  similarity: number;
+  reason: GraphHealthDuplicateReason;
+}
+
+export interface GraphHealthSummary {
+  total_nodes: number;
+  orphan_count: number;
+  island_count: number;
+  island_node_count: number;
+  duplicate_count: number;
+}
+
+export interface GraphHealthOutput {
+  orphans: GraphHealthOrphan[];
+  islands: GraphHealthIsland[];
+  duplicates: GraphHealthDuplicate[];
+  summary: GraphHealthSummary;
+}
+
+export type GraphHealthFixInput =
+  | {
+      action: "link";
+      source: string;
+      target: string;
+      label?: string;
+      message?: string;
+    }
+  | {
+      action: "archive";
+      id: string;
+      message?: string;
+    }
+  | {
+      action: "merge_duplicate";
+      keep: string;
+      archive: string;
+      message?: string;
+    };
+
+export type GraphHealthFixOutput =
+  | {
+      action: "link";
+      change_id: string;
+      source: string;
+      target: string;
+      already_linked: boolean;
+    }
+  | {
+      action: "archive";
+      change_id: string;
+      id: string;
+    }
+  | {
+      action: "merge_duplicate";
+      keep: string;
+      archive: string;
+      keep_change_id?: string;
+      archive_change_id: string;
+    };
+
+export type AclAccess = "none" | "read" | "write";
+
+export interface AclRule {
+  actor: string;
+  prefix: string;
+  access: AclAccess;
+}
+
+export interface GraphAgentViewNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  access: AclAccess;
+  matched_prefix: string | null;
+}
+
+export interface GraphAgentViewSummary {
+  total_nodes: number;
+  write_count: number;
+  read_count: number;
+  none_count: number;
+}
+
+export interface GraphAgentViewOutput {
+  actor: string;
+  rules: AclRule[];
+  nodes: GraphAgentViewNode[];
+  summary: GraphAgentViewSummary;
+  truncated: boolean;
+}
+
+export type GraphHeatWindow = "7d" | "30d" | "90d" | "all";
+
+export interface GraphHeatNode {
+  id: string;
+  title?: string;
+  type: string;
+  folder: string;
+  status: ConceptStatus;
+  heat: number;
+  reads: number;
+  window_events: number;
+  cited_by_tasks: number;
+  last_read_at?: string;
+}
+
+export interface GraphHeatOutput {
+  window: GraphHeatWindow;
+  since?: string;
+  max_raw: number;
+  nodes: GraphHeatNode[];
+  truncated: boolean;
+  total_nodes: number;
+}
+
 export interface WriteConceptInput {
   id: string;
   type: string;

@@ -116,7 +116,7 @@ export function createDesk(options: DeskOptions): Desk {
       : {}),
     ...(options.schedulerTickMs !== undefined ? { tickIntervalMs: options.schedulerTickMs } : {}),
   });
-  const graph = new GraphService({ storage: options.storage });
+  const graph = new GraphService({ storage: options.storage, clock, changes });
   const publicRead = new PublicReadService({
     storage: options.storage,
     clock,
