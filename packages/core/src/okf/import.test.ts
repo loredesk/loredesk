@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SearchService } from "../search/search-service.js";
-import { createTestDesk, errorCode, isPostgresTestDialect } from "../testing.js";
+import { createTestDesk, errorCode } from "../testing.js";
 import { importBundle, importFiles } from "./import.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
@@ -148,12 +148,9 @@ describe("importBundle (fixtures)", () => {
     });
 
     // FTS index is populated during import (Polish inflection works).
-    // Deferred to #63 (PostgreSQL FTS)
-    if (!isPostgresTestDialect()) {
-      const search = new SearchService({ storage: desk.storage });
-      const hits = await search.search({ query: "rabat" });
-      expect(hits.hits.some((h) => h.id === "ops/incidents/2026/outage-db")).toBe(true);
-    }
+    const search = new SearchService({ storage: desk.storage });
+    const hits = await search.search({ query: "rabat" });
+    expect(hits.hits.some((h) => h.id === "ops/incidents/2026/outage-db")).toBe(true);
   });
 
   it("imports plain-markdown folder with default and configurable type", async () => {

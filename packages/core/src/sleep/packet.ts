@@ -15,8 +15,15 @@ import {
   type ScratchScope,
   scratchNoteKey,
 } from "../scratch/scratch-service.js";
-import { normalizeText, parseQuery, trigramsOf, wordMatchExpression } from "../search/query.js";
-import type { Storage } from "../storage/types.js";
+import {
+  escapeLikePattern,
+  normalizeText,
+  parseQuery,
+  pgStemTsQuery,
+  trigramsOf,
+  wordMatchExpression,
+} from "../search/query.js";
+import type { SqlValue, Storage } from "../storage/types.js";
 
 /** Default maximum candidates returned per dream packet section. */
 export const DEFAULT_MAX_CANDIDATES = 25;
@@ -238,9 +245,103 @@ async function findNearDuplicatePartners(
   seed: NearDuplicateDoc,
   visibility?: AclVisibility,
 ): Promise<NearDuplicateDoc[]> {
-  // PostgreSQL FTS near-duplicate search is deferred to #63.
-  if (storage.dialect === "postgres") return [];
   const partners = new Map<string, NearDuplicateDoc>();
+
+  if (storage.dialect === "postgres") {
+    // 1. Trigram search on title terms catches similar titles, inflections and typos.
+    if (seed.title) {
+      const titleTerms = parseQuery(seed.title).filter((t) => [...t].length >= 3);
+      const grams = [...new Set(titleTerms.flatMap(trigramsOf))].slice(
+        0,
+        NEAR_DUPLICATE_MAX_FTS_TRIGRAMS,
+      );
+      if (grams.length > 0) {
+        const likeClause = `(${grams.map(() => "f.full_text LIKE ? ESCAPE '\\'").join(" OR ")})`;
+        const likeParams: SqlValue[] = grams.map((g) => `%${escapeLikePattern(g)}%`);
+        const rankExpr = `(${titleTerms.map(() => "public.word_similarity(?, f.title_text)").join(" + ")})`;
+        const triRows = visibility
+          ? (
+              await storage.all<NearDuplicateDoc>(
+                `SELECT c.id, c.title, c.description, c.body, c.status
+                 FROM concept_fts f
+                 JOIN concepts c ON c.id = f.concept_id
+                 WHERE ${likeClause}
+                   AND c.id <> ?
+                   AND c.status <> 'archived'
+                   AND c.type <> 'Task'
+                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+                 ORDER BY ${rankExpr} DESC, c.id ASC`,
+                [...likeParams, seed.id, ...titleTerms],
+              )
+            )
+              .filter((row) => visibility.canReadId(row.id))
+              .slice(0, NEAR_DUPLICATE_PARTNER_LIMIT)
+          : await storage.all<NearDuplicateDoc>(
+              `SELECT c.id, c.title, c.description, c.body, c.status
+               FROM concept_fts f
+               JOIN concepts c ON c.id = f.concept_id
+               WHERE ${likeClause}
+                 AND c.id <> ?
+                 AND c.status <> 'archived'
+                 AND c.type <> 'Task'
+                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+               ORDER BY ${rankExpr} DESC, c.id ASC
+               LIMIT ?`,
+              [...likeParams, seed.id, ...titleTerms, NEAR_DUPLICATE_PARTNER_LIMIT],
+            );
+        for (const row of triRows) {
+          partners.set(row.id, row);
+        }
+      }
+    }
+
+    // 2. Word search on title + description + capped body catches overlapping full-text terms.
+    const wordTerms = parseQuery(
+      [
+        seed.title ?? "",
+        seed.description ?? "",
+        seed.body.slice(0, NEAR_DUPLICATE_MAX_BODY_CHARS),
+      ].join(" "),
+    );
+    const stemQuery = pgStemTsQuery(wordTerms);
+    if (stemQuery !== undefined) {
+      const wordRows = visibility
+        ? (
+            await storage.all<NearDuplicateDoc>(
+              `SELECT c.id, c.title, c.description, c.body, c.status
+               FROM concept_fts f
+               JOIN concepts c ON c.id = f.concept_id
+               WHERE f.search_tsv @@ to_tsquery('simple', ?)
+                 AND c.id <> ?
+                 AND c.status <> 'archived'
+                 AND c.type <> 'Task'
+                 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+               ORDER BY ts_rank_cd('{0.1,0.3,0.5,1.0}', f.search_tsv, to_tsquery('simple', ?), 1) DESC, c.id ASC`,
+              [stemQuery, seed.id, stemQuery],
+            )
+          )
+            .filter((row) => visibility.canReadId(row.id))
+            .slice(0, NEAR_DUPLICATE_PARTNER_LIMIT)
+        : await storage.all<NearDuplicateDoc>(
+            `SELECT c.id, c.title, c.description, c.body, c.status
+             FROM concept_fts f
+             JOIN concepts c ON c.id = f.concept_id
+             WHERE f.search_tsv @@ to_tsquery('simple', ?)
+               AND c.id <> ?
+               AND c.status <> 'archived'
+               AND c.type <> 'Task'
+               AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.concept_id = c.id)
+             ORDER BY ts_rank_cd('{0.1,0.3,0.5,1.0}', f.search_tsv, to_tsquery('simple', ?), 1) DESC, c.id ASC
+             LIMIT ?`,
+            [stemQuery, seed.id, stemQuery, NEAR_DUPLICATE_PARTNER_LIMIT],
+          );
+      for (const row of wordRows) {
+        if (!partners.has(row.id)) partners.set(row.id, row);
+      }
+    }
+
+    return [...partners.values()].sort((a, b) => compareId(a.id, b.id));
+  }
 
   // 1. Trigram FTS on title terms catches similar titles, inflections and typos.
   if (seed.title) {

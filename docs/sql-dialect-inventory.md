@@ -2,7 +2,7 @@
 
 This document catalogs every SQLite-specific SQL construct, schema DDL detail, and runtime database assumption across Loredesk. It serves as the implementation checklist for PostgreSQL support (#61, #62, #63) while keeping SQLite behavior unchanged.
 
-> **Status (after #61 & #62):** All non-FTS runtime SQL incompatibilities are resolved. #61 shipped `PostgresStorage` (`pg.Pool`, `?` -> `$n` translation, `int8` safe-integer parsing, `RETURNING id` + savepoint-guarded fallback, pooled transactions/savepoints, and bundled PostgreSQL migrations `001`..`017`). #62 added portable dialect helpers (`packages/core/src/storage/dialect.ts`: `jsonExtractText`, `jsonArrayElements`, `jsonArrayContains`, `likeInsensitive`, `linksOrderColumn`, `stringPosition`, `utf8ByteLength`, `sumInt`), rewrote `INSERT OR IGNORE` to `ON CONFLICT DO NOTHING`, `GROUP BY` / `SELECT DISTINCT` queries, `links.ord` ordering, `recordReadStatsBatch` `BIGINT` casts, and the `task_deps` recursive CTE, and runs the full `packages/core` and `packages/server` test suites against PostgreSQL 17 in CI (`vitest.postgres.config.ts`). **Only FTS5 -> PostgreSQL `tsvector` + `pg_trgm` remains for #63.**
+> **Status (after #61, #62 & #63):** All SQLite-to-PostgreSQL dialect incompatibilities — including full-text and trigram search — are resolved. #61 shipped `PostgresStorage` (`pg.Pool`, `?` -> `$n` translation, `int8` safe-integer parsing, `RETURNING id` + savepoint-guarded fallback, pooled transactions/savepoints, and bundled PostgreSQL migrations `001`..`017`). #62 added portable dialect helpers (`packages/core/src/storage/dialect.ts`: `jsonExtractText`, `jsonArrayElements`, `jsonArrayContains`, `likeInsensitive`, `linksOrderColumn`, `stringPosition`, `utf8ByteLength`, `sumInt`), rewrote `INSERT OR IGNORE` to `ON CONFLICT DO NOTHING`, `GROUP BY` / `SELECT DISTINCT` queries, `links.ord` ordering, `recordReadStatsBatch` `BIGINT` casts, and the `task_deps` recursive CTE, and runs the full `packages/core` and `packages/server` test suites against PostgreSQL 17 in CI (`vitest.postgres.config.ts`). #63 implemented PostgreSQL full-text search (`concept_fts` with `simple` `tsvector` + GIN `ts_rank_cd` and `pg_trgm` GIN + `public.word_similarity` in `003_search_trigram.sql`, `fts-index.ts`, `query.ts`, `search-service.ts`, and `sleep/packet.ts`), re-enabled all FTS/search/sleep/ACL/public-read tests on PostgreSQL, and added the cross-engine golden corpus ranking parity suite (`search-parity.test.ts`).
 
 ## Audit Scope
 
@@ -19,13 +19,13 @@ Inspected all runtime code and SQL migrations (excluding unit/contract tests):
 
 | Category | Runtime Sites | Migrations | Status | Primary PostgreSQL Strategy |
 | --- | --- | --- | --- | --- |
-| `rowid` (`links` + FTS5) | 15 | 1 (`003`) | `links.ord` done (#61/#62); FTS5 deferred (#63) | `linksOrderColumn()` (`ord` on PG, `rowid` on SQLite); remove FTS5 `rowid` via PG search backend (#63) |
-| `json_each` / `json_extract` | 22 (1 `json_each`, 21 `json_extract` occurrences on 20 lines) | 1 (`003`) | Resolved (#62); `003` backfill deferred (#63) | `jsonExtractText()`, `jsonArrayElements()`, `jsonArrayContains()` (`::jsonb` `->>` / `#>>` / `jsonb_array_elements_text()`) |
+| `rowid` (`links` + FTS5) | 15 | 1 (`003`) | Resolved (#61/#62/#63) | `linksOrderColumn()` (`ord` on PG, `rowid` on SQLite); PostgreSQL `concept_fts` keyed directly by `concept_id` (#63) |
+| `json_each` / `json_extract` | 22 (1 `json_each`, 21 `json_extract` occurrences on 20 lines) | 1 (`003`) | Resolved (#62/#63) | `jsonExtractText()`, `jsonArrayElements()`, `jsonArrayContains()` (`::jsonb` `->>` / `#>>` / `jsonb_array_elements_text()`) + `003` backfill (#63) |
 | `INSERT OR IGNORE` | 7 | 2 (`007`) | Resolved (#61/#62) | Portable `INSERT INTO ... ON CONFLICT DO NOTHING` |
 | `LIKE` semantics | 4 | 0 | Resolved (#62) | `likeInsensitive()` (`LIKE` on SQLite, `ILIKE` on PG) with explicit `ESCAPE` support |
 | `lastInsertRowid` | 2 callers + `Storage` | — | Resolved (#61/#62) | `RETURNING id` in `openChange` and `PostgresStorage.run()` (with savepoint-guarded fallback for `id`-less tables) |
-| FTS5 (`MATCH`, `bm25`, virtual tables) | 10 + `open.ts` | 2 (`001`, `003`) | **Deferred to #63** | Pluggable PG search backend: `tsvector` + GIN (`ts_rank_cd`) and `pg_trgm` + GIN |
-| SQLite-only scalar/aggregate functions | 7 (5 `instr`, 2 `CAST AS BLOB`) | 1 (`group_concat` in `003`) | Resolved (#62); `003` deferred (#63) | `stringPosition()` (`strpos`), `utf8ByteLength()` (`octet_length`), `sumInt()` (`CAST(COALESCE(SUM(...), 0) AS BIGINT)`) |
+| FTS5 (`MATCH`, `bm25`, virtual tables) | 10 + `open.ts` | 2 (`001`, `003`) | Resolved (#63) | PostgreSQL `concept_fts`: `simple` `tsvector` + GIN (`ts_rank_cd`) and `pg_trgm` + GIN (`public.word_similarity`) |
+| SQLite-only scalar/aggregate functions | 7 (5 `instr`, 2 `CAST AS BLOB`) | 1 (`group_concat` in `003`) | Resolved (#62/#63) | `stringPosition()` (`strpos`), `utf8ByteLength()` (`octet_length`), `sumInt()` (`CAST(COALESCE(SUM(...), 0) AS BIGINT)`), `string_agg()` in `003` (#63) |
 | `GROUP BY` / `SELECT DISTINCT` strictness | 4 failing (2 `GROUP BY`, 2 `SELECT DISTINCT`) + 2 PK-covered `GROUP BY` | 0 | Resolved (#62) | Included LEFT JOIN columns in `GROUP BY`; rewrote `SELECT DISTINCT ... ORDER BY` to `GROUP BY ... ORDER BY MIN(...)` |
 | `?` placeholders -> `$1..$n` | All parameterized queries | — | Resolved (#61) | Lexer-based `?` -> `$n` rewriter in `PostgresStorage` (`postgres-sql.ts`) |
 | `PRAGMA` & direct `DatabaseSync` | 2 files (`sqlite.ts`, `desk-id.ts`) | — | Resolved (#61) | `pg.Pool` connection setup (`lock_timeout`, `statement_timeout`); `desk-id.ts` file reader remains SQLite-only |
@@ -252,23 +252,22 @@ SQLite FTS5 (`CREATE VIRTUAL TABLE ... USING fts5(...)`, `content=''`, `contentl
 | --- | --- | --- |
 | `packages/core/src/storage/open.ts` | `openDatabase` (L205-211) | Matches `/no such module: fts5/` to emit a Node 22.16+ diagnostic error |
 
-### PostgreSQL Strategy for #61
+### PostgreSQL Implementation (Resolved in #63)
 
-`SearchService` already separates retrieval behind the `Retriever` interface (`SearchOptions.retrievers`), making PostgreSQL search a clean backend swap:
-
-1. **Schema**:
-   - Enable `CREATE EXTENSION IF NOT EXISTS pg_trgm;`.
-   - Replace `concept_search` + `concepts_fts` + `concepts_fts_tri` with a single `concept_search_index` table keyed by `concept_id TEXT PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE`, storing:
-     - `search_vec TSVECTOR NOT NULL` (built with `setweight(to_tsvector('simple', fold(id)), 'A') || setweight(to_tsvector('simple', fold(title)), 'A') || setweight(to_tsvector('simple', fold(tags)), 'B') || setweight(to_tsvector('simple', fold(description)), 'C') || setweight(to_tsvector('simple', fold(body)), 'D')`), indexed with `GIN (search_vec)`.
-     - `folded_text TEXT NOT NULL` (concatenated `foldDiacritics(...)` fields) and `folded_title TEXT NOT NULL`, indexed with `GIN (folded_text gin_trgm_ops)` and `GIN (folded_title gin_trgm_ops)`.
-2. **Word retriever** (`pgWordRetriever`):
-   - Query `search_vec @@ to_tsquery('simple', $1)` with prefix terms (`term:*`, matching `stemPrefix()`), ordered by `ts_rank_cd('{0.1, 0.4, 0.5, 1.0}', search_vec, query) DESC, c.id ASC`.
-3. **Trigram retriever** (`pgTrigramRetriever`):
-   - Query `folded_text % $1` (or `word_similarity($1, folded_text)` / `similarity()`), ordered by `word_similarity($1, folded_text) DESC, c.id ASC`, preserving the existing TypeScript `trigramCoverage()` filter.
-4. **Sleep near-duplicate candidate lookup**:
-   - Extract `findNearDuplicatePartners`'s FTS5 queries in `packages/core/src/sleep/packet.ts` behind a pluggable search/candidate-lookup helper so SQLite keeps FTS5 and PostgreSQL queries `concept_search_index`.
-5. **Startup check**:
-   - Keep the `/no such module: fts5/` check scoped to SQLite `openDatabase()`. For PostgreSQL, check for `pg_trgm` availability at open/migration time with a clear actionable error message if the extension cannot be created.
+1. **Schema (`packages/core/src/storage/migrations/postgres/003_search_trigram.sql`)**:
+   - Serializes `CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;` under `pg_advisory_xact_lock(hashtext('loredesk_extension_pg_trgm'))` so parallel isolated-schema test workers never race on `pg_extension`.
+   - Creates `concept_fts` keyed by `concept_id TEXT COLLATE "C" PRIMARY KEY REFERENCES concepts(id) ON DELETE CASCADE` storing folded/lowercased `id_text`, `title_text`, `description_text`, `tags_text`, `body_text`, `full_text`, and `search_tsv TSVECTOR` (weighted `A` = title, `B` = description, `C` = tags + id, `D` = body under the `'simple'` config).
+   - Creates `GIN (search_tsv)` and `GIN (full_text public.gin_trgm_ops)` indexes and performs an idempotent `ON CONFLICT (concept_id) DO NOTHING` backfill from `concepts`.
+2. **Indexing (`packages/core/src/search/fts-index.ts`)**:
+   - Upserts normalized/diacritic-folded text and weighted `search_tsv` into `concept_fts` while maintaining `concept_search` parity with SQLite (`DELETE` on tombstone/null).
+3. **Word & Trigram Retrievers (`packages/core/src/search/query.ts`, `packages/core/src/search/search-service.ts`)**:
+   - `ftsWordRetriever` matches `f.search_tsv @@ to_tsquery('simple', ?)` using `pgStemTsQuery(terms)` and orders by `ts_rank_cd('{0.1,0.3,0.5,1.0}', f.search_tsv, to_tsquery('simple', exact), 1) + ts_rank_cd('{0.1,0.3,0.5,1.0}', f.search_tsv, to_tsquery('simple', stem), 1) DESC, c.id ASC` (2x exact-match boost, preserving `title > description > tags/id > body` field weights and SQL/JS ACL filtering).
+   - `ftsTrigramRetriever` filters candidates via `f.full_text LIKE ?` (escaped via `escapeLikePattern`) against the `public.gin_trgm_ops` index, ranks by field-weighted `public.word_similarity` with logarithmic length normalization, and applies the identical TypeScript `trigramCoverage(...) >= TRIGRAM_MIN_COVERAGE` post-filter and `limit * 2` scan cap.
+   - `reciprocalRankFusion` and pure-TS salience/recency/usage tie-breaking (`ranking.ts`) are shared unchanged across engines.
+4. **Sleep near-duplicate candidate lookup (`packages/core/src/sleep/packet.ts`)**:
+   - `findNearDuplicatePartners` queries `concept_fts` via bounded trigram `LIKE` + `public.word_similarity` on `title_text` and `search_tsv @@ to_tsquery('simple', ?)` + `ts_rank_cd` on full-text terms, respecting `visibility` and `NEAR_DUPLICATE_PARTNER_LIMIT`.
+5. **Cross-engine parity verification (`packages/core/src/search/search-parity.test.ts`)**:
+   - Golden corpus covering Polish diacritics, inflection, English docs, field-weight contrast, tags, multi-word queries, substrings, typos, filters, and salience tie-breaking runs on both SQLite and PostgreSQL with explicit parity thresholds.
 
 ---
 

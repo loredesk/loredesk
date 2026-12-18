@@ -8,7 +8,6 @@ import { importFiles } from "../okf/import.js";
 import { encodeScratchRef, hashScratchValue } from "../scratch/scratch-service.js";
 import { openDatabase } from "../storage/open.js";
 import type { Storage } from "../storage/types.js";
-import { isPostgresTestDialect } from "../testing.js";
 import { rewriteMarkdownLinks } from "./ops.js";
 import {
   COLD_AGE_DAYS,
@@ -130,148 +129,142 @@ describe("sleep dream packet and SleepService.begin", () => {
     });
   });
 
-  // Deferred to #63 (PostgreSQL FTS)
-  it.skipIf(isPostgresTestDialect())(
-    "computes near_duplicates bounded to changed non-task concepts with diacritic folding, ordering, and deduplication",
-    async () => {
-      const { desk, storage, clock } = await openTestDesk("2026-12-16T09:00:00.000Z");
+  it("computes near_duplicates bounded to changed non-task concepts with diacritic folding, ordering, and deduplication", async () => {
+    const { desk, storage, clock } = await openTestDesk("2026-12-16T09:00:00.000Z");
 
-      // Pre-existing pair written BEFORE since_change (neither side changed -> must not appear)
-      await desk.changes.write("agent:writer", {
-        id: "old/dup-a",
-        type: "Note",
-        title: "Legacy Handbook",
-        body: "Identical legacy onboarding handbook for engineering teams.",
-      });
-      await desk.changes.write("agent:writer", {
-        id: "old/dup-b",
-        type: "Note",
-        title: "Legacy Handbook",
-        body: "Identical legacy onboarding handbook for engineering teams.",
-      });
+    // Pre-existing pair written BEFORE since_change (neither side changed -> must not appear)
+    await desk.changes.write("agent:writer", {
+      id: "old/dup-a",
+      type: "Note",
+      title: "Legacy Handbook",
+      body: "Identical legacy onboarding handbook for engineering teams.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "old/dup-b",
+      type: "Note",
+      title: "Legacy Handbook",
+      body: "Identical legacy onboarding handbook for engineering teams.",
+    });
 
-      // Pre-existing concept that WILL be matched by a newly changed duplicate (one side changed -> appears)
-      await desk.changes.write("agent:writer", {
-        id: "company/pricing-polska",
-        type: "Policy",
-        title: "Polityka cenowa Łódź",
-        description: "Zasady rabatów dla klientów",
-        body: "Standardowy rabat do 10 procent dla klientów w Łódź.",
-      });
+    // Pre-existing concept that WILL be matched by a newly changed duplicate (one side changed -> appears)
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing-polska",
+      type: "Policy",
+      title: "Polityka cenowa Łódź",
+      description: "Zasady rabatów dla klientów",
+      body: "Standardowy rabat do 10 procent dla klientów w Łódź.",
+    });
 
-      // Archived concept with identical text (excluded)
-      await desk.changes.write("agent:writer", {
-        id: "company/pricing-archived",
-        type: "Policy",
-        title: "Polityka cenowa Łódź",
-        description: "Zasady rabatów dla klientów",
-        body: "Standardowy rabat do 10 procent dla klientów w Łódź.",
-        status: "archived",
-      });
+    // Archived concept with identical text (excluded)
+    await desk.changes.write("agent:writer", {
+      id: "company/pricing-archived",
+      type: "Policy",
+      title: "Polityka cenowa Łódź",
+      description: "Zasady rabatów dla klientów",
+      body: "Standardowy rabat do 10 procent dla klientów w Łódź.",
+      status: "archived",
+    });
 
-      const headBefore = await storage.get<{ head: number }>("SELECT MAX(id) AS head FROM changes");
-      const sinceChange = headBefore?.head ?? 0;
+    const headBefore = await storage.get<{ head: number }>("SELECT MAX(id) AS head FROM changes");
+    const sinceChange = headBefore?.head ?? 0;
 
-      // Newly changed concept very similar to company/pricing-polska (with ASCII folding)
-      await desk.changes.write("agent:writer", {
-        id: "sales/pricing-lodz",
-        type: "Policy",
-        title: "Polityka cenowa Lodz",
-        description: "Zasady rabatow dla klientow",
-        body: "Standardowy rabat do 10 procent dla klientow w Lodz.",
-      });
+    // Newly changed concept very similar to company/pricing-polska (with ASCII folding)
+    await desk.changes.write("agent:writer", {
+      id: "sales/pricing-lodz",
+      type: "Policy",
+      title: "Polityka cenowa Lodz",
+      description: "Zasady rabatow dla klientow",
+      body: "Standardowy rabat do 10 procent dla klientow w Lodz.",
+    });
 
-      // Two newly changed exact-duplicate concepts (both changed -> must be deduplicated, a < b)
-      await desk.changes.write("agent:writer", {
-        id: "guides/refund-z",
-        type: "Guide",
-        title: "Customer Refund Process",
-        body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
-      });
-      await desk.changes.write("agent:writer", {
-        id: "guides/refund-a",
-        type: "Guide",
-        title: "Customer Refund Process",
-        body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
-      });
+    // Two newly changed exact-duplicate concepts (both changed -> must be deduplicated, a < b)
+    await desk.changes.write("agent:writer", {
+      id: "guides/refund-z",
+      type: "Guide",
+      title: "Customer Refund Process",
+      body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "guides/refund-a",
+      type: "Guide",
+      title: "Customer Refund Process",
+      body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
+    });
 
-      // Partial near-duplicate (similarity between 0.5 and 1 -> ordered after exact 1.0 pairs)
-      await desk.changes.write("agent:writer", {
-        id: "guides/refund-b",
-        type: "Guide",
-        title: "Customer Refund Processes",
-        body: "Issue full refunds within fourteen days of purchase after manager verification.",
-      });
+    // Partial near-duplicate (similarity between 0.5 and 1 -> ordered after exact 1.0 pairs)
+    await desk.changes.write("agent:writer", {
+      id: "guides/refund-b",
+      type: "Guide",
+      title: "Customer Refund Processes",
+      body: "Issue full refunds within fourteen days of purchase after manager verification.",
+    });
 
-      // Task with identical title/body (tasks must be excluded from near_duplicates)
-      await desk.tasks.taskCreate("agent:writer", {
-        title: "Customer Refund Process",
-        body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
-      });
+    // Task with identical title/body (tasks must be excluded from near_duplicates)
+    await desk.tasks.taskCreate("agent:writer", {
+      title: "Customer Refund Process",
+      body: "Issue full refunds within fourteen days of purchase upon receipt verification.",
+    });
 
-      // Unrelated newly changed concept
-      await desk.changes.write("agent:writer", {
-        id: "company/office-wifi",
-        type: "Note",
-        title: "Office WiFi Credentials",
-        body: "Connect to GuestNetwork using the reception password.",
-      });
+    // Unrelated newly changed concept
+    await desk.changes.write("agent:writer", {
+      id: "company/office-wifi",
+      type: "Note",
+      title: "Office WiFi Credentials",
+      body: "Connect to GuestNetwork using the reception password.",
+    });
 
-      const headAfter = await storage.get<{ head: number }>("SELECT MAX(id) AS head FROM changes");
-      const packet = await computeDreamPacket({
-        storage,
-        since_change: sinceChange,
-        head_change: headAfter?.head ?? 0,
-        now: clock.now(),
-      });
+    const headAfter = await storage.get<{ head: number }>("SELECT MAX(id) AS head FROM changes");
+    const packet = await computeDreamPacket({
+      storage,
+      since_change: sinceChange,
+      head_change: headAfter?.head ?? 0,
+      now: clock.now(),
+    });
 
-      // Ordered by similarity desc, then canonical (a, b) asc:
-      // 1.0 ties: company/pricing-polska < guides/refund-a, followed by partial pairs (< 1.0).
-      expect(packet.near_duplicates.slice(0, 2)).toEqual([
-        {
-          a: "company/pricing-polska",
-          b: "sales/pricing-lodz",
-          a_draft: false,
-          b_draft: false,
-          similarity: 1,
-        },
-        {
-          a: "guides/refund-a",
-          b: "guides/refund-z",
-          a_draft: false,
-          b_draft: false,
-          similarity: 1,
-        },
-      ]);
-      expect(packet.near_duplicates.length).toBe(4);
-      expect(packet.near_duplicates[2]?.a).toBe("guides/refund-a");
-      expect(packet.near_duplicates[2]?.b).toBe("guides/refund-b");
-      expect(packet.near_duplicates[3]?.a).toBe("guides/refund-b");
-      expect(packet.near_duplicates[3]?.b).toBe("guides/refund-z");
-      expect(packet.near_duplicates[2]?.similarity).toBeGreaterThanOrEqual(
-        NEAR_DUPLICATE_THRESHOLD,
-      );
-      expect(packet.near_duplicates[2]?.similarity).toBeLessThan(1);
-      for (const pair of packet.near_duplicates) {
-        expect(pair.a < pair.b).toBe(true);
-        expect(pair.similarity).toBeGreaterThanOrEqual(NEAR_DUPLICATE_THRESHOLD);
-      }
+    // Ordered by similarity desc, then canonical (a, b) asc:
+    // 1.0 ties: company/pricing-polska < guides/refund-a, followed by partial pairs (< 1.0).
+    expect(packet.near_duplicates.slice(0, 2)).toEqual([
+      {
+        a: "company/pricing-polska",
+        b: "sales/pricing-lodz",
+        a_draft: false,
+        b_draft: false,
+        similarity: 1,
+      },
+      {
+        a: "guides/refund-a",
+        b: "guides/refund-z",
+        a_draft: false,
+        b_draft: false,
+        similarity: 1,
+      },
+    ]);
+    expect(packet.near_duplicates.length).toBe(4);
+    expect(packet.near_duplicates[2]?.a).toBe("guides/refund-a");
+    expect(packet.near_duplicates[2]?.b).toBe("guides/refund-b");
+    expect(packet.near_duplicates[3]?.a).toBe("guides/refund-b");
+    expect(packet.near_duplicates[3]?.b).toBe("guides/refund-z");
+    expect(packet.near_duplicates[2]?.similarity).toBeGreaterThanOrEqual(NEAR_DUPLICATE_THRESHOLD);
+    expect(packet.near_duplicates[2]?.similarity).toBeLessThan(1);
+    for (const pair of packet.near_duplicates) {
+      expect(pair.a < pair.b).toBe(true);
+      expect(pair.similarity).toBeGreaterThanOrEqual(NEAR_DUPLICATE_THRESHOLD);
+    }
 
-      // Direct scoring sanity check: partial overlap rounds to 3 decimals
-      const partial = computeNearDuplicateSimilarity(
-        { id: "a", title: "Pricing Policy", description: null, body: "Discounts up to 10 percent" },
-        {
-          id: "b",
-          title: "Pricing Policies",
-          description: null,
-          body: "Discounts up to 15 percent",
-        },
-      );
-      expect(partial).toBeGreaterThanOrEqual(NEAR_DUPLICATE_THRESHOLD);
-      expect(partial).toBeLessThan(1);
-      expect(Math.round(partial * 1000) / 1000).toBe(partial);
-    },
-  );
+    // Direct scoring sanity check: partial overlap rounds to 3 decimals
+    const partial = computeNearDuplicateSimilarity(
+      { id: "a", title: "Pricing Policy", description: null, body: "Discounts up to 10 percent" },
+      {
+        id: "b",
+        title: "Pricing Policies",
+        description: null,
+        body: "Discounts up to 15 percent",
+      },
+    );
+    expect(partial).toBeGreaterThanOrEqual(NEAR_DUPLICATE_THRESHOLD);
+    expect(partial).toBeLessThan(1);
+    expect(Math.round(partial * 1000) / 1000).toBe(partial);
+  });
 
   it("computes orphans excluding linked concepts, tasks, projects, and archived concepts", async () => {
     const { desk, storage, clock } = await openTestDesk();
@@ -560,10 +553,7 @@ describe("sleep dream packet and SleepService.begin", () => {
 
     expect(JSON.stringify(p1)).toBe(JSON.stringify(p2));
     expect(p1.changed).toHaveLength(2);
-    // Deferred to #63 (PostgreSQL FTS)
-    if (!isPostgresTestDialect()) {
-      expect(p1.near_duplicates).toHaveLength(2);
-    }
+    expect(p1.near_duplicates).toHaveLength(2);
     expect(p1.orphans).toHaveLength(2);
     expect(p1.broken_links).toHaveLength(2);
     expect(p1.hot).toHaveLength(2);
@@ -774,16 +764,13 @@ describe("sleep dream packet and SleepService.begin", () => {
     expect(packet.hot.find((c) => c.id === "kb/pub-dup")?.draft).toBe(false);
     expect(packet.stale.find((c) => c.id === "kb/draft-dup")?.draft).toBe(true);
     expect(packet.cold.find((c) => c.id === "kb/draft-orphan")?.draft).toBe(true);
-    // Deferred to #63 (PostgreSQL FTS)
-    if (!isPostgresTestDialect()) {
-      expect(packet.near_duplicates).toContainEqual({
-        a: "kb/draft-dup",
-        b: "kb/pub-dup",
-        a_draft: true,
-        b_draft: false,
-        similarity: 1,
-      });
-    }
+    expect(packet.near_duplicates).toContainEqual({
+      a: "kb/draft-dup",
+      b: "kb/pub-dup",
+      a_draft: true,
+      b_draft: false,
+      similarity: 1,
+    });
     expect(packet.broken_links).toEqual([
       { src: "kb/draft-dup", dst: "kb/no-target", src_draft: true },
       { src: "kb/pub-dup", dst: "kb/no-target", src_draft: false },
