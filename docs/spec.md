@@ -98,7 +98,7 @@ npx loredesk init --template maintainer  # open-source maintainer: triage, PR ch
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
 | `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders, plus an access-boundary note showing how to hide `finance/` and `health/` from shopping agents with `loredesk acl set` |
-| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (documentation; an example receiver in `examples/` is still on the roadmap; not a built-in inbound endpoint) |
+| `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (paired with the standalone example receiver in `examples/github-webhook/`; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
 | `support` | `product/`, `policies/`, `playbooks/`, `replies/`, `customers/` | `queue` → `ticket` | ask-a-human goodwill refund escalation (`blocks` relation) plus bug reproduction `depends_on` chain; recommends `--agent-writes draft` |
 | `sales` | `icp/`, `pipeline/`, `playbooks/`, `accounts/` | `pipeline` → `deal` → `step` | ICP, qualification criteria, discovery guide, objection handling, follow-up cadence, and ordered deal-step chain; recommends `--agent-writes draft` |
@@ -1307,6 +1307,13 @@ Slack notifications and thread-reply completion for blocking human tasks are pro
 - Verifies both Loredesk (`X-Loredesk-Timestamp` / `X-Loredesk-Signature`) and Slack (`X-Slack-Request-Timestamp` / `X-Slack-Signature`) HMAC-SHA256 signatures with replay windows, deduplicates at-least-once deliveries and Slack retries in a local JSON state file, escapes Slack mrkdwn control characters in task content, and applies SSRF protection on outbound calls (IP-pinned connections to vetted addresses, no redirects, bounded timeouts and retries; loopback/private targets only with `SLACK_RECEIVER_ALLOW_PRIVATE=1`). In token mode the receiver resolves the `LOREDESK_TOKEN` actor via `GET /api/v1/orient` at startup, requires it to be a `human:*` actor, and posts only blocking tasks assigned to that human.
 - When an agent creates an open blocking task for the configured `human:*` actor, the receiver posts it to Slack via `chat.postMessage`; when a human replies in that thread, the receiver claims and completes the task with the reply text as `result`, unblocking the waiting agent's task (`task.unblocked` in its `inbox`).
 
+#### Example GitHub webhook receiver (`examples/github-webhook`)
+
+Inbound GitHub webhook syncing and automatic task completion on PR merge are provided as a standalone, zero-dependency example receiver outside core in [`examples/github-webhook/`](../examples/github-webhook/README.md) (and [`docs/github-webhook.md`](github-webhook.md); not built into Loredesk server, CLI, or MCP):
+
+- Listens on `POST /github/webhook` (`Content-Type: application/json`) and `GET /healthz`, verifying `X-Hub-Signature-256` (`sha256=<HMAC-SHA256>`) over the exact raw request bytes with `crypto.timingSafeEqual` (never accepting SHA-1 `X-Hub-Signature`), enforcing configurable body size limits (`GITHUB_WEBHOOK_MAX_BODY_BYTES`, default 1 MiB), validating `X-GitHub-Event` and `X-GitHub-Delivery`, deduplicating deliveries in an atomic `0600` JSON state file, and applying IP-pinned SSRF protection with redirect rejection on outbound Loredesk REST calls (loopback/private targets only with `GITHUB_WEBHOOK_ALLOW_PRIVATE=1`). In token mode, resolves and verifies the `LOREDESK_TOKEN` actor via `GET /api/v1/orient` at startup.
+- Maps `ping` to `200 {"ok":true,"status":"pong"}`, upserts `issues`, `pull_request`, and default-branch (or `GITHUB_PUSH_BRANCHES`) `push` events as deterministic concepts under `github/<owner>/<repo>/...` via `GET` + `PUT /api/v1/concepts/{id}` with `If-Match`, and on `pull_request` close with `merged: true` finds linked Loredesk tasks (`tasks/t-xxxxxx` mentions or PR URL in `task.refs`), claims open tasks (`POST /api/v1/tasks/claim`), and marks them `done` (`PATCH /api/v1/tasks/{id}`) with the PR URL and merge SHA as `result`.
+
 ---
 
 ## REST API
@@ -1559,7 +1566,7 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 - [x] v0.1 (released) – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
 - [x] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), draft-only coverage of sleep, archive and delete, salience-aware ranking (as a search tie-breaker), reminders and recurring tasks, path-prefix ACL, outbound webhooks, GitHub webhook recipe concept in the `dev` template
-- [ ] Planned from the original v0.2 scope, not shipped in v0.2.0: optional hybrid vector search, history retention, graph modes (last night's sleep on the graph, health with fixes, agent view through ACL, usage heat), example GitHub webhook receiver in `examples/`, OKF export of salience and link weights/kinds
+- [ ] Planned from the original v0.2 scope, not shipped in v0.2.0: optional hybrid vector search, history retention, graph modes (last night's sleep on the graph, health with fixes, agent view through ACL, usage heat), OKF export of salience and link weights/kinds
 - [ ] v0.3 – Loredesk Cloud on Cloudflare (D1), ACL body redaction
 - [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)

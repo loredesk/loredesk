@@ -11,3 +11,6 @@ packages/cli/README.md
 .loredesk-slack-receiver.json
 .loredesk-slack-receiver.json.*.tmp
 examples/slack-receiver/*.tmp
+.loredesk-github-webhook.json
+.loredesk-github-webhook.json.*.tmp
+examples/github-webhook/*.tmp
