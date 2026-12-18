@@ -489,11 +489,13 @@ export {
   migrate,
 } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
+export { openPostgresStorage, type PostgresStorageOptions } from "./storage/postgres.js";
 export {
   countPlaceholders,
   hasReturningClause,
   isInsertStatement,
   normalizePostgresParams,
+  stripTrailingSemicolon,
   translatePlaceholders,
 } from "./storage/postgres-sql.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";

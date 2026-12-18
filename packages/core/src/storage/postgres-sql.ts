@@ -308,3 +308,29 @@ export function isInsertStatement(sql: string): boolean {
   }
   return false;
 }
+
+/**
+ * Strips trailing whitespace/comments and at most one trailing `;` outside
+ * string literals, quoted identifiers, and comments so clauses like
+ * `RETURNING id` can be appended safely.
+ */
+export function stripTrailingSemicolon(sql: string): string {
+  const len = sql.length;
+  let lastSigEnd = 0;
+  let prevSigEnd = 0;
+  let lastSigIsSemicolon = false;
+  let i = 0;
+
+  while (i < len) {
+    const token = scanNextToken(sql, i);
+    if (token.kind !== "whitespace" && token.kind !== "comment") {
+      prevSigEnd = lastSigEnd;
+      lastSigEnd = token.end;
+      lastSigIsSemicolon =
+        token.kind === "other" && token.end - i === 1 && sql.charCodeAt(i) === 59;
+    }
+    i = token.end;
+  }
+
+  return sql.slice(0, lastSigIsSemicolon ? prevSigEnd : lastSigEnd);
+}

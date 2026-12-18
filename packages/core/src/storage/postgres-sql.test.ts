@@ -4,6 +4,7 @@ import {
   hasReturningClause,
   isInsertStatement,
   normalizePostgresParams,
+  stripTrailingSemicolon,
   translatePlaceholders,
 } from "./postgres-sql.js";
 
@@ -204,5 +205,62 @@ describe("isInsertStatement", () => {
     expect(isInsertStatement('"INSERT" INTO t')).toBe(false);
     expect(isInsertStatement("-- INSERT INTO t")).toBe(false);
     expect(isInsertStatement("   ")).toBe(false);
+  });
+});
+
+describe("stripTrailingSemicolon", () => {
+  it("strips a single trailing semicolon along with surrounding whitespace and comments", () => {
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1);")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1)  ; \n\t ")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1) /* before */ ; -- after\n")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+    expect(
+      stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1) ; /* outer /* nested ; */ */"),
+    ).toBe("INSERT INTO t (a) VALUES ($1)");
+  });
+
+  it("strips trailing whitespace and comments even when no semicolon is present", () => {
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1)")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1)   -- trailing note")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1) /* comment; */  ")).toBe(
+      "INSERT INTO t (a) VALUES ($1)",
+    );
+  });
+
+  it("strips at most one trailing semicolon", () => {
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1);;")).toBe(
+      "INSERT INTO t (a) VALUES ($1);",
+    );
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES ($1) ; ; ")).toBe(
+      "INSERT INTO t (a) VALUES ($1) ;",
+    );
+  });
+
+  it("preserves semicolons inside literals and quoted identifiers", () => {
+    expect(stripTrailingSemicolon("SELECT ';'")).toBe("SELECT ';'");
+    expect(stripTrailingSemicolon("SELECT E'a\\';'")).toBe("SELECT E'a\\';'");
+    expect(stripTrailingSemicolon("SELECT $$;$$")).toBe("SELECT $$;$$");
+    expect(stripTrailingSemicolon("SELECT $tag$;$tag$")).toBe("SELECT $tag$;$tag$");
+    expect(stripTrailingSemicolon('SELECT "col;"')).toBe('SELECT "col;"');
+    expect(stripTrailingSemicolon("INSERT INTO t (a) VALUES (';');")).toBe(
+      "INSERT INTO t (a) VALUES (';')",
+    );
+  });
+
+  it("handles empty, whitespace-only, comment-only, and lone-semicolon inputs", () => {
+    expect(stripTrailingSemicolon("")).toBe("");
+    expect(stripTrailingSemicolon("   \n\t  ")).toBe("");
+    expect(stripTrailingSemicolon("-- comment only")).toBe("");
+    expect(stripTrailingSemicolon(";")).toBe("");
+    expect(stripTrailingSemicolon("  ;  -- end")).toBe("");
   });
 });
