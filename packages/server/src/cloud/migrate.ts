@@ -3,8 +3,19 @@ import {
   getBundledPostgresMigrations,
   migrate,
   openPostgresStorage,
+  type Storage,
   systemClock,
 } from "@loredesk/core";
+
+export interface MigrateCloudPostgresStorageConfig {
+  connectionString: string;
+  max: number;
+  idleTimeoutMillis: number;
+  tenantId: null;
+  schema?: string;
+  lockTimeoutMs?: number;
+  statementTimeoutMs?: number;
+}
 
 export interface MigrateCloudPostgresOptions {
   /** Direct PostgreSQL connection string (run out-of-band from deploy/CI, not through a Worker request). */
@@ -17,49 +28,59 @@ export interface MigrateCloudPostgresOptions {
   statementTimeoutMs?: number;
   /** Injectable clock for migration timestamps (defaults to `systemClock`). */
   clock?: Clock;
+  /** Optional storage factory (defaults to `openPostgresStorage`; useful for tests). */
+  storageFactory?: (config: MigrateCloudPostgresStorageConfig) => Storage;
 }
 
 export interface MigrateCloudPostgresResult {
-  /** Migration IDs applied during this run (empty when already up to date). */
   applied: string[];
-  /** Total number of bundled PostgreSQL migrations evaluated. */
   total: number;
 }
 
 /**
- * Out-of-band PostgreSQL migration runner for Loredesk Cloud deployments.
- *
- * Uses `tenantId: null` so DDL and schema_migrations management run with the migration role
- * outside any tenant RLS session. Never invoke this inside a Cloudflare Worker request handler.
+ * Applies all bundled PostgreSQL migrations (001–018) out-of-band against the Cloud database.
+ * Intended for deploy / CI jobs using a direct migration-role connection string — never called
+ * inside a Cloudflare Worker request handler.
  */
 export async function migrateCloudPostgres(
   options: MigrateCloudPostgresOptions,
 ): Promise<MigrateCloudPostgresResult> {
   const connectionString = options.connectionString.trim();
-  if (connectionString.length === 0) {
-    throw new RangeError("PostgreSQL connectionString must be non-empty");
+  if (!connectionString) {
+    throw new RangeError("migrateCloudPostgres requires a non-empty PostgreSQL connectionString.");
   }
 
   const clock = options.clock ?? systemClock;
   const migrations = getBundledPostgresMigrations();
-  const storage = openPostgresStorage({
+  const createStorage =
+    options.storageFactory ??
+    ((config: MigrateCloudPostgresStorageConfig) => openPostgresStorage(config));
+
+  const storage = createStorage({
     connectionString,
     max: 1,
     idleTimeoutMillis: 0,
     tenantId: null,
-    ...(options.schema !== undefined && options.schema.trim() !== ""
-      ? { schema: options.schema.trim() }
-      : {}),
+    ...(options.schema !== undefined ? { schema: options.schema } : {}),
     ...(options.lockTimeoutMs !== undefined ? { lockTimeoutMs: options.lockTimeoutMs } : {}),
     ...(options.statementTimeoutMs !== undefined
       ? { statementTimeoutMs: options.statementTimeoutMs }
       : {}),
   });
 
+  let migrationFailed = false;
   try {
     const applied = await migrate(storage, migrations, () => clock.now());
     return { applied, total: migrations.length };
+  } catch (error) {
+    migrationFailed = true;
+    throw error;
   } finally {
-    await storage.close();
+    if (migrationFailed) {
+      // Preserve the original migration error even if storage.close() also rejects.
+      await storage.close().catch(() => {});
+    } else {
+      await storage.close();
+    }
   }
 }

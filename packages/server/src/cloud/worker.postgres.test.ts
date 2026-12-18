@@ -6,6 +6,8 @@ import {
   openPostgresStorage,
   type Storage,
 } from "@loredesk/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { migrateCloudPostgres } from "./migrate.js";
 import type { CloudflareWorkerHandler, WorkerEnv, WorkerExecutionContext } from "./types.js";
@@ -1253,6 +1255,251 @@ describe.skipIf(!connectionString)(
       // Assert every single transaction ran on the exact same PostgreSQL backend process.
       expect(pids.length).toBe(7);
       expect(new Set(pids).size).toBe(1);
+    });
+
+    it("serves hosted remote MCP over HTTPS via subdomain and path-prefix with SDK StreamableHTTPClientTransport, CORS, WWW-Authenticate, and 2-desk RLS isolation", async () => {
+      const schema = await createMigratedSchema();
+      const tokenAlpha = await seedActorToken(schema, "alpha", "agent:alpha-bot", "Alpha Bot");
+      const tokenBeta = await seedActorToken(schema, "beta", "agent:beta-bot", "Beta Bot");
+
+      const worker = createCloudflareWorker({
+        cloudDomain: "cloud.loredesk.dev",
+        corsOrigins: ["https://claude.ai", "https://chatgpt.com"],
+        clock: createFakeClock("2026-12-18T15:00:00.000Z"),
+      });
+      const env: WorkerEnv = {
+        HYPERDRIVE: { connectionString: getRlsConnectionString() },
+        LOREDESK_POSTGRES_SCHEMA: schema,
+      };
+
+      const makeWorkerFetch =
+        (origin = "https://claude.ai"): typeof fetch =>
+        async (input, init) => {
+          const baseReq = input instanceof Request ? input : new Request(input, init);
+          const headers = new Headers(baseReq.headers);
+          headers.set("origin", origin);
+          const req = new Request(baseReq, { headers });
+          return worker.fetch(req, env, createNoopCtx());
+        };
+
+      // 1. Plain HTTP rejected with 426 Upgrade Required before auth/DB
+      const httpRes = await worker.fetch(
+        new Request("http://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            origin: "https://claude.ai",
+            authorization: `Bearer ${tokenAlpha}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(httpRes.status).toBe(426);
+      expect(httpRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
+
+      // 2. X-Forwarded-Proto: https honored when trustProxy is true (default), rejected when trustProxy is false
+      const untrustedWorker = createCloudflareWorker({
+        cloudDomain: "cloud.loredesk.dev",
+        trustProxy: false,
+      });
+      const untrustedHttp = await untrustedWorker.fetch(
+        new Request("http://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: { "x-forwarded-proto": "https" },
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(untrustedHttp.status).toBe(426);
+
+      // 3. CORS OPTIONS preflight succeeds before auth with required MCP headers
+      const preflightRes = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://chatgpt.com",
+            "access-control-request-method": "POST",
+            "access-control-request-headers": "Authorization, Content-Type, Mcp-Session-Id",
+          },
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(preflightRes.status).toBe(204);
+      expect(preflightRes.headers.get("access-control-allow-origin")).toBe("https://chatgpt.com");
+      expect(preflightRes.headers.get("access-control-allow-headers")).toContain("Mcp-Session-Id");
+      expect(preflightRes.headers.get("access-control-allow-headers")).toContain(
+        "MCP-Protocol-Version",
+      );
+      expect(preflightRes.headers.get("access-control-expose-headers")).toContain("Mcp-Session-Id");
+      expect(preflightRes.headers.get("vary")).toContain("Origin");
+
+      // 4. Token enforcement: missing and wrong tokens fail closed with 401 + WWW-Authenticate + CORS
+      const noTokenRes = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            origin: "https://claude.ai",
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(noTokenRes.status).toBe(401);
+      expect(noTokenRes.headers.get("www-authenticate")).toBe('Bearer realm="loredesk"');
+      expect(noTokenRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
+
+      const wrongTokenRes = await worker.fetch(
+        new Request("https://cloud.loredesk.dev/desks/alpha/mcp", {
+          method: "POST",
+          headers: {
+            origin: "https://claude.ai",
+            authorization: `Bearer ${tokenBeta}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(wrongTokenRes.status).toBe(401);
+      expect(wrongTokenRes.headers.get("www-authenticate")).toBe(
+        'Bearer realm="loredesk", error="invalid_token"',
+      );
+      expect(wrongTokenRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
+
+      // 5. E2E SDK Client over HTTPS subdomain (https://alpha.cloud.loredesk.dev/mcp)
+      const alphaSubClient = new Client({ name: "remote-subdomain-client", version: "1.0.0" });
+      const alphaSubTransport = new StreamableHTTPClientTransport(
+        new URL("https://alpha.cloud.loredesk.dev/mcp"),
+        {
+          fetch: makeWorkerFetch("https://claude.ai"),
+          requestInit: { headers: { authorization: `Bearer ${tokenAlpha}` } },
+        },
+      );
+      await alphaSubClient.connect(alphaSubTransport);
+      try {
+        const listed = await alphaSubClient.listTools();
+        const names = listed.tools.map((t) => t.name);
+        expect(names).toContain("write");
+        expect(names).toContain("read");
+        expect(names).toContain("search");
+        expect(names).toContain("task_create");
+
+        const writeResult = await alphaSubClient.callTool({
+          name: "write",
+          arguments: {
+            id: "cloud/alpha-secret",
+            type: "Guide",
+            title: "Alpha Remote MCP Secret",
+            body: "Confidential alphaonlymarker payload written over remote HTTPS MCP.",
+          },
+        });
+        expect(writeResult.isError).not.toBe(true);
+        const writeText = (writeResult.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(writeText).not.toContain('"tenant_id"');
+        expect(JSON.parse(writeText)).toMatchObject({ id: "cloud/alpha-secret", version: 1 });
+      } finally {
+        await alphaSubClient.close();
+      }
+
+      // 6. E2E SDK Client over HTTPS path-prefix (https://cloud.loredesk.dev/desks/alpha/mcp) reads & searches the same desk
+      const alphaPathClient = new Client({ name: "remote-path-client", version: "1.0.0" });
+      const alphaPathTransport = new StreamableHTTPClientTransport(
+        new URL("https://cloud.loredesk.dev/desks/alpha/mcp"),
+        {
+          fetch: makeWorkerFetch("https://chatgpt.com"),
+          requestInit: { headers: { authorization: `Bearer ${tokenAlpha}` } },
+        },
+      );
+      await alphaPathClient.connect(alphaPathTransport);
+      try {
+        const searchResult = await alphaPathClient.callTool({
+          name: "search",
+          arguments: { query: "alphaonlymarker" },
+        });
+        expect(searchResult.isError).not.toBe(true);
+        const searchText =
+          (searchResult.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(searchText).not.toContain('"tenant_id"');
+        expect(
+          (JSON.parse(searchText) as { hits: { id: string }[] }).hits.map((h) => h.id),
+        ).toEqual(["cloud/alpha-secret"]);
+      } finally {
+        await alphaPathClient.close();
+      }
+
+      // 7. Strict 2-desk / 2-tenant isolation: Beta desk client cannot read, search, or overwrite Alpha's concept
+      const betaClient = new Client({ name: "remote-beta-client", version: "1.0.0" });
+      const betaTransport = new StreamableHTTPClientTransport(
+        new URL("https://beta.cloud.loredesk.dev/mcp"),
+        {
+          fetch: makeWorkerFetch("https://claude.ai"),
+          requestInit: { headers: { authorization: `Bearer ${tokenBeta}` } },
+        },
+      );
+      await betaClient.connect(betaTransport);
+      try {
+        const betaSearch = await betaClient.callTool({
+          name: "search",
+          arguments: { query: "alphaonlymarker" },
+        });
+        const betaSearchText =
+          (betaSearch.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect((JSON.parse(betaSearchText) as { hits: unknown[] }).hits).toEqual([]);
+
+        const betaRead = await betaClient.callTool({
+          name: "read",
+          arguments: { ids: ["cloud/alpha-secret"] },
+        });
+        const betaReadText = (betaRead.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect((JSON.parse(betaReadText) as { concepts: unknown[] }).concepts).toEqual([]);
+
+        // Beta can write its own concept with the same ID without touching Alpha's row
+        const betaWrite = await betaClient.callTool({
+          name: "write",
+          arguments: {
+            id: "cloud/alpha-secret",
+            type: "Guide",
+            title: "Beta Independent Concept",
+            body: "Beta tenant owns its own independent namespace.",
+          },
+        });
+        expect(betaWrite.isError).not.toBe(true);
+        const betaWriteText =
+          (betaWrite.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(JSON.parse(betaWriteText)).toMatchObject({ id: "cloud/alpha-secret", version: 1 });
+      } finally {
+        await betaClient.close();
+      }
+
+      // Confirm Alpha's original concept is completely untouched
+      const alphaVerify = await callWorkerMcpTool<{ concepts: { id: string; title: string }[] }>(
+        worker,
+        env,
+        "read",
+        { ids: ["cloud/alpha-secret"] },
+        { token: tokenAlpha },
+      ).catch(() => null);
+      // Note: callWorkerMcpTool targets https://cloud.loredesk.test/mcp (not alpha.cloud.loredesk.dev), so verify via subdomain fetch:
+      expect(alphaVerify).toBeNull();
+      const verifyReq = new Request(
+        "https://alpha.cloud.loredesk.dev/api/v1/concepts/cloud/alpha-secret",
+        {
+          headers: { authorization: `Bearer ${tokenAlpha}` },
+        },
+      );
+      const verifyBody = await expectJsonWithoutTenantId<{ title: string }>(
+        await worker.fetch(verifyReq, env, createNoopCtx()),
+        200,
+      );
+      expect(verifyBody.title).toBe("Alpha Remote MCP Secret");
     });
   },
 );

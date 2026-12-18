@@ -6,6 +6,7 @@ import {
   type HttpPrincipal,
   resolveHttpPrincipal,
 } from "../actor.js";
+import { formatBearerChallenge } from "../cloud/cors.js";
 import { createMcpServer } from "./server.js";
 
 export interface McpHttpOptions {
@@ -31,7 +32,11 @@ export async function handleMcpHttpRequest(
     });
   } catch (error) {
     const mapped = mapError(error);
-    return Response.json(mapped.body, { status: mapped.status });
+    const headers: Record<string, string> = {};
+    if (mapped.status === 401) {
+      headers["WWW-Authenticate"] = formatBearerChallenge(request);
+    }
+    return Response.json(mapped.body, { status: mapped.status, headers });
   }
 
   const transport = new WebStandardStreamableHTTPServerTransport({

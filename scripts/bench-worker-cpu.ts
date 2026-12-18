@@ -13,11 +13,10 @@
  *   LOREDESK_TEST_POSTGRES_URL (or DATABASE_URL) - PostgreSQL 17 connection URI
  *
  * Run via:
- *   LOREDESK_TEST_POSTGRES_URL="postgres://..." \
  *   ./packages/cli/node_modules/.bin/esbuild scripts/bench-worker-cpu.ts --bundle --platform=node \
  *     --format=esm --loader:.sql=text --external:pg-native \
  *     --banner:js="import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" \
- *     | node --no-warnings --input-type=module
+ *     | LOREDESK_TEST_POSTGRES_URL="postgres://..." node --no-warnings --input-type=module
  */
 
 import { createHash, randomBytes } from "node:crypto";

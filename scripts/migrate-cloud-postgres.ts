@@ -7,11 +7,10 @@
  *   LOREDESK_POSTGRES_SCHEMA                - Optional target schema (defaults to connection search_path)
  *
  * Run via:
- *   LOREDESK_DATABASE_URL="postgres://..." \
  *   ./packages/cli/node_modules/.bin/esbuild scripts/migrate-cloud-postgres.ts --bundle --platform=node \
  *     --format=esm --loader:.sql=text --external:pg-native \
  *     --banner:js="import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" \
- *     | node --no-warnings --input-type=module
+ *     | LOREDESK_DATABASE_URL="postgres://..." node --no-warnings --input-type=module
  */
 
 import { migrateCloudPostgres } from "../packages/server/src/cloud/migrate.js";

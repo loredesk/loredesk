@@ -1,6 +1,13 @@
 import { createDesk, openPostgresStorage } from "@loredesk/core";
 import type { AuthMode } from "../actor.js";
 import { createApp } from "../app.js";
+import {
+  applyCloudResponseHeaders,
+  type CorsConfig,
+  handleCorsPreflight,
+  parseCorsOrigins,
+} from "./cors.js";
+import { isHttpsRequest, normalizeCloudDomain, resolveCloudDeskRoute } from "./routing.js";
 import type {
   CloudflareWorkerHandler,
   CreateCloudflareWorkerOptions,
@@ -12,16 +19,25 @@ import type {
 const DEFAULT_MAX_CONNECTIONS_PER_REQUEST = 1;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
 
-function jsonError(status: number, code: string, message: string): Response {
-  return Response.json({ error: { code, message } }, { status });
+function jsonError(
+  status: number,
+  code: string,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return Response.json(
+    { error: { code, message } },
+    extraHeaders ? { status, headers: extraHeaders } : { status },
+  );
 }
 
 function isValidTenantId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && !value.includes("\0");
 }
 
-function parseEnvAuthMode(raw: string | undefined): AuthMode | undefined | "invalid" {
+function parseAuthMode(raw: unknown): AuthMode | undefined | "invalid" {
   if (raw === undefined) return undefined;
+  if (typeof raw !== "string") return "invalid";
   const trimmed = raw.trim();
   if (trimmed === "") return undefined;
   if (trimmed === "token" || trimmed === "public-read") {
@@ -53,6 +69,11 @@ function parseEnvBoolean(raw: string | undefined): boolean | undefined | "invali
  * Creates a Cloudflare Worker `fetch` handler backed by PostgreSQL / Hyperdrive.
  *
  * Design invariants:
+ * - Enforces HTTPS by default (rejects plain HTTP with 426 Upgrade Required before auth/DB).
+ * - Handles CORS `OPTIONS` preflight before auth/DB and attaches CORS + `WWW-Authenticate` headers
+ *   to all responses (including 401 and error responses) for remote MCP web/desktop/mobile clients.
+ * - Supports per-desk subdomain (`https://<desk-slug>.<cloud-domain>/mcp`) and path-prefix
+ *   (`/desks/<desk-slug>/mcp`) routing with strict DNS-safe slug validation and fail-closed defaults.
  * - Resolves and validates `tenantId` before opening any database connection (fail closed with 401).
  * - Never holds a cross-request connection pool (opens a short-lived per-request `Storage` and
  *   always closes `desk` in `finally` so Hyperdrive owns physical connection pooling).
@@ -72,34 +93,138 @@ export function createCloudflareWorker(
       env: WorkerEnv,
       _ctx?: WorkerExecutionContext,
     ): Promise<Response> {
-      const resolvedTenantId = options.resolveTenantId
-        ? await options.resolveTenantId(request, env)
-        : env.LOREDESK_TENANT_ID;
+      const parsedCors = parseCorsOrigins(
+        options.corsOrigins !== undefined ? options.corsOrigins : env.LOREDESK_CORS_ORIGINS,
+      );
+      if (parsedCors === "invalid") {
+        return jsonError(
+          500,
+          "INTERNAL",
+          "Invalid LOREDESK_CORS_ORIGINS: expected '*', 'none', or comma-separated http(s) origins.",
+        );
+      }
+      const corsConfig: CorsConfig = parsedCors;
+      const finalize = (res: Response): Response =>
+        applyCloudResponseHeaders(request, res, corsConfig);
+
+      let trustProxy: boolean;
+      if (options.trustProxy !== undefined) {
+        trustProxy = options.trustProxy;
+      } else {
+        const parsedTrustProxy = parseEnvBoolean(env.LOREDESK_TRUST_PROXY);
+        if (parsedTrustProxy === "invalid") {
+          return finalize(
+            jsonError(
+              500,
+              "INTERNAL",
+              "Invalid LOREDESK_TRUST_PROXY: expected 'true', 'false', '1', or '0'.",
+            ),
+          );
+        }
+        trustProxy = parsedTrustProxy ?? true;
+      }
+
+      let requireHttps: boolean;
+      if (options.requireHttps !== undefined) {
+        requireHttps = options.requireHttps;
+      } else {
+        const parsedRequireHttps = parseEnvBoolean(env.LOREDESK_REQUIRE_HTTPS);
+        if (parsedRequireHttps === "invalid") {
+          return finalize(
+            jsonError(
+              500,
+              "INTERNAL",
+              "Invalid LOREDESK_REQUIRE_HTTPS: expected 'true', 'false', '1', or '0'.",
+            ),
+          );
+        }
+        requireHttps = parsedRequireHttps ?? true;
+      }
+
+      if (requireHttps && !isHttpsRequest(request, { trustProxy })) {
+        return finalize(
+          jsonError(426, "HTTPS_REQUIRED", "HTTPS is required for Loredesk Cloud endpoints.", {
+            Upgrade: "TLS/1.2",
+          }),
+        );
+      }
+
+      if (request.method === "OPTIONS") {
+        return handleCorsPreflight(request, corsConfig);
+      }
+
+      const rawCloudDomain =
+        options.cloudDomain !== undefined ? options.cloudDomain : env.LOREDESK_CLOUD_DOMAIN;
+      const cloudDomain = normalizeCloudDomain(rawCloudDomain);
+      if (cloudDomain === "invalid") {
+        return finalize(
+          jsonError(
+            500,
+            "INTERNAL",
+            "Invalid LOREDESK_CLOUD_DOMAIN: expected a valid hostname such as 'cloud.loredesk.dev'.",
+          ),
+        );
+      }
+
+      const route = resolveCloudDeskRoute(
+        request,
+        cloudDomain !== undefined ? { cloudDomain } : {},
+      );
+      if (route.kind === "error") {
+        return finalize(jsonError(route.status, route.code, route.message));
+      }
+
+      const effectiveRequest = route.kind === "desk" ? route.rewrittenRequest : request;
+
+      let resolvedTenantId: string | null | undefined;
+      if (options.resolveTenantId) {
+        resolvedTenantId = await options.resolveTenantId(
+          effectiveRequest,
+          env,
+          route.kind === "desk" ? { deskSlug: route.deskSlug } : undefined,
+        );
+      } else if (route.kind === "desk") {
+        resolvedTenantId = options.resolveDeskTenant
+          ? await options.resolveDeskTenant(route.deskSlug, effectiveRequest, env)
+          : route.deskSlug;
+      } else {
+        resolvedTenantId = env.LOREDESK_TENANT_ID;
+      }
 
       if (!isValidTenantId(resolvedTenantId)) {
-        return jsonError(401, "UNAUTHORIZED", "Missing or invalid tenant context.");
+        return finalize(jsonError(401, "UNAUTHORIZED", "Missing or invalid tenant context."));
       }
 
       const connectionString =
         env.HYPERDRIVE?.connectionString?.trim() || env.LOREDESK_DATABASE_URL?.trim();
       if (!connectionString) {
-        return jsonError(
-          500,
-          "INTERNAL",
-          "PostgreSQL connection string (HYPERDRIVE binding) is not configured.",
+        return finalize(
+          jsonError(
+            500,
+            "INTERNAL",
+            "PostgreSQL connection string (HYPERDRIVE binding) is not configured.",
+          ),
         );
       }
 
       let authMode: AuthMode;
       if (options.authMode !== undefined) {
-        authMode = options.authMode;
+        const parsedOptionAuthMode = parseAuthMode(options.authMode);
+        if (parsedOptionAuthMode === "invalid" || parsedOptionAuthMode === undefined) {
+          return finalize(
+            jsonError(500, "INTERNAL", "Invalid authMode: expected 'token' or 'public-read'."),
+          );
+        }
+        authMode = parsedOptionAuthMode;
       } else {
-        const parsedAuthMode = parseEnvAuthMode(env.LOREDESK_AUTH_MODE);
+        const parsedAuthMode = parseAuthMode(env.LOREDESK_AUTH_MODE);
         if (parsedAuthMode === "invalid") {
-          return jsonError(
-            500,
-            "INTERNAL",
-            "Invalid LOREDESK_AUTH_MODE: expected 'token' or 'public-read'.",
+          return finalize(
+            jsonError(
+              500,
+              "INTERNAL",
+              "Invalid LOREDESK_AUTH_MODE: expected 'token' or 'public-read'.",
+            ),
           );
         }
         authMode = parsedAuthMode ?? "token";
@@ -111,28 +236,15 @@ export function createCloudflareWorker(
       } else {
         const parsedRateLimit = parseEnvRateLimit(env.LOREDESK_PUBLIC_RATE_LIMIT);
         if (parsedRateLimit === "invalid") {
-          return jsonError(
-            500,
-            "INTERNAL",
-            "Invalid LOREDESK_PUBLIC_RATE_LIMIT: expected a non-negative integer.",
+          return finalize(
+            jsonError(
+              500,
+              "INTERNAL",
+              "Invalid LOREDESK_PUBLIC_RATE_LIMIT: expected a non-negative integer.",
+            ),
           );
         }
         publicRateLimit = parsedRateLimit;
-      }
-
-      let trustProxy: boolean;
-      if (options.trustProxy !== undefined) {
-        trustProxy = options.trustProxy;
-      } else {
-        const parsedTrustProxy = parseEnvBoolean(env.LOREDESK_TRUST_PROXY);
-        if (parsedTrustProxy === "invalid") {
-          return jsonError(
-            500,
-            "INTERNAL",
-            "Invalid LOREDESK_TRUST_PROXY: expected 'true', 'false', '1', or '0'.",
-          );
-        }
-        trustProxy = parsedTrustProxy ?? true;
       }
 
       const publicUrl = options.publicUrl ?? (env.LOREDESK_PUBLIC_URL?.trim() || undefined);
@@ -170,7 +282,7 @@ export function createCloudflareWorker(
           ...(publicRateLimit !== undefined ? { publicRateLimit } : {}),
           ...(options.version !== undefined ? { version: options.version } : {}),
         });
-        return await app.fetch(request);
+        return finalize(await app.fetch(effectiveRequest));
       } catch (error) {
         requestFailed = true;
         throw error;
