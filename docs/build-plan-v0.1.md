@@ -167,7 +167,7 @@ Benchmark on a 2-core machine with `node:sqlite`: 100k concepts of ~2 KB and 500
 | History retention | drafts and intermediate versions older than 30 days squashed to daily points; tags and published versions kept forever | v0.2 |
 | Events table | 90 days in DB, older archived to a file (R2 in cloud) | v0.2 |
 | Dream packet cost | computed only for changes since the last sleep, never the whole base | v0.2 |
-| Cloud size | one D1 database per desk (10 GB cap each), cold history in R2 | v0.3 |
+| Cloud size | many Cloud desks in one shared PostgreSQL database, isolated per tenant (originally planned as one D1 database per desk; superseded, see `docs/spec.md`) | v0.3 |
 | Beyond one SQLite | Postgres adapter behind the async `Storage` interface when a single desk passes ~10 GB of live data or needs writers on many machines | later |
 
 ---

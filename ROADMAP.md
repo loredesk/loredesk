@@ -39,7 +39,10 @@ v0.2.0 is published to npm when the `v0.2.0` tag is created; until then `npx lor
 
 ## v0.3 (planned)
 
-- **Loredesk Cloud** on Cloudflare (D1), with the same REST API, MCP tools, permission rules and OKF export as the self-hosted version.
+- **Loredesk Cloud** on Cloudflare Workers and PostgreSQL (via Hyperdrive), with the same REST API, MCP tools, permission rules and OKF export as the self-hosted version. Self-hosted Loredesk stays on one SQLite file.
+  - Many desks in one shared Postgres schema, isolated per tenant.
+  - PostgreSQL full-text search with ranking on par with the self-hosted SQLite search.
+  - Planned capability for Cloud Premium: pgvector embeddings for vector similarity.
 - **ACL body redaction** (in v0.2 only structured fields are filtered).
 
 ## Later (planned, not assigned to a version)
@@ -49,7 +52,7 @@ The specification lists these roadmap items without a version:
 - Notifications out of the box: Telegram, ntfy and email, with reply-to-answer for human tasks.
 - Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key).
 - Git sync: mirror the bundle to a repo on every publish.
-- Postgres adapter.
+- Self-hosted Postgres adapter.
 
 ## Up next / help wanted
 
