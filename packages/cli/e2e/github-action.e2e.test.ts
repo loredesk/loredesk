@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { openDesk } from "@loredesk/core";
@@ -312,5 +312,262 @@ describe("GitHub Action OKF import/export e2e", () => {
     expect(dashOutputs.concepts).toBe("1");
     expect(dashOutputs.created).toBe("1");
     expect(existsSync(join(sampleRepo, "dash", "lore.db"))).toBe(true);
+  });
+
+  it("blocks export writes through nested symlinks and non-directory targets while allowing normal existing directories", async () => {
+    ensureCliBuilt();
+
+    const tempRoot = await mkdtemp(join(tmpdir(), "loredesk-gh-action-export-sym-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+
+    const sampleRepo = join(tempRoot, "sample-repo");
+    const outsideDir = join(tempRoot, "outside");
+    const docsDir = join(sampleRepo, "docs");
+    await mkdir(docsDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true });
+    await cp(MINIMAL_FIXTURE, docsDir, { recursive: true });
+
+    // Seed lore.db with concepts ("overview", "company/pricing")
+    const seedRes = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "import",
+      INPUT_PATH: "docs",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(seedRes.status, `stderr:\n${seedRes.stderr}`).toBe(0);
+
+    // 1. okf/index.md symlink to an existing file outside GITHUB_WORKSPACE -> fails, outside file untouched
+    const victimFile = join(outsideDir, "victim.md");
+    await writeFile(victimFile, "DO NOT OVERWRITE\n", "utf8");
+    const case1Dir = join(sampleRepo, "okf-index-sym");
+    await mkdir(case1Dir, { recursive: true });
+    await symlink(victimFile, join(case1Dir, "index.md"));
+
+    const preflightCase1 = runAction(
+      {
+        GITHUB_ACTION_PATH: REPO_ROOT,
+        GITHUB_WORKSPACE: sampleRepo,
+        INPUT_MODE: "export",
+        INPUT_PATH: "okf-index-sym",
+        INPUT_DB: "lore.db",
+        INPUT_LOREDESK_VERSION: "local",
+      },
+      ["--preflight"],
+    );
+    expect(preflightCase1.status).toBe(1);
+    expect(preflightCase1.stderr).toContain("okf-index-sym/index.md");
+
+    const case1Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-index-sym",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case1Res.status).toBe(1);
+    expect(case1Res.stderr).toContain("okf-index-sym/index.md");
+    expect(await readFile(victimFile, "utf8")).toBe("DO NOT OVERWRITE\n");
+
+    // 2. okf/log.md dangling symlink pointing outside GITHUB_WORKSPACE -> fails, outside file not created
+    const missingOutsideFile = join(outsideDir, "should-not-be-created.md");
+    const case2Dir = join(sampleRepo, "okf-log-dangling");
+    await mkdir(case2Dir, { recursive: true });
+    await symlink(missingOutsideFile, join(case2Dir, "log.md"));
+
+    const case2Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-log-dangling",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case2Res.status).toBe(1);
+    expect(case2Res.stderr).toContain("okf-log-dangling/log.md");
+    expect(existsSync(missingOutsideFile)).toBe(false);
+
+    // 3. okf/company as symlink to a directory outside GITHUB_WORKSPACE -> fails, nothing written outside
+    const outsideCompanyDir = join(outsideDir, "outside-company");
+    await mkdir(outsideCompanyDir, { recursive: true });
+    const case3Dir = join(sampleRepo, "okf-dir-sym");
+    await mkdir(case3Dir, { recursive: true });
+    await symlink(outsideCompanyDir, join(case3Dir, "company"));
+
+    const case3Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-dir-sym",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case3Res.status).toBe(1);
+    expect(case3Res.stderr).toContain("okf-dir-sym/company");
+    expect(await readdir(outsideCompanyDir)).toEqual([]);
+
+    // 4. Target path existing as a regular file instead of a directory -> fails, file untouched
+    const regularFileTarget = join(sampleRepo, "okf-is-file");
+    await writeFile(regularFileTarget, "existing regular file\n", "utf8");
+
+    const case4Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-is-file",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case4Res.status).toBe(1);
+    expect(case4Res.stderr).toContain("okf-is-file");
+    expect(case4Res.stderr).toContain("not a directory");
+    expect(await readFile(regularFileTarget, "utf8")).toBe("existing regular file\n");
+
+    // 5. Dangling symlink to a nested path inside a real subdirectory -> fails, nothing created outside
+    const missingNestedDir = join(outsideDir, "nested-missing");
+    const case5Dir = join(sampleRepo, "okf-nested-dangling");
+    await mkdir(join(case5Dir, "company"), { recursive: true });
+    await symlink(join(missingNestedDir, "pricing.md"), join(case5Dir, "company", "pricing.md"));
+
+    const case5Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-nested-dangling",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case5Res.status).toBe(1);
+    expect(case5Res.stderr).toContain("okf-nested-dangling/company/pricing.md");
+    expect(existsSync(missingNestedDir)).toBe(false);
+
+    // 6. Target path itself is a symlink pointing inside GITHUB_WORKSPACE -> fails
+    const realInsideDir = join(sampleRepo, "real-inside");
+    await mkdir(realInsideDir, { recursive: true });
+    await symlink(realInsideDir, join(sampleRepo, "okf-target-sym"));
+
+    const case6Res = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-target-sym",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(case6Res.status).toBe(1);
+    expect(case6Res.stderr).toContain("okf-target-sym");
+    expect(await readdir(realInsideDir)).toEqual([]);
+
+    // 7. Normal export into an existing real directory (with existing regular files/subdirs) still succeeds
+    const existingOkfDir = join(sampleRepo, "okf-existing");
+    await mkdir(join(existingOkfDir, "company"), { recursive: true });
+    await writeFile(join(existingOkfDir, "index.md"), "old index\n", "utf8");
+    const outFile = join(tempRoot, "gh-output-existing-export.txt");
+    await writeFile(outFile, "", "utf8");
+
+    const okRes = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      GITHUB_OUTPUT: outFile,
+      INPUT_MODE: "export",
+      INPUT_PATH: "okf-existing",
+      INPUT_DB: "lore.db",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(okRes.status, `stdout:\n${okRes.stdout}\nstderr:\n${okRes.stderr}`).toBe(0);
+    const okOutputs = parseGithubOutput(await readFile(outFile, "utf8"));
+    expect(okOutputs.concepts).toBe("2");
+    expect(okOutputs.files).toBe("4");
+    expect(await readFile(join(existingOkfDir, "index.md"), "utf8")).toContain(
+      "company/pricing.md",
+    );
+    expect(existsSync(join(existingOkfDir, "company", "pricing.md"))).toBe(true);
+    expect(existsSync(join(existingOkfDir, "log.md"))).toBe(true);
+  });
+
+  it("does not follow symlinks inside the import folder to files or directories outside GITHUB_WORKSPACE", async () => {
+    ensureCliBuilt();
+
+    const tempRoot = await mkdtemp(join(tmpdir(), "loredesk-gh-action-import-sym-"));
+    cleanups.push(() => rm(tempRoot, { recursive: true, force: true }));
+
+    const sampleRepo = join(tempRoot, "sample-repo");
+    const outsideDir = join(tempRoot, "outside");
+    const docsDir = join(sampleRepo, "docs");
+    await mkdir(docsDir, { recursive: true });
+    await mkdir(join(outsideDir, "secret-dir"), { recursive: true });
+    await cp(MINIMAL_FIXTURE, docsDir, { recursive: true });
+
+    const outsideSecretFile = join(outsideDir, "secret.md");
+    await writeFile(
+      outsideSecretFile,
+      "---\ntype: Secret\ntitle: Outside Secret\n---\n\nTOP_SECRET_FILE_CONTENT\n",
+      "utf8",
+    );
+    await writeFile(
+      join(outsideDir, "secret-dir", "leak.md"),
+      "---\ntype: Secret\ntitle: Outside Dir Secret\n---\n\nTOP_SECRET_DIR_CONTENT\n",
+      "utf8",
+    );
+
+    // Place file, directory, and dangling symlinks pointing outside inside the import folder
+    await symlink(outsideSecretFile, join(docsDir, "secret.md"));
+    await symlink(join(outsideDir, "secret-dir"), join(docsDir, "secret-dir"));
+    await symlink(join(outsideDir, "missing.md"), join(docsDir, "dangling.md"));
+
+    // Verify OKF import does not follow any symlink inside docs/
+    const okfRes = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "import",
+      INPUT_PATH: "docs",
+      INPUT_DB: "okf.db",
+      INPUT_FROM: "okf",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(okfRes.status, `stderr:\n${okfRes.stderr}`).toBe(0);
+
+    const okfDesk = await openDesk({ path: join(sampleRepo, "okf.db") });
+    try {
+      const concepts = await okfDesk.changes.listConcepts({});
+      expect(concepts.map((c) => c.id).sort()).toEqual(["company/pricing", "overview"]);
+      const full = await okfDesk.changes.read({ ids: concepts.map((c) => c.id) });
+      for (const c of full.concepts) {
+        expect(c.body).not.toContain("TOP_SECRET");
+      }
+    } finally {
+      await okfDesk.close();
+    }
+
+    // Verify Obsidian importer also skips symlinks inside docs/ without importing outside content
+    const obsRes = runAction({
+      GITHUB_ACTION_PATH: REPO_ROOT,
+      GITHUB_WORKSPACE: sampleRepo,
+      INPUT_MODE: "import",
+      INPUT_PATH: "docs",
+      INPUT_DB: "obsidian.db",
+      INPUT_FROM: "obsidian",
+      INPUT_LOREDESK_VERSION: "local",
+    });
+    expect(obsRes.status, `stderr:\n${obsRes.stderr}`).toBe(0);
+
+    const obsDesk = await openDesk({ path: join(sampleRepo, "obsidian.db") });
+    try {
+      const concepts = await obsDesk.changes.listConcepts({});
+      expect(concepts.map((c) => c.id).sort()).toEqual([
+        "company/pricing",
+        "index-page",
+        "log-page",
+        "overview",
+      ]);
+      const full = await obsDesk.changes.read({ ids: concepts.map((c) => c.id) });
+      for (const c of full.concepts) {
+        expect(c.body).not.toContain("TOP_SECRET");
+      }
+    } finally {
+      await obsDesk.close();
+    }
   });
 });

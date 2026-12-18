@@ -1,14 +1,17 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertRealpathWithinWorkspace,
+  assertSafeExportTarget,
   assertSupportedNodeVersion,
   buildCliArgs,
   extractActionOutputs,
   formatGithubOutputs,
+  main,
   parseInputs,
   resolveCliBinPath,
   validateActor,
@@ -249,6 +252,14 @@ describe("GitHub Action input validation (action/run.mjs)", () => {
       expect(parsed.db.cliArg).toBe("./data/lore.db");
     });
 
+    it("rejects db ':memory:' with a clear error", () => {
+      for (const db of [":memory:", "./:memory:"]) {
+        expect(() =>
+          parseInputs({ GITHUB_WORKSPACE: WORKSPACE, INPUT_MODE: "import", INPUT_DB: db }),
+        ).toThrow(/':memory:' is not supported/);
+      }
+    });
+
     it("keeps dash-prefixed relative paths safe via ./ prefix", () => {
       const parsed = parseInputs({
         GITHUB_WORKSPACE: WORKSPACE,
@@ -354,6 +365,191 @@ describe("GitHub Action input validation (action/run.mjs)", () => {
       expect(() =>
         assertRealpathWithinWorkspace(workspace, join(workspace, "inside-link", "lore.db"), "db"),
       ).not.toThrow();
+    });
+  });
+
+  describe("export target safety checks (assertSafeExportTarget)", () => {
+    it("allows a missing target or missing nested target under regular directories", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-safe-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      mkdirSync(join(workspace, "nested"), { recursive: true });
+
+      expect(() => assertSafeExportTarget(workspace, join(workspace, "okf"), "path")).not.toThrow();
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "nested", "deep", "okf"), "path"),
+      ).not.toThrow();
+    });
+
+    it("allows an existing regular directory containing regular files and subdirectories", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-dir-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      const okfDir = join(workspace, "okf");
+      mkdirSync(join(okfDir, "company", "deep"), { recursive: true });
+      writeFileSync(join(okfDir, "index.md"), "# Index\n", "utf8");
+      writeFileSync(join(okfDir, "company", "deep", "pricing.md"), "# Pricing\n", "utf8");
+
+      expect(() => assertSafeExportTarget(workspace, okfDir, "path")).not.toThrow();
+    });
+
+    it("rejects target path or ancestor components that are symlinks (even inside workspace)", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-target-sym-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(join(workspace, "real-dir"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+
+      symlinkSync(join(workspace, "real-dir"), join(workspace, "okf-inside-link"));
+      symlinkSync(outside, join(workspace, "okf-outside-link"));
+      symlinkSync(join(outside, "missing"), join(workspace, "okf-dangling-link"));
+
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "okf-inside-link"), "path"),
+      ).toThrow(/okf-inside-link.*symlink/);
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "okf-inside-link", "sub"), "path"),
+      ).toThrow(/okf-inside-link.*symlink/);
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "okf-outside-link"), "path"),
+      ).toThrow(/okf-outside-link.*symlink/);
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "okf-dangling-link"), "path"),
+      ).toThrow(/okf-dangling-link.*symlink/);
+    });
+
+    it("rejects target path or existing ancestor that is a regular file", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-file-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, "okf"), "not a directory\n", "utf8");
+
+      expect(() => assertSafeExportTarget(workspace, join(workspace, "okf"), "path")).toThrow(
+        /okf.*not a directory/,
+      );
+      expect(() =>
+        assertSafeExportTarget(workspace, join(workspace, "okf", "nested"), "path"),
+      ).toThrow(/okf.*not a directory/);
+    });
+
+    it("rejects symlinks anywhere inside the export target tree (file, dangling, dir, deep)", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-nested-sym-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "secret.md"), "outside\n", "utf8");
+
+      // (a) Direct file symlink inside okf
+      const caseA = join(workspace, "case-a");
+      mkdirSync(caseA, { recursive: true });
+      symlinkSync(join(outside, "secret.md"), join(caseA, "index.md"));
+      expect(() => assertSafeExportTarget(workspace, caseA, "path")).toThrow(
+        /case-a\/index\.md.*symlink/,
+      );
+
+      // (b) Dangling symlink inside okf
+      const caseB = join(workspace, "case-b");
+      mkdirSync(caseB, { recursive: true });
+      symlinkSync(join(outside, "will-be-created.md"), join(caseB, "log.md"));
+      expect(() => assertSafeExportTarget(workspace, caseB, "path")).toThrow(
+        /case-b\/log\.md.*symlink/,
+      );
+
+      // (c) Symlinked subdirectory pointing outside workspace
+      const caseC = join(workspace, "case-c");
+      mkdirSync(caseC, { recursive: true });
+      symlinkSync(outside, join(caseC, "contracts"));
+      expect(() => assertSafeExportTarget(workspace, caseC, "path")).toThrow(
+        /case-c\/contracts.*symlink/,
+      );
+
+      // (d) Deeply nested dangling symlink inside real subdirectories
+      const caseD = join(workspace, "case-d");
+      mkdirSync(join(caseD, "a", "b"), { recursive: true });
+      symlinkSync(join(outside, "nope", "deep.md"), join(caseD, "a", "b", "deep.md"));
+      expect(() => assertSafeExportTarget(workspace, caseD, "path")).toThrow(
+        /case-d\/a\/b\/deep\.md.*symlink/,
+      );
+
+      // (e) Symlink pointing inside workspace is still rejected inside export tree
+      const caseE = join(workspace, "case-e");
+      mkdirSync(caseE, { recursive: true });
+      writeFileSync(join(workspace, "innocent.md"), "inside\n", "utf8");
+      symlinkSync(join(workspace, "innocent.md"), join(caseE, "alias.md"));
+      expect(() => assertSafeExportTarget(workspace, caseE, "path")).toThrow(
+        /case-e\/alias\.md.*symlink/,
+      );
+    });
+
+    it("rejects non-regular entries (Unix domain sockets) as target or inside export tree", async () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-export-sock-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      const okfDir = join(workspace, "okf");
+      mkdirSync(okfDir, { recursive: true });
+
+      const targetSockPath = join(workspace, "sock-target");
+      const nestedSockPath = join(okfDir, "nested.sock");
+
+      const listen = (sockPath) =>
+        new Promise((res, rej) => {
+          const srv = createServer();
+          srv.once("error", rej);
+          srv.listen(sockPath, () => res(srv));
+        });
+
+      const srv1 = await listen(targetSockPath);
+      const srv2 = await listen(nestedSockPath);
+      try {
+        expect(() => assertSafeExportTarget(workspace, targetSockPath, "path")).toThrow(
+          /sock-target.*not a directory/,
+        );
+        expect(() => assertSafeExportTarget(workspace, okfDir, "path")).toThrow(
+          /non-regular entry 'okf\/nested\.sock'/,
+        );
+      } finally {
+        await new Promise((res) => srv1.close(() => res(undefined)));
+        await new Promise((res) => srv2.close(() => res(undefined)));
+      }
+    });
+
+    it("runs export target checks during --preflight", () => {
+      const root = mkdtempSync(join(tmpdir(), "loredesk-action-preflight-"));
+      tempDirs.push(root);
+      const workspace = join(root, "ws");
+      const outside = join(root, "outside");
+      mkdirSync(join(workspace, "okf"), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      symlinkSync(join(outside, "dangling.md"), join(workspace, "okf", "log.md"));
+
+      let stderr = "";
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+        stderr += String(chunk);
+        return true;
+      });
+      try {
+        const badExit = main(["--preflight"], {
+          GITHUB_WORKSPACE: workspace,
+          INPUT_MODE: "export",
+          INPUT_PATH: "okf",
+          INPUT_LOREDESK_VERSION: "local",
+        });
+        expect(badExit).toBe(1);
+        expect(stderr).toContain("okf/log.md");
+
+        const goodExit = main(["--preflight"], {
+          GITHUB_WORKSPACE: workspace,
+          INPUT_MODE: "export",
+          INPUT_PATH: "fresh-okf",
+          INPUT_LOREDESK_VERSION: "local",
+        });
+        expect(goodExit).toBe(0);
+      } finally {
+        stderrSpy.mockRestore();
+      }
     });
   });
 

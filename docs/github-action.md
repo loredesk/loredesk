@@ -116,7 +116,7 @@ jobs:
 |---|---|---|---|---|
 | `mode` | Yes | – | `import`, `export` | Operation to run: `import` or `export`. |
 | `path` | No | `.` (`import`) / `okf` (`export`) | Both | Workspace-relative (or workspace-contained) path. For `import`, the Markdown/OKF folder (or `.zip` for `obsidian`, `notion`, `confluence`). For `export`, the output bundle directory. |
-| `db` | No | `lore.db` | Both | SQLite desk file path inside `GITHUB_WORKSPACE`. Created automatically on `import` if missing; must exist on `export`. |
+| `db` | No | `lore.db` | Both | SQLite desk file path inside `GITHUB_WORKSPACE`. Created automatically on `import` if missing; must exist on `export`. `:memory:` is rejected with an error. |
 | `from` | No | `okf` | `import` | Import source format: `okf`, `obsidian`, `notion`, or `confluence`. |
 | `on-existing` | No | `skip` | `import` | Behaviour when a concept id already exists: `skip`, `update`, or `error`. |
 | `default-type` | No | – | `import` | Default OKF `type` assigned to files without a frontmatter `type` (CLI defaults to `Concept`). |
@@ -154,6 +154,7 @@ Mode-irrelevant inputs are ignored when valid, and rejected if their values are 
 - **Strict input validation before install:** `action/run.mjs` validates the Node version and all inputs (including strict semver/dist-tag validation for `loredesk-version`, enum checks, actor format, and control-character checks) before `npm install` runs.
 - **No external action dependencies & safe npm install:** `action.yml` references no third-party actions and installs the published CLI with `--no-save --no-audit --no-fund --ignore-scripts` and a quoted package spec into `$RUNNER_TEMP/loredesk-action`.
 - **Workspace confinement:** `path` and `db` are resolved relative to `GITHUB_WORKSPACE` and rejected if they escape the workspace via `..`, absolute paths outside the workspace, or symlinks pointing outside the workspace (including dangling symlinks).
+- **Export target symlink & non-directory rejection:** in `export` mode (including `--preflight`), `action/run.mjs` verifies with `lstat` (never following symlinks) that no existing component of the export target path inside `GITHUB_WORKSPACE` is a symlink, rejects any existing target or ancestor that is not a regular directory (e.g. a regular file, FIFO, socket, or device), and recursively walks any existing export directory to reject nested symlinks (including dangling symlinks) or non-regular entries at any depth before `loredesk export` runs. Import walks do not follow symlinks inside the source folder.
 - **Flag-injection and shell-injection prevention:** values starting with `-` and values containing NUL/newlines are rejected; paths are passed as `.` or `./<relative>`, options use `--flag=value`, and the CLI is spawned with `child_process.spawnSync` using an argv array and `shell: false`. Outputs written to `GITHUB_OUTPUT` reject newlines and NUL bytes.
 - **No git side effects:** the action never runs `git`, never commits, and never pushes.
 - **`pull_request` vs `pull_request_target`:** do **not** run this action on `pull_request_target` after checking out untrusted fork code. Use `pull_request` with `contents: read` when validating or previewing untrusted pull requests.

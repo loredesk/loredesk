@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -206,6 +214,105 @@ export function assertRealpathWithinWorkspace(workspaceDir, targetPath, inputNam
 }
 
 /**
+ * Ensures an export target path and its entire existing directory tree are safe to write into:
+ * - No existing path component inside `workspaceDir` (including the target itself) may be a symlink.
+ * - Any existing path component inside `workspaceDir` (including the target itself) must be a regular directory.
+ * - If the target directory exists, every entry inside it at any depth must be a regular file or regular directory
+ *   (rejecting symlinks, including dangling symlinks, as well as FIFOs, sockets, and devices without following symlinks).
+ * - A missing target (or missing intermediate directory under verified ancestors) is allowed because `loredesk export` creates it.
+ *
+ * @param {string} workspaceDir
+ * @param {string} targetPath
+ * @param {string} [inputName]
+ */
+export function assertSafeExportTarget(workspaceDir, targetPath, inputName = "path") {
+  const workspaceRoot = resolve(workspaceDir);
+  const resolvedTarget = resolve(targetPath);
+  const relFromRoot = relative(workspaceRoot, resolvedTarget);
+  if (relFromRoot === ".." || relFromRoot.startsWith(`..${sep}`) || isAbsolute(relFromRoot)) {
+    throw new Error(
+      `Invalid input '${inputName}': '${targetPath}' resolves outside GITHUB_WORKSPACE.`,
+    );
+  }
+
+  if (relFromRoot === "" || relFromRoot === ".") {
+    let rootLstat;
+    try {
+      rootLstat = lstatSync(workspaceRoot);
+    } catch (err) {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+        return;
+      }
+      throw err;
+    }
+    let rootStat = rootLstat;
+    if (rootLstat.isSymbolicLink()) {
+      try {
+        rootStat = statSync(workspaceRoot);
+      } catch {
+        throw new Error(
+          `Invalid input '${inputName}': '.' resolves to a dangling workspace symlink.`,
+        );
+      }
+    }
+    if (!rootStat.isDirectory()) {
+      throw new Error(`Invalid input '${inputName}': '.' exists and is not a directory.`);
+    }
+  } else {
+    let current = workspaceRoot;
+    for (const segment of relFromRoot.split(sep)) {
+      current = join(current, segment);
+      let stat;
+      try {
+        stat = lstatSync(current);
+      } catch (err) {
+        if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+          // Remaining segments do not exist yet; export will create them safely.
+          return;
+        }
+        throw err;
+      }
+      const relPath = relative(workspaceRoot, current);
+      if (stat.isSymbolicLink()) {
+        throw new Error(
+          `Invalid input '${inputName}': export target component '${relPath}' is a symlink (symlinks are not allowed in export targets).`,
+        );
+      }
+      if (!stat.isDirectory()) {
+        throw new Error(
+          `Invalid input '${inputName}': export target '${relPath}' exists and is not a directory.`,
+        );
+      }
+    }
+  }
+
+  // Target directory exists and is a regular directory; walk it without following symlinks.
+  const stack = [resolvedTarget];
+  while (stack.length > 0) {
+    const currentDir = stack.pop();
+    if (!currentDir) continue;
+    const names = readdirSync(currentDir).sort();
+    for (const name of names) {
+      const entryPath = join(currentDir, name);
+      const stat = lstatSync(entryPath);
+      const relPath = relative(workspaceRoot, entryPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(
+          `Invalid input '${inputName}': export target contains symlink '${relPath}' (symlinks are not allowed in export targets).`,
+        );
+      }
+      if (stat.isDirectory()) {
+        stack.push(entryPath);
+      } else if (!stat.isFile()) {
+        throw new Error(
+          `Invalid input '${inputName}': export target contains non-regular entry '${relPath}' (only regular files and directories are allowed).`,
+        );
+      }
+    }
+  }
+}
+
+/**
  * Parses and validates all action inputs from environment variables.
  * @param {Record<string, string | undefined>} env
  */
@@ -268,6 +375,13 @@ export function parseInputs(env) {
   });
 
   const dbRaw = env.INPUT_DB === undefined || env.INPUT_DB === "" ? "lore.db" : env.INPUT_DB;
+  // SQLite treats ":memory:" as an in-memory database, but the action passes db as "./:<path>"
+  // so it would silently become a regular file named ":memory:" in the workspace.
+  if (dbRaw === ":memory:" || dbRaw === "./:memory:") {
+    throw new Error(
+      "Invalid input 'db': ':memory:' is not supported by the GitHub Action (it would create a file named ':memory:'). Use a file path inside GITHUB_WORKSPACE, e.g. 'lore.db'.",
+    );
+  }
   const dbPath = resolveWorkspacePath(workspaceDir, dbRaw, "db", {
     allowWorkspaceRoot: false,
   });
@@ -443,6 +557,9 @@ export function main(argv = process.argv.slice(2), env = process.env) {
     const inputs = parseInputs(env);
     assertRealpathWithinWorkspace(inputs.workspaceDir, inputs.path.absolute, "path");
     assertRealpathWithinWorkspace(inputs.workspaceDir, inputs.db.absolute, "db");
+    if (inputs.mode === "export") {
+      assertSafeExportTarget(inputs.workspaceDir, inputs.path.absolute, "path");
+    }
 
     if (argv.includes("--preflight")) {
       return 0;
