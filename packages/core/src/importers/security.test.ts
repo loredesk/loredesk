@@ -376,14 +376,15 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
         `# Note\n\n${openA840k}`,
       );
 
-      const t0 = performance.now();
       const d1 = await createTestDesk();
-      await importFrom(d1.changes, "human:test", { source: "obsidian", path: obsScriptDir });
       const d2 = await createTestDesk();
-      await importFrom(d2.changes, "human:test", { source: "obsidian", path: obsOpenADir });
       const d3 = await createTestDesk();
-      await importFrom(d3.changes, "human:test", { source: "notion", path: notionScriptDir });
       const d4 = await createTestDesk();
+
+      const t0 = performance.now();
+      await importFrom(d1.changes, "human:test", { source: "obsidian", path: obsScriptDir });
+      await importFrom(d2.changes, "human:test", { source: "obsidian", path: obsOpenADir });
+      await importFrom(d3.changes, "human:test", { source: "notion", path: notionScriptDir });
       await importFrom(d4.changes, "human:test", { source: "notion", path: notionOpenADir });
       expect(performance.now() - t0).toBeLessThan(5_000);
 
