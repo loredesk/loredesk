@@ -1,0 +1,94 @@
+name: "Loredesk OKF import/export"
+author: "Loredesk"
+description: "Import a Markdown or OKF folder into a Loredesk desk, or export a desk to an OKF bundle."
+branding:
+  icon: "book-open"
+  color: "indigo"
+
+inputs:
+  mode:
+    description: 'Operation mode: "import" or "export".'
+    required: true
+  path:
+    description: 'For import, the Markdown/OKF folder (or .zip for obsidian/notion/confluence) inside the workspace (default: "."). For export, the output OKF bundle directory inside the workspace (default: "okf").'
+    required: false
+  db:
+    description: "SQLite desk database path inside the workspace."
+    required: false
+    default: "lore.db"
+  from:
+    description: "Import source format (import only): okf, obsidian, notion, or confluence."
+    required: false
+    default: "okf"
+  on-existing:
+    description: "Behaviour when a concept id already exists in the desk (import only): skip, update, or error."
+    required: false
+    default: "skip"
+  default-type:
+    description: "Default OKF concept type for files without a frontmatter type (import only)."
+    required: false
+  include-drafts:
+    description: 'Include draft concepts when exporting ("true" or "false", export only).'
+    required: false
+    default: "false"
+  actor:
+    description: "Optional actor id passed as --as (e.g. agent:ci or human:alice)."
+    required: false
+  loredesk-version:
+    description: 'Published npm version or dist-tag of "loredesk" to run (default: "latest"), or "local" for repository development builds.'
+    required: false
+    default: "latest"
+
+outputs:
+  change:
+    description: "Import change id (e.g. c-1), or empty if nothing changed."
+    value: ${{ steps.loredesk.outputs.change }}
+  concepts:
+    description: "Number of concepts imported or exported."
+    value: ${{ steps.loredesk.outputs.concepts }}
+  created:
+    description: "Number of newly created concepts (import only)."
+    value: ${{ steps.loredesk.outputs.created }}
+  updated:
+    description: "Number of existing concepts updated (import only)."
+    value: ${{ steps.loredesk.outputs.updated }}
+  skipped:
+    description: "Number of skipped files (import only)."
+    value: ${{ steps.loredesk.outputs.skipped }}
+  files:
+    description: "Number of files written to the OKF bundle (export only)."
+    value: ${{ steps.loredesk.outputs.files }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: loredesk
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_DB: ${{ inputs.db }}
+        INPUT_FROM: ${{ inputs.from }}
+        INPUT_ON_EXISTING: ${{ inputs.on-existing }}
+        INPUT_DEFAULT_TYPE: ${{ inputs.default-type }}
+        INPUT_INCLUDE_DRAFTS: ${{ inputs.include-drafts }}
+        INPUT_ACTOR: ${{ inputs.actor }}
+        INPUT_LOREDESK_VERSION: ${{ inputs.loredesk-version }}
+      run: |
+        set -euo pipefail
+        if ! command -v node >/dev/null 2>&1; then
+          echo "::error::Loredesk requires Node.js >= 22.16. Add actions/setup-node (for example, node-version: '22') before this step." >&2
+          exit 1
+        fi
+        node "$GITHUB_ACTION_PATH/action/run.mjs" --preflight
+        VERSION="${INPUT_LOREDESK_VERSION:-latest}"
+        if [ "$VERSION" != "local" ]; then
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "::error::RUNNER_TEMP must be set when installing loredesk from npm." >&2
+            exit 1
+          fi
+          INSTALL_DIR="$RUNNER_TEMP/loredesk-action"
+          mkdir -p "$INSTALL_DIR"
+          npm install --prefix "$INSTALL_DIR" --no-save --no-audit --no-fund --ignore-scripts "loredesk@${VERSION}"
+        fi
+        node "$GITHUB_ACTION_PATH/action/run.mjs"
