@@ -10,7 +10,6 @@ import { EVENT_KINDS } from "../contracts/common.js";
 import { WEBHOOK_SECRET_MAX_LENGTH, WEBHOOK_SECRET_MIN_LENGTH } from "../contracts/webhooks.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, parseActorId, type RandomBytes } from "../ids.js";
-import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { generateWebhookDeliveryId, generateWebhookId, generateWebhookSecret } from "./signing.js";
 import { assertSafeWebhookUrl, defaultWebhookDnsLookup, type WebhookDnsLookup } from "./ssrf.js";
@@ -447,7 +446,7 @@ export class WebhookService {
             `INSERT INTO webhook_deliveries
                (id, webhook_id, event_seq, attempts, next_attempt_at, status, created_at, updated_at)
              VALUES (?, ?, ?, 0, ?, 'pending', ?, ?)
-             ON CONFLICT ${onConflictTarget(tx.dialect, "webhook_id", "event_seq")} DO NOTHING`,
+             ON CONFLICT (webhook_id, event_seq) DO NOTHING`,
             [deliveryId, existing.id, ev.seq, now, now, now],
           );
         }
@@ -538,7 +537,7 @@ export class WebhookService {
             `INSERT INTO webhook_deliveries
                (id, webhook_id, event_seq, attempts, next_attempt_at, status, created_at, updated_at)
              VALUES (?, ?, ?, 0, ?, 'pending', ?, ?)
-             ON CONFLICT ${onConflictTarget(tx.dialect, "webhook_id", "event_seq")} DO NOTHING`,
+             ON CONFLICT (webhook_id, event_seq) DO NOTHING`,
             [deliveryId, wh.id, ev.seq, now, now, now],
           );
           if (inserted.changes > 0) enqueued += 1;

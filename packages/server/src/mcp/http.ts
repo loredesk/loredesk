@@ -7,7 +7,7 @@ import {
   type ResolveBearerToken,
   resolveHttpPrincipal,
 } from "../actor.js";
-import { formatBearerChallenge } from "../cloud/cors.js";
+import { formatBearerChallenge } from "../oauth/cors.js";
 import { createMcpServer } from "./server.js";
 
 export interface McpHttpOptions {
@@ -21,7 +21,7 @@ export interface McpHttpOptions {
 
 /**
  * Stateless Streamable HTTP handler for `/mcp`, built on Web Standards so the
- * same Hono app runs on Node and Cloudflare Workers.
+ * same Hono app runs on Node and any Fetch-compatible runtime.
  */
 export async function handleMcpHttpRequest(
   request: Request,

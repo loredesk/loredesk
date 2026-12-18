@@ -8,6 +8,18 @@ import {
   resolveHttpPrincipal,
 } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
+import {
+  applyCorsResponseHeaders,
+  type CorsConfig,
+  handleCorsPreflight,
+  handleOAuthDiscoveryRequest,
+  handleOAuthEndpointRequest,
+  isHttpsRequest,
+  type OAuthOptions,
+  parseCorsOrigins,
+  resolveOAuthAccessToken,
+  resolveOAuthUrls,
+} from "./oauth/index.js";
 import { normalizePublicUrl, registerPublicPageRoutes } from "./pages/index.js";
 import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
 import { registerRestRoutes } from "./rest/routes.js";
@@ -42,6 +54,16 @@ export interface CreateAppOptions {
   resolveBearerToken?: ResolveBearerToken;
   /** Optional RFC 9728 protected resource metadata URL advertised in `WWW-Authenticate` on HTTP 401. */
   resourceMetadataUrl?: string;
+  /**
+   * Optional CORS origin policy for remote MCP / REST clients (`"*"`, `"none"`, `[]`, or
+   * comma-separated / array of allowed http(s) origins). Defaults to `"*"` when `oauth` is enabled,
+   * and disabled (no CORS middleware) otherwise.
+   */
+  corsOrigins?: string | readonly string[];
+  /** Reject plain HTTP requests with HTTP 426 Upgrade Required (honors `X-Forwarded-Proto: https` when `trustProxy: true`). */
+  requireHttps?: boolean;
+  /** Optional single-tenant OAuth 2.1 authorization server and `.well-known` discovery for remote MCP. */
+  oauth?: OAuthOptions;
 }
 
 /**
@@ -55,6 +77,83 @@ export function createApp(options: CreateAppOptions): Hono {
   const trustProxy = options.trustProxy ?? false;
   const publicUrl =
     options.publicUrl !== undefined ? normalizePublicUrl(options.publicUrl) : undefined;
+  const requireHttps = options.requireHttps ?? false;
+  const oauthEnabled = options.oauth !== undefined && options.oauth.enabled !== false;
+
+  let corsConfig: CorsConfig | undefined;
+  if (options.corsOrigins !== undefined || oauthEnabled) {
+    const parsedCors = parseCorsOrigins(options.corsOrigins);
+    if (parsedCors === "invalid") {
+      throw new RangeError(
+        "Invalid corsOrigins: expected '*', 'none', or http(s) origin URLs without paths.",
+      );
+    }
+    corsConfig = parsedCors;
+  }
+
+  const resolveRequestOAuthUrls = (request: Request) =>
+    resolveOAuthUrls(request, {
+      ...(publicUrl !== undefined ? { publicUrl } : {}),
+      trustProxy,
+    });
+
+  const resolveResourceMetadataUrl = (request: Request): string | undefined =>
+    options.resourceMetadataUrl ??
+    (oauthEnabled ? resolveRequestOAuthUrls(request).resourceMetadataUrl : undefined);
+
+  const effectiveResolveBearerToken: ResolveBearerToken | undefined = oauthEnabled
+    ? async (token, request) => {
+        if (options.resolveBearerToken !== undefined) {
+          const explicit = await options.resolveBearerToken(token, request);
+          if (explicit !== undefined) {
+            return explicit;
+          }
+        }
+        const urls = resolveRequestOAuthUrls(request);
+        return resolveOAuthAccessToken(
+          options.desk.storage,
+          options.desk,
+          token,
+          urls.resource,
+          options.desk.clock,
+        );
+      }
+    : options.resolveBearerToken;
+
+  if (requireHttps || corsConfig !== undefined) {
+    const activeCors = corsConfig;
+    app.use("*", async (c, next) => {
+      if (requireHttps && !isHttpsRequest(c.req.raw, { trustProxy })) {
+        const httpsError = Response.json(
+          {
+            error: {
+              code: "HTTPS_REQUIRED",
+              message: "HTTPS is required for this endpoint.",
+            },
+          },
+          { status: 426, headers: { Upgrade: "TLS/1.2" } },
+        );
+        return activeCors !== undefined
+          ? applyCorsResponseHeaders(c.req.raw, httpsError, activeCors)
+          : httpsError;
+      }
+
+      if (activeCors !== undefined && c.req.method === "OPTIONS") {
+        return handleCorsPreflight(c.req.raw, activeCors);
+      }
+
+      await next();
+
+      if (activeCors !== undefined) {
+        c.res = applyCorsResponseHeaders(
+          c.req.raw,
+          c.res,
+          activeCors,
+          resolveResourceMetadataUrl(c.req.raw),
+        );
+      }
+    });
+  }
 
   registerSecurityMiddleware(app, authMode);
 
@@ -77,8 +176,8 @@ export function createApp(options: CreateAppOptions): Hono {
           const principal = await resolveHttpPrincipal(c.req.raw, options.desk, {
             authMode,
             defaultActor,
-            ...(options.resolveBearerToken !== undefined
-              ? { resolveBearerToken: options.resolveBearerToken }
+            ...(effectiveResolveBearerToken !== undefined
+              ? { resolveBearerToken: effectiveResolveBearerToken }
               : {}),
           });
           if (principal.kind === "actor") {
@@ -115,6 +214,32 @@ export function createApp(options: CreateAppOptions): Hono {
     app.use("/robots.txt", rateLimitMiddleware);
   }
 
+  if (oauthEnabled) {
+    const handleDiscovery = (c: Context) => {
+      const urls = resolveRequestOAuthUrls(c.req.raw);
+      return (
+        handleOAuthDiscoveryRequest(c.req.raw, urls, options.oauth) ??
+        c.json({ error: { code: "NOT_FOUND", message: "Not found" } }, 404)
+      );
+    };
+    app.all("/.well-known/oauth-protected-resource", handleDiscovery);
+    app.all("/.well-known/oauth-protected-resource/mcp", handleDiscovery);
+    app.all("/.well-known/oauth-authorization-server", handleDiscovery);
+
+    const handleOAuthEndpoint = (c: Context) =>
+      handleOAuthEndpointRequest({
+        request: c.req.raw,
+        storage: options.desk.storage,
+        desk: options.desk,
+        urls: resolveRequestOAuthUrls(c.req.raw),
+        ...(options.oauth !== undefined ? { options: options.oauth } : {}),
+      });
+    app.all("/oauth/register", handleOAuthEndpoint);
+    app.all("/oauth/authorize", handleOAuthEndpoint);
+    app.all("/oauth/token", handleOAuthEndpoint);
+    app.all("/oauth/revoke", handleOAuthEndpoint);
+  }
+
   app.get("/api/v1/health", async (c) => {
     const deskId = await options.desk.getDeskId();
     return c.json({
@@ -128,25 +253,24 @@ export function createApp(options: CreateAppOptions): Hono {
     desk: options.desk,
     defaultActor,
     authMode,
-    ...(options.resolveBearerToken !== undefined
-      ? { resolveBearerToken: options.resolveBearerToken }
+    ...(effectiveResolveBearerToken !== undefined
+      ? { resolveBearerToken: effectiveResolveBearerToken }
       : {}),
   });
 
-  app.all("/mcp", (c) =>
-    handleMcpHttpRequest(c.req.raw, {
+  app.all("/mcp", (c) => {
+    const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
+    return handleMcpHttpRequest(c.req.raw, {
       desk: options.desk,
       defaultActor,
       authMode,
       ...(options.version !== undefined ? { version: options.version } : {}),
-      ...(options.resolveBearerToken !== undefined
-        ? { resolveBearerToken: options.resolveBearerToken }
+      ...(effectiveResolveBearerToken !== undefined
+        ? { resolveBearerToken: effectiveResolveBearerToken }
         : {}),
-      ...(options.resourceMetadataUrl !== undefined
-        ? { resourceMetadataUrl: options.resourceMetadataUrl }
-        : {}),
-    }),
-  );
+      ...(resourceMetadataUrl !== undefined ? { resourceMetadataUrl } : {}),
+    });
+  });
 
   if (authMode === "public-read") {
     registerPublicPageRoutes(app, {

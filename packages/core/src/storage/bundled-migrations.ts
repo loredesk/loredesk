@@ -16,8 +16,7 @@ import pgSql014Webhooks from "./migrations/postgres/014_webhooks.sql";
 import pgSql015Acl from "./migrations/postgres/015_acl.sql";
 import pgSql016DeskId from "./migrations/postgres/016_desk_id.sql";
 import pgSql017RetentionIndexes from "./migrations/postgres/017_retention_indexes.sql";
-import pgSql018MultiTenantRls from "./migrations/postgres/018_multi_tenant_rls.sql";
-import pgSql019OAuth from "./migrations/postgres/019_oauth.sql";
+import pgSql018OAuth from "./migrations/postgres/018_oauth.sql";
 import sql001Init from "./migrations/sqlite/001_init.sql";
 import sql002RevisionStorage from "./migrations/sqlite/002_revision_storage.sql";
 import sql003SearchTrigram from "./migrations/sqlite/003_search_trigram.sql";
@@ -35,8 +34,7 @@ import sql014Webhooks from "./migrations/sqlite/014_webhooks.sql";
 import sql015Acl from "./migrations/sqlite/015_acl.sql";
 import sql016DeskId from "./migrations/sqlite/016_desk_id.sql";
 import sql017RetentionIndexes from "./migrations/sqlite/017_retention_indexes.sql";
-import sql018MultiTenantRls from "./migrations/sqlite/018_multi_tenant_rls.sql";
-import sql019OAuth from "./migrations/sqlite/019_oauth.sql";
+import sql018OAuth from "./migrations/sqlite/018_oauth.sql";
 
 export interface BundledSqlMigration {
   readonly id: string;
@@ -66,8 +64,7 @@ export const BUNDLED_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "015_acl", sql: sql015Acl },
   { id: "016_desk_id", sql: sql016DeskId },
   { id: "017_retention_indexes", sql: sql017RetentionIndexes },
-  { id: "018_multi_tenant_rls", sql: sql018MultiTenantRls },
-  { id: "019_oauth", sql: sql019OAuth },
+  { id: "018_oauth", sql: sql018OAuth },
 ];
 
 /**
@@ -92,6 +89,5 @@ export const BUNDLED_POSTGRES_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "015_acl", sql: pgSql015Acl },
   { id: "016_desk_id", sql: pgSql016DeskId },
   { id: "017_retention_indexes", sql: pgSql017RetentionIndexes },
-  { id: "018_multi_tenant_rls", sql: pgSql018MultiTenantRls },
-  { id: "019_oauth", sql: pgSql019OAuth },
+  { id: "018_oauth", sql: pgSql018OAuth },
 ];

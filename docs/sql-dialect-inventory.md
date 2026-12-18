@@ -1,15 +1,15 @@
 # SQLite Dialect Inventory
 
-This document catalogs every SQLite-specific SQL construct, schema DDL detail, and runtime database assumption across Loredesk. It serves as the implementation checklist for PostgreSQL support (#61, #62, #63, #64) while keeping SQLite behavior unchanged.
+This document catalogs every SQLite-specific SQL construct, schema DDL detail, and runtime database assumption across Loredesk. It serves as the implementation checklist for PostgreSQL support (#61, #62, #63) while keeping SQLite behavior unchanged.
 
-> **Status (after #61, #62, #63 & #64):** All SQLite-to-PostgreSQL dialect incompatibilities — including full-text/trigram search and multi-tenant Row-Level Security — are resolved. #61 shipped `PostgresStorage` (`pg.Pool`, `?` -> `$n` translation, `int8` safe-integer parsing, `RETURNING id` + savepoint-guarded fallback, pooled transactions/savepoints, and bundled PostgreSQL migrations `001`..`017`). #62 added portable dialect helpers (`packages/core/src/storage/dialect.ts`: `jsonExtractText`, `jsonArrayElements`, `jsonArrayContains`, `likeInsensitive`, `linksOrderColumn`, `stringPosition`, `utf8ByteLength`, `sumInt`), rewrote `INSERT OR IGNORE` to `ON CONFLICT DO NOTHING`, `GROUP BY` / `SELECT DISTINCT` queries, `links.ord` ordering, `recordReadStatsBatch` `BIGINT` casts, and the `task_deps` recursive CTE, and runs the full `packages/core` and `packages/server` test suites against PostgreSQL 17 in CI (`vitest.postgres.config.ts`). #63 implemented PostgreSQL full-text search (`concept_fts` with `simple` `tsvector` + GIN `ts_rank_cd` and `pg_trgm` GIN + `public.word_similarity` in `003_search_trigram.sql`, `fts-index.ts`, `query.ts`, `search-service.ts`, and `sleep/packet.ts`), re-enabled all FTS/search/sleep/ACL/public-read tests on PostgreSQL, and added the cross-engine golden corpus ranking parity suite (`search-parity.test.ts`). #64 added PostgreSQL multi-tenant `tenant_id` columns, composite tenant-scoped primary/unique/foreign keys and secondary btree indexes, and `ENABLE`/`FORCE ROW LEVEL SECURITY` fail-closed `tenant_isolation` policies across all 25 application tables (`018_multi_tenant_rls.sql`, paired with a no-op SQLite parity stub), transaction-local `set_config('app.tenant_id', $1, true)` (`SET LOCAL app.tenant_id`) in `PostgresStorage`, and the `onConflictTarget()` dialect helper in `packages/core/src/storage/dialect.ts` so every explicit `ON CONFLICT (...)` clause prepends `tenant_id` on PostgreSQL.
+> **Status (after #61, #62 & #63):** All SQLite-to-PostgreSQL dialect incompatibilities — including full-text and trigram search — are resolved. #61 shipped `PostgresStorage` (`pg.Pool`, `?` -> `$n` translation, `int8` safe-integer parsing, `RETURNING id` + savepoint-guarded fallback, pooled transactions/savepoints, and bundled PostgreSQL migrations `001`..`017`). #62 added portable dialect helpers (`packages/core/src/storage/dialect.ts`: `jsonExtractText`, `jsonArrayElements`, `jsonArrayContains`, `likeInsensitive`, `linksOrderColumn`, `stringPosition`, `utf8ByteLength`, `sumInt`), rewrote `INSERT OR IGNORE` to `ON CONFLICT DO NOTHING`, `GROUP BY` / `SELECT DISTINCT` queries, `links.ord` ordering, `recordReadStatsBatch` `BIGINT` casts, and the `task_deps` recursive CTE, and runs the full `packages/core` and `packages/server` test suites against PostgreSQL 17 in CI (`vitest.postgres.config.ts`). #63 implemented PostgreSQL full-text search (`concept_fts` with `simple` `tsvector` + GIN `ts_rank_cd` and `pg_trgm` GIN + `public.word_similarity` in `003_search_trigram.sql`, `fts-index.ts`, `query.ts`, `search-service.ts`, and `sleep/packet.ts`), re-enabled all FTS/search/sleep/ACL/public-read tests on PostgreSQL, and added the cross-engine golden corpus ranking parity suite (`search-parity.test.ts`). Migration `018_oauth.sql` adds portable single-tenant OAuth 2.1 tables (`oauth_clients`, `oauth_codes`, `oauth_tokens`) on both SQLite and PostgreSQL.
 
 ## Audit Scope
 
 Inspected all runtime code and SQL migrations (excluding unit/contract tests):
 
 - `packages/core/src/**/*.ts`
-- `packages/core/src/storage/migrations/sqlite/001_init.sql` through `017_retention_indexes.sql`
+- `packages/core/src/storage/migrations/sqlite/001_init.sql` through `018_oauth.sql`
 - `packages/server/src/**/*.ts` — **0 direct SQL queries** (thin HTTP/MCP adapters over `@loredesk/core` services)
 - `packages/cli/src/**/*.ts` — **only portable SQL** (`SELECT`, `UPDATE`, `DELETE` with `?` placeholders in `packages/cli/src/connect.ts:164-200`; comment at line 143 mentions `BEGIN IMMEDIATE`)
 
@@ -32,7 +32,6 @@ Inspected all runtime code and SQL migrations (excluding unit/contract tests):
 | Transactions (`BEGIN IMMEDIATE`, `SAVEPOINT`, aborted state) | `sqlite.ts` | — | Resolved (#61) | Dedicated `PoolClient` per transaction; serialized `SAVEPOINT`s; savepoint-guarded `RETURNING id` probe |
 | Data types (`INTEGER` bools, `BLOB`, `REAL`, `BIGINT`, collation) | Broad | `001`, `002`, `007`, `008`, `009`, `012` | Resolved (#61/#62) | `BYTEA`, `DOUBLE PRECISION`, `GENERATED BY DEFAULT AS IDENTITY`, `COLLATE "C"`, `int8` parser, explicit `CAST(? AS BIGINT)` in `VALUES` CTE, collation-safe `task_deps` recursive CTE |
 | Error codes (`errcode`, SQLite messages) | `open.ts`, `desk-id.ts` | — | Resolved (#61) | SQLite `errcode` isolated to SQLite opener; PostgreSQL SQLSTATE (`42703`, etc.) handled in `PostgresStorage` |
-| Multi-tenant `tenant_id`, RLS & `ON CONFLICT (...)` | All explicit `ON CONFLICT` upserts + `PostgresStorage` | `018` | Resolved (#64) | `018_multi_tenant_rls.sql` adds `tenant_id`, composite PK/UNIQUE/FK/btree indexes, and `FORCE ROW LEVEL SECURITY` (`tenant_isolation`) on all 25 tables; `PostgresStorage` applies transaction-local `set_config('app.tenant_id', $1, true)` (`SET LOCAL app.tenant_id`); `onConflictTarget()` prepends `tenant_id` on PostgreSQL |
 
 ---
 
@@ -444,7 +443,7 @@ Because SQLite migrations are immutable after release (Golden Rule / `AGENTS.md`
 | `015_acl.sql` | Yes | None (`CREATE TABLE acl`) | Identical |
 | `016_desk_id.sql` | Yes | None (`SELECT 1;` + programmatic `afterSql` step `populateDeskId` using `ON CONFLICT(key) DO NOTHING`) | Identical |
 | `017_retention_indexes.sql` | Yes | None (`CREATE INDEX IF NOT EXISTS`) | Identical |
-| `018_multi_tenant_rls.sql` | No | SQLite stays single-tenant (`SELECT 1;` parity stub) | Adds `tenant_id`, composite tenant-scoped PK/UNIQUE/FK/btree indexes, and `ENABLE`/`FORCE ROW LEVEL SECURITY` (`tenant_isolation` fail-closed policy) on all 25 application tables |
+| `018_oauth.sql` | Yes | Standard single-tenant `oauth_clients`, `oauth_codes`, `oauth_tokens` tables & indexes (default local mode stays login-free) | Identical schema with `COLLATE "C"` on key/FK text columns |
 
 **Critical `001_init.sql` gotcha — `links.label` in `PRIMARY KEY`**:
 In SQLite, `PRIMARY KEY (src, dst, label)` allows `label` to be `NULL` (SQLite allows `NULL` in non-`WITHOUT ROWID` primary keys). PostgreSQL automatically marks every `PRIMARY KEY` column `NOT NULL` and rejects `NULL` inserts with `23502` (`not_null_violation`). Because `syncLinks` (`change-service.ts:2290`) already treats `NULL` and `""` as equivalent, PostgreSQL DDL should declare `label TEXT NOT NULL DEFAULT ''` and ensure inserts always pass `link.label ?? ""`.
@@ -479,29 +478,6 @@ PostgreSQL drivers (`pg`) attach a 5-character SQLSTATE string on `error.code` r
 | Aborted transaction (PG-only) | N/A | `25P02` (`in_failed_sql_transaction`) |
 
 Keep SQLite `errcode` checks isolated in the SQLite opener/adapter and add corresponding PostgreSQL SQLSTATE translation inside the PostgreSQL storage/opener module.
-
----
-
-## 14. Multi-Tenant `tenant_id`, Fail-Closed RLS & `onConflictTarget` (#64)
-
-### Schema & Fail-Closed RLS (`018_multi_tenant_rls.sql`)
-
-- **PostgreSQL (`packages/core/src/storage/migrations/postgres/018_multi_tenant_rls.sql`)**:
-  - Adds `tenant_id TEXT COLLATE "C" NOT NULL` to all 25 application tables (every table except `schema_migrations`), backfilling pre-existing rows with `'default'` during the migration and then switching each column `DEFAULT` to `NULLIF(current_setting('app.tenant_id', true), '')` so subsequent inserts fail closed whenever `app.tenant_id` is unset or empty.
-  - Rebuilds all primary keys, unique constraints, foreign keys (preserving `ON DELETE CASCADE`), and secondary btree indexes with `tenant_id` as the leading column so multiple tenants can use identical concept, actor, project, task, tag, scratch, and webhook IDs without collisions. Existing `concept_fts` GIN indexes stay intact.
-  - Applies `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, and a fail-closed `tenant_isolation` policy (`FOR ALL USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), '')) WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))`) on all 25 tables.
-- **SQLite (`packages/core/src/storage/migrations/sqlite/018_multi_tenant_rls.sql`)**:
-  - Clean no-op parity stub (`SELECT 1;`) keeping local SQLite desks single-tenant while maintaining 1:1 migration numbering across engines.
-
-### Transaction-Scoped `SET LOCAL app.tenant_id` in `PostgresStorage`
-
-- `openPostgresStorage({ tenantId })` (`packages/core/src/storage/postgres.ts`) defaults `tenantId` to `"default"` for single-tenant compatibility, accepts a non-empty NUL-free tenant string, or accepts `null` (skipping tenant scoping for admin DDL handles and fail-closed tests).
-- Whenever `tenantId !== null`, every statement (`run`, `all`, `get`, `exec`) and explicit `transaction()` runs inside `BEGIN ... COMMIT/ROLLBACK` on a checked-out `PoolClient` after executing `SELECT set_config('app.tenant_id', $1, true)` (transaction-scoped `SET LOCAL app.tenant_id`). Because the setting is transaction-local (`is_local = true`), it clears automatically when the transaction ends and cannot leak across pooled connections; clients whose `BEGIN`/`set_config` or `ROLLBACK` fails are destroyed rather than returned to the pool.
-
-### `onConflictTarget` Dialect Helper (`packages/core/src/storage/dialect.ts`)
-
-- Because PostgreSQL prefixes every primary key and unique constraint with `tenant_id`, explicit `ON CONFLICT (<cols>)` clauses in SQLite-style upserts fail on PostgreSQL unless `tenant_id` is included in the arbiter index specification.
-- `onConflictTarget(dialect, ...columns)` renders `(<col1>, ...)` on SQLite and `(tenant_id, <col1>, ...)` on PostgreSQL. All explicit `ON CONFLICT (...) DO UPDATE` / `DO NOTHING` upserts in `@loredesk/core` route through `onConflictTarget()` so core services stay dialect-neutral and never expose `tenant_id` in SQL filters or returned DTOs.
 
 ---
 

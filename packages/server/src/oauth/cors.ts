@@ -3,11 +3,11 @@ export type CorsConfig =
   | { readonly mode: "disabled" }
   | { readonly mode: "allowlist"; readonly origins: ReadonlySet<string> };
 
-export const CLOUD_CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-export const CLOUD_CORS_ALLOW_HEADERS =
+export const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+export const CORS_ALLOW_HEADERS =
   "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID";
-export const CLOUD_CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate";
-const CLOUD_CORS_MAX_AGE = "86400";
+export const CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate";
+const CORS_MAX_AGE = "86400";
 
 function normalizeOrigin(raw: string): string | null {
   const trimmed = raw.trim();
@@ -27,7 +27,30 @@ function normalizeOrigin(raw: string): string | null {
 }
 
 /**
- * Parses `corsOrigins` option or `LOREDESK_CORS_ORIGINS` env var.
+ * Returns true when the incoming request arrived over HTTPS.
+ * `X-Forwarded-Proto: https` is honored ONLY when `trustProxy` is `true`.
+ */
+export function isHttpsRequest(
+  request: Request,
+  options?: { readonly trustProxy?: boolean },
+): boolean {
+  const url = new URL(request.url);
+  if (url.protocol === "https:") {
+    return true;
+  }
+  if (!options?.trustProxy) {
+    return false;
+  }
+  const forwardedProto = request.headers.get("x-forwarded-proto");
+  if (!forwardedProto) {
+    return false;
+  }
+  const firstProto = forwardedProto.split(",")[0]?.trim().toLowerCase();
+  return firstProto === "https";
+}
+
+/**
+ * Parses `corsOrigins` option:
  * - `undefined` or blank string -> `wildcard` (`*`, safe for Bearer-token remote MCP without credentials)
  * - `"none"` or empty array `[]` -> `disabled`
  * - `"*"` (or array containing `"*"`) -> `wildcard`
@@ -140,10 +163,10 @@ export function handleCorsPreflight(request: Request, config: CorsConfig): Respo
   const headers = new Headers();
   if (decision.allowOrigin !== undefined) {
     headers.set("Access-Control-Allow-Origin", decision.allowOrigin);
-    headers.set("Access-Control-Allow-Methods", CLOUD_CORS_ALLOW_METHODS);
-    headers.set("Access-Control-Allow-Headers", CLOUD_CORS_ALLOW_HEADERS);
-    headers.set("Access-Control-Expose-Headers", CLOUD_CORS_EXPOSE_HEADERS);
-    headers.set("Access-Control-Max-Age", CLOUD_CORS_MAX_AGE);
+    headers.set("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+    headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+    headers.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+    headers.set("Access-Control-Max-Age", CORS_MAX_AGE);
   }
   if (decision.addVary) {
     appendVaryOrigin(headers);
@@ -169,9 +192,9 @@ export function formatBearerChallenge(request: Request, resourceMetadataUrl?: st
 
 /**
  * Attaches CORS response headers and RFC 6750 / RFC 9728 `WWW-Authenticate: Bearer` (on 401)
- * to any response returned by the Cloud Worker, including error responses.
+ * to any outgoing HTTP response, including error responses.
  */
-export function applyCloudResponseHeaders(
+export function applyCorsResponseHeaders(
   request: Request,
   response: Response,
   config: CorsConfig,
@@ -182,7 +205,7 @@ export function applyCloudResponseHeaders(
 
   if (decision.allowOrigin !== undefined) {
     headers.set("Access-Control-Allow-Origin", decision.allowOrigin);
-    headers.set("Access-Control-Expose-Headers", CLOUD_CORS_EXPOSE_HEADERS);
+    headers.set("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
   }
   if (decision.addVary) {
     appendVaryOrigin(headers);
