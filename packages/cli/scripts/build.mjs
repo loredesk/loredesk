@@ -44,7 +44,7 @@ await build({
   banner: {
     js: 'import { createRequire as __loredeskCreateRequire } from "node:module"; const require = __loredeskCreateRequire(import.meta.url);',
   },
-  external: ["node:*"],
+  external: ["node:*", "pg-native"],
 });
 
 await chmod(join(distDir, "bin.js"), 0o755);

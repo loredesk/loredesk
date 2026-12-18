@@ -1,0 +1,5 @@
+-- Loredesk PostgreSQL schema: trigram full-text search index (build plan T1.6).
+-- Never edit a migration after release; add a new numbered file instead.
+-- PostgreSQL trigram full-text search is deferred to issue #63.
+-- This migration is intentionally a no-op so schema_migrations records the same
+-- 003_search_trigram migration id on PostgreSQL as on SQLite.

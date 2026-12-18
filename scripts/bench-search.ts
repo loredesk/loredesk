@@ -30,7 +30,7 @@ const QUERIES = [
 ];
 
 async function loadWorkspaceMigrations(): Promise<Migration[]> {
-  const dir = resolve(process.cwd(), "packages/core/src/storage/migrations");
+  const dir = resolve(process.cwd(), "packages/core/src/storage/migrations/sqlite");
   const names = (await readdir(dir)).filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name)).sort();
   return Promise.all(
     names.map(async (name) => ({

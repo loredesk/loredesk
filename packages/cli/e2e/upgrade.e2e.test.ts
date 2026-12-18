@@ -143,7 +143,7 @@ function assertPublishedVersionReachable(
 }
 
 async function listExpectedMigrationIds(): Promise<string[]> {
-  const migrationsDir = join(REPO_ROOT, "packages/core/src/storage/migrations");
+  const migrationsDir = join(REPO_ROOT, "packages/core/src/storage/migrations/sqlite");
   const files = await readdir(migrationsDir);
   return files
     .filter((name) => MIGRATION_FILE_RE.test(name))

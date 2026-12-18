@@ -481,12 +481,23 @@ export {
 } from "./storage/desk-id.js";
 export {
   getBundledMigrations,
+  getBundledPostgresMigrations,
   loadBundledMigrations,
+  loadBundledPostgresMigrations,
   type Migration,
   type MigrationStep,
   migrate,
 } from "./storage/migrate.js";
 export { type OpenDatabaseOptions, openDatabase } from "./storage/open.js";
+export { openPostgresStorage, type PostgresStorageOptions } from "./storage/postgres.js";
+export {
+  countPlaceholders,
+  hasReturningClause,
+  isInsertStatement,
+  normalizePostgresParams,
+  stripTrailingSemicolon,
+  translatePlaceholders,
+} from "./storage/postgres-sql.js";
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
 export type { RunResult, SqlValue, Storage } from "./storage/types.js";
 export {
