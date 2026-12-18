@@ -1452,8 +1452,10 @@ loredesk connect <actor>      # print local stdio snippets (add --url <base> [--
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
 loredesk export <dir>         # clean OKF bundle with index.md and log.md
-loredesk actor add <id>       # register actor (--print-token, --role sleeper)
-loredesk actor list           # list registered actors
+loredesk search <query>       # search concepts (--type, --limit, --as, --db | --url, --json)
+loredesk write <id>           # create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)
+loredesk actor add <id>       # register actor (--name <display-name>, --print-token, --role sleeper)
+loredesk actor list           # list registered actors (including display names)
 loredesk actor role grant <actor> sleeper   # grant host-level role (never over REST/MCP)
 loredesk actor role revoke <actor> sleeper  # revoke host-level role
 loredesk actor role list [<actor>]          # list granted actor roles
@@ -1492,10 +1494,18 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--trust-proxy` | `LOREDESK_TRUST_PROXY` | `0` | In `public-read` mode, key anonymous rate limits by `CF-Connecting-IP` then left-most valid `X-Forwarded-For` IP (fallback socket IP). Enable **only** behind a trusted reverse proxy/tunnel that sets or overwrites those headers; otherwise clients can spoof IPs to bypass the rate limit |
 | `--as <actor>` | `LOREDESK_AS` | – | Actor id (`agent:*` or `human:*`) for local stdio and CLI commands |
 | `--agent-writes <mode>` | `LOREDESK_AGENT_WRITES` | `published` | `draft` or `published` |
-| `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` (checks target desk DB via `/api/v1/health` and verifies newly issued tokens) or `mcp` stdio proxy |
-| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy) and Codex/Cursor/script snippets |
+| `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` (checks target desk DB via `/api/v1/health` and verifies newly issued tokens), `mcp` stdio proxy, `search`, or `write` |
+| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy), `search`, `write`, and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
+| `--name <display-name>` | – | actor slug | Display name persisted on `actor add` or `connect` (shown in `actor list` text and `--json` output) |
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
+| `--type <type>` | – | `Concept` (on `write` create) | Filter by OKF concept type on `search`, or set OKF `type` on `write` (preserves existing `type` on update when omitted) |
+| `--limit <n>` | – | `10` | Maximum ranked hits returned by `search` (`1..50`) |
+| `--title <title>` | – | – | Concept title for `write` |
+| `--body <text>` | – | – | Markdown body for `write` (alternative: `--file <path>` or piped stdin) |
+| `--file <path>` | – | – | Read Markdown body for `write` from a UTF-8 file (use `-` for stdin) |
+| `--tags <t1,t2,...>` | – | – | Comma-separated tags for `write` |
+| `--status <status>` | – | – | Concept status for `write` (`draft`, `published`, or `archived`); boolean switch on `sleep --status` |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `research`, `sales`, `support`; see `docs/templates.md`) |
 | `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `obsidian`, `notion`, or `confluence` (folder or `.zip`) |
 | `--dry-run` | – | `true` (for `retention run`) | Preview `loredesk retention run` without writing files or modifying SQLite (default when neither `--dry-run` nor `--apply` is given; cannot be combined with `--apply`) |

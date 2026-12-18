@@ -1,10 +1,13 @@
+import { Buffer } from "node:buffer";
 import { existsSync, type Stats, statSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { dirname, resolve } from "node:path";
+import { createClient, LoredeskClientError } from "@loredesk/client";
 import {
   type ActorRole,
   ANONYMOUS_ACL_ACTOR,
+  DEFAULT_CONCEPT_TYPE,
   exportBundle,
   hashActorToken,
   type ImportExistingStrategy,
@@ -18,9 +21,13 @@ import {
   type RetentionStatus,
   type RetentionSummary,
   readDeskIdFromFile,
+  type SearchInput,
   type SleepStatus,
+  type ToolOutput,
   validateAclAccess,
+  validateConceptId,
   validateDeskTimezone,
+  type WriteInput,
 } from "@loredesk/core";
 import {
   type AuthMode,
@@ -59,6 +66,8 @@ export const CLI_VERSION = "0.2.2";
 export interface CliIo {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
+  /** Optional stdin source for commands like `write` (defaults to `process.stdin` in CLI entry point). */
+  stdin?: string | (NodeJS.ReadableStream & { isTTY?: boolean });
   env?: Record<string, string | undefined>;
   /** Optional signal hook for tests to stop long-running commands (`serve`, `mcp`). */
   signal?: AbortSignal;
@@ -67,6 +76,7 @@ export interface CliIo {
 const defaultIo: CliIo = {
   stdout: (text) => process.stdout.write(text),
   stderr: (text) => process.stderr.write(text),
+  stdin: process.stdin,
   env: process.env,
 };
 
@@ -102,8 +112,10 @@ export function formatHelp(): string {
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import <path>        Import an OKF bundle, or --from obsidian|notion|confluence (folder or .zip)",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
-    "  loredesk actor add <id>       Register an actor (--print-token, --role sleeper)",
-    "  loredesk actor list           List registered actors",
+    "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
+    "  loredesk write <id>           Create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)",
+    "  loredesk actor add <id>       Register an actor (--name <display-name>, --print-token, --role sleeper)",
+    "  loredesk actor list           List registered actors (including display names)",
     "  loredesk actor role grant <actor> <role>   Grant a host-level role (e.g. sleeper)",
     "  loredesk actor role revoke <actor> <role>  Revoke a host-level role",
     "  loredesk actor role list [<actor>]         List granted actor roles",
@@ -141,10 +153,18 @@ export function formatHelp(): string {
     "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
-    "  --url <url>                   Base server URL for `connect` or `mcp` proxy (LOREDESK_URL)",
-    "  --token <token>               Bearer token for `mcp` (LOREDESK_TOKEN)",
+    "  --url <url>                   Base server URL for `connect`, `mcp` proxy, `search`, or `write` (LOREDESK_URL)",
+    "  --token <token>               Bearer token for `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
+    "  --name <display-name>         Display name for `actor add` or `connect` (default: actor slug)",
     "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
+    "  --type <type>                 Concept type filter for `search`, or OKF type for `write` (default Concept)",
+    "  --limit <n>                   Max hits for `search` (1-50, default 10)",
+    "  --title <title>               Concept title for `write`",
+    "  --body <text>                 Concept Markdown body for `write` (alternative: --file or stdin)",
+    "  --file <path>                 Read concept Markdown body from file for `write` (use '-' for stdin)",
+    "  --tags <t1,t2,...>            Comma-separated tags for `write`",
+    "  --status <status>             Concept status for `write` (draft | published | archived); boolean switch on `sleep`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
     "  --from <source>               Import source format: okf (default) | obsidian | notion | confluence",
     "  --dry-run                     Preview `retention run` without writing files or modifying DB (default)",
@@ -311,6 +331,98 @@ function parseRoleFlag(raw: string | undefined): ActorRole | undefined {
     throw new LoredeskError("INVALID_ARGUMENT", `Unknown actor role: '${raw}'`, { role: raw });
   }
   return trimmed;
+}
+
+function parseOptionalNonEmptyFlag(flagName: string, raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    throw new Error(`Invalid ${flagName} value: value must not be empty`);
+  }
+  return trimmed;
+}
+
+async function readStdinText(io: CliIo): Promise<string | undefined> {
+  const source = io.stdin;
+  if (source === undefined) return undefined;
+  if (typeof source === "string") return source;
+  if (source.isTTY) return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of source) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function resolveWriteBody(
+  flags: { body: string | undefined; file: string | undefined },
+  io: CliIo,
+): Promise<string> {
+  if (flags.body !== undefined && flags.file !== undefined) {
+    throw new Error("Cannot combine --body and --file; pass only one or pipe content on stdin.");
+  }
+  if (flags.body !== undefined) {
+    return flags.body;
+  }
+  if (flags.file !== undefined) {
+    const trimmedPath = flags.file.trim();
+    if (trimmedPath === "") {
+      throw new Error("Invalid --file value: file path must not be empty");
+    }
+    if (trimmedPath === "-") {
+      const piped = await readStdinText(io);
+      if (piped === undefined) {
+        throw new Error(
+          "Cannot read body from stdin ('--file -'): stdin is not piped or redirected.",
+        );
+      }
+      return piped;
+    }
+    try {
+      return await readFile(flags.file, "utf8");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Cannot read --file '${flags.file}': ${reason}`);
+    }
+  }
+  const piped = await readStdinText(io);
+  if (piped === undefined || piped.length === 0) {
+    throw new Error(
+      "Missing concept body: pass --body <text>, --file <path>, or pipe content on stdin.",
+    );
+  }
+  return piped;
+}
+
+function formatSearchText(result: ToolOutput<"search">): string {
+  if (result.hits.length === 0) {
+    return "No matching concepts found.\n";
+  }
+  const lines: string[] = [];
+  for (let i = 0; i < result.hits.length; i += 1) {
+    const hit = result.hits[i];
+    if (!hit) continue;
+    const titlePart = hit.title ? `  ${hit.title}` : "";
+    lines.push(`${i + 1}. ${hit.id}  [${hit.type}]${titlePart}  (${hit.score.toFixed(4)})`);
+    const snippet = hit.snippet.replace(/\s+/g, " ").trim();
+    if (snippet !== "") {
+      lines.push(`   ${snippet}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function createRemoteClient(config: CliConfig) {
+  if (config.url === undefined) {
+    throw new Error("Missing server URL");
+  }
+  const baseUrl = normalizeBaseUrl(config.url);
+  const actor = config.actor !== undefined ? parseActorId(config.actor).id : undefined;
+  return createClient({
+    baseUrl,
+    ...(config.token !== undefined ? { token: config.token } : {}),
+    ...(actor !== undefined ? { actor } : {}),
+  });
 }
 
 function formatSleepStatusText(status: SleepStatus): string {
@@ -690,6 +802,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           );
         }
         const roleToGrant = parseRoleFlag(flags.role);
+        const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
         if (config.url === undefined) {
           if (flags.rotate) {
             throw new Error(
@@ -702,7 +815,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
               await desk.actors.assertCanGrantRole(actorId, roleToGrant);
             }
             const actor = await desk.actors.ensureActor(actorId, {
-              ...(flags.name !== undefined ? { name: flags.name } : {}),
+              ...(displayName !== undefined ? { name: displayName } : {}),
             });
             if (roleToGrant !== undefined) {
               await desk.actors.grantRole(actor.id, roleToGrant);
@@ -809,7 +922,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           }
           const issued = await desk.actors.issueToken(normalizedActor, {
             rotate: flags.rotate,
-            ...(flags.name !== undefined ? { name: flags.name } : {}),
+            ...(displayName !== undefined ? { name: displayName } : {}),
           });
           const previousActor = issued.existedBefore
             ? { token_hash: issued.previousTokenHash }
@@ -989,16 +1102,19 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           }
           const actorId = positionals[1];
           if (!actorId) {
-            throw new Error("Usage: loredesk actor add <id> [--print-token] [--role <role>]");
+            throw new Error(
+              "Usage: loredesk actor add <id> [--name <display-name>] [--print-token] [--role <role>]",
+            );
           }
           const roleToGrant = parseRoleFlag(flags.role);
+          const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
           await runWithDesk(config, async (desk) => {
             if (roleToGrant !== undefined) {
               await desk.actors.assertCanGrantRole(actorId, roleToGrant);
             }
             const added = await desk.actors.addActor(actorId, {
               withToken: flags.printToken,
-              ...(flags.name !== undefined ? { name: flags.name } : {}),
+              ...(displayName !== undefined ? { name: displayName } : {}),
             });
             if (roleToGrant !== undefined) {
               await desk.actors.grantRole(added.id, roleToGrant);
@@ -1130,8 +1246,129 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           );
         }
         throw new Error(
-          "Usage: loredesk actor add <id> [--print-token] [--role <role>] | loredesk actor list | loredesk actor role grant|revoke|list",
+          "Usage: loredesk actor add <id> [--name <display-name>] [--print-token] [--role <role>] | loredesk actor list | loredesk actor role grant|revoke|list",
         );
+      }
+
+      case "search": {
+        const query = positionals.join(" ").trim();
+        if (query === "") {
+          throw new Error(
+            "Usage: loredesk search <query> [--type <type>] [--limit <n>] [--as <actor>] [--db <path> | --url <url>] [--json]",
+          );
+        }
+        const typeFilter = parseOptionalNonEmptyFlag("--type", flags.type);
+        const input: SearchInput = {
+          query,
+          ...(typeFilter !== undefined ? { type: typeFilter } : {}),
+          ...(flags.tags !== undefined && flags.tags.length > 0 ? { tags: flags.tags } : {}),
+          ...(flags.includeDrafts ? { include_drafts: true } : {}),
+          ...(flags.limit !== undefined ? { limit: flags.limit } : {}),
+          ...(flags.asOf !== undefined ? { as_of: flags.asOf } : {}),
+        };
+
+        let result: ToolOutput<"search">;
+        if (config.url !== undefined) {
+          const client = createRemoteClient(config);
+          result = await client.search(input);
+        } else {
+          const actor = parseActorId(defaultActor).id;
+          let localResult: ToolOutput<"search"> | undefined;
+          await runWithDesk(config, async (desk) => {
+            const acl = await desk.acl.viewFor(actor);
+            localResult = await desk.search.search(input, { acl });
+          });
+          result = localResult ?? { hits: [] };
+        }
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          return 0;
+        }
+        io.stdout(formatSearchText(result));
+        return 0;
+      }
+
+      case "write": {
+        const id = positionals[0];
+        if (!id || positionals.length > 1) {
+          throw new Error(
+            "Usage: loredesk write <id> [--title <title>] [--body <text> | --file <path>] [--type <type>] [--tags <t1,t2>] [--status <draft|published|archived>] [--as <actor>] [--db <path> | --url <url>] [--json]",
+          );
+        }
+        validateConceptId(id);
+        const explicitType = parseOptionalNonEmptyFlag("--type", flags.type);
+        const body = await resolveWriteBody(flags, io);
+
+        let result: ToolOutput<"write">;
+        if (config.url !== undefined) {
+          const client = createRemoteClient(config);
+          let existing: { version: number; type: string } | undefined;
+          try {
+            const found = await client.readConcept(id);
+            existing = { version: found.version, type: found.type };
+          } catch (err) {
+            if (
+              !(
+                err instanceof LoredeskClientError &&
+                err.status === 404 &&
+                err.code === "NOT_FOUND"
+              )
+            ) {
+              throw err;
+            }
+          }
+          const writeInput: WriteInput = {
+            id,
+            type: explicitType ?? existing?.type ?? DEFAULT_CONCEPT_TYPE,
+            body,
+            ...(flags.title !== undefined ? { title: flags.title } : {}),
+            ...(flags.tags !== undefined ? { tags: flags.tags } : {}),
+            ...(flags.conceptStatus !== undefined ? { status: flags.conceptStatus } : {}),
+            ...(flags.log !== undefined ? { log: flags.log } : {}),
+            ...(existing !== undefined ? { expected_version: existing.version } : {}),
+          };
+          result = await client.write(writeInput);
+        } else {
+          const actor = parseActorId(defaultActor).id;
+          let localResult: ToolOutput<"write"> | undefined;
+          await runWithDesk(config, async (desk) => {
+            const acl = await desk.acl.viewFor(actor);
+            const readRes = await desk.changes.read({ ids: [id] }, { acl });
+            const existing = readRes.concepts[0];
+            const writeInput: WriteInput = {
+              id,
+              type: explicitType ?? existing?.type ?? DEFAULT_CONCEPT_TYPE,
+              body,
+              ...(flags.title !== undefined ? { title: flags.title } : {}),
+              ...(flags.tags !== undefined ? { tags: flags.tags } : {}),
+              ...(flags.conceptStatus !== undefined ? { status: flags.conceptStatus } : {}),
+              ...(flags.log !== undefined ? { log: flags.log } : {}),
+              ...(existing !== undefined ? { expected_version: existing.version } : {}),
+            };
+            const written = await desk.changes.write(actor, writeInput, { acl });
+            localResult = {
+              id: written.id,
+              version: written.version,
+              status: written.status,
+              broken_links: written.broken_links,
+            };
+          });
+          if (!localResult) {
+            throw new Error("Write produced no result");
+          }
+          result = localResult;
+        }
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          return 0;
+        }
+        io.stdout(`Wrote ${result.id} v${result.version} (${result.status})\n`);
+        if (result.broken_links.length > 0) {
+          io.stderr(`warning: broken link(s): ${result.broken_links.join(", ")}\n`);
+        }
+        return 0;
       }
 
       case "acl": {
@@ -1562,7 +1799,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         throw new Error(`Unknown command '${command}'. Run 'loredesk --help' for usage.`);
     }
   } catch (error) {
-    if (isLoredeskError(error)) {
+    if (isLoredeskError(error) || error instanceof LoredeskClientError) {
       io.stderr(`error [${error.code}]: ${error.message}\n`);
     } else if (error instanceof Error) {
       io.stderr(`error: ${error.message}\n`);
