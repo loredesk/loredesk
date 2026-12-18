@@ -65,57 +65,7 @@ Browser, desktop, and mobile MCP clients (ChatGPT web, Claude.ai, mobile clients
 
 Routing invariants:
 
-- **Strict slug validation**: `<desk-slug>` must match `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?# Cloudflare Worker with Hyperdrive
-
-Loredesk can run on Cloudflare Workers backed by PostgreSQL 17 via Cloudflare Hyperdrive, reusing the exact same Hono application (`createApp({ uiDir: false })`) and core services (`createDesk`) that power the Node server.
-
-This guide covers the Worker adapter architecture, Hyperdrive transaction-pooling invariants, out-of-band schema migrations, configuration, and repeatable CPU benchmarking.
-
-## Architecture
-
-- **Thin Worker adapter** (`packages/server/src/cloud/worker.ts`): `createCloudflareWorker(options)` returns a standard Cloudflare Module Worker (`{ fetch(request, env, ctx) }`).
-- **Zero business-logic duplication**: Every request constructs a `Desk` via `createDesk` and delegates to `createApp({ desk, authMode, trustProxy, uiDir: false })`, serving the full REST `/api/v1/*` and Streamable HTTP MCP `/mcp` contracts.
-- **No static UI bundle on the API Worker**: `uiDir: false` disables local filesystem static serving; static web UI assets are hosted separately (e.g., Cloudflare Assets / Pages).
-- **Default entrypoint**: `packages/server/src/cloud/worker-entry.ts` exports `createCloudflareWorker()` and is referenced by [`wrangler.jsonc`](../wrangler.jsonc).
-
-## Per-request Hyperdrive connection lifecycle
-
-Cloudflare Workers isolates must not share open TCP sockets or database pools across requests. `createCloudflareWorker` enforces the following lifecycle on every `fetch`:
-
-1. **Validate tenant context before touching PostgreSQL**: `resolveTenantId(request, env)` (or `env.LOREDESK_TENANT_ID` when no custom resolver is configured) must return a non-empty, non-whitespace string with no NUL bytes. Missing or invalid tenant context fails closed immediately with HTTP `401 UNAUTHORIZED` without opening a database connection.
-   - By default, the adapter never trusts arbitrary unverified HTTP headers. Production multi-tenant deployments pass a verified `resolveTenantId` hook (for example, OAuth/session or signed-subdomain resolution).
-2. **Validate runtime configuration**: Confirms `env.HYPERDRIVE?.connectionString` (or `env.LOREDESK_DATABASE_URL` fallback) and `LOREDESK_AUTH_MODE` (`"token"` or `"public-read"`, defaulting to `"token"`; `"local"` is rejected with HTTP `500`).
-3. **Open a short-lived per-request `Storage`**: Calls `openPostgresStorage({ connectionString, tenantId, max: 1, idleTimeoutMillis: 0, connectionTimeoutMillis: 10_000, ... })`. Hyperdrive owns the long-lived upstream connection pool; the Worker holds no global pool.
-4. **Always close in `finally`**: `desk.close()` flushes pending read stats and closes the per-request `pg.Pool` in `finally` on both successful responses and thrown errors (preserving any request error).
-
-## Hyperdrive transaction pooling and PostgreSQL RLS
-
-Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sql`) enforced across all 25 application tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
-
-- **Runtime database role**: Configure Hyperdrive to connect as a dedicated `NOSUPERUSER NOBYPASSRLS` application role with DML grants (`SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT, UPDATE` on sequences) and no DDL ownership.
-- **Transaction-local tenant scoping (`SET LOCAL`)**: Every query and transaction in `PostgresStorage` executes `SELECT set_config('app.tenant_id', $1, true)` inside an explicit `BEGIN ... COMMIT` / `ROLLBACK` transaction. Because `is_local = true`, PostgreSQL automatically clears `app.tenant_id` on transaction end, making it safe to share a single upstream backend across tenants in Hyperdrive transaction-pooling mode.
-- **Fail-closed default**: When `app.tenant_id` is unset or empty, RLS policies match zero rows and writes fail `NOT NULL` / `WITH CHECK` checks.
-- **Read-after-write consistency**: Writes execute inside explicit transactions against the primary via Hyperdrive without write caching, so subsequent reads on the same pooled connection observe committed changes immediately.
-- **No `tenant_id` leakage**: REST and MCP JSON responses never expose `tenant_id`.
-
-## Out-of-band migrations
-
-**Never run schema migrations inside a Cloudflare Worker request handler.**
-
-- `createCloudflareWorker` never invokes `migrate()`. Requests against an unmigrated schema fail with HTTP `500` without attempting DDL.
-- Run migrations out-of-band during CI/CD or deploy using a **direct** PostgreSQL connection string (bypassing Hyperdrive) with a migration role that owns the schema:
-
-```bash
-./packages/cli/node_modules/.bin/esbuild scripts/migrate-cloud-postgres.ts --bundle --platform=node \
-  --format=esm --loader:.sql=text --external:pg-native \
-  --banner:js="import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" \
-  | LOREDESK_DATABASE_URL="postgres://<migration-role>:<password>@<pg-host>:5432/<db>" node --no-warnings --input-type=module
-```
-
-- Programmatically, deploy scripts can import `migrateCloudPostgres` from `@loredesk/server`.
-- `migrateCloudPostgres` opens `openPostgresStorage({ connectionString, max: 1, idleTimeoutMillis: 0, tenantId: null })`, applies all bundled PostgreSQL migrations (`001`–`018`) under an advisory lock (`pg_advisory_xact_lock`), closes the connection in `finally`, and prints `{ "ok": true, "applied": [...], "total": 18 }`. Re-running is an idempotent no-op (`"applied": []`).
-
- (lowercase DNS-safe label, 1–63 characters). Invalid characters, uppercase letters, dots, traversal sequences (`..`, `%2e%2e`), multi-level subdomains, and conflicting subdomain/path slugs are rejected with HTTP `400 BAD_REQUEST`.
+- **Strict slug validation**: `<desk-slug>` must match `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$` (lowercase DNS-safe label, 1–63 characters). Invalid characters, uppercase letters, dots, traversal sequences (`..`, `%2e%2e`), multi-level subdomains, and conflicting subdomain/path slugs are rejected with HTTP `400 BAD_REQUEST`.
 - **Fail-closed defaults**: When `LOREDESK_CLOUD_DOMAIN` is configured, requests to the bare apex host without `/desks/<desk-slug>/...` or to unrecognized hosts fail closed with HTTP `404 NOT_FOUND` — they never fall back to a shared or static tenant.
 - **Pluggable tenant mapping**: Resolved desk slugs map to `tenantId` via `options.resolveDeskTenant` (ready for OAuth / control-plane mapping) or directly to `deskSlug` when no custom mapper is supplied. `tenant_id` is strictly internal to PostgreSQL RLS and never appears in any HTTP or MCP response.
 
