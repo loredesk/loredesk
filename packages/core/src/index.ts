@@ -480,6 +480,7 @@ export {
   readDeskIdFromFile,
 } from "./storage/desk-id.js";
 export {
+  getBundledMigrations,
   loadBundledMigrations,
   type Migration,
   type MigrationStep,

@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { BUNDLED_SQL_MIGRATIONS } from "./bundled-migrations.js";
 import { MIGRATION_STEPS, type MigrationStep } from "./migration-steps.js";
 import type { Storage } from "./types.js";
 
@@ -12,20 +12,17 @@ export interface Migration {
   afterSql?: MigrationStep;
 }
 
-const MIGRATION_FILE = /^\d{3}_[a-z0-9_]+\.sql$/;
+/** Returns the bundled SQL migrations in order with any programmatic steps attached. */
+export function getBundledMigrations(): Migration[] {
+  return BUNDLED_SQL_MIGRATIONS.map(({ id, sql }) => {
+    const afterSql = MIGRATION_STEPS[id];
+    return afterSql ? { id, sql, afterSql } : { id, sql };
+  });
+}
 
-/** Reads the numbered SQL files shipped in ./migrations and attaches any programmatic steps. */
+/** Async wrapper around `getBundledMigrations()` kept for backwards compatibility. */
 export async function loadBundledMigrations(): Promise<Migration[]> {
-  const dir = new URL("./migrations/", import.meta.url);
-  const names = (await readdir(dir)).filter((name) => MIGRATION_FILE.test(name)).sort();
-  return Promise.all(
-    names.map(async (name) => {
-      const id = name.slice(0, -".sql".length);
-      const sql = await readFile(new URL(name, dir), "utf8");
-      const afterSql = MIGRATION_STEPS[id];
-      return afterSql ? { id, sql, afterSql } : { id, sql };
-    }),
-  );
+  return getBundledMigrations();
 }
 
 /**
