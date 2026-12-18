@@ -1,4 +1,9 @@
-export { AclService, type AclUnsetResult } from "./acl-service.js";
+export {
+  ACL_BODY_REDACTION_SETTING_KEY,
+  AclService,
+  type AclUnsetResult,
+  loadAclBodyRedaction,
+} from "./acl-service.js";
 export {
   ACL_ACCESS_LEVELS,
   type AclAccess,
@@ -20,6 +25,11 @@ export {
   validateAclAccess,
 } from "./matcher.js";
 export {
+  type AclBodyRedactor,
+  loadCurrentAclBodyRedactor,
+  loadHistoricalAclBodyRedactor,
+} from "./redaction.js";
+export {
   ACL_SQL_MAX_RULES,
   aclReadableConceptSql,
   aclReadableIdSql,
@@ -38,6 +48,7 @@ export {
   type EventAclContext,
   effectiveConceptStateAccess,
   effectiveLiveConceptAccess,
+  hasReadOnlyAndHiddenRules,
   hasReadRestrictions,
   hasWriteRestrictions,
   loadCurrentAclVisibility,

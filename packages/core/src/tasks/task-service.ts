@@ -5,6 +5,7 @@ import {
   effectiveTaskAccess,
   hasReadRestrictions,
   hasWriteRestrictions,
+  loadCurrentAclBodyRedactor,
   loadCurrentAclVisibility,
 } from "../acl/index.js";
 import {
@@ -871,14 +872,18 @@ export class TaskService {
         list.push(c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state);
       }
 
+      const bodyRedactor = acl ? await loadCurrentAclBodyRedactor(db, acl, visibility) : undefined;
+
       return effectiveRows.map(({ row, live, effectiveState }) => {
         const dependsOn = depsByTask.get(row.concept_id) ?? [];
         const ready = row.ready === 1;
-        // ASSUMPTION: under ACL, task body text written by others is returned as stored;
-        // structured fields (depends_on, parent, blocks, project, children) never reveal hidden ids.
+        const isReadOnlyTask =
+          bodyRedactor !== undefined &&
+          effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
+        const body = isReadOnlyTask ? bodyRedactor.redactBody(row.body, row.concept_id) : row.body;
         const item: TaskListItem = {
           id: row.concept_id,
-          body: row.body,
+          body,
           state: effectiveState,
           kind: row.kind,
           created_by: row.created_by,
@@ -887,7 +892,9 @@ export class TaskService {
           ready,
           updated_at: row.updated_at,
         };
-        if (row.title !== null) item.title = row.title;
+        if (row.title !== null) {
+          item.title = isReadOnlyTask ? bodyRedactor.redactText(row.title) : row.title;
+        }
         if (row.assignee !== null) item.assignee = row.assignee;
         if (row.project_id !== null && (!visibility || visibility.canReadId(row.project_id))) {
           item.project = row.project_id;

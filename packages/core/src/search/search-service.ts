@@ -1,10 +1,13 @@
 import {
   ACL_SQL_MAX_RULES,
+  type AclBodyRedactor,
   type AclView,
   aclReadableConceptSql,
   canReadConceptState,
   hasReadRestrictions,
+  loadCurrentAclBodyRedactor,
   loadCurrentAclVisibility,
+  loadHistoricalAclBodyRedactor,
   type SqlPredicate,
 } from "../acl/index.js";
 import { type Clock, systemClock } from "../clock.js";
@@ -421,12 +424,21 @@ export class SearchService {
     let lookup: (ids: string[]) => Promise<Map<string, SearchDocSnapshot>>;
     let fallbackUpdatedAt: Map<string, string> | undefined;
     let isVisible: ((id: string) => boolean) | undefined;
+    let aclBodyRedactor: AclBodyRedactor | undefined;
     if (input.as_of !== undefined) {
       const changeId = await resolveAsOf(this.#storage, input.as_of);
       const rawPast = excludeDrafts
         ? await publicConceptsAt(this.#storage, changeId)
         : await conceptsAt(this.#storage, changeId);
       const past = acl ? rawPast.filter((c) => canReadConceptState(acl, c.id, c.state)) : rawPast;
+      if (!sanitizeDoc && acl) {
+        aclBodyRedactor = await loadHistoricalAclBodyRedactor(
+          this.#storage,
+          acl,
+          rawPast,
+          changeId,
+        );
+      }
       retrievers = memoryRetrievers(past);
       const byId = new Map(past.map((c) => [c.id, c.state]));
       lookup = async () => byId;
@@ -438,6 +450,9 @@ export class SearchService {
           request.aclSql = aclReadableConceptSql(acl, "c.id");
         }
         request.isVisible = isVisible;
+        if (!sanitizeDoc) {
+          aclBodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl, visibility);
+        }
       }
       if (excludeDrafts) {
         const rawFallbacks = (await fallbackPublicConcepts(this.#storage)).filter(
@@ -524,15 +539,36 @@ export class SearchService {
       }));
     }
     const allFused = sortRanked(rankedEntries);
-    const candidates = sanitizeDoc ? allFused : allFused.slice(0, limit);
+    const candidates = sanitizeDoc || aclBodyRedactor ? allFused : allFused.slice(0, limit);
     const docs = await lookup(candidates.map((entry) => entry.id));
     const hits: SearchHit[] = [];
     for (const { id, baseScore } of candidates) {
       if (hits.length >= limit) break;
       const rawDoc = docs.get(id);
       if (!rawDoc) continue;
-      const doc = sanitizeDoc ? sanitizeDoc(id, rawDoc) : rawDoc;
-      if (sanitizeDoc && !docMatchesTerms(id, doc, terms)) continue;
+      let doc = rawDoc;
+      if (sanitizeDoc) {
+        doc = sanitizeDoc(id, rawDoc);
+        if (!docMatchesTerms(id, doc, terms)) continue;
+      } else if (aclBodyRedactor?.isReadOnlyLive(id)) {
+        const redactedBody = aclBodyRedactor.redactBody(rawDoc.body, id);
+        const redactedTitle =
+          rawDoc.title !== undefined ? aclBodyRedactor.redactText(rawDoc.title) : undefined;
+        const redactedDescription =
+          rawDoc.description !== undefined
+            ? aclBodyRedactor.redactText(rawDoc.description)
+            : undefined;
+        if (
+          redactedBody !== rawDoc.body ||
+          redactedTitle !== rawDoc.title ||
+          redactedDescription !== rawDoc.description
+        ) {
+          doc = { ...rawDoc, body: redactedBody };
+          if (redactedTitle !== undefined) doc.title = redactedTitle;
+          if (redactedDescription !== undefined) doc.description = redactedDescription;
+          if (!docMatchesTerms(id, doc, terms)) continue;
+        }
+      }
       const hit: SearchHit = {
         id,
         type: doc.type,

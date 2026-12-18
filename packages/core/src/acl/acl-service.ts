@@ -12,6 +12,20 @@ import {
   validateAclAccess,
 } from "./matcher.js";
 
+/** `desk_settings` key storing the opt-in ACL read-only body redaction toggle (`"on"` | `"off"`). */
+export const ACL_BODY_REDACTION_SETTING_KEY = "acl_body_redaction";
+
+/**
+ * Loads the desk-level opt-in ACL body redaction toggle from `desk_settings`.
+ * Defaults to `false` (off) when absent or set to anything other than `"on"`.
+ */
+export async function loadAclBodyRedaction(db: Storage): Promise<boolean> {
+  const row = await db.get<{ value: string }>("SELECT value FROM desk_settings WHERE key = ?", [
+    ACL_BODY_REDACTION_SETTING_KEY,
+  ]);
+  return row?.value === "on";
+}
+
 export interface AclUnsetResult {
   actor: string;
   prefix: string;
@@ -62,6 +76,19 @@ export class AclService {
             "NOT_FOUND",
             `Actor '${ref.id}' not found. Register it first with 'loredesk actor add ${ref.id}'.`,
             { actor: ref.id },
+          );
+        }
+      }
+      if (validAccess !== "write") {
+        const sleeperRole = await tx.get<{ role: string }>(
+          "SELECT role FROM actor_roles WHERE actor = ? AND role = 'sleeper'",
+          [ref.id],
+        );
+        if (sleeperRole) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Cannot set restrictive ACL ('${validAccess}') on '${ref.id}' while it holds the 'sleeper' role; revoke the role with 'loredesk actor role revoke ${ref.id} sleeper' first (only 'write' rules are allowed on a sleeper)`,
+            { actor: ref.id, prefix: normalizedPrefix, access: validAccess, role: "sleeper" },
           );
         }
       }
@@ -156,5 +183,27 @@ export class AclService {
       "SELECT 1 AS found FROM acl WHERE access IN ('none', 'read') LIMIT 1",
     );
     return row !== undefined;
+  }
+
+  /**
+   * Reads the opt-in desk-level ACL read-only body redaction toggle (`desk_settings`).
+   * Off (`false`) by default.
+   */
+  async getBodyRedaction(): Promise<boolean> {
+    return loadAclBodyRedaction(this.#storage);
+  }
+
+  /**
+   * Sets the opt-in desk-level ACL read-only body redaction toggle (`desk_settings`).
+   * Managed on the desk host via CLI only.
+   */
+  async setBodyRedaction(enabled: boolean): Promise<boolean> {
+    const value = enabled ? "on" : "off";
+    await this.#storage.run(
+      `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      [ACL_BODY_REDACTION_SETTING_KEY, value, this.#clock.now()],
+    );
+    return enabled;
   }
 }

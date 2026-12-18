@@ -3,6 +3,7 @@ import {
   canReadTask,
   hasReadRestrictions,
   hasWriteRestrictions,
+  loadCurrentAclBodyRedactor,
 } from "../acl/index.js";
 import type { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
@@ -139,7 +140,10 @@ export class ProjectService {
         counts.total++;
       }
 
+      const bodyRedactor = acl ? await loadCurrentAclBodyRedactor(db, acl) : undefined;
+
       return rows.map((row) => {
+        const redact = bodyRedactor?.isReadOnlyLive(row.concept_id) ?? false;
         const summary: ProjectSummary = {
           id: row.concept_id,
           state: row.state,
@@ -154,8 +158,13 @@ export class ProjectService {
             total: 0,
           },
         };
-        if (row.title !== null) summary.title = row.title;
-        if (row.description !== null) summary.description = row.description;
+        if (row.title !== null) {
+          summary.title = redact && bodyRedactor ? bodyRedactor.redactText(row.title) : row.title;
+        }
+        if (row.description !== null) {
+          summary.description =
+            redact && bodyRedactor ? bodyRedactor.redactText(row.description) : row.description;
+        }
         if (row.owner !== null) summary.owner = row.owner;
         return summary;
       });

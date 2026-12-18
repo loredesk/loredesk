@@ -9,6 +9,7 @@ import {
   createDesk,
   createFakeClock,
   type Desk,
+  type DiffResult,
   ErrorEnvelopeSchema,
   type EventItem,
   type GraphResult,
@@ -2185,7 +2186,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     expect(owner.id).toBe("human:owner");
   });
 
-  it("enforces D5 sleeper ACL on dream packet sections, sleep_apply ops, and sleep_end merge (REST and MCP)", async () => {
+  it("enforces sleeper/ACL mutual exclusion, rejects legacy restricted sleepers on sleep_begin with FORBIDDEN, and rewires read-only/hidden inbound links on host during merge (REST and MCP)", async () => {
     const clock = createFakeClock("2026-10-01T10:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });
     const desk = createDesk({
@@ -2371,67 +2372,62 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       value: "Agent scratch note",
     });
 
-    // Configure ACL on agent:sleeper
-    await desk.acl.set("agent:sleeper", "finance/", "none");
-    await desk.acl.set("agent:sleeper", "projects/secret-proj", "none");
-    await desk.acl.set("agent:sleeper", "readonly/", "read");
+    // Restrictive ACL rules (none/read) are rejected for an actor holding the sleeper role;
+    // write rules remain allowed.
+    await expect(desk.acl.set("agent:sleeper", "finance/", "none")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+    await expect(desk.acl.set("agent:sleeper", "readonly/", "read")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+    await expect(desk.acl.set("agent:sleeper", "notes/", "write")).resolves.toEqual({
+      actor: "agent:sleeper",
+      prefix: "notes/",
+      access: "write",
+    });
+
+    // Granting sleeper to an actor with restrictive ACL is also rejected.
+    await desk.actors.addActor("agent:acl-first");
+    await desk.acl.set("agent:acl-first", "finance/", "none");
+    await expect(desk.actors.grantRole("agent:acl-first", "sleeper")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
 
     const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
     cleanups.push(() => srv.close());
     const app = createApp({ desk, authMode: "token" });
 
-    // --- 1. REST sleep_begin with restricted sleeper (max_candidates=2 verifies filter-before-limit) ---
-    const beginRes = await req(app, "POST", "/api/v1/sleeps", {
+    // --- 1. A sleeper with only `write` rules can begin a sleep cleanly ---
+    const beginCleanRes = await req(app, "POST", "/api/v1/sleeps", {
       token: sleeperTok,
-      body: { max_candidates: 2 },
+      body: { max_candidates: 25 },
     });
-    expect(beginRes.status).toBe(201);
-    const begun = (await beginRes.json()) as SleepBeginResult;
-    const p = begun.packet;
+    expect(beginCleanRes.status).toBe(201);
+    const begun = (await beginCleanRes.json()) as SleepBeginResult;
 
-    // No hidden concept or hidden task anywhere in changed, near_duplicates, orphans, hot, stale, cold, scratch_candidates
-    expect(p.changed.some((c) => c.id.startsWith("finance/") || c.id === secretTask.id)).toBe(
-      false,
+    // --- 2. Simulate a legacy desk where restrictive ACL rows exist on `agent:sleeper` ---
+    await storage.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+      "agent:sleeper",
+      "finance/",
+      "none",
+    ]);
+    await storage.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+      "agent:sleeper",
+      "projects/secret-proj",
+      "none",
+    ]);
+    await storage.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+      "agent:sleeper",
+      "readonly/",
+      "read",
+    ]);
+
+    const agentScratchCandidate = begun.packet.scratch_candidates?.find(
+      (s) => s.key === "agent-note",
     );
-    expect(p.changed).toHaveLength(2);
-    expect(
-      p.near_duplicates.some(
-        (pair) => pair.a.startsWith("finance/") || pair.b.startsWith("finance/"),
-      ),
-    ).toBe(false);
-    expect(
-      p.near_duplicates.some((pair) => pair.a === "notes/dup-a" && pair.b === "notes/dup-b"),
-    ).toBe(true);
-    expect(p.orphans.some((c) => c.id.startsWith("finance/"))).toBe(false);
-    expect(p.orphans).toHaveLength(2);
-    // notes/a-orphan-public is only linked by hidden finance/secret-linker => treated as orphan!
-    expect(p.orphans.some((c) => c.id === "notes/a-orphan-public")).toBe(true);
-    // broken_links: excludes links FROM hidden concepts, INCLUDES link from visible concept TO hidden concept!
-    expect(p.broken_links.some((b) => b.src.startsWith("finance/"))).toBe(false);
-    expect(p.broken_links).toContainEqual({
-      src: "notes/links-to-secret",
-      dst: "finance/dup-secret",
-      src_draft: false,
-    });
-    expect(p.broken_links).toContainEqual({
-      src: "notes/links-to-secret",
-      dst: "notes/missing-one",
-      src_draft: false,
-    });
-    // hot: excludes finance/* and does NOT include notes/cold-public (only cited by hidden secretTask!)
-    expect(p.hot.some((c) => c.id.startsWith("finance/"))).toBe(false);
-    expect(p.hot.some((c) => c.id === "notes/cold-public")).toBe(false);
-    expect(p.hot.some((c) => c.id === "notes/dup-a")).toBe(true);
-    // stale & cold: exclude finance/* and still return visible notes/* even with small max_candidates
-    expect(p.stale.map((c) => c.id)).toEqual(["notes/stale-public"]);
-    expect(p.cold.map((c) => c.id)).toEqual(["notes/cold-public"]);
-    // scratch_candidates: excludes secretTask's scratch, keeps publicTask + agent scratch
-    expect(p.scratch_candidates?.some((s) => s.task_id === secretTask.id)).toBe(false);
-    expect(p.scratch_candidates?.some((s) => s.task_id === publicTask.id)).toBe(true);
-    const agentScratchCandidate = p.scratch_candidates?.find((s) => s.key === "agent-note");
     expect(agentScratchCandidate).toBeDefined();
 
-    // --- 2. REST PATCH /api/v1/sleeps/{id} (sleep_apply): hidden => NOT_FOUND, read-only => FORBIDDEN ---
+    // --- 3. REST PATCH /api/v1/sleeps/{id} (sleep_apply): hidden => NOT_FOUND, read-only => FORBIDDEN ---
     const applyRes = await req(app, "PATCH", `/api/v1/sleeps/${begun.sleep_id}`, {
       token: sleeperTok,
       body: {
@@ -2520,7 +2516,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       [18, "FORBIDDEN"],
     ]);
 
-    // --- 3. Commit via REST PATCH end: merge rewrites writable inbound link ONLY, NOT hidden or read-only ---
+    // --- 4. Commit via REST PATCH end: host rewrites inbound links in writable, read-only, AND hidden concepts ---
     const endRes = await req(app, "PATCH", `/api/v1/sleeps/${begun.sleep_id}`, {
       token: sleeperTok,
       body: { end: { commit: true, summary: "Consolidated public docs." } },
@@ -2529,16 +2525,18 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     const ended = (await endRes.json()) as SleepEndResult;
     expect(ended.state).toBe("committed");
     expect(ended.applied).toBe(1);
+    expect(JSON.stringify(ended)).not.toContain("finance/ref-to-dup");
+    expect(JSON.stringify(ended)).not.toContain("readonly/ref-to-dup");
 
     const afterRefs = await desk.changes.read({
       ids: ["notes/ref-to-dup", "readonly/ref-to-dup", "finance/ref-to-dup"],
     });
     const byId = new Map(afterRefs.concepts.map((c) => [c.id, c]));
     expect(byId.get("notes/ref-to-dup")?.body).toContain("dup-b");
-    expect(byId.get("readonly/ref-to-dup")?.body).toContain("dup-a");
-    expect(byId.get("finance/ref-to-dup")?.body).toContain("dup-a");
+    expect(byId.get("readonly/ref-to-dup")?.body).toContain("dup-b");
+    expect(byId.get("finance/ref-to-dup")?.body).toContain("dup-b");
 
-    // --- 4. MCP sleeper tools enforce the same ACL, and unrestricted sleeper sees everything ---
+    // --- 5. Legacy sleeper with restrictive ACL fails sleep_begin with FORBIDDEN over REST & MCP ---
     await desk.changes.write("human:owner", {
       id: "finance/new-after-sleep",
       type: "Note",
@@ -2552,6 +2550,15 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       body: "Created after first sleep",
     });
 
+    const legacyRestBegin = await req(app, "POST", "/api/v1/sleeps", {
+      token: sleeperTok,
+      body: {},
+    });
+    expect(legacyRestBegin.status).toBe(403);
+    const legacyRestErr = await parseErr(legacyRestBegin);
+    expect(legacyRestErr.error.code).toBe("FORBIDDEN");
+    expect(legacyRestErr.error.message).toMatch(/acl unset.*actor role revoke/i);
+
     const restrictedMcp = new Client({ name: "sleeper-restricted", version: "0.0.1" });
     await restrictedMcp.connect(
       new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
@@ -2560,24 +2567,9 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     );
     cleanups.push(() => restrictedMcp.close());
 
-    const mcpBegin = await callSleeperOk(restrictedMcp, "sleep_begin", {});
-    expect(mcpBegin.packet.changed.map((c) => c.id)).toEqual(["notes/new-after-sleep"]);
-    const mcpApply = await callSleeperOk(restrictedMcp, "sleep_apply", {
-      sleep_id: mcpBegin.sleep_id,
-      ops: [
-        { op: "archive", id: "finance/new-after-sleep", why: "hidden" },
-        { op: "archive", id: "readonly/ref-to-dup", why: "readonly" },
-      ],
-    });
-    expect(mcpApply.rejected.map((r) => [r.index, r.code])).toEqual([
-      [0, "NOT_FOUND"],
-      [1, "FORBIDDEN"],
-    ]);
-    await callSleeperOk(restrictedMcp, "sleep_end", {
-      sleep_id: mcpBegin.sleep_id,
-      commit: false,
-      summary: "abort",
-    });
+    const legacyMcpBegin = await callErr(restrictedMcp, "sleep_begin", {});
+    expect(legacyMcpBegin.error.code).toBe("FORBIDDEN");
+    expect(legacyMcpBegin.error.message).toMatch(/acl unset.*actor role revoke/i);
 
     // Unrestricted sleeper (no ACL rows) still sees finance/* and can stage ops on it
     const openMcp = new Client({ name: "sleeper-open", version: "0.0.1" });
@@ -3383,7 +3375,6 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
 
     await desk.actors.addActor("human:owner");
     const agent = await desk.actors.addActor("agent:f2", { withToken: true });
-    await desk.actors.grantRole("agent:f2", "sleeper");
     const tok = agent.token ?? "";
 
     // Prefix rule hides secret/ and projects/secret (leaving tasks/ and pub/ readable & writable).
@@ -3783,42 +3774,9 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       }
     }
 
-    // 5. Sleeper packet broken_links (REST POST /api/v1/sleeps and MCP sleep_begin)
-    const restSleepRes = await req(app, "POST", "/api/v1/sleeps", {
-      token: tok,
-      body: { max_candidates: 200 },
-    });
-    expect(restSleepRes.status).toBe(201);
-    const restSleep = (await restSleepRes.json()) as SleepBeginResult;
-    const restBrokenFromAll = restSleep.packet.broken_links
-      .filter((b) => b.src === "pub/all-links")
-      .map((b) => b.dst)
-      .sort();
-    expect(restBrokenFromAll).toEqual(
-      [d3Task.id, nonexistentTaskId, "secret/doc", nonexistentSecretId, nonexistentPubId].sort(),
-    );
-    expect(restSleep.packet.broken_links.some((b) => b.src === d3Task.id)).toBe(false);
-    expect(restSleep.packet.broken_links.some((b) => b.src === "secret/doc")).toBe(false);
-    const restAbortRes = await req(app, "PATCH", `/api/v1/sleeps/${restSleep.sleep_id}`, {
-      token: tok,
-      body: { end: { commit: false, summary: "test done" } },
-    });
-    expect(restAbortRes.status).toBe(200);
-
-    const mcpSleep = await callSleeperOk(mcp, "sleep_begin", { max_candidates: 200 });
-    const mcpBrokenFromAll = mcpSleep.packet.broken_links
-      .filter((b) => b.src === "pub/all-links")
-      .map((b) => b.dst)
-      .sort();
-    expect(mcpBrokenFromAll).toEqual(
-      [d3Task.id, nonexistentTaskId, "secret/doc", nonexistentSecretId, nonexistentPubId].sort(),
-    );
-    expect(mcpSleep.packet.broken_links.some((b) => b.src === d3Task.id)).toBe(false);
-    expect(mcpSleep.packet.broken_links.some((b) => b.src === "secret/doc")).toBe(false);
-    await callSleeperOk(mcp, "sleep_end", {
-      sleep_id: mcpSleep.sleep_id,
-      commit: false,
-      summary: "test done",
+    // 5. Sleeper role is incompatible with restrictive ACL (legacy sleeper fails sleep_begin with FORBIDDEN)
+    await expect(desk.actors.grantRole("agent:f2", "sleeper")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
     });
 
     // 6. task_claim context & links (REST and MCP)
@@ -4500,5 +4458,445 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     })) as SearchResult;
     expect(largeMcpSearch).toEqual(smallMcpSearch);
     expect(largeMcpSearch.hits.map((h) => h.id)).toEqual(largeSearch.hits.map((h) => h.id));
+  });
+
+  it("enforces optional ACL body redaction for read-only concepts across REST and MCP while keeping write-access concepts and default-off mode unchanged (issue #93 point 5)", async () => {
+    const clock = createFakeClock("2026-12-18T14:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    const mixedActor = await desk.actors.addActor("agent:mixed-redact", { withToken: true });
+    const openActor = await desk.actors.addActor("agent:open-redact", { withToken: true });
+    const mixedTok = requireToken(mixedActor);
+    const openTok = requireToken(openActor);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "RO Project",
+      goal: "Read-only",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Writable",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "finance/secret-plan",
+      type: "Note",
+      title: "Secret Plan",
+      body: "Top secret plan.",
+    });
+    const hiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task",
+      body: "Secret task",
+      project: "projects/secret-proj",
+    });
+
+    const v1Body = `NeedleRedact93 see finance/secret-plan, [Plan](../finance/secret-plan.md), [[finance/secret-plan|Alias]], and ${hiddenTask.id}.`;
+    await desk.changes.write("human:owner", {
+      id: "pub/ro-doc",
+      type: "Note",
+      title: "RO Doc",
+      body: v1Body,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/rw-doc",
+      type: "Note",
+      title: "RW Doc",
+      body: v1Body,
+    });
+    const roTask = await desk.tasks.taskCreate("human:owner", {
+      title: "RO Task",
+      body: `Task body referencing finance/secret-plan and ${hiddenTask.id}.`,
+      project: "projects/ro-proj",
+    });
+    const rwTask = await desk.tasks.taskCreate("human:owner", {
+      title: "RW Task",
+      body: `Claimable task linking [RO](../pub/ro-doc.md), [RW](../notes/rw-doc.md), and finance/secret-plan.`,
+      project: "projects/open-proj",
+      assignee: "agent:mixed-redact",
+    });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "redact-v1");
+    clock.advance(1000);
+
+    const v2Body = `${v1Body}\nUpdate mentioning finance/secret-plan and ${hiddenTask.id}.`;
+    await desk.changes.write("human:owner", {
+      id: "pub/ro-doc",
+      type: "Note",
+      title: "RO Doc",
+      body: v2Body,
+      expected_version: 1,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/rw-doc",
+      type: "Note",
+      title: "RW Doc",
+      body: v2Body,
+      expected_version: 1,
+    });
+
+    await desk.acl.set("agent:mixed-redact", "finance/", "none");
+    await desk.acl.set("agent:mixed-redact", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed-redact", "pub/", "read");
+    await desk.acl.set("agent:mixed-redact", "projects/ro-proj", "read");
+
+    const app = createApp({ desk, authMode: "token" });
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const mixedMcp = new Client({ name: "mixed-redact-mcp", version: "0.0.1" });
+    await mixedMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${mixedTok}` } },
+      }),
+    );
+    cleanups.push(() => mixedMcp.close());
+
+    // 1. Default OFF: REST and MCP return read-only body unchanged
+    const offRest = (await (
+      await req(app, "GET", "/api/v1/concepts/pub/ro-doc", { token: mixedTok })
+    ).json()) as Concept;
+    expect(offRest.body).toBe(v2Body);
+    const offMcp = (await callOk(mixedMcp, "read", { ids: ["pub/ro-doc"] })) as ReadResult;
+    expect(offMcp.concepts[0]?.body).toBe(v2Body);
+
+    // 2. Enable acl_body_redaction
+    await desk.acl.setBodyRedaction(true);
+
+    // 2a. REST & MCP read (current and as_of)
+    for (const asOf of [undefined, "redact-v1"] as const) {
+      const q = asOf ? `?as_of=${asOf}` : "";
+      const roRest = (await (
+        await req(app, "GET", `/api/v1/concepts/pub/ro-doc${q}`, { token: mixedTok })
+      ).json()) as Concept;
+      const rwRest = (await (
+        await req(app, "GET", `/api/v1/concepts/notes/rw-doc${q}`, { token: mixedTok })
+      ).json()) as Concept;
+      expect(roRest.body).toContain("[redacted]");
+      expect(roRest.body).not.toContain("finance/secret-plan");
+      expect(roRest.body).not.toContain(hiddenTask.id);
+      expect(roRest.body).toContain("Plan");
+      expect(roRest.body).toContain("Alias");
+      expect(rwRest.body).toBe(asOf ? v1Body : v2Body);
+
+      const mcpRead = (await callOk(mixedMcp, "read", {
+        ids: ["pub/ro-doc", "notes/rw-doc"],
+        ...(asOf ? { as_of: asOf } : {}),
+      })) as ReadResult;
+      expect(mcpRead.concepts.find((c) => c.id === "pub/ro-doc")?.body).toBe(roRest.body);
+      expect(mcpRead.concepts.find((c) => c.id === "notes/rw-doc")?.body).toBe(rwRest.body);
+    }
+
+    // Unrestricted token actor still sees unredacted pub/ro-doc
+    const openRest = (await (
+      await req(app, "GET", "/api/v1/concepts/pub/ro-doc", { token: openTok })
+    ).json()) as Concept;
+    expect(openRest.body).toBe(v2Body);
+
+    // 2b. REST & MCP search
+    const restSearch = (await (
+      await req(app, "GET", "/api/v1/search?q=NeedleRedact93&limit=10", { token: mixedTok })
+    ).json()) as SearchResult;
+    const mcpSearch = (await callOk(mixedMcp, "search", {
+      query: "NeedleRedact93",
+      limit: 10,
+    })) as SearchResult;
+    for (const res of [restSearch, mcpSearch]) {
+      const roHit = res.hits.find((h) => h.id === "pub/ro-doc");
+      const rwHit = res.hits.find((h) => h.id === "notes/rw-doc");
+      expect(roHit?.snippet).toContain("[redacted]");
+      expect(roHit?.snippet).not.toContain("finance/secret-plan");
+      expect(roHit?.snippet).not.toContain(hiddenTask.id);
+      expect(rwHit?.snippet).toContain("finance/secret-plan");
+    }
+
+    // 2c. REST & MCP diff
+    const restDiff = (await (
+      await req(app, "GET", "/api/v1/concepts/pub/ro-doc/diff?from=1&to=2", { token: mixedTok })
+    ).json()) as DiffResult;
+    const mcpDiff = (await callOk(mixedMcp, "diff", {
+      id: "pub/ro-doc",
+      from: 1,
+      to: 2,
+    })) as DiffResult;
+    for (const d of [restDiff, mcpDiff]) {
+      expect(d.patch).toContain("[redacted]");
+      expect(d.patch).not.toContain("finance/secret-plan");
+      expect(d.patch).not.toContain(hiddenTask.id);
+    }
+    const rwRestDiff = (await (
+      await req(app, "GET", "/api/v1/concepts/notes/rw-doc/diff?from=1&to=2", { token: mixedTok })
+    ).json()) as DiffResult;
+    expect(rwRestDiff.patch).toContain("finance/secret-plan");
+
+    // 2d. REST & MCP task_list
+    const restTasks = (
+      (await (await req(app, "GET", "/api/v1/tasks", { token: mixedTok })).json()) as {
+        tasks: TaskListItem[];
+      }
+    ).tasks;
+    const mcpTasks = ((await callOk(mixedMcp, "task_list", {})) as { tasks: TaskListItem[] }).tasks;
+    for (const tasks of [restTasks, mcpTasks]) {
+      const roListed = tasks.find((t) => t.id === roTask.id);
+      const rwListed = tasks.find((t) => t.id === rwTask.id);
+      expect(roListed?.body).toContain("[redacted]");
+      expect(roListed?.body).not.toContain("finance/secret-plan");
+      expect(roListed?.body).not.toContain(hiddenTask.id);
+      expect(rwListed?.body).toContain("finance/secret-plan");
+    }
+
+    // 2e. REST & MCP task_claim context
+    const restClaim = (await (
+      await req(app, "POST", "/api/v1/tasks/claim", {
+        token: mixedTok,
+        body: { id: rwTask.id },
+      })
+    ).json()) as TaskClaimResult;
+    expect(restClaim.task.body).toContain("finance/secret-plan");
+    expect(restClaim.context.find((c) => c.id === "pub/ro-doc")?.body).toContain("[redacted]");
+    expect(restClaim.context.find((c) => c.id === "pub/ro-doc")?.body).not.toContain(
+      "finance/secret-plan",
+    );
+    expect(restClaim.context.find((c) => c.id === "notes/rw-doc")?.body).toBe(v2Body);
+
+    await desk.tasks.taskUpdate("agent:mixed-redact", { id: rwTask.id, state: "open" });
+    const mcpClaim = (await callOk(mixedMcp, "task_claim", {
+      id: rwTask.id,
+    })) as unknown as TaskClaimResult;
+    expect(mcpClaim.context.find((c) => c.id === "pub/ro-doc")?.body).not.toContain(
+      "finance/secret-plan",
+    );
+    expect(mcpClaim.context.find((c) => c.id === "notes/rw-doc")?.body).toBe(v2Body);
+
+    // 2f. REST & MCP export
+    const restExpRes = await req(app, "GET", "/api/v1/export", { token: mixedTok });
+    expect(restExpRes.status).toBe(200);
+    const restFiles = extractTarGzEntries(new Uint8Array(await restExpRes.arrayBuffer()));
+    const mcpExpRes = (await callOk(mixedMcp, "export", {})) as { data: string };
+    const mcpFiles = extractTarGzEntries(Buffer.from(mcpExpRes.data, "base64"));
+    for (const files of [restFiles, mcpFiles]) {
+      const roMd = files.get("pub/ro-doc.md") ?? "";
+      const rwMd = files.get("notes/rw-doc.md") ?? "";
+      expect(roMd).toContain("[redacted]");
+      expect(roMd).not.toContain("finance/secret-plan");
+      expect(roMd).not.toContain(hiddenTask.id);
+      expect(rwMd).toContain("finance/secret-plan");
+      expect(rwMd).toContain(hiddenTask.id);
+    }
+  });
+
+  it("redacts deleted D3-hidden tasks with as_of and title/description/resource for read-only concepts across REST and MCP", async () => {
+    const clock = createFakeClock("2026-12-18T14:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    const mixedActor = await desk.actors.addActor("agent:mixed-r1", { withToken: true });
+    const mixedTok = requireToken(mixedActor);
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "RO Project",
+      goal: "Read-only",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Writable",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "finance/secret-plan",
+      type: "Note",
+      title: "Secret Plan",
+      body: "Confidential.",
+    });
+    const deletedHiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Soon Deleted D3 Task",
+      body: "Hidden task body",
+      project: "projects/secret-proj",
+    });
+
+    const titleText = `R1TitleAnchor about finance/secret-plan and ${deletedHiddenTask.id}`;
+    const descText = `Summary citing finance/secret-plan and ${deletedHiddenTask.id}`;
+    const resText = `concepts/${deletedHiddenTask.id}`;
+    const bodyText = `Body mentioning ${deletedHiddenTask.id} and [[${deletedHiddenTask.id}]].`;
+
+    await desk.changes.write("human:owner", {
+      id: "pub/ro-meta",
+      type: "Note",
+      title: titleText,
+      description: descText,
+      resource: resText,
+      body: bodyText,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/rw-meta",
+      type: "Note",
+      title: titleText,
+      description: descText,
+      resource: resText,
+      body: bodyText,
+    });
+    const roTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RO task title citing ${deletedHiddenTask.id}`,
+      body: "Neutral body.",
+      project: "projects/ro-proj",
+    });
+    const rwTask = await desk.tasks.taskCreate("human:owner", {
+      title: `RW task title citing ${deletedHiddenTask.id}`,
+      body: "Links [RO](../pub/ro-meta.md) and [RW](../notes/rw-meta.md).",
+      project: "projects/open-proj",
+      assignee: "agent:mixed-r1",
+    });
+
+    // Delete the D3-hidden task and tag after deletion
+    await desk.changes.delete("human:owner", { id: deletedHiddenTask.id });
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "after-d3-delete");
+
+    await desk.acl.set("agent:mixed-r1", "finance/", "none");
+    await desk.acl.set("agent:mixed-r1", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed-r1", "pub/", "read");
+    await desk.acl.set("agent:mixed-r1", "projects/ro-proj", "read");
+    await desk.acl.setBodyRedaction(true);
+
+    const app = createApp({ desk, authMode: "token" });
+    const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+    cleanups.push(() => srv.close());
+    const mixedMcp = new Client({ name: "mixed-r1-mcp", version: "0.0.1" });
+    await mixedMcp.connect(
+      new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${mixedTok}` } },
+      }),
+    );
+    cleanups.push(() => mixedMcp.close());
+
+    const deletedSuffix = deletedHiddenTask.id.slice("tasks/t-".length);
+
+    // 1. REST & MCP read with as_of after deleting the D3-hidden task
+    const roRest = (await (
+      await req(app, "GET", "/api/v1/concepts/pub/ro-meta?as_of=after-d3-delete", {
+        token: mixedTok,
+      })
+    ).json()) as Concept;
+    const rwRest = (await (
+      await req(app, "GET", "/api/v1/concepts/notes/rw-meta?as_of=after-d3-delete", {
+        token: mixedTok,
+      })
+    ).json()) as Concept;
+    const mcpRead = (await callOk(mixedMcp, "read", {
+      ids: ["pub/ro-meta", "notes/rw-meta"],
+      as_of: "after-d3-delete",
+    })) as ReadResult;
+
+    for (const ro of [roRest, mcpRead.concepts.find((c) => c.id === "pub/ro-meta")]) {
+      expect(ro?.title).toContain("[redacted]");
+      expect(ro?.title).not.toContain("finance/secret-plan");
+      expect(ro?.title).not.toContain(deletedHiddenTask.id);
+      expect(ro?.description).toContain("[redacted]");
+      expect(ro?.description).not.toContain("finance/secret-plan");
+      expect(ro?.description).not.toContain(deletedHiddenTask.id);
+      expect(ro?.resource).toBe("[redacted]");
+      expect(ro?.body).toContain("[redacted]");
+      expect(ro?.body).not.toContain(deletedHiddenTask.id);
+    }
+    for (const rw of [rwRest, mcpRead.concepts.find((c) => c.id === "notes/rw-meta")]) {
+      expect(rw?.title).toBe(titleText);
+      expect(rw?.description).toBe(descText);
+      expect(rw?.resource).toBe(resText);
+      expect(rw?.body).toBe(bodyText);
+    }
+
+    // 2. REST & MCP search with as_of: snippet from description redacted, probe returns no ro hit
+    const restSearch = (await (
+      await req(app, "GET", "/api/v1/search?q=R1TitleAnchor&as_of=after-d3-delete&limit=10", {
+        token: mixedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpSearch = (await callOk(mixedMcp, "search", {
+      query: "R1TitleAnchor",
+      as_of: "after-d3-delete",
+      limit: 10,
+    })) as SearchResult;
+    for (const res of [restSearch, mcpSearch]) {
+      const roHit = res.hits.find((h) => h.id === "pub/ro-meta");
+      const rwHit = res.hits.find((h) => h.id === "notes/rw-meta");
+      expect(roHit?.title).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.description).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.snippet).toContain("[redacted]");
+      expect(roHit?.snippet).not.toContain(deletedHiddenTask.id);
+      expect(roHit?.snippet).not.toContain("finance/secret-plan");
+      expect(rwHit?.title).toBe(titleText);
+      expect(rwHit?.description).toBe(descText);
+    }
+
+    const restProbe = (await (
+      await req(app, "GET", `/api/v1/search?q=${deletedSuffix}&as_of=after-d3-delete&limit=10`, {
+        token: mixedTok,
+      })
+    ).json()) as SearchResult;
+    const mcpProbe = (await callOk(mixedMcp, "search", {
+      query: deletedSuffix,
+      as_of: "after-d3-delete",
+      limit: 10,
+    })) as SearchResult;
+    for (const probe of [restProbe, mcpProbe]) {
+      expect(probe.hits.some((h) => h.id === "pub/ro-meta")).toBe(false);
+      expect(probe.hits.some((h) => h.id === roTask.id)).toBe(false);
+      expect(probe.hits.some((h) => h.id === "notes/rw-meta")).toBe(true);
+    }
+
+    // 3. REST & MCP export with as_of after deleting D3-hidden task
+    const restExpRes = await req(app, "GET", "/api/v1/export?as_of=after-d3-delete", {
+      token: mixedTok,
+    });
+    expect(restExpRes.status).toBe(200);
+    const restFiles = extractTarGzEntries(new Uint8Array(await restExpRes.arrayBuffer()));
+    const mcpExpRes = (await callOk(mixedMcp, "export", { as_of: "after-d3-delete" })) as {
+      data: string;
+    };
+    const mcpFiles = extractTarGzEntries(Buffer.from(mcpExpRes.data, "base64"));
+    for (const files of [restFiles, mcpFiles]) {
+      const roMd = files.get("pub/ro-meta.md") ?? "";
+      const rwMd = files.get("notes/rw-meta.md") ?? "";
+      expect(roMd).toContain("[redacted]");
+      expect(roMd).not.toContain("finance/secret-plan");
+      expect(roMd).not.toContain(deletedHiddenTask.id);
+      expect(rwMd).toContain("finance/secret-plan");
+      expect(rwMd).toContain(deletedHiddenTask.id);
+    }
+
+    // 4. task_list title and task_claim context metadata
+    const mcpTasks = ((await callOk(mixedMcp, "task_list", {})) as { tasks: TaskListItem[] }).tasks;
+    expect(mcpTasks.find((t) => t.id === roTask.id)?.title).toBe("RO task title citing [redacted]");
+    expect(mcpTasks.find((t) => t.id === rwTask.id)?.title).toContain(deletedHiddenTask.id);
+
+    const mcpClaim = (await callOk(mixedMcp, "task_claim", {
+      id: rwTask.id,
+    })) as unknown as TaskClaimResult;
+    const ctxRo = mcpClaim.context.find((c) => c.id === "pub/ro-meta");
+    const ctxRw = mcpClaim.context.find((c) => c.id === "notes/rw-meta");
+    expect(ctxRo?.title).not.toContain(deletedHiddenTask.id);
+    expect(ctxRo?.description).not.toContain(deletedHiddenTask.id);
+    expect(ctxRo?.resource).toBe("[redacted]");
+    expect(ctxRw?.title).toBe(titleText);
+    expect(ctxRw?.description).toBe(descText);
+    expect(ctxRw?.resource).toBe(resText);
   });
 });

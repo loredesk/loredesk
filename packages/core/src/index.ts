@@ -1,7 +1,9 @@
 export {
   ACL_ACCESS_LEVELS,
+  ACL_BODY_REDACTION_SETTING_KEY,
   ACL_SQL_MAX_RULES,
   type AclAccess,
+  type AclBodyRedactor,
   type AclRule,
   AclService,
   type AclUnsetResult,
@@ -27,10 +29,14 @@ export {
   effectiveConceptStateAccess,
   effectiveLiveConceptAccess,
   effectiveTaskAccess,
+  hasReadOnlyAndHiddenRules,
   hasReadRestrictions,
   hasWriteRestrictions,
   isAclAccess,
+  loadAclBodyRedaction,
+  loadCurrentAclBodyRedactor,
   loadCurrentAclVisibility,
+  loadHistoricalAclBodyRedactor,
   matchesAclPrefix,
   minAclAccess,
   normalizeAclPrefix,
@@ -262,7 +268,14 @@ export {
   renderRobotsTxt,
   renderSitemapXml,
 } from "./public-pages/index.js";
-export { type PublicActorSummary, PublicReadService } from "./public-read.js";
+export {
+  createHiddenIdTokenRedactor,
+  type PublicActorSummary,
+  PublicReadService,
+  REDACTED,
+  redactHiddenIdTokens,
+  redactMarkdownLinks,
+} from "./public-read.js";
 export {
   type ArchivedEventRecord,
   DEFAULT_RETENTION_EVENT_DAYS,

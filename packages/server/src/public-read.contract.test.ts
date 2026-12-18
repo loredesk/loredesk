@@ -4617,4 +4617,72 @@ describe("public-read auth mode contract tests", () => {
     const ownerGuideHeat = ownerHeat.nodes.find((n) => n.id === "public/guide");
     expect(ownerGuideHeat?.window_events ?? 0).toBeGreaterThan(publicGuideHeat?.window_events ?? 0);
   });
+
+  it("keeps anonymous public-read REST and MCP responses byte-identical and never leaks acl_body_redaction when enabled", async () => {
+    const clock = createFakeClock("2026-12-18T15:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await seedPublicDesk(desk);
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "finance/", "none");
+
+    const app = createApp({ desk, authMode: "public-read" });
+    const srv = await startNodeServer({
+      desk,
+      authMode: "public-read",
+      host: "127.0.0.1",
+      port: 0,
+    });
+    cleanups.push(() => srv.close());
+
+    const mcp = new Client({ name: "anon-body-redaction-check", version: "0.1.0" });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`)));
+    cleanups.push(() => mcp.close());
+
+    const restPaths = [
+      "/api/v1/health",
+      "/api/v1/orient",
+      "/api/v1/search?q=pricing",
+      "/api/v1/concepts",
+      "/api/v1/concepts/company/pricing",
+      "/api/v1/concepts/company/pricing/history",
+      "/api/v1/projects",
+      "/api/v1/tasks",
+      "/api/v1/changes",
+      "/api/v1/events",
+      "/api/v1/actors",
+      "/api/v1/graph",
+    ];
+
+    const captureAll = async () => {
+      const restSnapshots: Record<string, { status: number; body: string }> = {};
+      for (const path of restPaths) {
+        const res = await app.request(path);
+        const body = await res.text();
+        expect(body).not.toContain("acl_body_redaction");
+        expect(body).not.toContain("redact_bodies");
+        restSnapshots[path] = { status: res.status, body };
+      }
+      const mcpRead = parseToolJson(
+        (await mcp.callTool({
+          name: "read",
+          arguments: { ids: ["company/pricing"] },
+        })) as ToolCallResult,
+      );
+      const mcpSearch = parseToolJson(
+        (await mcp.callTool({ name: "search", arguments: { query: "pricing" } })) as ToolCallResult,
+      );
+      const mcpTasks = parseToolJson(
+        (await mcp.callTool({ name: "task_list", arguments: {} })) as ToolCallResult,
+      );
+      return { restSnapshots, mcpRead, mcpSearch, mcpTasks };
+    };
+
+    const before = await captureAll();
+    expect(await desk.acl.setBodyRedaction(true)).toBe(true);
+    const after = await captureAll();
+
+    expect(after).toEqual(before);
+  });
 });
