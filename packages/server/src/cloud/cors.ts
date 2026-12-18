@@ -152,24 +152,30 @@ export function handleCorsPreflight(request: Request, config: CorsConfig): Respo
 }
 
 /**
- * Formats an RFC 6750 `WWW-Authenticate: Bearer` challenge header for HTTP 401 responses.
+ * Formats an RFC 6750 / RFC 9728 `WWW-Authenticate: Bearer` challenge header for HTTP 401 responses.
  */
-export function formatBearerChallenge(request: Request): string {
+export function formatBearerChallenge(request: Request, resourceMetadataUrl?: string): string {
+  const parts = ['realm="loredesk"'];
   const auth = request.headers.get("authorization");
   if (auth !== null && auth.trim() !== "") {
-    return 'Bearer realm="loredesk", error="invalid_token"';
+    parts.push('error="invalid_token"');
   }
-  return 'Bearer realm="loredesk"';
+  if (resourceMetadataUrl !== undefined && resourceMetadataUrl.trim() !== "") {
+    const escaped = resourceMetadataUrl.trim().replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    parts.push(`resource_metadata="${escaped}"`);
+  }
+  return `Bearer ${parts.join(", ")}`;
 }
 
 /**
- * Attaches CORS response headers and RFC 6750 `WWW-Authenticate: Bearer` (on 401)
+ * Attaches CORS response headers and RFC 6750 / RFC 9728 `WWW-Authenticate: Bearer` (on 401)
  * to any response returned by the Cloud Worker, including error responses.
  */
 export function applyCloudResponseHeaders(
   request: Request,
   response: Response,
   config: CorsConfig,
+  resourceMetadataUrl?: string,
 ): Response {
   const headers = new Headers(response.headers);
   const decision = resolveAllowedOrigin(request.headers.get("origin"), config);
@@ -183,7 +189,7 @@ export function applyCloudResponseHeaders(
   }
 
   if (response.status === 401 && !headers.has("www-authenticate")) {
-    headers.set("WWW-Authenticate", formatBearerChallenge(request));
+    headers.set("WWW-Authenticate", formatBearerChallenge(request, resourceMetadataUrl));
   }
 
   return new Response(response.body, {

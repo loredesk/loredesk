@@ -67,6 +67,64 @@ export type DeskTenantResolver = (
   env: WorkerEnv,
 ) => string | null | undefined | Promise<string | null | undefined>;
 
+/** Identity returned by `CloudOAuthOptions.authenticateUser` during `/oauth/authorize`. */
+export interface CloudOAuthIdentity {
+  readonly actorId: string;
+  readonly subject?: string;
+}
+
+/** Request context passed to `CloudOAuthOptions.authenticateUser`. */
+export interface CloudOAuthAuthorizeContext {
+  readonly request: Request;
+  readonly env: WorkerEnv;
+  readonly deskSlug?: string;
+  readonly tenantId: string;
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly redirectUri: string;
+  readonly requestedScopes: readonly string[];
+  readonly resource: string;
+  readonly state?: string;
+}
+
+/** Request context passed to `CloudOAuthOptions.approveConsent`. */
+export interface CloudOAuthConsentContext extends CloudOAuthAuthorizeContext {
+  readonly identity: CloudOAuthIdentity;
+}
+
+/** Consent decision returned by `CloudOAuthOptions.approveConsent`. */
+export type CloudOAuthConsentDecision =
+  | { readonly approved: true; readonly scopes?: readonly string[] }
+  | { readonly approved: false; readonly errorDescription?: string };
+
+/** OAuth 2.1 configuration for hosted remote MCP on the Cloud Worker. */
+export interface CloudOAuthOptions {
+  /** Enable OAuth 2.1 discovery and protocol endpoints on the Cloud Worker (default `true`). */
+  enabled?: boolean;
+  /** Optional external authorization server issuer URLs to advertise in RFC 9728 metadata. */
+  authorizationServers?: readonly string[];
+  /** Access token lifetime in seconds (default `3600`). */
+  accessTokenTtlSeconds?: number;
+  /** Refresh token lifetime in seconds (default `2592000` = 30 days). */
+  refreshTokenTtlSeconds?: number;
+  /** Authorization code lifetime in seconds (default `300` = 5 minutes). */
+  codeTtlSeconds?: number;
+  /**
+   * Authenticates the interactive user during `/oauth/authorize` and maps them to a Loredesk actor.
+   * Fail-closed: if omitted or returning `null`/`undefined`, `/oauth/authorize` returns HTTP 401.
+   */
+  authenticateUser?: (
+    ctx: CloudOAuthAuthorizeContext,
+  ) => CloudOAuthIdentity | null | undefined | Promise<CloudOAuthIdentity | null | undefined>;
+  /**
+   * Optional consent check invoked after `authenticateUser` succeeds and the actor is verified.
+   * Returning `{ approved: false }` denies authorization (`error=access_denied`).
+   */
+  approveConsent?: (
+    ctx: CloudOAuthConsentContext,
+  ) => CloudOAuthConsentDecision | Promise<CloudOAuthConsentDecision>;
+}
+
 /** Short-lived per-request PostgreSQL storage options passed to `storageFactory`. */
 export interface WorkerStorageConfig {
   connectionString: string;
@@ -123,6 +181,8 @@ export interface CreateCloudflareWorkerOptions {
   lockTimeoutMs?: number;
   /** Optional PostgreSQL `statement_timeout` in milliseconds. */
   statementTimeoutMs?: number;
+  /** Optional OAuth 2.1 configuration for remote MCP (enabled by default on Cloud Worker). */
+  oauth?: CloudOAuthOptions;
   /** Custom storage factory (defaults to `openPostgresStorage`). */
   storageFactory?: (config: WorkerStorageConfig) => Storage;
 }

@@ -40,6 +40,7 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
+  type ResolveBearerToken,
   resolveHttpActor,
   resolveHttpPrincipal,
   resolvePrincipalAcl,
@@ -50,6 +51,7 @@ export interface RegisterRestOptions {
   desk: Desk;
   defaultActor?: string;
   authMode?: AuthMode;
+  resolveBearerToken?: ResolveBearerToken;
 }
 
 function errorResponse(c: Context, error: unknown): Response {
@@ -162,9 +164,15 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
 
-  const principalOf = (c: Context) =>
-    resolveHttpPrincipal(c.req.raw, desk, { authMode, defaultActor });
-  const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, { authMode, defaultActor });
+  const actorOptions = {
+    authMode,
+    defaultActor,
+    ...(options.resolveBearerToken !== undefined
+      ? { resolveBearerToken: options.resolveBearerToken }
+      : {}),
+  };
+  const principalOf = (c: Context) => resolveHttpPrincipal(c.req.raw, desk, actorOptions);
+  const actorOf = (c: Context) => resolveHttpActor(c.req.raw, desk, actorOptions);
   const actorPrincipalOf = async (c: Context) => {
     const principal = await principalOf(c);
     if (principal.kind === "anonymous") {
@@ -173,20 +181,44 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     return principal;
   };
 
-  if (authMode === "public-read") {
+  if (authMode === "public-read" || options.resolveBearerToken !== undefined) {
     app.use("/api/v1/*", async (c, next) => {
       if (c.req.path === "/api/v1/health") {
         await next();
         return;
       }
       const method = c.req.method.toUpperCase();
-      if (method !== "GET" && method !== "HEAD") {
+      const isUnsafe = method !== "GET" && method !== "HEAD";
+      if (isUnsafe) {
         try {
           const principal = await principalOf(c);
           if (principal.kind === "anonymous") {
             return errorResponse(
               c,
               new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE),
+            );
+          }
+          if (principal.scopes !== undefined && !principal.scopes.includes("mcp:write")) {
+            return errorResponse(
+              c,
+              new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:write' scope"),
+            );
+          }
+        } catch (error) {
+          return errorResponse(c, error);
+        }
+      } else if (options.resolveBearerToken !== undefined) {
+        try {
+          const principal = await principalOf(c);
+          if (
+            principal.kind === "actor" &&
+            principal.scopes !== undefined &&
+            !principal.scopes.includes("mcp:read") &&
+            !principal.scopes.includes("mcp:write")
+          ) {
+            return errorResponse(
+              c,
+              new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:read' scope"),
             );
           }
         } catch (error) {

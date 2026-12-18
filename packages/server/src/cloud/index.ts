@@ -15,6 +15,30 @@ export {
   migrateCloudPostgres,
 } from "./migrate.js";
 export {
+  type AuthorizationServerMetadata,
+  buildAuthorizationServerMetadata,
+  buildProtectedResourceMetadata,
+  computePkceS256Challenge,
+  DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+  DEFAULT_OAUTH_CODE_TTL_SECONDS,
+  DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECONDS,
+  type HandleOAuthEndpointContext,
+  handleOAuthDiscoveryRequest,
+  handleOAuthEndpointRequest,
+  hashOAuthSecret,
+  isOAuthEndpointPath,
+  normalizeOAuthResource,
+  OAUTH_SCOPES,
+  type OAuthScope,
+  type OAuthUrls,
+  type ProtectedResourceMetadata,
+  type ResolvedOAuthAccessToken,
+  resolveOAuthAccessToken,
+  resolveOAuthUrls,
+  validateRedirectUri,
+  verifyPkceS256,
+} from "./oauth.js";
+export {
   type CloudDeskRouteResult,
   DESK_SLUG_RE,
   isHttpsRequest,
@@ -25,6 +49,11 @@ export {
 } from "./routing.js";
 export type {
   CloudflareWorkerHandler,
+  CloudOAuthAuthorizeContext,
+  CloudOAuthConsentContext,
+  CloudOAuthConsentDecision,
+  CloudOAuthIdentity,
+  CloudOAuthOptions,
   CreateCloudflareWorkerOptions,
   DeskTenantResolver,
   HyperdriveBinding,

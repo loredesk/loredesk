@@ -4,6 +4,7 @@ import {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
   type HttpPrincipal,
+  type ResolveBearerToken,
   resolveHttpPrincipal,
 } from "../actor.js";
 import { formatBearerChallenge } from "../cloud/cors.js";
@@ -14,6 +15,8 @@ export interface McpHttpOptions {
   defaultActor?: string;
   authMode?: AuthMode;
   version?: string;
+  resolveBearerToken?: ResolveBearerToken;
+  resourceMetadataUrl?: string;
 }
 
 /**
@@ -29,12 +32,15 @@ export async function handleMcpHttpRequest(
     principal = await resolveHttpPrincipal(request, options.desk, {
       authMode: options.authMode ?? "local",
       defaultActor: options.defaultActor ?? DEFAULT_LOCAL_ACTOR,
+      ...(options.resolveBearerToken !== undefined
+        ? { resolveBearerToken: options.resolveBearerToken }
+        : {}),
     });
   } catch (error) {
     const mapped = mapError(error);
     const headers: Record<string, string> = {};
     if (mapped.status === 401) {
-      headers["WWW-Authenticate"] = formatBearerChallenge(request);
+      headers["WWW-Authenticate"] = formatBearerChallenge(request, options.resourceMetadataUrl);
     }
     return Response.json(mapped.body, { status: mapped.status, headers });
   }
@@ -44,17 +50,18 @@ export async function handleMcpHttpRequest(
   });
   const server = createMcpServer(
     principal.kind === "anonymous"
-      ? options.version === undefined
-        ? { desk: options.desk, anonymous: true }
-        : { desk: options.desk, anonymous: true, version: options.version }
-      : options.version === undefined
-        ? { desk: options.desk, actor: principal.actor, authenticated: principal.authenticated }
-        : {
-            desk: options.desk,
-            actor: principal.actor,
-            authenticated: principal.authenticated,
-            version: options.version,
-          },
+      ? {
+          desk: options.desk,
+          anonymous: true,
+          ...(options.version !== undefined ? { version: options.version } : {}),
+        }
+      : {
+          desk: options.desk,
+          actor: principal.actor,
+          authenticated: principal.authenticated,
+          ...(principal.scopes !== undefined ? { scopes: principal.scopes } : {}),
+          ...(options.version !== undefined ? { version: options.version } : {}),
+        },
   );
 
   try {

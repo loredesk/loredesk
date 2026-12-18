@@ -12,13 +12,29 @@ export const DEFAULT_LOCAL_ACTOR = "human:local";
 
 export type AuthMode = "local" | "token" | "public-read";
 
+export interface ResolveBearerTokenResult {
+  readonly actor: string;
+  readonly scopes?: readonly string[];
+}
+
+export type ResolveBearerToken = (
+  token: string,
+  request: Request,
+) => Promise<ResolveBearerTokenResult | undefined> | ResolveBearerTokenResult | undefined;
+
 export type HttpPrincipal =
-  | { readonly kind: "actor"; readonly actor: string; readonly authenticated: boolean }
+  | {
+      readonly kind: "actor";
+      readonly actor: string;
+      readonly authenticated: boolean;
+      readonly scopes?: readonly string[];
+    }
   | { readonly kind: "anonymous" };
 
 export interface ResolveHttpActorOptions {
   authMode?: AuthMode;
   defaultActor?: string;
+  resolveBearerToken?: ResolveBearerToken;
 }
 
 const IPV4_LOOPBACK_RE =
@@ -114,6 +130,7 @@ export async function resolveHttpPrincipal(
   const authMode: AuthMode = typeof options === "string" ? "local" : (options.authMode ?? "local");
   const defaultActor =
     typeof options === "string" ? options : (options.defaultActor ?? DEFAULT_LOCAL_ACTOR);
+  const resolveBearerToken = typeof options === "string" ? undefined : options.resolveBearerToken;
 
   const auth = request.headers.get("authorization");
   if (auth !== null && auth.trim() !== "") {
@@ -121,11 +138,34 @@ export async function resolveHttpPrincipal(
     if (!match?.[1]) {
       throw new LoredeskError("UNAUTHORIZED", "Authorization header must use Bearer token");
     }
-    const actor = await desk.actors.resolveToken(match[1].trim());
-    if (!actor || actor === ANONYMOUS_ACL_ACTOR) {
-      throw new LoredeskError("UNAUTHORIZED", "Invalid bearer token");
+    const rawToken = match[1].trim();
+    const actor = await desk.actors.resolveToken(rawToken);
+    if (actor && actor !== ANONYMOUS_ACL_ACTOR) {
+      return { kind: "actor", actor, authenticated: true };
     }
-    return { kind: "actor", actor, authenticated: true };
+    if (resolveBearerToken !== undefined) {
+      const resolved = await resolveBearerToken(rawToken, request);
+      if (resolved !== undefined) {
+        const candidate = resolved.actor.trim();
+        if (candidate !== "" && candidate !== ANONYMOUS_ACL_ACTOR) {
+          let parsedActorId: string;
+          try {
+            parsedActorId = parseActorId(candidate).id;
+          } catch {
+            throw new LoredeskError("UNAUTHORIZED", "Invalid bearer token");
+          }
+          if (parsedActorId !== ANONYMOUS_ACL_ACTOR) {
+            return {
+              kind: "actor",
+              actor: parsedActorId,
+              authenticated: true,
+              ...(resolved.scopes !== undefined ? { scopes: resolved.scopes } : {}),
+            };
+          }
+        }
+      }
+    }
+    throw new LoredeskError("UNAUTHORIZED", "Invalid bearer token");
   }
 
   if (authMode === "public-read") {

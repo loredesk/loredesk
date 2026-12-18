@@ -30,6 +30,9 @@ const EXPECTED_TENANT_TABLES = [
   "events",
   "link_meta",
   "links",
+  "oauth_clients",
+  "oauth_codes",
+  "oauth_tokens",
   "projects",
   "scratch",
   "scratch_promotions",
@@ -135,9 +138,9 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
     try {
       const clock = createFakeClock("2026-12-18T00:00:00.000Z");
       const pgMigrations = getBundledPostgresMigrations();
-      expect(pgMigrations).toHaveLength(18);
+      expect(pgMigrations).toHaveLength(19);
       const applied = await migrate(schemaAdmin, pgMigrations, () => clock.now());
-      expect(applied).toHaveLength(18);
+      expect(applied).toHaveLength(19);
     } finally {
       await schemaAdmin.close();
     }
@@ -237,7 +240,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
     });
   });
 
-  it("Test 2: schema completeness audit confirms all 25 tables have NOT NULL text tenant_id, FORCE RLS, and tenant_isolation policy", async () => {
+  it("Test 2: schema completeness audit confirms all 28 tables have NOT NULL text tenant_id, FORCE RLS, and tenant_isolation policy", async () => {
     const schema = await createIsolatedRlsSchema();
     const tenantStorage = openTenantStorage(schema, "tenant-audit");
 
@@ -249,7 +252,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND table_name <> 'schema_migrations'
        ORDER BY table_name ASC`,
     );
-    expect(tables).toHaveLength(25);
+    expect(tables).toHaveLength(28);
     expect(tables.map((r) => r.table_name)).toEqual([...EXPECTED_TENANT_TABLES]);
 
     const columns = await tenantStorage.all<{
@@ -264,7 +267,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND column_name = 'tenant_id'
        ORDER BY table_name ASC`,
     );
-    expect(columns).toHaveLength(25);
+    expect(columns).toHaveLength(28);
     expect(columns.map((r) => r.table_name)).toEqual([...EXPECTED_TENANT_TABLES]);
     for (const col of columns) {
       expect(col.data_type, `${col.table_name}.tenant_id must be text`).toBe("text");
@@ -284,7 +287,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
          AND c.relname <> 'schema_migrations'
        ORDER BY c.relname ASC`,
     );
-    expect(rlsFlags).toHaveLength(25);
+    expect(rlsFlags).toHaveLength(28);
     expect(rlsFlags.map((r) => r.relname)).toEqual([...EXPECTED_TENANT_TABLES]);
     for (const row of rlsFlags) {
       expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
@@ -303,7 +306,7 @@ describe.skipIf(!connectionString)("PostgreSQL 17 multi-tenant RLS isolation", (
        WHERE schemaname = current_schema()
        ORDER BY tablename ASC, policyname ASC`,
     );
-    expect(policies).toHaveLength(25);
+    expect(policies).toHaveLength(28);
     expect(policies.map((r) => r.tablename)).toEqual([...EXPECTED_TENANT_TABLES]);
     for (const policy of policies) {
       expect(policy.policyname).toBe("tenant_isolation");
