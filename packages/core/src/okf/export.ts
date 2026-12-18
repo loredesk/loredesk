@@ -8,7 +8,9 @@ import {
   createEventAclContext,
   createHistoricalAclVisibility,
   hasReadRestrictions,
+  loadCurrentAclBodyRedactor,
   loadCurrentAclVisibility,
+  loadHistoricalAclBodyRedactor,
 } from "../acl/index.js";
 import { systemClock } from "../clock.js";
 import { conceptsAt, readAuthorOfRevision, resolveAsOf } from "../concepts/asof.js";
@@ -287,6 +289,9 @@ export async function renderBundle(
     asOfChangeId = await resolveAsOf(storage, options.asOf);
     const historical = asOfChangeId === 0 ? [] : await conceptsAt(storage, asOfChangeId);
     const histVisibility = acl ? createHistoricalAclVisibility(acl, historical) : undefined;
+    const bodyRedactor = acl
+      ? await loadHistoricalAclBodyRedactor(storage, acl, historical)
+      : undefined;
     for (const item of historical) {
       if (acl && !canReadConceptState(acl, item.id, item.state)) {
         continue;
@@ -295,11 +300,12 @@ export async function renderBundle(
         hiddenDraftIds.add(item.id);
         continue;
       }
-      // ASSUMPTION: under ACL, exported concept body text is preserved as stored;
-      // hidden concepts and structured references to them are omitted.
+      const exportState = bodyRedactor?.isReadOnlyState(item.id, item.state)
+        ? { ...item.state, body: bodyRedactor.redactBody(item.state.body, item.id) }
+        : item.state;
       const concept = conceptFromState(
         item.id,
-        item.state,
+        exportState,
         { author: item.author, version: item.version, updated_at: item.at },
         [],
       );
@@ -339,6 +345,9 @@ export async function renderBundle(
     }
   } else {
     currentVisibility = acl ? await loadCurrentAclVisibility(storage, acl) : undefined;
+    const bodyRedactor = acl
+      ? await loadCurrentAclBodyRedactor(storage, acl, currentVisibility)
+      : undefined;
     const rows = await storage.all<ConceptRow>("SELECT * FROM concepts ORDER BY id");
     for (const row of rows) {
       if (currentVisibility && !currentVisibility.canReadId(row.id)) {
@@ -353,11 +362,12 @@ export async function renderBundle(
         continue;
       }
       const author = await readAuthorOfRevision(storage, row.id, row.version, row.author);
-      // ASSUMPTION: under ACL, exported concept body text is preserved as stored;
-      // hidden concepts and structured references to them are omitted.
+      const exportState = bodyRedactor?.isReadOnlyState(row.id, state)
+        ? { ...state, body: bodyRedactor.redactBody(state.body, row.id) }
+        : state;
       const concept = conceptFromState(
         row.id,
-        state,
+        exportState,
         { author, version: row.version, updated_at: row.updated_at },
         [],
       );

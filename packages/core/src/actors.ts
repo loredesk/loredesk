@@ -26,6 +26,25 @@ function assertActorRole(role: string): ActorRole {
   return role;
 }
 
+async function assertNoRestrictiveAclForSleeper(db: Storage, actorId: string): Promise<void> {
+  const restrictive = await db.get<{ prefix: string; access: string }>(
+    "SELECT prefix, access FROM acl WHERE actor = ? AND access IN ('none', 'read') ORDER BY prefix ASC LIMIT 1",
+    [actorId],
+  );
+  if (restrictive) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Cannot grant the 'sleeper' role to '${actorId}' while it has restrictive ('none'/'read') ACL rules; remove them with 'loredesk acl unset ${actorId} <prefix>' first`,
+      {
+        actor: actorId,
+        role: "sleeper",
+        prefix: restrictive.prefix,
+        access: restrictive.access,
+      },
+    );
+  }
+}
+
 export interface ActorRecord {
   id: string;
   kind: ActorKind;
@@ -314,6 +333,25 @@ export class ActorService {
   }
 
   /**
+   * Validates that `role` can be granted to `id` (rejecting the reserved anonymous
+   * principal and rejecting `'sleeper'` when the actor has any `'none'`/`'read'` ACL rule).
+   */
+  async assertCanGrantRole(id: string, role: ActorRole): Promise<void> {
+    const ref = parseActorId(id);
+    if (ref.id === ANONYMOUS_ACL_ACTOR) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot hold roles`,
+        { actor: ref.id, role },
+      );
+    }
+    const validRole = assertActorRole(role);
+    if (validRole === "sleeper") {
+      await assertNoRestrictiveAclForSleeper(this.#storage, ref.id);
+    }
+  }
+
+  /**
    * Grants a host-level role (e.g. `'sleeper'`) to an actor.
    * Ensures the actor row exists without modifying any existing name or token.
    * Idempotent: granting an already-held role preserves its original `granted_at`.
@@ -331,6 +369,9 @@ export class ActorService {
     const now = this.#clock.now();
 
     return this.#storage.transaction(async (tx) => {
+      if (validRole === "sleeper") {
+        await assertNoRestrictiveAclForSleeper(tx, ref.id);
+      }
       await tx.run(
         "INSERT OR IGNORE INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, NULL, ?)",
         [ref.id, ref.kind, ref.slug, now],

@@ -4,6 +4,7 @@ import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
 import { isLoredeskError } from "../errors.js";
 import { MAX_CONCEPT_ID_LENGTH } from "../ids.js";
+import { renderBundle } from "../okf/export.js";
 import { loadBundledMigrations, migrate } from "../storage/migrate.js";
 import { openDatabase } from "../storage/open.js";
 import { openSqliteStorage } from "../storage/sqlite.js";
@@ -540,5 +541,608 @@ describe("AclService & migration 015_acl", () => {
       { actor: ANONYMOUS_ACL_ACTOR, prefix: "docs/", access: "read" },
     ]);
     expect(await desk.acl.listVisibleTo("agent:writer")).toEqual([]);
+  });
+});
+
+describe("Sleeper role and ACL mutual exclusion + host-side merge rewiring (issue #93 point 4)", () => {
+  it("rejects none/read ACL rules for sleepers while allowing write rules, and rejects granting sleeper when restrictive rules exist", async () => {
+    const clock = createFakeClock("2026-12-18T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:sleeper", { name: "Sleeper" });
+    await desk.actors.addActor("agent:restricted-none", { name: "Restricted None" });
+    await desk.actors.addActor("agent:restricted-read", { name: "Restricted Read" });
+    await desk.actors.addActor("agent:write-only-acl", { name: "Write Only ACL" });
+
+    await desk.actors.grantRole("agent:sleeper", "sleeper");
+
+    // none and read rules are rejected with INVALID_INPUT for a sleeper
+    await expect(desk.acl.set("agent:sleeper", "finance/", "none")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("sleeper"),
+    });
+    await expect(desk.acl.set("agent:sleeper", "readonly/", "read")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("sleeper"),
+    });
+    expect(await desk.acl.list("agent:sleeper")).toEqual([]);
+
+    // write rules remain allowed for a sleeper
+    const writeRule = await desk.acl.set("agent:sleeper", "notes/", "write");
+    expect(writeRule).toEqual({ actor: "agent:sleeper", prefix: "notes/", access: "write" });
+
+    // Once sleeper role is revoked, restrictive rules are allowed again
+    expect(await desk.actors.revokeRole("agent:sleeper", "sleeper")).toBe(true);
+    await expect(desk.acl.set("agent:sleeper", "finance/", "none")).resolves.toEqual({
+      actor: "agent:sleeper",
+      prefix: "finance/",
+      access: "none",
+    });
+
+    // Granting sleeper role is rejected when none or read ACL rules exist
+    await desk.acl.set("agent:restricted-none", "finance/", "none");
+    await expect(desk.actors.grantRole("agent:restricted-none", "sleeper")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("restrictive"),
+    });
+    expect(await desk.actors.hasRole("agent:restricted-none", "sleeper")).toBe(false);
+
+    await desk.acl.set("agent:restricted-read", "company/", "read");
+    await expect(desk.actors.grantRole("agent:restricted-read", "sleeper")).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+      message: expect.stringContaining("restrictive"),
+    });
+    expect(await desk.actors.hasRole("agent:restricted-read", "sleeper")).toBe(false);
+
+    // Removing the restrictive rule allows granting sleeper
+    await desk.acl.unset("agent:restricted-read", "company/");
+    await expect(desk.actors.grantRole("agent:restricted-read", "sleeper")).resolves.toMatchObject({
+      actor: "agent:restricted-read",
+      role: "sleeper",
+    });
+
+    // Actor with only write ACL rules CAN be granted sleeper
+    await desk.acl.set("agent:write-only-acl", "notes/", "write");
+    await expect(desk.actors.grantRole("agent:write-only-acl", "sleeper")).resolves.toMatchObject({
+      actor: "agent:write-only-acl",
+      role: "sleeper",
+    });
+  });
+
+  it("rejects sleep_begin with FORBIDDEN for a legacy sleeper holding none or read ACL rules, while allowing write-only rules and local mode", async () => {
+    const clock = createFakeClock("2026-12-18T10:05:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner");
+    await desk.actors.addActor("agent:legacy-none");
+    await desk.actors.addActor("agent:legacy-read");
+    await desk.actors.addActor("agent:write-acl-sleeper");
+    await desk.actors.grantRole("agent:legacy-none", "sleeper");
+    await desk.actors.grantRole("agent:legacy-read", "sleeper");
+    await desk.actors.grantRole("agent:write-acl-sleeper", "sleeper");
+
+    await desk.changes.write("human:owner", {
+      id: "notes/hello",
+      type: "Note",
+      title: "Hello",
+      body: "Body",
+    });
+
+    // Simulate legacy desk rows created before the mutual-exclusion check
+    await storage.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+      "agent:legacy-none",
+      "finance/",
+      "none",
+    ]);
+    await storage.run("INSERT INTO acl (actor, prefix, access) VALUES (?, ?, ?)", [
+      "agent:legacy-read",
+      "readonly/",
+      "read",
+    ]);
+    await desk.acl.set("agent:write-acl-sleeper", "notes/", "write");
+
+    const noneAcl = await desk.acl.viewFor("agent:legacy-none");
+    await expect(desk.sleep.begin("agent:legacy-none", {}, { acl: noneAcl })).rejects.toMatchObject(
+      {
+        code: "FORBIDDEN",
+        message: expect.stringMatching(/acl unset.*actor role revoke/i),
+      },
+    );
+
+    const readAcl = await desk.acl.viewFor("agent:legacy-read");
+    await expect(desk.sleep.begin("agent:legacy-read", {}, { acl: readAcl })).rejects.toMatchObject(
+      {
+        code: "FORBIDDEN",
+        message: expect.stringMatching(/acl unset.*actor role revoke/i),
+      },
+    );
+
+    // Local mode (acl: null) is unaffected
+    const localBegun = await desk.sleep.begin("agent:legacy-none", {}, { acl: null });
+    await desk.sleep.end("agent:legacy-none", {
+      sleep_id: localBegun.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+
+    // Sleeper with only write ACL rules succeeds
+    const writeAcl = await desk.acl.viewFor("agent:write-acl-sleeper");
+    const writeBegun = await desk.sleep.begin("agent:write-acl-sleeper", {}, { acl: writeAcl });
+    expect(writeBegun.sleep_id).toBeGreaterThan(0);
+    await desk.sleep.end("agent:write-acl-sleeper", {
+      sleep_id: writeBegun.sleep_id,
+      commit: false,
+      summary: "abort",
+    });
+  });
+
+  it("rewires inbound Markdown links and wikilinks in read-only and hidden concepts on the host during merge, skipping drafts/archived, and respects draft-only mode", async () => {
+    for (const agentWrites of ["published", "draft"] as const) {
+      const clock = createFakeClock("2026-12-18T11:00:00.000Z");
+      const storage = await openDatabase({ path: ":memory:", clock });
+      const desk = createDesk({ storage, clock, agentWrites });
+      cleanups.push(() => desk.close());
+
+      await desk.actors.addActor("agent:author");
+      await desk.actors.addActor("agent:sleeper");
+      await desk.actors.grantRole("agent:sleeper", "sleeper");
+
+      await desk.actors.addActor("human:owner");
+      const deskNoProtect = createDesk({
+        storage,
+        clock,
+        agentWrites,
+        sleep: { protect: "none" },
+      });
+      await desk.changes.write("human:owner", {
+        id: "notes/dup-a",
+        type: "Note",
+        title: "Dup A",
+        body: "Old content A",
+        status: "published",
+      });
+      await desk.changes.write("human:owner", {
+        id: "notes/dup-b",
+        type: "Note",
+        title: "Dup B",
+        body: "Canonical content B",
+        status: "published",
+      });
+
+      // Inbound references across writable, read-only, hidden, draft, and archived concepts
+      await desk.changes.write("human:owner", {
+        id: "notes/ref-writable",
+        type: "Note",
+        title: "Writable Ref",
+        body: "See [A](./dup-a.md) and [[notes/dup-a|Alias A]] and [[notes/dup-a]].",
+        status: "published",
+      });
+      await desk.changes.write("human:owner", {
+        id: "readonly/ref-ro",
+        type: "Note",
+        title: "Readonly Ref",
+        body: "See [A](../notes/dup-a.md) and [[notes/dup-a|RO Label]].",
+        status: "published",
+      });
+      await desk.changes.write("human:owner", {
+        id: "finance/ref-hidden",
+        type: "Note",
+        title: "Hidden Ref",
+        body: "See [A](../notes/dup-a.md) and [[notes/dup-a]].",
+        status: "published",
+      });
+      await desk.changes.write("human:owner", {
+        id: "readonly/draft-ref",
+        type: "Note",
+        title: "Readonly Draft Ref",
+        body: "Draft link [A](../notes/dup-a.md) and [[notes/dup-a]].",
+        status: "draft",
+      });
+      await desk.changes.write("human:owner", {
+        id: "finance/draft-ref",
+        type: "Note",
+        title: "Hidden Draft Ref",
+        body: "Hidden draft link [A](../notes/dup-a.md) and [[notes/dup-a]].",
+        status: "draft",
+      });
+      await desk.changes.write("human:owner", {
+        id: "finance/archived-ref",
+        type: "Note",
+        title: "Hidden Archived Ref",
+        body: "Archived link [A](../notes/dup-a.md) and [[notes/dup-a]].",
+        status: "archived",
+      });
+
+      // Start sleep (no ACL), then exercise apply & end with a restrictive AclView
+      // (simulating an in-flight sleep or caller-scoped ACL check).
+      const begun = await deskNoProtect.sleep.begin("agent:sleeper", {});
+      const restrictiveAcl = createAclView("agent:sleeper", [
+        { actor: "agent:sleeper", prefix: "finance/", access: "none" },
+        { actor: "agent:sleeper", prefix: "readonly/", access: "read" },
+      ]);
+
+      // Sleeper still cannot directly target read-only or hidden concepts in sleep_apply
+      const applyRes = await deskNoProtect.sleep.apply(
+        "agent:sleeper",
+        {
+          sleep_id: begun.sleep_id,
+          ops: [
+            { op: "archive", id: "finance/ref-hidden", why: "hidden" },
+            { op: "archive", id: "readonly/ref-ro", why: "readonly" },
+            {
+              op: "merge",
+              from: "notes/dup-a",
+              into: "notes/dup-b",
+              body: "Merged A + B.",
+              why: "dedup",
+            },
+          ],
+        },
+        { acl: restrictiveAcl },
+      );
+      expect(applyRes.staged).toBe(1);
+      expect(applyRes.rejected.map((r) => [r.index, r.code])).toEqual([
+        [0, "NOT_FOUND"],
+        [1, "FORBIDDEN"],
+      ]);
+
+      // Commit merge: host rewires writable, read-only, AND hidden inbound concepts in one change
+      const ended = await deskNoProtect.sleep.end(
+        "agent:sleeper",
+        { sleep_id: begun.sleep_id, commit: true, summary: "Merged duplicates." },
+        { acl: restrictiveAcl },
+      );
+      expect(ended.state).toBe("committed");
+      expect(ended.applied).toBe(1);
+      expect(ended.conflicts).toEqual([]);
+      expect(ended.change_id).toBeDefined();
+      expect(ended.report_id).toBeDefined();
+
+      // Neither result nor dream journal reveals hidden or read-only inbound concept ids
+      expect(JSON.stringify(ended)).not.toContain("finance/ref-hidden");
+      expect(JSON.stringify(ended)).not.toContain("readonly/ref-ro");
+      const report = (await desk.changes.read({ ids: [ended.report_id as string] })).concepts[0];
+      expect(report?.body).not.toContain("finance/ref-hidden");
+      expect(report?.body).not.toContain("readonly/ref-ro");
+
+      const after = await desk.changes.read({
+        ids: [
+          "notes/ref-writable",
+          "readonly/ref-ro",
+          "finance/ref-hidden",
+          "readonly/draft-ref",
+          "finance/draft-ref",
+          "finance/archived-ref",
+        ],
+      });
+      const byId = new Map(after.concepts.map((c) => [c.id, c]));
+
+      const expectedStatus = agentWrites === "draft" ? "draft" : "published";
+      expect(byId.get("notes/ref-writable")?.body).toBe(
+        "See [A](./dup-b.md) and [[notes/dup-b|Alias A]] and [[notes/dup-b]].",
+      );
+      expect(byId.get("notes/ref-writable")?.status).toBe(expectedStatus);
+
+      expect(byId.get("readonly/ref-ro")?.body).toBe(
+        "See [A](../notes/dup-b.md) and [[notes/dup-b|RO Label]].",
+      );
+      expect(byId.get("readonly/ref-ro")?.status).toBe(expectedStatus);
+
+      expect(byId.get("finance/ref-hidden")?.body).toBe(
+        "See [A](../notes/dup-b.md) and [[notes/dup-b]].",
+      );
+      expect(byId.get("finance/ref-hidden")?.status).toBe(expectedStatus);
+
+      // Drafts and archived concepts stay untouched
+      expect(byId.get("readonly/draft-ref")?.body).toContain("dup-a");
+      expect(byId.get("readonly/draft-ref")?.version).toBe(1);
+      expect(byId.get("finance/draft-ref")?.body).toContain("dup-a");
+      expect(byId.get("finance/draft-ref")?.version).toBe(1);
+      expect(byId.get("finance/archived-ref")?.body).toContain("dup-a");
+      expect(byId.get("finance/archived-ref")?.version).toBe(1);
+
+      // All rewrites belong to the exact same sleep change and revert atomically
+      const hiddenHistory = await desk.changes.history("finance/ref-hidden");
+      expect(hiddenHistory[0]?.change).toBe(ended.change_id);
+      const roHistory = await desk.changes.history("readonly/ref-ro");
+      expect(roHistory[0]?.change).toBe(ended.change_id);
+
+      await desk.changes.revert("human:owner", ended.change_id as string);
+      const reverted = await desk.changes.read({
+        ids: ["readonly/ref-ro", "finance/ref-hidden"],
+      });
+      const revById = new Map(reverted.concepts.map((c) => [c.id, c]));
+      expect(revById.get("readonly/ref-ro")?.body).toContain("dup-a");
+      expect(revById.get("readonly/ref-ro")?.status).toBe("published");
+      expect(revById.get("finance/ref-hidden")?.body).toContain("dup-a");
+      expect(revById.get("finance/ref-hidden")?.status).toBe("published");
+    }
+  });
+});
+
+describe("Optional ACL body redaction for read-only actors (issue #93 point 5)", () => {
+  it("defaults to off (byte-identical) and when enabled redacts hidden ids including D3 tasks for read-only concepts only across read/as_of/search/diff/tasks/claim/export", async () => {
+    const clock = createFakeClock("2026-12-18T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    expect(await desk.acl.getBodyRedaction()).toBe(false);
+
+    await desk.actors.addActor("human:owner");
+    await desk.actors.addActor("agent:mixed");
+    await desk.actors.addActor("agent:unrestricted");
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "ro-proj",
+      title: "Readonly Project",
+      goal: "Readonly project",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Writable project",
+    });
+
+    await desk.changes.write("human:owner", {
+      id: "finance/budget",
+      type: "Note",
+      title: "Q4 Budget",
+      body: "Confidential numbers.",
+    });
+    await desk.changes.write("human:owner", {
+      id: "pub/ok",
+      type: "Note",
+      title: "Public OK",
+      body: "Visible concept.",
+    });
+
+    const hiddenTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Hidden D3 Task",
+      body: "Inside secret-proj",
+      project: "projects/secret-proj",
+    });
+
+    const rawBodyV1 = [
+      "UniqueMarkerAlpha",
+      "Plain finance/budget and ../finance/budget.md and /concepts/finance/budget and /p/finance%2Fbudget",
+      "Links [Q4 Budget](../finance/budget.md) and [finance/budget](../finance/budget.md) and [OK](./ok.md)",
+      "Wiki [[finance/budget|BudgetAlias]] and [[finance/budget]] and [[pub/ok|OKWiki]]",
+      `Tasks ${hiddenTask.id} and [[${hiddenTask.id}]] and [SecretTask](../${hiddenTask.id}.md) and ghost tasks/t-aaaaaa`,
+      "Code `finance/budget` and external https://example.com/finance/budget",
+    ].join("\n");
+
+    await desk.changes.write("human:owner", {
+      id: "pub/guide",
+      type: "Note",
+      title: "Public Guide",
+      body: rawBodyV1,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/writable",
+      type: "Note",
+      title: "Writable Doc",
+      body: rawBodyV1,
+    });
+
+    const roTask = await desk.tasks.taskCreate("human:owner", {
+      title: "RO Task",
+      body: `UniqueMarkerTask Check finance/budget and ${hiddenTask.id} and [B](../finance/budget.md).`,
+      project: "projects/ro-proj",
+    });
+    const writableTask = await desk.tasks.taskCreate("human:owner", {
+      title: "Writable Task",
+      body: `Check [Guide](../pub/guide.md), [Writable](../notes/writable.md), finance/budget, and ${hiddenTask.id}.`,
+      project: "projects/open-proj",
+      assignee: "agent:mixed",
+    });
+
+    clock.advance(1000);
+    await desk.changes.tag("human:owner", "v1-snap");
+    clock.advance(1000);
+
+    // Update pub/guide and notes/writable to v2 to test diff and as_of
+    const rawBodyV2 = `${rawBodyV1}\nAdded line mentioning finance/budget and ${hiddenTask.id}.`;
+    await desk.changes.write("human:owner", {
+      id: "pub/guide",
+      type: "Note",
+      title: "Public Guide",
+      body: rawBodyV2,
+      expected_version: 1,
+    });
+    await desk.changes.write("human:owner", {
+      id: "notes/writable",
+      type: "Note",
+      title: "Writable Doc",
+      body: rawBodyV2,
+      expected_version: 1,
+    });
+
+    // ACL for agent:mixed:
+    // - finance/ & projects/secret-proj: none (hidden)
+    // - pub/ & projects/ro-proj: read (read-only!)
+    // - notes/, tasks/, projects/open-proj: write (writable!)
+    await desk.acl.set("agent:mixed", "finance/", "none");
+    await desk.acl.set("agent:mixed", "projects/secret-proj", "none");
+    await desk.acl.set("agent:mixed", "pub/", "read");
+    await desk.acl.set("agent:mixed", "projects/ro-proj", "read");
+    const mixedAcl = await desk.acl.viewFor("agent:mixed");
+
+    // 1. Default OFF: read-only concept body is returned unchanged
+    const readOff = await desk.changes.read(
+      { ids: ["pub/guide", "notes/writable"] },
+      { acl: mixedAcl },
+    );
+    expect(readOff.concepts.find((c) => c.id === "pub/guide")?.body).toBe(rawBodyV2);
+    expect(readOff.concepts.find((c) => c.id === "notes/writable")?.body).toBe(rawBodyV2);
+
+    // 2. Enable body redaction
+    expect(await desk.acl.setBodyRedaction(true)).toBe(true);
+    expect(await desk.acl.getBodyRedaction()).toBe(true);
+
+    // 2a. Current read: read-only pub/guide redacted, writable notes/writable unchanged, D3-readonly task redacted, D3-writable task unchanged
+    const readOn = await desk.changes.read(
+      { ids: ["pub/guide", "notes/writable", roTask.id, writableTask.id] },
+      { acl: mixedAcl },
+    );
+    const guideOn = readOn.concepts.find((c) => c.id === "pub/guide");
+    const writableOn = readOn.concepts.find((c) => c.id === "notes/writable");
+    const roTaskOn = readOn.concepts.find((c) => c.id === roTask.id);
+    const writableTaskOn = readOn.concepts.find((c) => c.id === writableTask.id);
+
+    const guideBody = guideOn?.body ?? "";
+    expect(guideBody).toContain("[redacted]");
+    expect(guideBody).toContain("https://example.com/finance/budget");
+    expect(guideBody.replace("https://example.com/finance/budget", "")).not.toContain(
+      "finance/budget",
+    );
+    expect(guideBody).not.toContain("finance%2Fbudget");
+    expect(guideBody).not.toContain(hiddenTask.id);
+    // Preserves link labels, visible links, nonexistent task id, and external URLs
+    expect(guideBody).toContain("Plain [redacted] and [redacted] and [redacted] and [redacted]");
+    expect(guideBody).toContain("Links Q4 Budget and [redacted] and [OK](./ok.md)");
+    expect(guideBody).toContain("Wiki BudgetAlias and  and [[pub/ok|OKWiki]]");
+    expect(guideBody).toContain("Tasks [redacted] and  and SecretTask and ghost tasks/t-aaaaaa");
+    expect(guideBody).toContain(
+      "Code `[redacted]` and external https://example.com/finance/budget",
+    );
+
+    // Write-access concepts stay completely unchanged
+    expect(writableOn?.body).toBe(rawBodyV2);
+    expect(writableTaskOn?.body).toContain("finance/budget");
+    expect(writableTaskOn?.body).toContain(hiddenTask.id);
+
+    // D3 read-only task (tasks/ is write, projects/ro-proj is read => effective read) IS redacted
+    expect(roTaskOn?.body).toContain("[redacted]");
+    expect(roTaskOn?.body).not.toContain("finance/budget");
+    expect(roTaskOn?.body).not.toContain(hiddenTask.id);
+    expect(roTaskOn?.body).toContain("B");
+
+    // 2b. Historical as_of read: read-only pub/guide redacted, writable notes/writable unchanged
+    const asOfOn = await desk.changes.read(
+      { ids: ["pub/guide", "notes/writable"], as_of: "v1-snap" },
+      { acl: mixedAcl },
+    );
+    const guideAsOf = asOfOn.concepts.find((c) => c.id === "pub/guide");
+    const guideAsOfBody = guideAsOf?.body ?? "";
+    expect(guideAsOfBody).toContain("[redacted]");
+    expect(guideAsOfBody).toContain("https://example.com/finance/budget");
+    expect(guideAsOfBody.replace("https://example.com/finance/budget", "")).not.toContain(
+      "finance/budget",
+    );
+    expect(guideAsOfBody).not.toContain(hiddenTask.id);
+    expect(asOfOn.concepts.find((c) => c.id === "notes/writable")?.body).toBe(rawBodyV1);
+
+    // 2c. Actor without ACL (acl: null): unchanged
+    const unrestrictedRead = await desk.changes.read({ ids: ["pub/guide"] }, { acl: null });
+    expect(unrestrictedRead.concepts[0]?.body).toBe(rawBodyV2);
+
+    // 2d. Search (current and as_of): read-only snippets redacted; probing hidden id doesn't match read-only doc
+    const searchCurrent = await desk.search.search(
+      { query: "UniqueMarkerAlpha", limit: 10 },
+      { acl: mixedAcl },
+    );
+    const guideHit = searchCurrent.hits.find((h) => h.id === "pub/guide");
+    const writableHit = searchCurrent.hits.find((h) => h.id === "notes/writable");
+    expect(guideHit).toBeDefined();
+    expect(guideHit?.snippet).not.toContain("finance/budget");
+    expect(guideHit?.snippet).not.toContain(hiddenTask.id);
+    expect(guideHit?.snippet).toContain("[redacted]");
+    expect(writableHit).toBeDefined();
+    expect(writableHit?.snippet).toContain("finance/budget");
+
+    const hiddenTaskSuffix = hiddenTask.id.slice("tasks/t-".length);
+    const searchHiddenProbe = await desk.search.search(
+      { query: hiddenTaskSuffix, limit: 10 },
+      { acl: mixedAcl },
+    );
+    expect(searchHiddenProbe.hits.some((h) => h.id === "pub/guide")).toBe(false);
+    expect(searchHiddenProbe.hits.some((h) => h.id === roTask.id)).toBe(false);
+    expect(searchHiddenProbe.hits.some((h) => h.id === "notes/writable")).toBe(true);
+
+    const searchAsOf = await desk.search.search(
+      { query: "UniqueMarkerAlpha", as_of: "v1-snap", limit: 10 },
+      { acl: mixedAcl },
+    );
+    const guideAsOfHit = searchAsOf.hits.find((h) => h.id === "pub/guide");
+    expect(guideAsOfHit?.snippet).not.toContain("finance/budget");
+    expect(guideAsOfHit?.snippet).toContain("[redacted]");
+
+    // 2e. Diff: read-only patch redacted, writable patch unchanged
+    const roDiff = await desk.changes.diff("pub/guide", 1, 2, { acl: mixedAcl });
+    expect(roDiff.patch).toContain("[redacted]");
+    expect(roDiff.patch.replaceAll("https://example.com/finance/budget", "")).not.toContain(
+      "finance/budget",
+    );
+    expect(roDiff.patch).not.toContain(hiddenTask.id);
+
+    const rwDiff = await desk.changes.diff("notes/writable", 1, 2, { acl: mixedAcl });
+    expect(rwDiff.patch).toContain("finance/budget");
+    expect(rwDiff.patch).toContain(hiddenTask.id);
+
+    // 2f. listTasks: read-only task body redacted, writable task body unchanged
+    const tasksList = await desk.tasks.listTasks({}, { acl: mixedAcl });
+    const roListed = tasksList.find((t) => t.id === roTask.id);
+    const rwListed = tasksList.find((t) => t.id === writableTask.id);
+    expect(roListed?.body).toContain("[redacted]");
+    expect(roListed?.body).not.toContain("finance/budget");
+    expect(roListed?.body).not.toContain(hiddenTask.id);
+    expect(rwListed?.body).toContain("finance/budget");
+    expect(rwListed?.body).toContain(hiddenTask.id);
+
+    // 2g. taskClaim context: read-only context concept redacted, writable context & task unchanged
+    const claimed = await desk.tasks.taskClaim(
+      "agent:mixed",
+      { id: writableTask.id },
+      { acl: mixedAcl },
+    );
+    expect(claimed.task.body).toContain("finance/budget");
+    const ctxGuide = claimed.context.find((c) => c.id === "pub/guide");
+    const ctxWritable = claimed.context.find((c) => c.id === "notes/writable");
+    expect(ctxGuide?.body).toContain("[redacted]");
+    expect(
+      (ctxGuide?.body ?? "").replaceAll("https://example.com/finance/budget", ""),
+    ).not.toContain("finance/budget");
+    expect(ctxGuide?.body).not.toContain(hiddenTask.id);
+    expect(ctxWritable?.body).toBe(rawBodyV2);
+
+    // 2h. renderBundle (current and asOf): read-only files redacted, writable files unchanged, host export (no acl) unchanged
+    for (const asOf of [undefined, "v1-snap"] as const) {
+      const renderedAcl = await renderBundle(storage, {
+        clock,
+        acl: mixedAcl,
+        ...(asOf ? { asOf } : {}),
+      });
+      const guideMd = renderedAcl.files.get("pub/guide.md") ?? "";
+      const writableMd = renderedAcl.files.get("notes/writable.md") ?? "";
+      expect(guideMd).toContain("[redacted]");
+      expect(guideMd).toContain("https://example.com/finance/budget");
+      expect(guideMd.replace("https://example.com/finance/budget", "")).not.toContain(
+        "finance/budget",
+      );
+      expect(guideMd).not.toContain(hiddenTask.id);
+      expect(writableMd).toContain("finance/budget");
+      expect(writableMd).toContain(hiddenTask.id);
+
+      const renderedHost = await renderBundle(storage, {
+        clock,
+        ...(asOf ? { asOf } : {}),
+      });
+      expect(renderedHost.files.get("pub/guide.md")).toContain("finance/budget");
+    }
+
+    // 3. Turn back OFF -> back to unchanged
+    expect(await desk.acl.setBodyRedaction(false)).toBe(false);
+    const readOffAgain = await desk.changes.read({ ids: ["pub/guide"] }, { acl: mixedAcl });
+    expect(readOffAgain.concepts[0]?.body).toBe(rawBodyV2);
   });
 });

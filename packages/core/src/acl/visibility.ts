@@ -30,6 +30,24 @@ export function hasWriteRestrictions(acl: AclView | null | undefined): acl is Ac
 }
 
 /**
+ * Fast-path check for opt-in ACL body redaction: body redaction only applies to concepts
+ * where the actor has `"read"` (not `"write"`) effective access AND there exist `"none"`
+ * rules that can hide other concepts. Returns true only when `acl` has both at least one
+ * `"none"` rule and at least one `"read"` rule.
+ */
+export function hasReadOnlyAndHiddenRules(acl: AclView | null | undefined): acl is AclView {
+  if (!acl) return false;
+  let hasNone = false;
+  let hasRead = false;
+  for (const rule of acl.rules) {
+    if (rule.access === "none") hasNone = true;
+    else if (rule.access === "read") hasRead = true;
+    if (hasNone && hasRead) return true;
+  }
+  return false;
+}
+
+/**
  * Computes effective access for a concept with a known `ConceptState` (or decoded
  * revision metadata), applying D3 for task concepts.
  */

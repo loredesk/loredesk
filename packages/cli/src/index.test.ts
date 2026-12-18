@@ -1366,6 +1366,9 @@ describe("loredesk CLI", () => {
       ["acl", "unset", "agent:x", "finance/", "--url", "http://127.0.0.1:4747", "--db", dbPath],
       ["acl", "list", "--url", "http://127.0.0.1:4747", "--db", dbPath],
       ["acl", "list", "agent:x", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "redact-bodies", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "redact-bodies", "on", "--url", "http://127.0.0.1:4747", "--db", dbPath],
+      ["acl", "redact-bodies", "off", "--url", "http://127.0.0.1:4747", "--db", dbPath],
     ];
 
     for (const argv of cases) {
@@ -1381,6 +1384,127 @@ describe("loredesk CLI", () => {
     expect(envUrlRes.stderr).toMatch(/--db.*--url is not supported/i);
 
     await expect(readFile(dbPath)).rejects.toThrow();
+  });
+
+  it("manages acl redact-bodies [on|off] on the desk host and enforces sleeper/ACL mutual exclusion via CLI", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-acl-93-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    expect(formatHelp()).toContain("acl redact-bodies [on|off]");
+
+    // 1. Default status is off
+    const statusOff = await captureCli(["acl", "redact-bodies", "--db", dbPath], { env: {} });
+    expect(statusOff.code).toBe(0);
+    expect(statusOff.stdout).toContain("off (default)");
+
+    const statusOffJson = await captureCli(["acl", "redact-bodies", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(statusOffJson.code).toBe(0);
+    expect(JSON.parse(statusOffJson.stdout)).toEqual({ redact_bodies: false });
+
+    const listOff = await captureCli(["acl", "list", "--db", dbPath], { env: {} });
+    expect(listOff.code).toBe(0);
+    expect(listOff.stdout).toContain("Body redaction: off (default)");
+
+    // 2. Toggle on and verify status + acl list text output + json
+    const setOn = await captureCli(["acl", "redact-bodies", "on", "--db", dbPath], { env: {} });
+    expect(setOn.code).toBe(0);
+    expect(setOn.stdout).toContain("Set ACL body redaction to on");
+
+    const statusOnJson = await captureCli(["acl", "redact-bodies", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(statusOnJson.code).toBe(0);
+    expect(JSON.parse(statusOnJson.stdout)).toEqual({ redact_bodies: true });
+
+    const listOn = await captureCli(["acl", "list", "--db", dbPath], { env: {} });
+    expect(listOn.code).toBe(0);
+    expect(listOn.stdout).toContain("Body redaction: on");
+
+    // 3. Toggle off and validate bad argument
+    const setOffJson = await captureCli(["acl", "redact-bodies", "off", "--db", dbPath, "--json"], {
+      env: {},
+    });
+    expect(setOffJson.code).toBe(0);
+    expect(JSON.parse(setOffJson.stdout)).toEqual({ redact_bodies: false });
+
+    const badArg = await captureCli(["acl", "redact-bodies", "maybe", "--db", dbPath], {
+      env: {},
+    });
+    expect(badArg.code).toBe(1);
+    expect(badArg.stderr).toContain("expected 'on' or 'off'");
+
+    // 4. Sleeper + restrictive ACL mutual exclusion via CLI
+    expect(
+      (
+        await captureCli(["actor", "add", "agent:night", "--role", "sleeper", "--db", dbPath], {
+          env: {},
+        })
+      ).code,
+    ).toBe(0);
+
+    const sleeperNone = await captureCli(
+      ["acl", "set", "agent:night", "finance/", "none", "--db", dbPath],
+      { env: {} },
+    );
+    expect(sleeperNone.code).toBe(1);
+    expect(sleeperNone.stderr).toContain("INVALID_INPUT");
+
+    const sleeperRead = await captureCli(
+      ["acl", "set", "agent:night", "readonly/", "read", "--db", dbPath],
+      { env: {} },
+    );
+    expect(sleeperRead.code).toBe(1);
+    expect(sleeperRead.stderr).toContain("INVALID_INPUT");
+
+    const sleeperWrite = await captureCli(
+      ["acl", "set", "agent:night", "notes/", "write", "--db", dbPath],
+      { env: {} },
+    );
+    expect(sleeperWrite.code).toBe(0);
+
+    // Actor with restrictive ACL cannot be granted sleeper via role grant, actor add --role, or connect --role
+    expect(
+      (await captureCli(["actor", "add", "agent:scoped", "--db", dbPath], { env: {} })).code,
+    ).toBe(0);
+    expect(
+      (
+        await captureCli(["acl", "set", "agent:scoped", "finance/", "none", "--db", dbPath], {
+          env: {},
+        })
+      ).code,
+    ).toBe(0);
+
+    const grantBlocked = await captureCli(
+      ["actor", "role", "grant", "agent:scoped", "sleeper", "--db", dbPath],
+      { env: {} },
+    );
+    expect(grantBlocked.code).toBe(1);
+    expect(grantBlocked.stderr).toContain("INVALID_INPUT");
+
+    const addRoleBlocked = await captureCli(
+      ["actor", "add", "agent:scoped", "--print-token", "--role", "sleeper", "--db", dbPath],
+      { env: {} },
+    );
+    expect(addRoleBlocked.code).toBe(1);
+    expect(addRoleBlocked.stderr).toContain("INVALID_INPUT");
+    expect(addRoleBlocked.stdout).toBe("");
+
+    // Confirm actor add --print-token --role sleeper did NOT issue a token before rejecting
+    const actorsJson = await captureCli(["actor", "list", "--db", dbPath, "--json"], { env: {} });
+    const scopedActor = (
+      JSON.parse(actorsJson.stdout) as { actors: { id: string; has_token: boolean }[] }
+    ).actors.find((a) => a.id === "agent:scoped");
+    expect(scopedActor?.has_token).toBe(false);
+
+    const connectRoleBlocked = await captureCli(
+      ["connect", "agent:scoped", "--role", "sleeper", "--db", dbPath],
+      { env: {} },
+    );
+    expect(connectRoleBlocked.code).toBe(1);
+    expect(connectRoleBlocked.stderr).toContain("INVALID_INPUT");
   });
 
   it("manages desk timezone on the desk host via timezone [set <IANA> | unset] with --json and validation", async () => {

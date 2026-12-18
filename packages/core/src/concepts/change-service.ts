@@ -1,5 +1,6 @@
 import { createTwoFilesPatch } from "diff";
 import {
+  type AclBodyRedactor,
   type AclView,
   type AclVisibility,
   canReadConceptState,
@@ -10,9 +11,13 @@ import {
   createHistoricalAclVisibility,
   effectiveConceptStateAccess,
   effectiveLiveConceptAccess,
+  hasReadOnlyAndHiddenRules,
   hasReadRestrictions,
   hasWriteRestrictions,
+  loadAclBodyRedaction,
+  loadCurrentAclBodyRedactor,
   loadCurrentAclVisibility,
+  loadHistoricalAclBodyRedactor,
   minAclAccess,
   summarizeVisibleConcepts,
 } from "../acl/index.js";
@@ -944,8 +949,20 @@ export class ChangeService {
         to,
       });
     }
-    const bodyA = a?.body ?? "";
-    const bodyB = b?.body ?? "";
+    let bodyA = a?.body ?? "";
+    let bodyB = b?.body ?? "";
+    if (
+      acl !== null &&
+      hasReadOnlyAndHiddenRules(acl) &&
+      ((a !== null && effectiveConceptStateAccess(acl, id, a) === "read") ||
+        (b !== null && effectiveConceptStateAccess(acl, id, b) === "read"))
+    ) {
+      const bodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl);
+      if (bodyRedactor) {
+        if (a !== null) bodyA = bodyRedactor.redactBodyIfReadOnly(id, a, a.body);
+        if (b !== null) bodyB = bodyRedactor.redactBodyIfReadOnly(id, b, b.body);
+      }
+    }
     return {
       id,
       from,
@@ -2031,6 +2048,16 @@ export async function readConcepts(
       historicalVisibility ??= createHistoricalAclVisibility(acl, await allRawAt());
       return historicalVisibility;
     };
+    let historicalBodyRedactor: AclBodyRedactor | undefined;
+    let bodyRedactionChecked = false;
+    const getHistoricalBodyRedactor = async (): Promise<AclBodyRedactor | undefined> => {
+      if (bodyRedactionChecked) return historicalBodyRedactor;
+      bodyRedactionChecked = true;
+      if (!hasReadOnlyAndHiddenRules(acl)) return undefined;
+      if (!(await loadAclBodyRedaction(db))) return undefined;
+      historicalBodyRedactor = await loadHistoricalAclBodyRedactor(db, acl, await allRawAt());
+      return historicalBodyRedactor;
+    };
     let backlinks: Map<string, Set<string>> | undefined;
     if (input.with_backlinks) {
       backlinks = new Map();
@@ -2077,11 +2104,20 @@ export async function readConcepts(
           );
         }
       }
-      // ASSUMPTION: under ACL, concept body text written by others is returned as stored;
-      // structured fields (links, backlinks, task refs/relations) never reveal hidden ids.
+      let exposedState = found.state;
+      if (
+        acl !== null &&
+        hasReadOnlyAndHiddenRules(acl) &&
+        effectiveConceptStateAccess(acl, id, found.state) === "read"
+      ) {
+        const bodyRedactor = await getHistoricalBodyRedactor();
+        if (bodyRedactor) {
+          exposedState = { ...found.state, body: bodyRedactor.redactBody(found.state.body, id) };
+        }
+      }
       const concept = conceptFromState(
         id,
-        found.state,
+        exposedState,
         { author: found.author, version: found.version, updated_at: found.at },
         outLinks,
       );
@@ -2102,6 +2138,7 @@ export async function readConcepts(
   }
 
   const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
+  const bodyRedactor = acl ? await loadCurrentAclBodyRedactor(db, acl, visibility) : undefined;
   for (const id of ids) {
     if (visibility && !visibility.canReadId(id)) {
       missing.push(id);
@@ -2145,11 +2182,12 @@ export async function readConcepts(
       );
     }
     const author = await readAuthorOfRevision(db, id, row.version, row.author);
-    // ASSUMPTION: under ACL, concept body text written by others is returned as stored;
-    // structured fields (links, backlinks, task refs/relations) never reveal hidden ids.
+    const exposedState = bodyRedactor?.isReadOnlyState(id, state)
+      ? { ...state, body: bodyRedactor.redactBody(state.body, id) }
+      : state;
     const concept = conceptFromState(
       id,
-      state,
+      exposedState,
       { author, version: row.version, updated_at: row.updated_at },
       outLinks,
     );

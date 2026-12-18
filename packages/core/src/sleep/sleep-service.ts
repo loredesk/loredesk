@@ -2,7 +2,6 @@ import {
   type AclView,
   canReadSectionPath,
   canWriteSectionPath,
-  effectiveConceptStateAccess,
   effectiveLiveConceptAccess,
   hasReadRestrictions,
   hasWriteRestrictions,
@@ -496,6 +495,13 @@ export class SleepService {
     return this.#changes.transact(ref.id, "sleep", null, async (scope) => {
       const tx = scope.tx;
       await assertSleeperRole(tx, ref.id);
+      if (hasWriteRestrictions(options.acl)) {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          `Sleeper '${ref.id}' has restrictive ('none'/'read') ACL rules, which are incompatible with the 'sleeper' role. On the desk host, remove the restrictive rules with 'loredesk acl unset ${ref.id} <prefix>' or revoke the role with 'loredesk actor role revoke ${ref.id} sleeper'.`,
+          { actor: ref.id },
+        );
+      }
 
       const now = scope.now;
       await expireExpiredSleepsInScope(scope);
@@ -949,12 +955,10 @@ export class SleepService {
                 if (!srcCur || srcCur.row.status === "draft" || srcCur.row.status === "archived") {
                   continue;
                 }
-                if (
-                  writeAcl !== null &&
-                  effectiveConceptStateAccess(writeAcl, inboundId, srcCur.state) !== "write"
-                ) {
-                  continue;
-                }
+                // Mechanical inbound link rewrites are performed by the host across all
+                // non-draft, non-archived concepts (including read-only and hidden ones)
+                // in the same sleep change so archived merge sources never leave stale links;
+                // no hidden inbound ids are reported back in the sleep result or dream journal.
                 const rewritten = rewriteMarkdownLinks(
                   srcCur.state.body,
                   inboundId,

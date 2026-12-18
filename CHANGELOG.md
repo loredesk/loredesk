@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Optional ACL body redaction for read-only actors (`acl_body_redaction` in `desk_settings`, off by default, managed on the desk host via `loredesk acl redact-bodies [on|off]` and displayed in `loredesk acl list`, refusing `--url` and never exposed to anonymous callers): when enabled, token-authenticated reads returning concept body text (`read` including `as_of`, `search` snippets/matching including `as_of`, `diff` body patches, `task_list` task bodies, `task_claim` `context`, and token-authenticated REST/MCP `export` including `as_of`) redact references to ACL-hidden concept ids (including D3-hidden tasks) in concepts where the caller's effective access is `read` (not `write`), reusing the shared whole-token (`[redacted]`), Markdown-link, wikilink, autolink, image, definition, and code-region redaction helper extracted from `packages/core/src/public-read.ts` (`packages/core/src/redaction.ts`). Concepts with `write` access, actors without ACL rules, desk-host CLI commands, and anonymous `public-read` responses remain unchanged (#93).
+
+### Changed
+
+- Sleeper role and restrictive (`none`/`read`) path-prefix ACL rules are now mutually exclusive: `AclService.set` (`loredesk acl set ... none|read`) rejects actors holding the `sleeper` role with `INVALID_INPUT` (`write` rules remain allowed), `ActorService.grantRole` (plus `actor add --role sleeper` and `connect --role sleeper`) rejects actors with existing `none`/`read` ACL rules with `INVALID_INPUT`, and on legacy desks where a sleeper already has restrictive ACL rules, token-authenticated `sleep_begin` fails with `FORBIDDEN` instructing the host to remove the rules or revoke the role (#93).
+- Sleep `merge` now performs mechanical inbound Markdown-link and wikilink rewiring on the host across all non-draft, non-archived inbound concepts — including read-only and hidden concepts — inside the same single-transaction sleep change (preserving draft/archived skipping and draft-only mode semantics without revealing hidden inbound ids to the sleeper), while `sleep_apply` continues to reject ops directly targeting hidden (`NOT_FOUND`) or read-only (`FORBIDDEN`) concepts (#93).
+
 ## [0.2.2] - 2026-12-18
 
 ### Added

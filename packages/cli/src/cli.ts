@@ -110,6 +110,7 @@ export function formatHelp(): string {
     "  loredesk acl set <actor> <prefix> <none|read|write>  Set path-prefix ACL (use '' for root, e.g. acl set agent:x '' none)",
     "  loredesk acl unset <actor> <prefix>        Remove a path-prefix ACL rule",
     "  loredesk acl list [<actor>]                List path-prefix ACL rules",
+    "  loredesk acl redact-bodies [on|off]        Show or toggle optional body redaction for read-only ACL actors",
     "  loredesk timezone                          Show current desk timezone (default UTC)",
     "  loredesk timezone set <IANA>               Set desk timezone (e.g. Europe/Warsaw)",
     "  loredesk timezone unset                    Unset desk timezone (revert to UTC)",
@@ -697,6 +698,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           }
           const customDbPath = resolveCustomDbPath(flags.explicitDb);
           await runWithDesk(config, async (desk) => {
+            if (roleToGrant !== undefined) {
+              await desk.actors.assertCanGrantRole(actorId, roleToGrant);
+            }
             const actor = await desk.actors.ensureActor(actorId, {
               ...(flags.name !== undefined ? { name: flags.name } : {}),
             });
@@ -800,6 +804,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
         const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
         await runWithDesk(config, async (desk) => {
+          if (roleToGrant !== undefined) {
+            await desk.actors.assertCanGrantRole(normalizedActor, roleToGrant);
+          }
           const issued = await desk.actors.issueToken(normalizedActor, {
             rotate: flags.rotate,
             ...(flags.name !== undefined ? { name: flags.name } : {}),
@@ -986,6 +993,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           }
           const roleToGrant = parseRoleFlag(flags.role);
           await runWithDesk(config, async (desk) => {
+            if (roleToGrant !== undefined) {
+              await desk.actors.assertCanGrantRole(actorId, roleToGrant);
+            }
             const added = await desk.actors.addActor(actorId, {
               withToken: flags.printToken,
               ...(flags.name !== undefined ? { name: flags.name } : {}),
@@ -1204,24 +1214,59 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
               }
               return;
             }
-            const rules = await desk.acl.list();
+            const [rules, redactBodies] = await Promise.all([
+              desk.acl.list(),
+              desk.acl.getBodyRedaction(),
+            ]);
             if (flags.json) {
               io.stdout(`${JSON.stringify({ rules }, null, 2)}\n`);
               return;
             }
             if (rules.length === 0) {
               io.stdout("No ACL rules configured.\n");
+            } else {
+              for (const rule of rules) {
+                const prefixLabel = rule.prefix === "" ? "''" : rule.prefix;
+                io.stdout(`${rule.actor}\t${prefixLabel}\t${rule.access}\n`);
+              }
+            }
+            io.stdout(`Body redaction: ${redactBodies ? "on" : "off (default)"}\n`);
+          });
+          return 0;
+        }
+        if (action === "redact-bodies") {
+          const mode = positionals[1];
+          if (positionals.length > 2) {
+            throw new Error("Usage: loredesk acl redact-bodies [on|off]");
+          }
+          if (mode === undefined) {
+            await runWithDesk(config, async (desk) => {
+              const enabled = await desk.acl.getBodyRedaction();
+              if (flags.json) {
+                io.stdout(`${JSON.stringify({ redact_bodies: enabled }, null, 2)}\n`);
+                return;
+              }
+              io.stdout(`ACL body redaction: ${enabled ? "on" : "off (default)"}\n`);
+            });
+            return 0;
+          }
+          if (mode !== "on" && mode !== "off") {
+            throw new Error(
+              `Invalid redact-bodies value: '${mode}' (expected 'on' or 'off'). Usage: loredesk acl redact-bodies [on|off]`,
+            );
+          }
+          await runWithDesk(config, async (desk) => {
+            const enabled = await desk.acl.setBodyRedaction(mode === "on");
+            if (flags.json) {
+              io.stdout(`${JSON.stringify({ redact_bodies: enabled }, null, 2)}\n`);
               return;
             }
-            for (const rule of rules) {
-              const prefixLabel = rule.prefix === "" ? "''" : rule.prefix;
-              io.stdout(`${rule.actor}\t${prefixLabel}\t${rule.access}\n`);
-            }
+            io.stdout(`Set ACL body redaction to ${enabled ? "on" : "off"}\n`);
           });
           return 0;
         }
         throw new Error(
-          "Usage: loredesk acl set <actor> <prefix> <none|read|write> | unset <actor> <prefix> | list [<actor>]",
+          "Usage: loredesk acl set <actor> <prefix> <none|read|write> | unset <actor> <prefix> | list [<actor>] | redact-bodies [on|off]",
         );
       }
 
