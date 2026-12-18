@@ -67,13 +67,13 @@ if (!POSTGRES_URL) {
         }
       });
 
-      it("applies all 18 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
+      it("applies all 19 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
         const storage = await createStorage();
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
         const sqliteMigrations = getBundledMigrations();
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(18);
+        expect(pgMigrations).toHaveLength(19);
         expect(pgMigrations.map((m) => m.id)).toEqual(sqliteMigrations.map((m) => m.id));
         expect(pgMigrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf(
           "function",
@@ -242,7 +242,7 @@ if (!POSTGRES_URL) {
 
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(18);
+        expect(pgMigrations).toHaveLength(19);
 
         const [a1, a2, a3] = await Promise.all([
           migrate(s1, pgMigrations, () => clock.now()),

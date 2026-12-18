@@ -8,6 +8,9 @@ const CLOUD_DOMAIN_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 const DESK_PATH_RE = /^\/desks(?:\/([^/]*)(.*))?$/;
+const WELL_KNOWN_PR_DESK_RE = /^\/\.well-known\/oauth-protected-resource\/desks(?:\/([^/]*)(.*))?$/;
+const WELL_KNOWN_AS_DESK_RE =
+  /^\/\.well-known\/oauth-authorization-server\/desks(?:\/([^/]*)(.*))?$/;
 
 export type CloudDeskRouteResult =
   | {
@@ -118,6 +121,10 @@ export function resolveCloudDeskRoute(
   let pathSlug: string | undefined;
   let rewrittenPathname: string | undefined;
   const pathMatch = DESK_PATH_RE.exec(url.pathname);
+  const wellKnownPrMatch = pathMatch ? null : WELL_KNOWN_PR_DESK_RE.exec(url.pathname);
+  const wellKnownAsMatch =
+    pathMatch || wellKnownPrMatch ? null : WELL_KNOWN_AS_DESK_RE.exec(url.pathname);
+
   if (pathMatch) {
     const rawSegment = pathMatch[1] ?? "";
     const remainder = pathMatch[2] ?? "";
@@ -131,6 +138,48 @@ export function resolveCloudDeskRoute(
     }
     pathSlug = rawSegment;
     rewrittenPathname = remainder === "" ? "/" : remainder;
+  } else if (wellKnownPrMatch) {
+    const rawSegment = wellKnownPrMatch[1] ?? "";
+    const remainder = wellKnownPrMatch[2] ?? "";
+    if (rawSegment === "" || !isValidDeskSlug(rawSegment)) {
+      return {
+        kind: "error",
+        status: 400,
+        code: "BAD_REQUEST",
+        message: "Invalid or missing desk slug in path.",
+      };
+    }
+    if (remainder !== "" && remainder !== "/" && remainder !== "/mcp") {
+      return {
+        kind: "error",
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Unknown OAuth protected-resource metadata path.",
+      };
+    }
+    pathSlug = rawSegment;
+    rewrittenPathname = "/.well-known/oauth-protected-resource";
+  } else if (wellKnownAsMatch) {
+    const rawSegment = wellKnownAsMatch[1] ?? "";
+    const remainder = wellKnownAsMatch[2] ?? "";
+    if (rawSegment === "" || !isValidDeskSlug(rawSegment)) {
+      return {
+        kind: "error",
+        status: 400,
+        code: "BAD_REQUEST",
+        message: "Invalid or missing desk slug in path.",
+      };
+    }
+    if (remainder !== "" && remainder !== "/") {
+      return {
+        kind: "error",
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Unknown OAuth authorization-server metadata path.",
+      };
+    }
+    pathSlug = rawSegment;
+    rewrittenPathname = "/.well-known/oauth-authorization-server";
   }
 
   if (subdomainSlug !== undefined && pathSlug !== undefined) {

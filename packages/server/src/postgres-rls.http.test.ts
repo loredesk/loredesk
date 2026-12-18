@@ -146,7 +146,7 @@ describe.skipIf(!connectionString)(
       try {
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
         const migrations = getBundledPostgresMigrations();
-        expect(migrations).toHaveLength(18);
+        expect(migrations).toHaveLength(19);
         await migrate(schemaAdmin, migrations, () => clock.now());
       } finally {
         await schemaAdmin.close();

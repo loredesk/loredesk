@@ -7,6 +7,13 @@ import {
   handleCorsPreflight,
   parseCorsOrigins,
 } from "./cors.js";
+import {
+  handleOAuthDiscoveryRequest,
+  handleOAuthEndpointRequest,
+  isOAuthEndpointPath,
+  resolveOAuthAccessToken,
+  resolveOAuthUrls,
+} from "./oauth.js";
 import { isHttpsRequest, normalizeCloudDomain, resolveCloudDeskRoute } from "./routing.js";
 import type {
   CloudflareWorkerHandler,
@@ -104,7 +111,7 @@ export function createCloudflareWorker(
         );
       }
       const corsConfig: CorsConfig = parsedCors;
-      const finalize = (res: Response): Response =>
+      const finalizeBase = (res: Response): Response =>
         applyCloudResponseHeaders(request, res, corsConfig);
 
       let trustProxy: boolean;
@@ -113,7 +120,7 @@ export function createCloudflareWorker(
       } else {
         const parsedTrustProxy = parseEnvBoolean(env.LOREDESK_TRUST_PROXY);
         if (parsedTrustProxy === "invalid") {
-          return finalize(
+          return finalizeBase(
             jsonError(
               500,
               "INTERNAL",
@@ -130,7 +137,7 @@ export function createCloudflareWorker(
       } else {
         const parsedRequireHttps = parseEnvBoolean(env.LOREDESK_REQUIRE_HTTPS);
         if (parsedRequireHttps === "invalid") {
-          return finalize(
+          return finalizeBase(
             jsonError(
               500,
               "INTERNAL",
@@ -142,7 +149,7 @@ export function createCloudflareWorker(
       }
 
       if (requireHttps && !isHttpsRequest(request, { trustProxy })) {
-        return finalize(
+        return finalizeBase(
           jsonError(426, "HTTPS_REQUIRED", "HTTPS is required for Loredesk Cloud endpoints.", {
             Upgrade: "TLS/1.2",
           }),
@@ -157,7 +164,7 @@ export function createCloudflareWorker(
         options.cloudDomain !== undefined ? options.cloudDomain : env.LOREDESK_CLOUD_DOMAIN;
       const cloudDomain = normalizeCloudDomain(rawCloudDomain);
       if (cloudDomain === "invalid") {
-        return finalize(
+        return finalizeBase(
           jsonError(
             500,
             "INTERNAL",
@@ -171,10 +178,28 @@ export function createCloudflareWorker(
         cloudDomain !== undefined ? { cloudDomain } : {},
       );
       if (route.kind === "error") {
-        return finalize(jsonError(route.status, route.code, route.message));
+        return finalizeBase(jsonError(route.status, route.code, route.message));
       }
 
       const effectiveRequest = route.kind === "desk" ? route.rewrittenRequest : request;
+      const publicUrl = options.publicUrl ?? (env.LOREDESK_PUBLIC_URL?.trim() || undefined);
+      const oauthEnabled = options.oauth?.enabled ?? true;
+      const oauthUrls = oauthEnabled ? resolveOAuthUrls(request, route, publicUrl) : undefined;
+      const resourceMetadataUrl = oauthUrls?.resourceMetadataUrl;
+      const finalize = (res: Response): Response =>
+        applyCloudResponseHeaders(request, res, corsConfig, resourceMetadataUrl);
+
+      // OAuth 2.1 RFC 9728 / RFC 8414 discovery endpoints run before tenant auth or DB access.
+      if (oauthEnabled && oauthUrls !== undefined) {
+        const discoveryResponse = handleOAuthDiscoveryRequest(
+          effectiveRequest,
+          oauthUrls,
+          options.oauth,
+        );
+        if (discoveryResponse !== null) {
+          return finalize(discoveryResponse);
+        }
+      }
 
       let resolvedTenantId: string | null | undefined;
       if (options.resolveTenantId) {
@@ -247,7 +272,6 @@ export function createCloudflareWorker(
         publicRateLimit = parsedRateLimit;
       }
 
-      const publicUrl = options.publicUrl ?? (env.LOREDESK_PUBLIC_URL?.trim() || undefined);
       const schema = env.LOREDESK_POSTGRES_SCHEMA?.trim() || undefined;
 
       const storageConfig: WorkerStorageConfig = {
@@ -272,8 +296,29 @@ export function createCloudflareWorker(
           storage,
           ...(options.clock !== undefined ? { clock: options.clock } : {}),
         });
+        const effectiveDesk = desk;
+
+        if (
+          oauthEnabled &&
+          oauthUrls !== undefined &&
+          isOAuthEndpointPath(new URL(effectiveRequest.url).pathname)
+        ) {
+          const oauthResponse = await handleOAuthEndpointRequest({
+            request: effectiveRequest,
+            originalRequest: request,
+            env,
+            storage,
+            desk: effectiveDesk,
+            tenantId: resolvedTenantId,
+            ...(route.kind === "desk" ? { deskSlug: route.deskSlug } : {}),
+            urls: oauthUrls,
+            ...(options.oauth !== undefined ? { options: options.oauth } : {}),
+          });
+          return finalize(oauthResponse);
+        }
+
         const app = createApp({
-          desk,
+          desk: effectiveDesk,
           authMode,
           trustProxy,
           uiDir: false,
@@ -281,6 +326,19 @@ export function createCloudflareWorker(
           ...(publicUrl !== undefined ? { publicUrl } : {}),
           ...(publicRateLimit !== undefined ? { publicRateLimit } : {}),
           ...(options.version !== undefined ? { version: options.version } : {}),
+          ...(oauthEnabled && oauthUrls !== undefined
+            ? {
+                resourceMetadataUrl: oauthUrls.resourceMetadataUrl,
+                resolveBearerToken: (token: string) =>
+                  resolveOAuthAccessToken(
+                    storage,
+                    effectiveDesk,
+                    token,
+                    oauthUrls.resource,
+                    effectiveDesk.clock,
+                  ),
+              }
+            : {}),
         });
         return finalize(await app.fetch(effectiveRequest));
       } catch (error) {

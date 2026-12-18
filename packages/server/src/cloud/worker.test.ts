@@ -352,7 +352,9 @@ describe("Cloud per-desk routing, HTTPS enforcement, CORS, WWW-Authenticate, and
       env,
     );
     expect(denied.status).toBe(401);
-    expect(denied.headers.get("www-authenticate")).toBe('Bearer realm="loredesk"');
+    expect(denied.headers.get("www-authenticate")).toBe(
+      'Bearer realm="loredesk", resource_metadata="https://unknown.cloud.loredesk.dev/.well-known/oauth-protected-resource"',
+    );
     expect(denied.headers.get("access-control-allow-origin")).toBe("*");
   });
 
@@ -460,7 +462,7 @@ describe("Cloud per-desk routing, HTTPS enforcement, CORS, WWW-Authenticate, and
     );
     expect(unauthAllowed.status).toBe(401);
     expect(unauthAllowed.headers.get("www-authenticate")).toBe(
-      'Bearer realm="loredesk", error="invalid_token"',
+      'Bearer realm="loredesk", error="invalid_token", resource_metadata="https://cloud.loredesk.dev/.well-known/oauth-protected-resource"',
     );
     expect(unauthAllowed.headers.get("access-control-allow-origin")).toBe("https://chatgpt.com");
     expect(unauthAllowed.headers.get("vary")).toContain("Origin");
@@ -472,7 +474,9 @@ describe("Cloud per-desk routing, HTTPS enforcement, CORS, WWW-Authenticate, and
       env,
     );
     expect(unauthDisallowed.status).toBe(401);
-    expect(unauthDisallowed.headers.get("www-authenticate")).toBe('Bearer realm="loredesk"');
+    expect(unauthDisallowed.headers.get("www-authenticate")).toBe(
+      'Bearer realm="loredesk", resource_metadata="https://cloud.loredesk.dev/.well-known/oauth-protected-resource"',
+    );
     expect(unauthDisallowed.headers.get("access-control-allow-origin")).toBeNull();
     expect(unauthDisallowed.headers.get("vary")).toContain("Origin");
   });

@@ -21,6 +21,8 @@ export type CreateMcpServerOptions =
        * Controls whether path-prefix ACL is enforced per D1 (defaults to `false`).
        */
       authenticated?: boolean;
+      /** Optional OAuth 2.1 granted scopes restricting tool execution (never elevates actor roles or ACL). */
+      scopes?: readonly string[];
       anonymous?: false;
       version?: string;
     }
@@ -29,6 +31,7 @@ export type CreateMcpServerOptions =
       anonymous: true;
       actor?: undefined;
       authenticated?: undefined;
+      scopes?: undefined;
       version?: string;
     };
 
@@ -39,6 +42,7 @@ export type CreateMcpServerOptions =
 export function createMcpServer(options: CreateMcpServerOptions): Server {
   const actor = options.anonymous ? null : parseActorId(options.actor).id;
   const authenticated = options.anonymous ? false : (options.authenticated ?? false);
+  const scopes = options.anonymous ? undefined : options.scopes;
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
     { capabilities: { tools: {} } },
@@ -61,6 +65,7 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
           ? await callPublicReadTool(options.desk, request.params.name, request.params.arguments)
           : await callTool(options.desk, actor, request.params.name, request.params.arguments, {
               authenticated,
+              ...(scopes !== undefined ? { scopes } : {}),
             });
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],

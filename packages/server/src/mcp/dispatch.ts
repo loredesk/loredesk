@@ -91,12 +91,30 @@ export async function callPublicReadTool(
   }
 }
 
+const READ_ONLY_MCP_TOOLS: ReadonlySet<ToolName> = new Set([
+  "orient",
+  "search",
+  "read",
+  "concept_list",
+  "project_list",
+  "task_list",
+  "inbox",
+  "history",
+  "diff",
+  "changes",
+  "events",
+  "actors",
+  "export",
+]);
+
 export interface CallToolOptions {
   /**
    * True when the actor identity came from a validated Bearer token (HTTP or stdio `--token`).
    * Controls whether path-prefix ACL is enforced per D1 (defaults to `false`).
    */
   authenticated?: boolean;
+  /** Optional OAuth 2.1 granted scopes restricting mutating tools (`mcp:write`). */
+  scopes?: readonly string[];
 }
 
 /**
@@ -115,6 +133,9 @@ export async function callTool(
   const acl = options.authenticated ? await desk.acl.viewFor(actor) : null;
 
   if (isSleeperToolName(name)) {
+    if (options.scopes !== undefined && !options.scopes.includes("mcp:write")) {
+      throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:write' scope");
+    }
     switch (name) {
       case "sleep_begin": {
         const input = SLEEPER_TOOL_CONTRACTS.sleep_begin.input.parse(args);
@@ -140,6 +161,16 @@ export async function callTool(
 
   if (!isToolName(name)) {
     throw new LoredeskError("NOT_FOUND", `Unknown tool: ${name}`, { tool: name });
+  }
+
+  if (options.scopes !== undefined) {
+    if (!READ_ONLY_MCP_TOOLS.has(name)) {
+      if (!options.scopes.includes("mcp:write")) {
+        throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:write' scope");
+      }
+    } else if (!options.scopes.includes("mcp:read") && !options.scopes.includes("mcp:write")) {
+      throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:read' scope");
+    }
   }
 
   switch (name) {

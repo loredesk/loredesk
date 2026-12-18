@@ -1,7 +1,12 @@
 import { type Desk, LoredeskError, mapError } from "@loredesk/core";
 import { type Context, Hono, type Next } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveHttpPrincipal } from "./actor.js";
+import {
+  type AuthMode,
+  DEFAULT_LOCAL_ACTOR,
+  type ResolveBearerToken,
+  resolveHttpPrincipal,
+} from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
 import { normalizePublicUrl, registerPublicPageRoutes } from "./pages/index.js";
 import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
@@ -33,6 +38,10 @@ export interface CreateAppOptions {
   version?: string;
   /** Directory containing the built static web UI (`index.html`). Omit to auto-detect; `false` disables UI serving. */
   uiDir?: string | false;
+  /** Optional fallback Bearer token resolver (e.g. OAuth 2.1 access tokens) tried after CLI actor tokens. */
+  resolveBearerToken?: ResolveBearerToken;
+  /** Optional RFC 9728 protected resource metadata URL advertised in `WWW-Authenticate` on HTTP 401. */
+  resourceMetadataUrl?: string;
 }
 
 /**
@@ -68,6 +77,9 @@ export function createApp(options: CreateAppOptions): Hono {
           const principal = await resolveHttpPrincipal(c.req.raw, options.desk, {
             authMode,
             defaultActor,
+            ...(options.resolveBearerToken !== undefined
+              ? { resolveBearerToken: options.resolveBearerToken }
+              : {}),
           });
           if (principal.kind === "actor") {
             // Requests with a valid Bearer token are never rate-limited.
@@ -112,15 +124,28 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  registerRestRoutes(app, { desk: options.desk, defaultActor, authMode });
+  registerRestRoutes(app, {
+    desk: options.desk,
+    defaultActor,
+    authMode,
+    ...(options.resolveBearerToken !== undefined
+      ? { resolveBearerToken: options.resolveBearerToken }
+      : {}),
+  });
 
   app.all("/mcp", (c) =>
-    handleMcpHttpRequest(
-      c.req.raw,
-      options.version === undefined
-        ? { desk: options.desk, defaultActor, authMode }
-        : { desk: options.desk, defaultActor, authMode, version: options.version },
-    ),
+    handleMcpHttpRequest(c.req.raw, {
+      desk: options.desk,
+      defaultActor,
+      authMode,
+      ...(options.version !== undefined ? { version: options.version } : {}),
+      ...(options.resolveBearerToken !== undefined
+        ? { resolveBearerToken: options.resolveBearerToken }
+        : {}),
+      ...(options.resourceMetadataUrl !== undefined
+        ? { resourceMetadataUrl: options.resourceMetadataUrl }
+        : {}),
+    }),
   );
 
   if (authMode === "public-read") {

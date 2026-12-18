@@ -23,7 +23,7 @@ Cloudflare Workers isolates must not share open TCP sockets or database pools ac
 
 ## Hyperdrive transaction pooling and PostgreSQL RLS
 
-Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sql`) enforced across all 25 application tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
+Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sql` and `019_oauth.sql`) enforced across all 28 application tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
 
 - **Runtime database role**: Configure Hyperdrive to connect as a dedicated `NOSUPERUSER NOBYPASSRLS` application role with DML grants (`SELECT, INSERT, UPDATE, DELETE` on tables and `USAGE, SELECT, UPDATE` on sequences) and no DDL ownership.
 - **Transaction-local tenant scoping (`SET LOCAL`)**: Every query and transaction in `PostgresStorage` executes `SELECT set_config('app.tenant_id', $1, true)` inside an explicit `BEGIN ... COMMIT` / `ROLLBACK` transaction. Because `is_local = true`, PostgreSQL automatically clears `app.tenant_id` on transaction end, making it safe to share a single upstream backend across tenants in Hyperdrive transaction-pooling mode.
@@ -46,7 +46,7 @@ Loredesk Cloud relies on PostgreSQL Row-Level Security (`018_multi_tenant_rls.sq
 ```
 
 - Programmatically, deploy scripts can import `migrateCloudPostgres` from `@loredesk/server`.
-- `migrateCloudPostgres` opens `openPostgresStorage({ connectionString, max: 1, idleTimeoutMillis: 0, tenantId: null })`, applies all bundled PostgreSQL migrations (`001`–`018`) under an advisory lock (`pg_advisory_xact_lock`), closes the connection in `finally`, and prints `{ "ok": true, "applied": [...], "total": 18 }`. Re-running is an idempotent no-op (`"applied": []`).
+- `migrateCloudPostgres` opens `openPostgresStorage({ connectionString, max: 1, idleTimeoutMillis: 0, tenantId: null })`, applies all bundled PostgreSQL migrations (`001`–`019`) under an advisory lock (`pg_advisory_xact_lock`), closes the connection in `finally`, and prints `{ "ok": true, "applied": [...], "total": 19 }`. Re-running is an idempotent no-op (`"applied": []`).
 
 ## Hosted remote MCP over HTTPS
 
@@ -81,8 +81,36 @@ Routing invariants:
   - CORS headers are attached to all responses, including `401` and error responses.
 - **Fail-closed Bearer authentication**:
   - All `/mcp` and protected `/api/v1/*` requests in `"token"` mode require `Authorization: Bearer <token>`.
-  - Missing or invalid tokens return HTTP `401 UNAUTHORIZED` with an RFC 6750 `WWW-Authenticate: Bearer realm="loredesk"` header (adding `error="invalid_token"` when a rejected `Authorization` header was supplied), ready for OAuth 2.1 discovery.
+  - Both CLI/host actor tokens (`loredesk connect`) and OAuth 2.1 access tokens are accepted on the same desk.
+  - Missing or invalid tokens return HTTP `401 UNAUTHORIZED` with an RFC 6750 / RFC 9728 `WWW-Authenticate: Bearer realm="loredesk", resource_metadata="<url>"` header (adding `error="invalid_token"` when a rejected `Authorization` header was supplied).
   - Per-tenant `"public-read"` mode remains strictly isolated per tenant via PostgreSQL RLS.
+
+### OAuth 2.1 for remote MCP
+
+Loredesk Cloud implements the MCP OAuth 2.1 authorization flow (`packages/server/src/cloud/oauth.ts`, PostgreSQL migration `019_oauth.sql`) so browser, desktop, and mobile MCP clients can discover, register, and obtain scoped tokens for a specific desk without manual token copying:
+
+- **Discovery (`.well-known`)**:
+  - Served before authentication and before opening any PostgreSQL connection, for subdomain (`https://<desk>.<domain>/...`), path-prefix (`https://<domain>/desks/<desk>/...` and RFC 9728 / RFC 8414 path-insertion `/.well-known/oauth-protected-resource/desks/<desk>/mcp` & `/.well-known/oauth-authorization-server/desks/<desk>`), and single-tenant hosts.
+  - `GET /.well-known/oauth-protected-resource` (and `/.well-known/oauth-protected-resource/mcp`) returns RFC 9728 protected resource metadata (`resource`, `authorization_servers`, `bearer_methods_supported: ["header"]`, `scopes_supported`).
+  - `GET /.well-known/oauth-authorization-server` returns RFC 8414 authorization server metadata advertising `response_types_supported: ["code"]`, `grant_types_supported: ["authorization_code", "refresh_token"]`, `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, and the per-desk endpoints.
+- **Dynamic Client Registration (`POST /oauth/register`, RFC 7591)**:
+  - Registers public clients (`token_endpoint_auth_method: "none"`, `response_types: ["code"]`) into RLS-scoped `oauth_clients`.
+  - Enforces strict `redirect_uri` validation: `https://` URIs or loopback `http://` (`127.0.0.1`, `localhost`, `[::1]`) only, with `#fragment` and embedded credentials forbidden.
+- **Authorization Code + Mandatory PKCE S256 (`GET`/`POST /oauth/authorize`, `POST /oauth/token`)**:
+  - Enforces exact byte-for-byte `redirect_uri` matching against registered URIs, `response_type=code` (implicit `token` is rejected), mandatory PKCE `S256` (`plain` and missing challenges are rejected), and RFC 8707 `resource` binding to the desk's canonical MCP endpoint.
+  - `authenticateUser` is fail-closed (unconfigured or unauthenticated callers receive HTTP `401`), validates the mapped Loredesk actor (`agent:*` or `human:*`, never `agent:anonymous`), and verifies the actor exists on the desk. Optional `approveConsent` supports interactive approval/denial and scope narrowing.
+  - Authorization codes are single-use (`used_at` checked and updated atomically) and short-lived; only SHA-256 digests are persisted in `oauth_codes` and `oauth_tokens` (never plaintext codes or tokens).
+- **Refresh token rotation, reuse detection, and revocation (`POST /oauth/token`, `POST /oauth/revoke`)**:
+  - Refresh tokens are issued when `offline_access` is granted and belong to a `family_id`.
+  - Every `grant_type=refresh_token` exchange atomically rotates the refresh token and issues a fresh access/refresh pair in the same family.
+  - Presenting an already-rotated or revoked refresh token triggers immediate reuse detection: the entire `family_id` (including newly issued access and refresh tokens) is revoked in the same committed transaction and the request fails with `400 invalid_grant`.
+  - `POST /oauth/revoke` (RFC 7009) revokes an access token or an entire refresh token family.
+- **Actor mapping, scope enforcement, and role non-escalation**:
+  - Supported scopes are `mcp:read`, `mcp:write`, and `offline_access`. Unknown or privileged-sounding scopes (such as `admin` or `sleeper`) are stripped and never granted.
+  - Tokens lacking `mcp:write` can execute read-only MCP tools and safe REST `GET`/`HEAD` requests, while mutating MCP tools and unsafe REST methods fail with `FORBIDDEN`.
+  - Every OAuth request runs under the mapped actor's existing desk ACL (`desk.acl.viewFor(actor)`) and host-granted roles (`desk.actors.hasRole`); OAuth scopes never grant roles (such as `sleeper`) or bypass ACL rules.
+  - Multi-tenant RLS on `oauth_clients`, `oauth_codes`, and `oauth_tokens` plus canonical `resource` binding prevent cross-desk token use, and `tenant_id` never appears in any OAuth or MCP JSON response.
+- **Local mode unchanged**: Local SQLite mode (`loredesk serve` / `loredesk mcp` on loopback) remains 100% login-free and unaffected, and `019_oauth.sql` is a no-op parity stub on SQLite. Existing CLI/host Bearer tokens (`loredesk connect`) continue working alongside OAuth 2.1 access tokens.
 
 ### Self-hosted behind a tunnel
 

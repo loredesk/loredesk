@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { migrateCloudPostgres } from "./migrate.js";
+import { computePkceS256Challenge, hashOAuthSecret } from "./oauth.js";
 import type { CloudflareWorkerHandler, WorkerEnv, WorkerExecutionContext } from "./types.js";
 import { createCloudflareWorker } from "./worker.js";
 
@@ -184,8 +185,8 @@ describe.skipIf(!connectionString)(
         schema,
         clock,
       });
-      expect(migResult.total).toBe(18);
-      expect(migResult.applied).toHaveLength(18);
+      expect(migResult.total).toBe(19);
+      expect(migResult.applied).toHaveLength(19);
 
       const admin = getAdminStorage();
       await admin.exec(
@@ -269,17 +270,17 @@ describe.skipIf(!connectionString)(
       );
       expect(tableCheck?.exists ?? null).toBeNull();
 
-      // Out-of-band migration applies all 18 bundled PostgreSQL migrations.
+      // Out-of-band migration applies all 19 bundled PostgreSQL migrations.
       const clock = createFakeClock("2026-12-18T10:00:00.000Z");
       const firstRun = await migrateCloudPostgres({ connectionString, schema, clock });
-      expect(firstRun.total).toBe(18);
-      expect(firstRun.applied).toHaveLength(18);
+      expect(firstRun.total).toBe(19);
+      expect(firstRun.applied).toHaveLength(19);
       expect(firstRun.applied[0]).toBe("001_init");
-      expect(firstRun.applied[17]).toBe("018_multi_tenant_rls");
+      expect(firstRun.applied[18]).toBe("019_oauth");
 
       // Second run is a strict idempotent no-op.
       const secondRun = await migrateCloudPostgres({ connectionString, schema, clock });
-      expect(secondRun).toEqual({ applied: [], total: 18 });
+      expect(secondRun).toEqual({ applied: [], total: 19 });
     });
 
     it("serves full REST /api/v1 contract through worker.fetch over Hyperdrive binding without leaking tenant_id", async () => {
@@ -1351,7 +1352,9 @@ describe.skipIf(!connectionString)(
         createNoopCtx(),
       );
       expect(noTokenRes.status).toBe(401);
-      expect(noTokenRes.headers.get("www-authenticate")).toBe('Bearer realm="loredesk"');
+      expect(noTokenRes.headers.get("www-authenticate")).toBe(
+        'Bearer realm="loredesk", resource_metadata="https://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource"',
+      );
       expect(noTokenRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
 
       const wrongTokenRes = await worker.fetch(
@@ -1370,7 +1373,7 @@ describe.skipIf(!connectionString)(
       );
       expect(wrongTokenRes.status).toBe(401);
       expect(wrongTokenRes.headers.get("www-authenticate")).toBe(
-        'Bearer realm="loredesk", error="invalid_token"',
+        'Bearer realm="loredesk", error="invalid_token", resource_metadata="https://cloud.loredesk.dev/.well-known/oauth-protected-resource/desks/alpha/mcp"',
       );
       expect(wrongTokenRes.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
 
@@ -1500,6 +1503,729 @@ describe.skipIf(!connectionString)(
         200,
       );
       expect(verifyBody.title).toBe("Alpha Remote MCP Secret");
+    });
+
+    it("supports full OAuth 2.1 flow for remote MCP (discovery, DCR, PKCE S256, hashed storage, SDK client, role non-escalation/ACL/scopes, refresh rotation + reuse detection, cross-desk rejection, CLI coexistence)", async () => {
+      const schema = await createMigratedSchema();
+      const clock = createFakeClock("2026-12-18T16:00:00.000Z");
+
+      // Seed actors, ACL, and concepts on desk "alpha" and desk "beta".
+      const cliTokenAlpha = await seedActorToken(schema, "alpha", "human:owner", "Alpha Owner");
+      await seedActorToken(schema, "beta", "human:owner", "Beta Owner");
+
+      const alphaSeedStorage = openPostgresStorage({
+        connectionString: getRlsConnectionString(),
+        schema,
+        tenantId: "alpha",
+        max: 1,
+        idleTimeoutMillis: 0,
+      });
+      const alphaSeedDesk = createDesk({ storage: alphaSeedStorage, clock });
+      try {
+        await alphaSeedDesk.actors.addActor("agent:oauth-worker", { name: "OAuth Worker" });
+        await alphaSeedDesk.actors.addActor("agent:oauth-readonly", { name: "OAuth ReadOnly" });
+        await alphaSeedDesk.changes.write("human:owner", {
+          id: "public/readme",
+          type: "Guide",
+          title: "Alpha Public Readme",
+          body: "Public alpha docs visible to OAuth clients.",
+        });
+        await alphaSeedDesk.changes.write("human:owner", {
+          id: "secret/payroll",
+          type: "Policy",
+          title: "Alpha Secret Payroll",
+          body: "Confidential payroll numbers.",
+        });
+        await alphaSeedDesk.acl.set("agent:oauth-worker", "secret/", "none");
+        await alphaSeedDesk.acl.set("agent:oauth-worker", "public/", "write");
+        await alphaSeedDesk.acl.set("agent:oauth-readonly", "secret/", "none");
+        await alphaSeedDesk.acl.set("agent:oauth-readonly", "public/", "read");
+      } finally {
+        await alphaSeedDesk.close();
+      }
+
+      const worker = createCloudflareWorker({
+        cloudDomain: "cloud.loredesk.dev",
+        corsOrigins: ["https://claude.ai", "https://chatgpt.com"],
+        clock,
+        oauth: {
+          authenticateUser: (ctx) => {
+            const actorHeader = ctx.request.headers.get("x-test-user-actor");
+            if (!actorHeader) return null;
+            return { actorId: actorHeader, subject: `sub:${actorHeader}` };
+          },
+          approveConsent: (ctx) => {
+            if (ctx.request.headers.get("x-test-deny-consent") === "1") {
+              return { approved: false, errorDescription: "User denied access" };
+            }
+            const forcedScope = ctx.request.headers.get("x-test-grant-scope");
+            if (forcedScope) {
+              return { approved: true, scopes: forcedScope.split(" ") };
+            }
+            return { approved: true };
+          },
+        },
+      });
+      const env: WorkerEnv = {
+        HYPERDRIVE: { connectionString: getRlsConnectionString() },
+        LOREDESK_POSTGRES_SCHEMA: schema,
+      };
+
+      const makeWorkerFetch =
+        (origin = "https://claude.ai"): typeof fetch =>
+        async (input, init) => {
+          const baseReq = input instanceof Request ? input : new Request(input, init);
+          const headers = new Headers(baseReq.headers);
+          headers.set("origin", origin);
+          return worker.fetch(new Request(baseReq, { headers }), env, createNoopCtx());
+        };
+
+      // 1. Unauthenticated /mcp -> 401 with WWW-Authenticate resource_metadata + CORS
+      const unauthSub = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            origin: "https://claude.ai",
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(unauthSub.status).toBe(401);
+      expect(unauthSub.headers.get("access-control-allow-origin")).toBe("https://claude.ai");
+      expect(unauthSub.headers.get("www-authenticate")).toBe(
+        'Bearer realm="loredesk", resource_metadata="https://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource"',
+      );
+
+      // 2. Fetch .well-known/oauth-protected-resource -> .well-known/oauth-authorization-server (subdomain + path-prefix)
+      const subPrm = await expectJsonWithoutTenantId<{
+        resource: string;
+        authorization_servers: string[];
+        bearer_methods_supported: string[];
+        scopes_supported: string[];
+      }>(
+        await worker.fetch(
+          new Request("https://alpha.cloud.loredesk.dev/.well-known/oauth-protected-resource", {
+            headers: { origin: "https://claude.ai" },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(subPrm).toEqual({
+        resource: "https://alpha.cloud.loredesk.dev/mcp",
+        authorization_servers: ["https://alpha.cloud.loredesk.dev"],
+        bearer_methods_supported: ["header"],
+        scopes_supported: ["mcp:read", "mcp:write", "offline_access"],
+      });
+
+      const subAs = await expectJsonWithoutTenantId<{
+        issuer: string;
+        authorization_endpoint: string;
+        token_endpoint: string;
+        registration_endpoint: string;
+        revocation_endpoint: string;
+        code_challenge_methods_supported: string[];
+      }>(
+        await worker.fetch(
+          new Request(`${subPrm.authorization_servers[0]}/.well-known/oauth-authorization-server`),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(subAs.issuer).toBe("https://alpha.cloud.loredesk.dev");
+      expect(subAs.authorization_endpoint).toBe("https://alpha.cloud.loredesk.dev/oauth/authorize");
+      expect(subAs.token_endpoint).toBe("https://alpha.cloud.loredesk.dev/oauth/token");
+      expect(subAs.registration_endpoint).toBe("https://alpha.cloud.loredesk.dev/oauth/register");
+      expect(subAs.revocation_endpoint).toBe("https://alpha.cloud.loredesk.dev/oauth/revoke");
+      expect(subAs.code_challenge_methods_supported).toEqual(["S256"]);
+
+      // Path-prefix discovery
+      const pathPrm = await expectJsonWithoutTenantId<{
+        resource: string;
+        authorization_servers: string[];
+      }>(
+        await worker.fetch(
+          new Request(
+            "https://cloud.loredesk.dev/.well-known/oauth-protected-resource/desks/alpha/mcp",
+          ),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(pathPrm.resource).toBe("https://cloud.loredesk.dev/desks/alpha/mcp");
+      expect(pathPrm.authorization_servers).toEqual(["https://cloud.loredesk.dev/desks/alpha"]);
+
+      const pathAs = await expectJsonWithoutTenantId<{
+        issuer: string;
+        token_endpoint: string;
+      }>(
+        await worker.fetch(
+          new Request(
+            "https://cloud.loredesk.dev/.well-known/oauth-authorization-server/desks/alpha",
+          ),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(pathAs.issuer).toBe("https://cloud.loredesk.dev/desks/alpha");
+      expect(pathAs.token_endpoint).toBe("https://cloud.loredesk.dev/desks/alpha/oauth/token");
+
+      // 3. DCR (POST /oauth/register): reject bad redirect_uris, accept https:// and http://127.0.0.1
+      for (const badRedirectUri of [
+        "http://evil.example.com/cb",
+        "https://claude.ai/cb#frag",
+        "javascript:alert(1)",
+      ]) {
+        const badDcr = await expectJsonWithoutTenantId<{ error: string }>(
+          await worker.fetch(
+            new Request(subAs.registration_endpoint, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                client_name: "Bad Client",
+                redirect_uris: [badRedirectUri],
+              }),
+            }),
+            env,
+            createNoopCtx(),
+          ),
+          400,
+        );
+        expect(badDcr.error).toBe("invalid_redirect_uri");
+      }
+
+      const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+      const loopbackRedirectUri = "http://127.0.0.1:43210/callback";
+      const dcr = await expectJsonWithoutTenantId<{
+        client_id: string;
+        client_name: string;
+        redirect_uris: string[];
+        token_endpoint_auth_method: string;
+      }>(
+        await worker.fetch(
+          new Request(subAs.registration_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              client_name: "Claude Remote MCP",
+              redirect_uris: [redirectUri, loopbackRedirectUri],
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        201,
+      );
+      expect(dcr.client_id).toMatch(/^ld_client_/);
+      expect(dcr.redirect_uris).toEqual([redirectUri, loopbackRedirectUri]);
+      expect(dcr.token_endpoint_auth_method).toBe("none");
+
+      // 4. /oauth/authorize validation + PKCE S256 + code exchange + replay/wrong verifier rejection
+      const verifier1 = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6";
+      const challenge1 = computePkceS256Challenge(verifier1);
+
+      const buildAuthorizeUrl = (overrides: Record<string, string | undefined>): string => {
+        const u = new URL(subAs.authorization_endpoint);
+        const defaults: Record<string, string | undefined> = {
+          client_id: dcr.client_id,
+          redirect_uri: redirectUri,
+          response_type: "code",
+          scope: "mcp:read mcp:write offline_access admin sleeper",
+          resource: subPrm.resource,
+          code_challenge: challenge1,
+          code_challenge_method: "S256",
+          state: "xyz-state-1",
+          ...overrides,
+        };
+        for (const [k, v] of Object.entries(defaults)) {
+          if (v !== undefined) u.searchParams.set(k, v);
+        }
+        return u.toString();
+      };
+
+      // Reject response_type=token
+      const implicitRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(buildAuthorizeUrl({ response_type: "token" }), {
+            headers: { "x-test-user-actor": "agent:oauth-worker" },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(implicitRes.error).toBe("unsupported_response_type");
+
+      // Reject plain or missing PKCE
+      for (const pkceBad of [
+        { code_challenge_method: "plain" },
+        { code_challenge_method: undefined },
+        { code_challenge: undefined },
+      ]) {
+        const res = await expectJsonWithoutTenantId<{ error: string }>(
+          await worker.fetch(
+            new Request(buildAuthorizeUrl(pkceBad), {
+              headers: { "x-test-user-actor": "agent:oauth-worker" },
+            }),
+            env,
+            createNoopCtx(),
+          ),
+          400,
+        );
+        expect(res.error).toBe("invalid_request");
+      }
+
+      // Reject unregistered redirect_uri (400 JSON without redirecting)
+      const badRedirectRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(buildAuthorizeUrl({ redirect_uri: "https://evil.example/cb" }), {
+            headers: { "x-test-user-actor": "agent:oauth-worker" },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(badRedirectRes.error).toBe("invalid_request");
+
+      // Reject wrong resource
+      const badResourceRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(buildAuthorizeUrl({ resource: "https://beta.cloud.loredesk.dev/mcp" }), {
+            headers: { "x-test-user-actor": "agent:oauth-worker" },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(badResourceRes.error).toBe("invalid_target");
+
+      // Unauthenticated user fails closed with 401
+      const unauthUserRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(new Request(buildAuthorizeUrl({})), env, createNoopCtx()),
+        401,
+      );
+      expect(unauthUserRes.error).toBe("unauthorized");
+
+      // Valid authorize -> 302 redirect with single-use code + state
+      const authzRes = await worker.fetch(
+        new Request(buildAuthorizeUrl({}), {
+          headers: { "x-test-user-actor": "agent:oauth-worker" },
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(authzRes.status).toBe(302);
+      expect(authzRes.headers.get("cache-control")).toBe("no-store");
+      const redirectLocation = new URL(authzRes.headers.get("location") as string);
+      expect(`${redirectLocation.origin}${redirectLocation.pathname}`).toBe(redirectUri);
+      expect(redirectLocation.searchParams.get("state")).toBe("xyz-state-1");
+      const authCode1 = redirectLocation.searchParams.get("code") as string;
+      expect(authCode1).toMatch(/^ld_code_/);
+
+      // Wrong code_verifier fails with 400 invalid_grant
+      const wrongVerifierRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code",
+              code: authCode1,
+              client_id: dcr.client_id,
+              redirect_uri: redirectUri,
+              code_verifier: "wrong-verifier-that-is-at-least-43-characters-long-xxxx",
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(wrongVerifierRes.error).toBe("invalid_grant");
+
+      // Correct code_verifier succeeds and strips unknown scopes ("admin", "sleeper")
+      const tokenRes1Raw = await worker.fetch(
+        new Request(subAs.token_endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: authCode1,
+            client_id: dcr.client_id,
+            redirect_uri: redirectUri,
+            code_verifier: verifier1,
+            resource: subPrm.resource,
+          }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(tokenRes1Raw.headers.get("cache-control")).toBe("no-store");
+      const token1 = await expectJsonWithoutTenantId<{
+        access_token: string;
+        token_type: string;
+        expires_in: number;
+        scope: string;
+        refresh_token: string;
+      }>(tokenRes1Raw, 200);
+      expect(token1.token_type).toBe("Bearer");
+      expect(token1.access_token).toMatch(/^ld_oat_/);
+      expect(token1.refresh_token).toMatch(/^ld_ort_/);
+      expect(token1.scope).toBe("mcp:read mcp:write offline_access");
+      expect(token1.scope).not.toContain("admin");
+      expect(token1.scope).not.toContain("sleeper");
+
+      // Code replay fails with 400 invalid_grant
+      const replayRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code",
+              code: authCode1,
+              client_id: dcr.client_id,
+              redirect_uri: redirectUri,
+              code_verifier: verifier1,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(replayRes.error).toBe("invalid_grant");
+
+      // 5. Verify ONLY SHA-256 hashes are stored in oauth_codes and oauth_tokens (zero plaintext)
+      const inspectStorage = openPostgresStorage({
+        connectionString: getRlsConnectionString(),
+        schema,
+        tenantId: "alpha",
+        max: 1,
+        idleTimeoutMillis: 0,
+      });
+      openedStorages.push(inspectStorage);
+      const codeRows = await inspectStorage.all<Record<string, unknown>>(
+        "SELECT code_hash, used_at FROM oauth_codes",
+      );
+      const tokenRows = await inspectStorage.all<Record<string, unknown>>(
+        "SELECT token_hash, token_type FROM oauth_tokens",
+      );
+      const serializedDb = JSON.stringify({ codeRows, tokenRows });
+      expect(serializedDb).not.toContain(authCode1);
+      expect(serializedDb).not.toContain(token1.access_token);
+      expect(serializedDb).not.toContain(token1.refresh_token);
+      expect(codeRows.map((r) => r.code_hash)).toContain(hashOAuthSecret(authCode1));
+      expect(tokenRows.map((r) => r.token_hash)).toContain(hashOAuthSecret(token1.access_token));
+      expect(tokenRows.map((r) => r.token_hash)).toContain(hashOAuthSecret(token1.refresh_token));
+
+      // 6 & 7a. Connect SDK Client with OAuth access_token -> write & read as agent:oauth-worker,
+      // verify role non-escalation (no sleeper tools) and ACL enforcement (secret/ hidden)
+      const workerClient = new Client({ name: "oauth-mcp-client", version: "1.0.0" });
+      const workerTransport = new StreamableHTTPClientTransport(
+        new URL("https://alpha.cloud.loredesk.dev/mcp"),
+        {
+          fetch: makeWorkerFetch("https://claude.ai"),
+          requestInit: { headers: { authorization: `Bearer ${token1.access_token}` } },
+        },
+      );
+      await workerClient.connect(workerTransport);
+      try {
+        const listed = await workerClient.listTools();
+        const names = listed.tools.map((t) => t.name);
+        expect(names).toContain("write");
+        expect(names).toContain("read");
+        expect(names).not.toContain("sleep_begin");
+        expect(names).not.toContain("sleep_apply");
+        expect(names).not.toContain("sleep_end");
+
+        // Attempting to invoke a sleeper tool directly is denied with NOT_SLEEPER (never escalated by OAuth)
+        const sleeperAttempt = await workerClient.callTool({
+          name: "sleep_begin",
+          arguments: {},
+        });
+        expect(sleeperAttempt.isError).toBe(true);
+        const sleeperText =
+          (sleeperAttempt.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(sleeperText).toContain("NOT_SLEEPER");
+
+        // Write under public/ executes as agent:oauth-worker
+        const writeRes = await workerClient.callTool({
+          name: "write",
+          arguments: {
+            id: "public/oauth-note",
+            type: "Note",
+            title: "OAuth Note",
+            body: "Written via OAuth 2.1 MCP client.",
+          },
+        });
+        expect(writeRes.isError).not.toBe(true);
+        const writeText = (writeRes.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(writeText).not.toContain('"tenant_id"');
+        expect(JSON.parse(writeText)).toMatchObject({ id: "public/oauth-note", version: 1 });
+
+        // Read confirms author = agent:oauth-worker and ACL hides secret/payroll
+        const readRes = await workerClient.callTool({
+          name: "read",
+          arguments: { ids: ["public/oauth-note", "secret/payroll"] },
+        });
+        expect(readRes.isError).not.toBe(true);
+        const readPayload = JSON.parse(
+          (readRes.content as { type: string; text?: string }[])[0]?.text ?? "{}",
+        ) as { concepts: { id: string; author: string }[]; missing: string[] };
+        expect(readPayload.concepts).toEqual([
+          expect.objectContaining({ id: "public/oauth-note", author: "agent:oauth-worker" }),
+        ]);
+        expect(readPayload.missing).toEqual(["secret/payroll"]);
+      } finally {
+        await workerClient.close();
+      }
+
+      // 7b. Read-only OAuth token (scope="mcp:read"): read succeeds, write fails with FORBIDDEN
+      const roVerifier = "r0r1r2r3r4r5r6r7r8r9a0a1a2a3a4a5a6a7a8a9b0b1b2b3b4";
+      const roAuthz = await worker.fetch(
+        new Request(
+          buildAuthorizeUrl({
+            scope: "mcp:read",
+            code_challenge: computePkceS256Challenge(roVerifier),
+          }),
+          {
+            headers: {
+              "x-test-user-actor": "agent:oauth-readonly",
+              "x-test-grant-scope": "mcp:read",
+            },
+          },
+        ),
+        env,
+        createNoopCtx(),
+      );
+      expect(roAuthz.status).toBe(302);
+      const roCode = new URL(roAuthz.headers.get("location") as string).searchParams.get(
+        "code",
+      ) as string;
+      const roToken = await expectJsonWithoutTenantId<{
+        access_token: string;
+        scope: string;
+        refresh_token?: string;
+      }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "authorization_code",
+              code: roCode,
+              client_id: dcr.client_id,
+              redirect_uri: redirectUri,
+              code_verifier: roVerifier,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(roToken.scope).toBe("mcp:read");
+      expect(roToken.refresh_token).toBeUndefined();
+
+      const roClient = new Client({ name: "oauth-ro-client", version: "1.0.0" });
+      const roTransport = new StreamableHTTPClientTransport(
+        new URL("https://alpha.cloud.loredesk.dev/mcp"),
+        {
+          fetch: makeWorkerFetch("https://claude.ai"),
+          requestInit: { headers: { authorization: `Bearer ${roToken.access_token}` } },
+        },
+      );
+      await roClient.connect(roTransport);
+      try {
+        const roRead = await roClient.callTool({
+          name: "read",
+          arguments: { ids: ["public/readme"] },
+        });
+        expect(roRead.isError).not.toBe(true);
+
+        const roWrite = await roClient.callTool({
+          name: "write",
+          arguments: {
+            id: "public/should-fail",
+            type: "Note",
+            title: "Denied",
+            body: "No write scope.",
+          },
+        });
+        expect(roWrite.isError).toBe(true);
+        const roWriteText = (roWrite.content as { type: string; text?: string }[])[0]?.text ?? "";
+        expect(roWriteText).toContain("FORBIDDEN");
+      } finally {
+        await roClient.close();
+      }
+
+      // 8. Refresh token rotation + reuse detection (revoking entire family)
+      const refreshed = await expectJsonWithoutTenantId<{
+        access_token: string;
+        refresh_token: string;
+        token_type: string;
+        scope: string;
+      }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "refresh_token",
+              refresh_token: token1.refresh_token,
+              client_id: dcr.client_id,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(refreshed.access_token).not.toBe(token1.access_token);
+      expect(refreshed.refresh_token).not.toBe(token1.refresh_token);
+
+      // Fresh rotated access_token works on /mcp
+      const freshCheck = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${refreshed.access_token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(freshCheck.status).toBe(200);
+
+      // Presenting the OLD (already rotated) refresh_token triggers reuse detection -> 400 invalid_grant
+      // AND revokes the entire token family immediately!
+      const reuseRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "refresh_token",
+              refresh_token: token1.refresh_token,
+              client_id: dcr.client_id,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(reuseRes.error).toBe("invalid_grant");
+
+      // Both the newly issued access_token AND the newly issued refresh_token are now revoked!
+      const revokedAccessRes = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${refreshed.access_token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(revokedAccessRes.status).toBe(401);
+
+      const revokedRefreshRes = await expectJsonWithoutTenantId<{ error: string }>(
+        await worker.fetch(
+          new Request(subAs.token_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              grant_type: "refresh_token",
+              refresh_token: refreshed.refresh_token,
+              client_id: dcr.client_id,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        400,
+      );
+      expect(revokedRefreshRes.error).toBe("invalid_grant");
+
+      // 9. Cross-desk rejection: valid alpha OAuth token fails with 401 on desk beta
+      const crossDeskRes = await worker.fetch(
+        new Request("https://beta.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${roToken.access_token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(crossDeskRes.status).toBe(401);
+
+      // 10. Revocation endpoint works + existing CLI Bearer token continues working seamlessly alongside OAuth
+      const revokeRes = await expectJsonWithoutTenantId<{ ok: boolean }>(
+        await worker.fetch(
+          new Request(subAs.revocation_endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({
+              token: roToken.access_token,
+              client_id: dcr.client_id,
+            }),
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(revokeRes.ok).toBe(true);
+
+      const postRevokeRes = await worker.fetch(
+        new Request("https://alpha.cloud.loredesk.dev/mcp", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${roToken.access_token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+        env,
+        createNoopCtx(),
+      );
+      expect(postRevokeRes.status).toBe(401);
+
+      // Existing CLI Bearer token on desk alpha still works seamlessly for full read/write
+      const cliCheck = await expectJsonWithoutTenantId<{ id: string; title: string }>(
+        await worker.fetch(
+          new Request("https://alpha.cloud.loredesk.dev/api/v1/concepts/public/oauth-note", {
+            headers: { authorization: `Bearer ${cliTokenAlpha}` },
+          }),
+          env,
+          createNoopCtx(),
+        ),
+        200,
+      );
+      expect(cliCheck.title).toBe("OAuth Note");
     });
   },
 );
