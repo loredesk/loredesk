@@ -3035,6 +3035,9 @@ export class PublicReadService {
     });
     return {
       ...result,
+      // Desk-wide readiness bit computed by `isSalienceReady`; exposes only one boolean
+      // and never sleep counts, ids, or dream-journal metadata.
+      salience_ready: result.salience_ready,
       nodes: result.nodes.map((node) => {
         if (node.title === undefined) return node;
         return { ...node, title: ctx.redactText(node.title) };

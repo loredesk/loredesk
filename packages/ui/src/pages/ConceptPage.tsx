@@ -9,6 +9,11 @@ import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import { formatRelativeTime, formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
 import { conceptHref, graphHref, navigateTo, projectHref, tasksHref } from "../lib/router.js";
+import {
+  formatSaliencePercent,
+  formatSalienceValue,
+  shouldShowSalienceBar,
+} from "../lib/salience.js";
 import type {
   Concept,
   ConceptStatus,
@@ -813,10 +818,30 @@ export function ConceptPage({
                 </div>
               )}
               {graphNode && (
-                <div class="prop-row">
-                  <span class="prop-key">Reads</span>
-                  <span class="prop-val">{graphNode.reads}</span>
-                </div>
+                <>
+                  <div class="prop-row">
+                    <span class="prop-key">Reads</span>
+                    <span class="prop-val">{graphNode.reads}</span>
+                  </div>
+                  {shouldShowSalienceBar(graphData, graphNode) && (
+                    <div class="prop-row">
+                      <span class="prop-key">Salience</span>
+                      <span class="salience-bar-row">
+                        <span class="salience-track">
+                          <span
+                            class="salience-fill"
+                            style={{
+                              width: formatSaliencePercent(graphNode.salience),
+                            }}
+                          />
+                        </span>
+                        <span class="mono" style={{ fontSize: "12px" }}>
+                          {formatSalienceValue(graphNode.salience)}
+                        </span>
+                      </span>
+                    </div>
+                  )}
+                </>
               )}
               {concept.resource && (
                 <div class="prop-row">

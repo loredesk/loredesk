@@ -6,6 +6,7 @@ import {
   createDesk,
   createFakeClock,
   ErrorEnvelopeSchema,
+  GraphOutputSchema,
   hashActorToken,
   openDatabase,
   PUBLIC_READ_ONLY_MESSAGE,
@@ -1548,6 +1549,10 @@ describe("public-read auth mode contract tests", () => {
         });
         expect("db" in parsedHealth).toBe(false);
         expect(bodyText).not.toContain(server.dbPath);
+      }
+      if (tc.route === "graph" && tc.expectedStatus === 200) {
+        const parsedGraph = GraphOutputSchema.parse(JSON.parse(bodyText));
+        expect(parsedGraph.salience_ready).toBe(false);
       }
     }
 
@@ -4333,5 +4338,101 @@ describe("public-read auth mode contract tests", () => {
     expect(ErrorEnvelopeSchema.parse(await anonInboxRes.json()).error.code).toBe(
       "PUBLIC_READ_ONLY",
     );
+  });
+
+  it("exposes desk-wide salience_ready boolean on anonymous GET /api/v1/graph without leaking sleep metadata", async () => {
+    const clock = createFakeClock("2026-12-16T08:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const owner = await desk.actors.addActor("human:owner", { name: "Owner", withToken: true });
+    const ownerToken = owner.token as string;
+    await desk.actors.addActor("agent:night", { name: "Night Sleeper" });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.changes.write("human:owner", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard pricing rules.",
+    });
+
+    const app = createApp({ desk, dbPath: ":memory:", authMode: "public-read" });
+
+    const fetchGraphs = async (qs = "") => {
+      const [anonRes, authedRes] = await Promise.all([
+        app.request(`/api/v1/graph${qs}`),
+        app.request(`/api/v1/graph${qs}`, {
+          headers: { authorization: `Bearer ${ownerToken}` },
+        }),
+      ]);
+      expect(anonRes.status).toBe(200);
+      expect(authedRes.status).toBe(200);
+      const anonText = await anonRes.text();
+      const anon = GraphOutputSchema.parse(JSON.parse(anonText));
+      const authed = GraphOutputSchema.parse(await authedRes.json());
+      return { anon, authed, anonText };
+    };
+
+    let cycle = 0;
+    const runQualifyingSleep = async (value: number, secretSummary: string) => {
+      cycle++;
+      clock.advance(60_000);
+      await desk.changes.write("human:owner", {
+        id: `notes/activity-${cycle}`,
+        type: "Note",
+        body: `Activity ${cycle}.`,
+      });
+      const s = await desk.sleep.begin("agent:night", { lease_seconds: 600 });
+      await desk.sleep.apply("agent:night", {
+        sleep_id: s.sleep_id,
+        ops: [{ op: "salience", id: "company/pricing", value, why: `secret-why-${secretSummary}` }],
+      });
+      return desk.sleep.end("agent:night", {
+        sleep_id: s.sleep_id,
+        commit: true,
+        summary: secretSummary,
+      });
+    };
+
+    // Fresh desk (0 sleeps) -> false for both anonymous and authenticated
+    const fresh = await fetchGraphs("?center=company/pricing");
+    expect(fresh.anon.salience_ready).toBe(false);
+    expect(fresh.authed.salience_ready).toBe(false);
+
+    // 1 and 2 qualifying committed sleeps -> still false
+    const s1 = await runQualifyingSleep(0.65, "SLEEP_NOTE_ALPHA_SECRET");
+    const s2 = await runQualifyingSleep(0.78, "SLEEP_NOTE_BETA_SECRET");
+    const after2 = await fetchGraphs("?center=company/pricing");
+    expect(after2.anon.salience_ready).toBe(false);
+    expect(after2.authed.salience_ready).toBe(false);
+    expect(after2.anonText).not.toContain("SLEEP_NOTE_");
+    expect(after2.anonText).not.toContain("secret-why-");
+    expect(after2.anonText).not.toContain(s1.report_id ?? "sleep/");
+    expect(after2.anonText).not.toContain(s2.report_id ?? "sleep/");
+
+    // 3rd qualifying committed sleep -> true for both anonymous and authenticated
+    const s3 = await runQualifyingSleep(0.91, "SLEEP_NOTE_GAMMA_SECRET");
+    const after3 = await fetchGraphs("?center=company/pricing");
+    expect(after3.anon.salience_ready).toBe(true);
+    expect(after3.authed.salience_ready).toBe(true);
+    expect(after3.anon.nodes.find((n) => n.id === "company/pricing")?.salience).toBe(0.91);
+    expect(after3.anonText).not.toContain("SLEEP_NOTE_");
+    expect(after3.anonText).not.toContain("secret-why-");
+    expect(after3.anonText).not.toContain("agent:night");
+    expect(after3.anonText).not.toContain(s3.report_id ?? "sleep/");
+    expect(after3.anonText).not.toContain(s3.change_id ?? "c-");
+
+    // as_of query still reports current desk-wide salience_ready: true
+    const after3AsOf = await fetchGraphs("?as_of=c-1");
+    expect(after3AsOf.anon.salience_ready).toBe(true);
+    expect(after3AsOf.authed.salience_ready).toBe(true);
+
+    // Reverting one qualifying sleep flips salience_ready back to false for both callers
+    await desk.changes.revert("human:owner", s3.change_id as string);
+    const afterRevert = await fetchGraphs("?center=company/pricing");
+    expect(afterRevert.anon.salience_ready).toBe(false);
+    expect(afterRevert.authed.salience_ready).toBe(false);
   });
 });

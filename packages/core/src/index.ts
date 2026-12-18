@@ -133,8 +133,10 @@ export {
   type GraphQuery,
   type GraphResult,
   GraphService,
+  isSalienceReady,
   MAX_GRAPH_LIMIT,
   MAX_LOCAL_DEPTH,
+  SALIENCE_READY_MIN_SLEEPS,
 } from "./graph/graph-service.js";
 export {
   type ActorKind,

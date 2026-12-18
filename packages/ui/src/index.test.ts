@@ -24,6 +24,12 @@ import {
   stripMarkdownSnippet,
 } from "./lib/format.js";
 import { graphHref } from "./lib/router.js";
+import {
+  clampSalience,
+  formatSaliencePercent,
+  formatSalienceValue,
+  shouldShowSalienceBar,
+} from "./lib/salience.js";
 import { isOpenHumanTask, isTaskBlockedOnHuman } from "./pages/ProjectDetailPage.js";
 
 describe("@loredesk/ui", () => {
@@ -527,5 +533,31 @@ describe("@loredesk/ui", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("shows the concept salience bar only when salience_ready is true and graphNode exists", () => {
+    const node = { salience: 0.76 };
+    expect(shouldShowSalienceBar(null, node)).toBe(false);
+    expect(shouldShowSalienceBar(undefined, node)).toBe(false);
+    expect(shouldShowSalienceBar({}, node)).toBe(false);
+    expect(shouldShowSalienceBar({ salience_ready: false }, node)).toBe(false);
+    expect(shouldShowSalienceBar({ salience_ready: true }, null)).toBe(false);
+    expect(shouldShowSalienceBar({ salience_ready: true }, undefined)).toBe(false);
+    expect(shouldShowSalienceBar({ salience_ready: true }, node)).toBe(true);
+
+    expect(clampSalience(0.76)).toBe(0.76);
+    expect(clampSalience(-0.25)).toBe(0);
+    expect(clampSalience(1.4)).toBe(1);
+    expect(clampSalience(Number.NaN)).toBe(0);
+
+    expect(formatSaliencePercent(0.76)).toBe("76%");
+    expect(formatSaliencePercent(0.5)).toBe("50%");
+    expect(formatSaliencePercent(-0.5)).toBe("0%");
+    expect(formatSaliencePercent(1.5)).toBe("100%");
+
+    expect(formatSalienceValue(0.76)).toBe("0.76");
+    expect(formatSalienceValue(0.5)).toBe("0.50");
+    expect(formatSalienceValue(-0.5)).toBe("0.00");
+    expect(formatSalienceValue(1.5)).toBe("1.00");
   });
 });

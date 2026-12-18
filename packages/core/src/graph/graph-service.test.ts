@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { createDesk, type Desk } from "../desk.js";
 import { openDatabase } from "../storage/open.js";
+import { isSalienceReady, SALIENCE_READY_MIN_SLEEPS } from "./graph-service.js";
 
 describe("GraphService and read-only list queries", () => {
   const desks: Desk[] = [];
@@ -398,5 +399,215 @@ describe("GraphService and read-only list queries", () => {
     const asOfById = new Map(atC3.nodes.map((n) => [n.id, n]));
     expect(asOfById.get("company/hot")).toMatchObject({ salience: 0.92, reads: 3 });
     expect(asOfById.get("company/cold")).toMatchObject({ salience: 0.5, reads: 0 });
+  });
+
+  it("sets salience_ready iff >= 3 non-reverted committed sleeps effectively updated salience", async () => {
+    const { desk, clock, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.actors.addActor("agent:night", { name: "Night Sleeper" });
+    await desk.actors.grantRole("agent:night", "sleeper");
+
+    await desk.changes.write("human:patryk", {
+      id: "company/alpha",
+      type: "Policy",
+      title: "Alpha",
+      body: "Alpha policy.",
+    });
+    await desk.changes.write("human:patryk", {
+      id: "company/beta",
+      type: "Policy",
+      title: "Beta",
+      body: "Beta policy.",
+    });
+
+    expect(SALIENCE_READY_MIN_SLEEPS).toBe(3);
+
+    // 0 sleeps -> false
+    expect(await isSalienceReady(storage)).toBe(false);
+    expect((await desk.graph.getGraph()).salience_ready).toBe(false);
+
+    // Helper to run a real sleep cycle via SleepService (writes a non-sleep note first so there is work)
+    let cycle = 0;
+    const runSleep = async (
+      ops: Parameters<typeof desk.sleep.apply>[1]["ops"],
+      commit: boolean,
+      summary: string,
+    ) => {
+      cycle++;
+      clock.advance(60_000);
+      await desk.changes.write("human:patryk", {
+        id: `notes/work-${cycle}`,
+        type: "Note",
+        body: `Work note ${cycle}.`,
+      });
+      const started = await desk.sleep.begin("agent:night", { lease_seconds: 600 });
+      if (ops.length > 0) {
+        const applied = await desk.sleep.apply("agent:night", {
+          sleep_id: started.sleep_id,
+          ops,
+        });
+        expect(applied.rejected).toEqual([]);
+      }
+      return desk.sleep.end("agent:night", {
+        sleep_id: started.sleep_id,
+        commit,
+        summary,
+      });
+    };
+
+    // Aborted sleep with staged salience op does not count
+    await runSleep([{ op: "salience", id: "company/alpha", value: 0.9 }], false, "aborted sleep");
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    // Committed sleep without any salience ops (e.g. describe_section -> change_meta kind='section') does not count
+    await runSleep(
+      [{ op: "describe_section", path: "company", description: "Company policies." }],
+      true,
+      "section description only sleep",
+    );
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    // Committed sleep with a no-op salience op (setting default 0.5 -> 0.5) does not count
+    await runSleep(
+      [{ op: "salience", id: "company/alpha", value: 0.5 }],
+      true,
+      "noop salience 0.5 -> 0.5",
+    );
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    // Running sleep with staged salience op does not count while still running
+    cycle++;
+    clock.advance(60_000);
+    await desk.changes.write("human:patryk", {
+      id: `notes/work-${cycle}`,
+      type: "Note",
+      body: `Work note ${cycle}.`,
+    });
+    const running = await desk.sleep.begin("agent:night", { lease_seconds: 600 });
+    await desk.sleep.apply("agent:night", {
+      sleep_id: running.sleep_id,
+      ops: [{ op: "salience", id: "company/alpha", value: 0.7 }],
+    });
+    expect(await isSalienceReady(storage)).toBe(false);
+    // Commit this 1st qualifying sleep (changes two concepts, still counts as 1 sleep run)
+    await desk.sleep.apply("agent:night", {
+      sleep_id: running.sleep_id,
+      ops: [{ op: "salience", id: "company/beta", value: 0.6 }],
+    });
+    const sleep1 = await desk.sleep.end("agent:night", {
+      sleep_id: running.sleep_id,
+      commit: true,
+      summary: "qualifying sleep 1",
+    });
+    expect(sleep1.change_id).toBeDefined();
+    expect(await isSalienceReady(storage)).toBe(false);
+    expect((await desk.graph.getGraph()).salience_ready).toBe(false);
+
+    // No-op salience op on non-default value (0.7 -> 0.7) does not count
+    await runSleep(
+      [{ op: "salience", id: "company/alpha", value: 0.7 }],
+      true,
+      "noop salience 0.7 -> 0.7",
+    );
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    // 2nd qualifying committed sleep -> still false
+    const sleep2 = await runSleep(
+      [{ op: "salience", id: "company/alpha", value: 0.8 }],
+      true,
+      "qualifying sleep 2",
+    );
+    expect(sleep2.change_id).toBeDefined();
+    expect(await isSalienceReady(storage)).toBe(false);
+    expect((await desk.graph.getGraph({ center: "company/alpha" })).salience_ready).toBe(false);
+
+    // 3rd qualifying committed sleep -> true
+    const sleep3 = await runSleep(
+      [{ op: "salience", id: "company/alpha", value: 0.92 }],
+      true,
+      "qualifying sleep 3",
+    );
+    expect(sleep3.change_id).toBeDefined();
+    expect(await isSalienceReady(storage)).toBe(true);
+
+    const localGraph = await desk.graph.getGraph({ center: "company/alpha" });
+    expect(localGraph.salience_ready).toBe(true);
+    expect(localGraph.nodes.find((n) => n.id === "company/alpha")?.salience).toBe(0.92);
+
+    // Desk-wide signal: same value on other concepts and on as_of queries (even c-0 / c-1)
+    expect((await desk.graph.getGraph({ center: "company/beta" })).salience_ready).toBe(true);
+    expect((await desk.graph.getGraph({ as_of: "c-1" })).salience_ready).toBe(true);
+    expect((await desk.graph.getGraph({ as_of: "2026-01-01" })).salience_ready).toBe(true);
+
+    // Reverting one qualifying sleep commit drops readiness back to false
+    const revertRes = await desk.changes.revert("human:patryk", sleep3.change_id as string);
+    expect(revertRes.change).toBeDefined();
+    expect(await isSalienceReady(storage)).toBe(false);
+    expect((await desk.graph.getGraph({ center: "company/alpha" })).salience_ready).toBe(false);
+    // Salience itself was also restored to pre-sleep3 value
+    expect(
+      (await desk.graph.getGraph({ center: "company/alpha" })).nodes.find(
+        (n) => n.id === "company/alpha",
+      )?.salience,
+    ).toBe(0.8);
+
+    // Reverting the revert does NOT re-count the reverted sleep (simple & deterministic)
+    await desk.changes.revert("human:patryk", revertRes.change as string);
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    // A new 4th qualifying committed sleep restores readiness to true
+    await runSleep(
+      [{ op: "salience", id: "company/beta", value: 0.75 }],
+      true,
+      "qualifying sleep 4",
+    );
+    expect(await isSalienceReady(storage)).toBe(true);
+    expect((await desk.graph.getGraph()).salience_ready).toBe(true);
+  });
+
+  it("treats NULL before_salience/after_salience in change_meta as default 0.5", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+    const now = "2026-12-16T09:00:00.000Z";
+    await desk.actors.addActor("agent:night", { name: "Night" });
+
+    // Seed 3 committed sleeps with explicit change_meta NULL handling:
+    // sleep 1: before=NULL (0.5), after=0.5 -> does NOT count
+    // sleep 2: before=NULL (0.5), after=0.8 -> counts (#1)
+    // sleep 3: before=0.8, after=NULL (0.5) -> counts (#2)
+    // sleep 4: committed with NULL change_id -> does NOT count
+    // sleep 5: before=0.2, after=0.9 -> counts (#3)
+    const insertSleepWithMeta = async (
+      beforeSalience: number | null,
+      afterSalience: number | null,
+      withChangeId = true,
+    ) => {
+      let changeId: number | null = null;
+      if (withChangeId) {
+        const ch = await storage.run(
+          "INSERT INTO changes (at, actor, kind, message) VALUES (?, 'agent:night', 'sleep', 'meta test')",
+          [now],
+        );
+        changeId = Number(ch.lastInsertRowid);
+        await storage.run(
+          `INSERT INTO change_meta (change_id, kind, src, dst, before_salience, after_salience)
+           VALUES (?, 'salience', 'company/x', '', ?, ?)`,
+          [changeId, beforeSalience, afterSalience],
+        );
+      }
+      await storage.run(
+        `INSERT INTO sleeps (actor, state, since_change, head_change, lease_until, packet, ops, change_id, started_at, ended_at)
+         VALUES ('agent:night', 'committed', 0, 0, ?, '{}', '[]', ?, ?, ?)`,
+        [now, changeId, now, now],
+      );
+    };
+
+    await insertSleepWithMeta(null, 0.5);
+    await insertSleepWithMeta(null, 0.8);
+    await insertSleepWithMeta(0.8, null);
+    await insertSleepWithMeta(null, 0.9, false);
+    expect(await isSalienceReady(storage)).toBe(false);
+
+    await insertSleepWithMeta(0.2, 0.9);
+    expect(await isSalienceReady(storage)).toBe(true);
   });
 });

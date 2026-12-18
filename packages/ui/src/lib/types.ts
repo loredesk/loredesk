@@ -247,6 +247,7 @@ export interface GraphOutput {
   as_of?: string;
   folders: string[];
   types: string[];
+  salience_ready: boolean;
 }
 
 export interface WriteConceptInput {
