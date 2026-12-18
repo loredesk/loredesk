@@ -91,3 +91,9 @@ Once the agent prints that it asked `human:patryk`, open `http://localhost:4747`
 | `LOREDESK_CLI` | *(unset -> `npx -y loredesk`)* | Path to a local CLI binary (e.g. `packages/cli/dist/bin.js`) |
 | `LOREDESK_POLL_MS` | `2000` | Inbox polling interval in milliseconds |
 | `LOREDESK_TIMEOUT_MS` | `0` *(no limit)* | Stop polling and exit with code `2` after this many milliseconds |
+
+## Slack receiver
+
+[`slack-receiver/receiver.ts`](slack-receiver/receiver.ts) is a zero-dependency TypeScript receiver that runs outside Loredesk core (`node --experimental-strip-types examples/slack-receiver/receiver.ts`). It listens for signed Loredesk `task.created` webhooks, posts blocking human tasks to a Slack channel via `chat.postMessage`, and handles signed Slack thread replies by claiming and completing the task via Loredesk REST so the waiting agent sees `task.unblocked` in its inbox.
+
+See [`slack-receiver/README.md`](slack-receiver/README.md) for Slack app setup, environment variables, webhook registration, and security notes.
