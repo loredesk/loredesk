@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ANONYMOUS_ACL_ACTOR,
   createDesk,
   createFakeClock,
+  DESK_ID_PATTERN,
   openDatabase,
   openDesk,
 } from "@loredesk/core";
@@ -13,34 +15,62 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createApp,
+  findRunningServerInfo,
   isJsonContentType,
   isLoopbackHost,
   isLoopbackOrigin,
   isUnspecifiedHost,
   parseHostHeaderHostname,
+  probeServerInfo,
   resolveAuthMode,
   resolveHttpPrincipal,
   resolvePrincipalAcl,
   startNodeServer,
   startStdioMcp,
+  writeServerDiscovery,
 } from "./index.js";
 
 describe("@loredesk/server", () => {
-  it("exposes /api/v1/health with auth mode on the Hono app", async () => {
+  it("exposes /api/v1/health with opaque desk_id and auth mode (never db path) in all modes", async () => {
     const storage = await openDatabase({ path: ":memory:" });
     const desk = createDesk({ storage });
     try {
-      const localApp = createApp({ desk });
+      const deskId = await desk.getDeskId();
+      expect(deskId).toMatch(DESK_ID_PATTERN);
+      const issued = await desk.actors.issueToken("human:owner");
+      const token = issued.token ?? "";
+      const secretPath = "/home/secret-user/private/company-lore.db";
+
+      const localApp = createApp({ desk, dbPath: secretPath });
       const localRes = await localApp.request("/api/v1/health", {
         headers: { host: "127.0.0.1" },
       });
       expect(localRes.status).toBe(200);
-      expect(await localRes.json()).toEqual({ ok: true, db: ":memory:", auth: "local" });
+      const localBody = (await localRes.json()) as Record<string, unknown>;
+      expect(localBody).toEqual({ ok: true, desk_id: deskId, auth: "local" });
+      expect("db" in localBody).toBe(false);
 
-      const tokenApp = createApp({ desk, authMode: "token" });
+      const tokenApp = createApp({ desk, dbPath: secretPath, authMode: "token" });
       const tokenRes = await tokenApp.request("/api/v1/health");
       expect(tokenRes.status).toBe(200);
-      expect(await tokenRes.json()).toEqual({ ok: true, db: ":memory:", auth: "token" });
+      const tokenBody = (await tokenRes.json()) as Record<string, unknown>;
+      expect(tokenBody).toEqual({ ok: true, desk_id: deskId, auth: "token" });
+      expect("db" in tokenBody).toBe(false);
+
+      const publicApp = createApp({ desk, dbPath: secretPath, authMode: "public-read" });
+      const pubAnonRes = await publicApp.request("/api/v1/health");
+      expect(pubAnonRes.status).toBe(200);
+      const pubAnonBody = (await pubAnonRes.json()) as Record<string, unknown>;
+      expect(pubAnonBody).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
+      expect("db" in pubAnonBody).toBe(false);
+
+      const pubAuthedRes = await publicApp.request("/api/v1/health", {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(pubAuthedRes.status).toBe(200);
+      const pubAuthedBody = (await pubAuthedRes.json()) as Record<string, unknown>;
+      expect(pubAuthedBody).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
+      expect("db" in pubAuthedBody).toBe(false);
     } finally {
       await desk.close();
     }
@@ -308,5 +338,90 @@ describe("scheduler integration in node server and embedded stdio MCP", () => {
       "public-read: anonymous visitors are restricted by ACL rules of 'agent:anonymous'.\n",
     );
     expect(anonInfo).not.toMatch(/warning:/i);
+  });
+
+  it("discovery matches servers by desk_id across all modes and refuses to proxy to a different DB without modifying files", async () => {
+    const dirA = await mkdtemp(join(tmpdir(), "loredesk-disc-a-"));
+    const dirB = await mkdtemp(join(tmpdir(), "loredesk-disc-b-"));
+    const dirMissing = await mkdtemp(join(tmpdir(), "loredesk-disc-missing-"));
+    cleanups.push(() => rm(dirA, { recursive: true, force: true }));
+    cleanups.push(() => rm(dirB, { recursive: true, force: true }));
+    cleanups.push(() => rm(dirMissing, { recursive: true, force: true }));
+
+    const dbA = join(dirA, "lore.db");
+    const dbB = join(dirB, "lore.db");
+    const dbMissing = join(dirMissing, "lore.db");
+
+    // Pre-create a distinct closed DB at dbB
+    const deskBSetup = await openDesk({ path: dbB });
+    const deskBId = await deskBSetup.getDeskId();
+    await deskBSetup.close();
+
+    // Start a public-read server on dbA (verifies desk_id discovery works in public-read too)
+    const serverA = await startNodeServer({
+      dbPath: dbA,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      uiDir: false,
+      webhooks: { enabled: false },
+    });
+    cleanups.push(() => serverA.close());
+    const deskAId = await serverA.desk.getDeskId();
+    expect(deskAId).not.toBe(deskBId);
+
+    // 1. Same DB matches via sidecar AND via port probe
+    expect(await probeServerInfo(serverA.url, dbA)).toEqual({
+      ok: true,
+      desk_id: deskAId,
+      auth: "public-read",
+    });
+    expect(await findRunningServerInfo({ dbPath: dbA })).toEqual({
+      url: serverA.url,
+      auth: "public-read",
+    });
+    expect(await findRunningServerInfo({ dbPath: dbA, port: serverA.port })).toEqual({
+      url: serverA.url,
+      auth: "public-read",
+    });
+
+    // 2. Different DB (dbB) must NOT match via port probe or via stale sidecar, and dbB stays untouched
+    const filesBBefore = (await readdir(dirB)).sort();
+    const mtimeBBefore = (await stat(dbB)).mtimeMs;
+    expect(await probeServerInfo(serverA.url, dbB)).toBeUndefined();
+    expect(await findRunningServerInfo({ dbPath: dbB, port: serverA.port })).toBeUndefined();
+    expect((await readdir(dirB)).sort()).toEqual(filesBBefore);
+    expect((await stat(dbB)).mtimeMs).toBe(mtimeBBefore);
+
+    // Write a stale sidecar next to dbB pointing to serverA's URL -> still refused because desk_id differs
+    await writeServerDiscovery(dbB, {
+      url: serverA.url,
+      pid: process.pid,
+      db: dbB,
+      auth: "public-read",
+    });
+    expect(await findRunningServerInfo({ dbPath: dbB, port: serverA.port })).toBeUndefined();
+    expect((await stat(dbB)).mtimeMs).toBe(mtimeBBefore);
+
+    // 3. Missing local DB must NOT match or create any file
+    expect(await probeServerInfo(serverA.url, dbMissing)).toBeUndefined();
+    expect(await findRunningServerInfo({ dbPath: dbMissing, port: serverA.port })).toBeUndefined();
+    expect(existsSync(dbMissing)).toBe(false);
+
+    // 4. :memory: must NOT match a running server on port
+    expect(await probeServerInfo(serverA.url, ":memory:")).toBeUndefined();
+    expect(await findRunningServerInfo({ dbPath: ":memory:", port: serverA.port })).toBeUndefined();
+
+    // 5. Stdio MCP targeting dbB with serverA's port must NOT proxy to serverA (starts embedded on dbB)
+    const [, serverTransport] = InMemoryTransport.createLinkedPair();
+    const stdioB = await startStdioMcp({
+      actor: "agent:other",
+      dbPath: dbB,
+      port: serverA.port,
+      transport: serverTransport,
+    });
+    cleanups.push(() => stdioB.close());
+    expect(stdioB.mode).toBe("embedded");
+    expect(stdioB.serverUrl).not.toBe(serverA.url);
   });
 });
