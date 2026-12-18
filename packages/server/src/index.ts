@@ -14,6 +14,19 @@ export {
 } from "./actor.js";
 export { type CreateAppOptions, createApp } from "./app.js";
 export {
+  type CloudflareWorkerHandler,
+  type CreateCloudflareWorkerOptions,
+  createCloudflareWorker,
+  type HyperdriveBinding,
+  type MigrateCloudPostgresOptions,
+  type MigrateCloudPostgresResult,
+  migrateCloudPostgres,
+  type TenantResolver,
+  type WorkerEnv,
+  type WorkerExecutionContext,
+  type WorkerStorageConfig,
+} from "./cloud/index.js";
+export {
   discoveryFilePath,
   type FindRunningServerOptions,
   findRunningServer,
