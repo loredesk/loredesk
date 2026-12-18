@@ -33,6 +33,7 @@ import { nextLocalOccurrence, nextOccurrence, parseRrule, tryParseRrule } from "
 import { isFinished, type TaskAction, transition } from "./state.js";
 import {
   formatTaskTime,
+  formatZonelessWallTime,
   hasExplicitTimeZone,
   isDateOnlyTaskTime,
   isValidTaskTimeMs,
@@ -1014,9 +1015,10 @@ export class TaskService {
           dueFloatingMs =
             parseZonelessWallMs(completedTask.due) ?? utcMsToFloatingMs(dueMs, timeZone);
           nextDueFloatingMs = nextAnchorFloatingMs;
+          // Keep local occurrences zoneless so the next completion still uses the local calendar.
           const formatted = isDateOnlyTaskTime(completedTask.due)
             ? formatTaskTime(nextDueFloatingMs, "date")
-            : formatTaskTime(nextAnchorMs, "timestamp");
+            : formatZonelessWallTime(nextDueFloatingMs);
           if (formatted === undefined) return;
           nextDue = formatted;
           nextDueMs = parseTaskTime(nextDue, timeZone);
@@ -1058,7 +1060,7 @@ export class TaskService {
         if (!isValidTaskTimeMs(targetRemindUtcMs)) return;
         const formatted = remindIsDateOnly
           ? formatTaskTime(targetRemindFloatingMs, "date")
-          : formatTaskTime(targetRemindUtcMs, "timestamp");
+          : formatZonelessWallTime(targetRemindFloatingMs);
         if (formatted === undefined) return;
         nextRemindAt = formatted;
         nextRemindMs = parseTaskTime(nextRemindAt, timeZone);
@@ -1071,7 +1073,7 @@ export class TaskService {
       ) {
         const formatted = remindIsDateOnly
           ? formatTaskTime(nextAnchorFloatingMs, "date")
-          : formatTaskTime(nextAnchorMs, "timestamp");
+          : formatZonelessWallTime(nextAnchorFloatingMs);
         if (formatted === undefined) return;
         nextRemindAt = formatted;
         nextRemindMs = parseTaskTime(nextRemindAt, timeZone);

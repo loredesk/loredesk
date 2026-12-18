@@ -220,6 +220,22 @@ export function formatTaskTime(ms: number, style: "date" | "timestamp"): string 
 }
 
 /**
+ * Formats a "floating" wall-clock millisecond value (local calendar components packed into UTC ms)
+ * as a zoneless timestamp `"YYYY-MM-DDTHH:MM:SS"`, appending `".sss"` only when milliseconds are
+ * non-zero. Used to keep spawned local recurring occurrences zoneless so later completions still
+ * interpret them in the desk timezone.
+ */
+export function formatZonelessWallTime(floatingMs: number): string | undefined {
+  const date = formatTaskTime(floatingMs, "date");
+  if (date === undefined) return undefined;
+  const d = new Date(floatingMs);
+  const pad = (n: number, width = 2): string => String(n).padStart(width, "0");
+  const base = `${date}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+  const ms = d.getUTCMilliseconds();
+  return ms === 0 ? base : `${base}.${pad(ms, 3)}`;
+}
+
+/**
  * Shifts a valid task time string by `deltaMs`, preserving date-only format for `"YYYY-MM-DD"`
  * and formatting timestamps as ISO UTC `"...Z"`. Returns `undefined` when `original` is invalid,
  * `deltaMs` is not finite, or the shifted instant falls outside the 4-digit UTC year range (`0000..9999`).

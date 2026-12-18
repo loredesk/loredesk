@@ -247,7 +247,7 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
       });
       await completeTask(desk, "human:patryk", tSpring.id, "Done");
       const springEvents = await desk.changes.listEvents({ kind: "task.recurred" });
-      expect(springEvents[0]?.payload.due).toBe("2026-03-29T07:00:00.000Z");
+      expect(springEvents[0]?.payload.due).toBe("2026-03-29T09:00:00");
 
       // Fall-back: 2026-10-24 09:00 CEST (07:00Z) -> 2026-10-25 09:00 CET (08:00Z)
       clock.set("2026-10-24T07:00:00.000Z");
@@ -259,7 +259,7 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
       });
       await completeTask(desk, "human:patryk", tFall.id, "Done");
       const fallEvents = await desk.changes.listEvents({ kind: "task.recurred" });
-      expect(fallEvents[0]?.payload.due).toBe("2026-10-25T08:00:00.000Z");
+      expect(fallEvents[0]?.payload.due).toBe("2026-10-25T09:00:00");
     });
 
     it("keeps date-only daily tasks as local YYYY-MM-DD and preserves wall-clock reminder offset across DST", async () => {
@@ -284,7 +284,7 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
 
       const recur1 = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
       expect(recur1?.payload.due).toBe("2026-03-30");
-      expect(recur1?.payload.remind_at).toBe("2026-03-29T16:00:00.000Z");
+      expect(recur1?.payload.remind_at).toBe("2026-03-29T18:00:00");
       const t2Id = recur1?.concept_id ?? "";
       const t2 = (await desk.changes.read({ ids: [t2Id] })).concepts[0];
       expect(t2?.task?.recur).toBe("FREQ=DAILY;COUNT=2");
@@ -313,8 +313,8 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
       });
       await completeTask(desk, "human:patryk", straddle.id, "Done");
       const straddleRecur = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
-      expect(straddleRecur?.payload.due).toBe("2026-03-30T10:00:00.000Z"); // 12:00 CEST
-      expect(straddleRecur?.payload.remind_at).toBe("2026-03-29T16:00:00.000Z"); // 18:00 CEST (wall offset -18h)
+      expect(straddleRecur?.payload.due).toBe("2026-03-30T12:00:00"); // 12:00 CEST, stored zoneless
+      expect(straddleRecur?.payload.remind_at).toBe("2026-03-29T18:00:00"); // 18:00 CEST (wall offset -18h), stored zoneless
     });
 
     it("pre-records task_time:remind using timezone-aware instants when shifted reminder is past and new local due is future", async () => {
@@ -337,7 +337,7 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
 
       const recur = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
       expect(recur?.payload.due).toBe("2026-03-30");
-      expect(recur?.payload.remind_at).toBe("2026-03-29T16:00:00.000Z");
+      expect(recur?.payload.remind_at).toBe("2026-03-29T18:00:00");
 
       // Next scheduler tick must NOT fire the already-past reminder, while due still fires at 22:00Z
       expect(await desk.scheduler.tick()).toEqual({ abortedSleepIds: [], dueEmitted: false });
@@ -367,7 +367,7 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
       // Date-only UNTIL=2026-06-01 in America/New_York ends at 2026-06-01 23:59:59.999 EDT = 2026-06-02T03:59:59.999Z,
       // so Monday 21:00 EDT is BEFORE local UNTIL and spawns cleanly!
       const recur = (await desk.changes.listEvents({ kind: "task.recurred" }))[0];
-      expect(recur?.payload.due).toBe("2026-06-02T01:00:00.000Z");
+      expect(recur?.payload.due).toBe("2026-06-01T21:00:00");
     });
 
     it("keeps UTC-calendar recurrence unchanged for explicit Z and numeric offset anchors", async () => {
@@ -432,6 +432,265 @@ describe("desk timezone for reminders, due events, markers, and recurrence", () 
       await expect(
         desk.tasks.taskUpdate("human:patryk", { id: created.id, recur: offset }),
       ).rejects.toMatchObject({ code: "INVALID_INPUT", details: { field: "recur" } });
+    });
+  });
+
+  describe("multi-step local recurrence keeps the local calendar across DST", () => {
+    /** Completes `id`, returns the spawned task id and its stored due/remind_at. */
+    async function completeAndNext(
+      desk: Desk,
+      id: string,
+    ): Promise<{ id: string; due?: string; remind_at?: string }> {
+      const before = (await desk.changes.listEvents({ kind: "task.recurred" })).length;
+      await completeTask(desk, "human:patryk", id, "Done");
+      const events = await desk.changes.listEvents({ kind: "task.recurred" });
+      expect(events.length).toBe(before + 1);
+      const ev = events.find((e) => e.payload.previous === id);
+      expect(ev).toBeDefined();
+      const nextId = ev?.concept_id ?? "";
+      const stored = (await desk.changes.read({ ids: [nextId] })).concepts[0]?.task;
+      const out: { id: string; due?: string; remind_at?: string } = { id: nextId };
+      if (stored?.due !== undefined) out.due = stored.due;
+      if (stored?.remind_at !== undefined) out.remind_at = stored.remind_at;
+      return out;
+    }
+
+    async function chain(
+      desk: Desk,
+      startId: string,
+      completions: readonly string[],
+    ): Promise<{ due?: string; remind_at?: string }[]> {
+      const results: { due?: string; remind_at?: string }[] = [];
+      let current = startId;
+      for (const at of completions) {
+        deskClock(desk).set(at);
+        const next = await completeAndNext(desk, current);
+        results.push(next);
+        current = next.id;
+      }
+      return results;
+    }
+    const clocks = new WeakMap<Desk, ReturnType<typeof createFakeClock>>();
+    function deskClock(desk: Desk): ReturnType<typeof createFakeClock> {
+      const c = clocks.get(desk);
+      if (c === undefined) throw new Error("no clock");
+      return c;
+    }
+    async function openTz(): Promise<Desk> {
+      const clock = createFakeClock("2026-01-01T00:00:00.000Z");
+      const desk = await openDesk({ path: ":memory:", clock });
+      cleanups.push(() => desk.close());
+      clocks.set(desk, clock);
+      await desk.setTimezone("Europe/Warsaw");
+      return desk;
+    }
+
+    it("DAILY zoneless due stays at local 09:00 across spring-forward and fall-back", async () => {
+      const desk = await openTz();
+      const spring = await desk.tasks.taskCreate("human:patryk", {
+        title: "Daily spring",
+        body: "",
+        due: "2026-03-27T09:00:00",
+        recur: "FREQ=DAILY",
+      });
+      const s = await chain(desk, spring.id, [
+        "2026-03-27T09:00:00.000Z",
+        "2026-03-28T09:00:00.000Z",
+        "2026-03-29T09:00:00.000Z",
+        "2026-03-30T09:00:00.000Z",
+      ]);
+      expect(s.map((x) => x.due)).toEqual([
+        "2026-03-28T09:00:00",
+        "2026-03-29T09:00:00",
+        "2026-03-30T09:00:00",
+        "2026-03-31T09:00:00",
+      ]);
+
+      const fall = await desk.tasks.taskCreate("human:patryk", {
+        title: "Daily fall",
+        body: "",
+        due: "2026-10-23T09:00:00",
+        recur: "FREQ=DAILY",
+      });
+      const f = await chain(desk, fall.id, [
+        "2026-10-23T09:00:00.000Z",
+        "2026-10-24T09:00:00.000Z",
+        "2026-10-25T09:00:00.000Z",
+        "2026-10-26T09:00:00.000Z",
+      ]);
+      expect(f.map((x) => x.due)).toEqual([
+        "2026-10-24T09:00:00",
+        "2026-10-25T09:00:00",
+        "2026-10-26T09:00:00",
+        "2026-10-27T09:00:00",
+      ]);
+    });
+
+    it("WEEKLY and MONTHLY zoneless due stay at local 09:00 across both DST transitions", async () => {
+      const desk = await openTz();
+      const weekly = await desk.tasks.taskCreate("human:patryk", {
+        title: "Weekly",
+        body: "",
+        due: "2026-03-20T09:00:00",
+        recur: "FREQ=WEEKLY",
+      });
+      const w = await chain(desk, weekly.id, [
+        "2026-03-20T09:00:00.000Z",
+        "2026-03-27T09:00:00.000Z",
+        "2026-04-03T09:00:00.000Z",
+      ]);
+      expect(w.map((x) => x.due)).toEqual([
+        "2026-03-27T09:00:00",
+        "2026-04-03T09:00:00",
+        "2026-04-10T09:00:00",
+      ]);
+
+      const weeklyFall = await desk.tasks.taskCreate("human:patryk", {
+        title: "Weekly fall",
+        body: "",
+        due: "2026-10-16T09:00:00",
+        recur: "FREQ=WEEKLY",
+      });
+      const wf = await chain(desk, weeklyFall.id, [
+        "2026-10-16T09:00:00.000Z",
+        "2026-10-23T09:00:00.000Z",
+        "2026-10-30T09:00:00.000Z",
+      ]);
+      expect(wf.map((x) => x.due)).toEqual([
+        "2026-10-23T09:00:00",
+        "2026-10-30T09:00:00",
+        "2026-11-06T09:00:00",
+      ]);
+
+      const monthly = await desk.tasks.taskCreate("human:patryk", {
+        title: "Monthly",
+        body: "",
+        due: "2026-02-15T09:00:00",
+        recur: "FREQ=MONTHLY",
+      });
+      const m = await chain(desk, monthly.id, [
+        "2026-02-15T09:00:00.000Z",
+        "2026-03-15T09:00:00.000Z",
+        "2026-04-15T09:00:00.000Z",
+      ]);
+      expect(m.map((x) => x.due)).toEqual([
+        "2026-03-15T09:00:00",
+        "2026-04-15T09:00:00",
+        "2026-05-15T09:00:00",
+      ]);
+
+      const monthlyFall = await desk.tasks.taskCreate("human:patryk", {
+        title: "Monthly fall",
+        body: "",
+        due: "2026-09-15T09:00:00",
+        recur: "FREQ=MONTHLY",
+      });
+      const mf = await chain(desk, monthlyFall.id, [
+        "2026-09-15T09:00:00.000Z",
+        "2026-10-15T09:00:00.000Z",
+        "2026-11-15T09:00:00.000Z",
+      ]);
+      expect(mf.map((x) => x.due)).toEqual([
+        "2026-10-15T09:00:00",
+        "2026-11-15T09:00:00",
+        "2026-12-15T09:00:00",
+      ]);
+    });
+
+    it("date-only due with zoneless local remind_at keeps both local across DST, and zoneless remind_at anchor too", async () => {
+      const desk = await openTz();
+      const t = await desk.tasks.taskCreate("human:patryk", {
+        title: "Date-only due + local reminder",
+        body: "",
+        due: "2026-03-28",
+        remind_at: "2026-03-27T18:00",
+        recur: "FREQ=DAILY",
+      });
+      const r = await chain(desk, t.id, [
+        "2026-03-28T12:00:00.000Z",
+        "2026-03-29T12:00:00.000Z",
+        "2026-03-30T12:00:00.000Z",
+      ]);
+      expect(r.map((x) => [x.due, x.remind_at])).toEqual([
+        ["2026-03-29", "2026-03-28T18:00:00"],
+        ["2026-03-30", "2026-03-29T18:00:00"],
+        ["2026-03-31", "2026-03-30T18:00:00"],
+      ]);
+
+      const fall = await desk.tasks.taskCreate("human:patryk", {
+        title: "Date-only due + local reminder fall",
+        body: "",
+        due: "2026-10-24",
+        remind_at: "2026-10-23T18:00",
+        recur: "FREQ=DAILY",
+      });
+      const rf = await chain(desk, fall.id, [
+        "2026-10-24T12:00:00.000Z",
+        "2026-10-25T12:00:00.000Z",
+        "2026-10-26T12:00:00.000Z",
+      ]);
+      expect(rf.map((x) => [x.due, x.remind_at])).toEqual([
+        ["2026-10-25", "2026-10-24T18:00:00"],
+        ["2026-10-26", "2026-10-25T18:00:00"],
+        ["2026-10-27", "2026-10-26T18:00:00"],
+      ]);
+
+      // remind_at-only anchor (no due), zoneless
+      const rem = await desk.tasks.taskCreate("human:patryk", {
+        title: "Reminder only",
+        body: "",
+        remind_at: "2026-03-27T09:00",
+        recur: "FREQ=DAILY",
+      });
+      const rr = await chain(desk, rem.id, [
+        "2026-03-27T09:00:00.000Z",
+        "2026-03-28T09:00:00.000Z",
+        "2026-03-29T09:00:00.000Z",
+      ]);
+      expect(rr.map((x) => x.remind_at)).toEqual([
+        "2026-03-28T09:00:00",
+        "2026-03-29T09:00:00",
+        "2026-03-30T09:00:00",
+      ]);
+    });
+
+    it("preserves the intended wall-clock for local times in a DST gap or overlap across steps", async () => {
+      const desk = await openTz();
+      // 02:30 does not exist on 2026-03-29 (gap) -> fires at 03:30 CEST, but the stored wall time stays 02:30.
+      const gap = await desk.tasks.taskCreate("human:patryk", {
+        title: "Gap series",
+        body: "",
+        due: "2026-03-28T02:30",
+        recur: "FREQ=DAILY",
+      });
+      const g = await chain(desk, gap.id, [
+        "2026-03-28T09:00:00.000Z",
+        "2026-03-29T09:00:00.000Z",
+        "2026-03-30T09:00:00.000Z",
+      ]);
+      expect(g.map((x) => x.due)).toEqual([
+        "2026-03-29T02:30:00",
+        "2026-03-30T02:30:00",
+        "2026-03-31T02:30:00",
+      ]);
+
+      // 02:30 occurs twice on 2026-10-25 (overlap); stored wall time stays 02:30.
+      const overlap = await desk.tasks.taskCreate("human:patryk", {
+        title: "Overlap series",
+        body: "",
+        due: "2026-10-24T02:30",
+        recur: "FREQ=DAILY",
+      });
+      const o = await chain(desk, overlap.id, [
+        "2026-10-24T09:00:00.000Z",
+        "2026-10-25T09:00:00.000Z",
+        "2026-10-26T09:00:00.000Z",
+      ]);
+      expect(o.map((x) => x.due)).toEqual([
+        "2026-10-25T02:30:00",
+        "2026-10-26T02:30:00",
+        "2026-10-27T02:30:00",
+      ]);
     });
   });
 });
