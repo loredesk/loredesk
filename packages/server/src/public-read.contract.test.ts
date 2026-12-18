@@ -12,6 +12,7 @@ import {
   GraphLastNightOutputSchema,
   GraphOutputSchema,
   hashActorToken,
+  onConflictTarget,
   openDatabase,
   PUBLIC_READ_ONLY_MESSAGE,
   PUBLIC_READ_TOOLS,
@@ -4519,13 +4520,13 @@ describe("public-read auth mode contract tests", () => {
     await storage.run(
       `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
        VALUES ('secret/vault', 999, 0, ?, 50, 0.9)
-       ON CONFLICT(concept_id) DO UPDATE SET reads = 999, cited_by_tasks = 50, last_read_at = excluded.last_read_at`,
+       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET reads = 999, cited_by_tasks = 50, last_read_at = excluded.last_read_at`,
       [clock.now()],
     );
     await storage.run(
       `INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience)
        VALUES ('public/guide', 10, 0, ?, 0, 0.5)
-       ON CONFLICT(concept_id) DO UPDATE SET reads = 10, last_read_at = excluded.last_read_at`,
+       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET reads = 10, last_read_at = excluded.last_read_at`,
       [clock.now()],
     );
 

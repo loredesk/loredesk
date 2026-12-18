@@ -16,6 +16,7 @@ import {
   type InboxResult,
   importFiles,
   type OrientResult,
+  onConflictTarget,
   openDatabase,
   type ProjectSummary,
   type RandomBytes,
@@ -2236,11 +2237,11 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     await desk.flushReadStats();
     await storage.run(
       `INSERT INTO concept_stats (concept_id, salience) VALUES ('finance/cold-secret', 0.1)
-       ON CONFLICT(concept_id) DO UPDATE SET salience = 0.1`,
+       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET salience = 0.1`,
     );
     await storage.run(
       `INSERT INTO concept_stats (concept_id, salience) VALUES ('notes/cold-public', 0.15)
-       ON CONFLICT(concept_id) DO UPDATE SET salience = 0.15`,
+       ON CONFLICT ${onConflictTarget(storage.dialect, "concept_id")} DO UPDATE SET salience = 0.15`,
     );
 
     // Advance 45 days so stale/cold concepts exceed 30-day age threshold

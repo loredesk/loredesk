@@ -7,6 +7,7 @@ import {
   expireExpiredSleepsInScope,
   type SleepLimits,
 } from "../sleep/sleep-service.js";
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import {
   DEFAULT_SCHEDULER_TICK_MS,
@@ -61,7 +62,7 @@ export interface SchedulerTickResult {
 async function upsertSetting(tx: Storage, key: string, value: string, now: string): Promise<void> {
   await tx.run(
     `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     [key, value, now],
   );
 }

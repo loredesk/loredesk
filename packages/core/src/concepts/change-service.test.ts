@@ -316,7 +316,10 @@ describe("concept_stats: read counting and cited_by_tasks", () => {
   }
 
   async function statsFor(id: string): Promise<StatsRow | undefined> {
-    return desk.storage.get<StatsRow>("SELECT * FROM concept_stats WHERE concept_id = ?", [id]);
+    return desk.storage.get<StatsRow>(
+      "SELECT concept_id, reads, reads_since_sleep, last_read_at, cited_by_tasks, salience FROM concept_stats WHERE concept_id = ?",
+      [id],
+    );
   }
 
   it("increments reads, reads_since_sleep and last_read_at without creating versions or events", async () => {

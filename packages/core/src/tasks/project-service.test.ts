@@ -36,7 +36,7 @@ describe("ProjectService.projectCreate", () => {
       links: ["company/pricing"],
       project: { state: "active", owner: "human:patryk", kinds: ["epic", "story", "task"] },
     });
-    expect(await desk.storage.get("SELECT * FROM projects")).toEqual({
+    expect(await desk.storage.get("SELECT concept_id, state, owner, kinds FROM projects")).toEqual({
       concept_id: "projects/acme-q1-deal",
       state: "active",
       owner: "human:patryk",

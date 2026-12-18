@@ -1,3 +1,4 @@
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { foldDiacritics } from "./fold.js";
 import { normalizeText } from "./query.js";
@@ -37,7 +38,7 @@ export async function indexConcept(
       return;
     }
     await tx.run(
-      "INSERT INTO concept_search (concept_id) VALUES (?) ON CONFLICT (concept_id) DO NOTHING RETURNING rid",
+      `INSERT INTO concept_search (concept_id) VALUES (?) ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO NOTHING RETURNING rid`,
       [id],
     );
     const idText = normalizeText(id);
@@ -57,7 +58,7 @@ export async function indexConcept(
          || setweight(to_tsvector('simple', ?), 'C')
          || setweight(to_tsvector('simple', ?), 'D')
        )
-       ON CONFLICT (concept_id) DO UPDATE SET
+       ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET
          id_text = excluded.id_text,
          title_text = excluded.title_text,
          description_text = excluded.description_text,

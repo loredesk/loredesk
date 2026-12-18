@@ -1,6 +1,7 @@
 import { type AclVisibility, canReadTask } from "../acl/index.js";
 import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { syncTaskTimeMarkers } from "../tasks/reminder-markers.js";
 import { isFinished } from "../tasks/state.js";
@@ -285,7 +286,7 @@ export async function syncProject(
   if (project.owner !== undefined) await ensureActor(tx, project.owner, at);
   await tx.run(
     `INSERT INTO projects (concept_id, state, owner, kinds) VALUES (?, ?, ?, ?)
-     ON CONFLICT(concept_id) DO UPDATE SET state = excluded.state, owner = excluded.owner,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET state = excluded.state, owner = excluded.owner,
        kinds = excluded.kinds`,
     [id, project.state, project.owner ?? null, JSON.stringify(project.kinds)],
   );
@@ -327,7 +328,7 @@ export async function syncTask(
     `INSERT INTO tasks (concept_id, project_id, state, assignee, created_by, kind, parent_id, blocks,
        priority, due_at, remind_at, recur, refs, lease_owner, lease_until, result)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(concept_id) DO UPDATE SET project_id = excluded.project_id, state = excluded.state,
+     ON CONFLICT ${onConflictTarget(tx.dialect, "concept_id")} DO UPDATE SET project_id = excluded.project_id, state = excluded.state,
        assignee = excluded.assignee, created_by = excluded.created_by, kind = excluded.kind,
        parent_id = excluded.parent_id, blocks = excluded.blocks, priority = excluded.priority,
        due_at = excluded.due_at, remind_at = excluded.remind_at, recur = excluded.recur,

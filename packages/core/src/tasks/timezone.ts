@@ -1,4 +1,5 @@
 import { LoredeskError } from "../errors.js";
+import { onConflictTarget } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 
 /** `desk_settings` key storing the optional IANA desk timezone (e.g. `"Europe/Warsaw"`). */
@@ -141,7 +142,7 @@ export async function setDeskTimezone(db: Storage, value: string, now: string): 
   const normalized = validateDeskTimezone(value);
   await db.run(
     `INSERT INTO desk_settings (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+     ON CONFLICT ${onConflictTarget(db.dialect, "key")} DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     [DESK_TIMEZONE_SETTING_KEY, normalized, now],
   );
   return normalized;

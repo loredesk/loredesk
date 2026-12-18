@@ -36,6 +36,22 @@ export interface PostgresStorageOptions {
   lockTimeoutMs?: number;
   /** Optional PostgreSQL `statement_timeout` in milliseconds. */
   statementTimeoutMs?: number;
+  /**
+   * Optional tenant identifier applied via transaction-local `set_config('app.tenant_id', $1, true)`.
+   * - `undefined` defaults to `"default"` for single-tenant compatibility.
+   * - `null` skips setting `app.tenant_id` (for admin DDL handles or fail-closed RLS tests).
+   * - non-empty string (without NUL bytes) scopes all queries and transactions to that tenant.
+   */
+  tenantId?: string | null;
+}
+
+function normalizeTenantId(tenantId: string | null | undefined): string | null {
+  if (tenantId === undefined) return "default";
+  if (tenantId === null) return null;
+  if (tenantId.length === 0 || tenantId.includes("\0")) {
+    throw new RangeError("PostgreSQL tenantId must be non-empty and contain no NUL bytes");
+  }
+  return tenantId;
 }
 
 function normalizeTimeoutMs(name: string, value: number): number {
@@ -123,6 +139,8 @@ function extractLastInsertRowid(
  * Standalone reads/writes run directly on the pool under PostgreSQL MVCC.
  */
 export function openPostgresStorage(options: PostgresStorageOptions = {}): Storage {
+  const effectiveTenantId = normalizeTenantId(options.tenantId);
+
   const poolConfig: PoolConfig = {
     types: createPostgresTypeParsers(),
   };
@@ -172,6 +190,37 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
 
   function assertOpen(): void {
     if (closed) throw new Error("Storage is closed");
+  }
+
+  async function withTenantClient<T>(
+    tenantId: string,
+    fn: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    const client = await pool.connect();
+    let destroyClient = false;
+    try {
+      try {
+        await client.query("BEGIN");
+        await client.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      } catch (error) {
+        destroyClient = true;
+        throw error;
+      }
+      try {
+        const value = await fn(client);
+        await client.query("COMMIT");
+        return value;
+      } catch (error) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
+        throw error;
+      }
+    } finally {
+      client.release(destroyClient || undefined);
+    }
   }
 
   async function runOnPool(sql: string, params?: readonly SqlValue[]): Promise<RunResult> {
@@ -333,21 +382,49 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
 
   return {
     dialect: "postgres",
-    run: (sql, params) => runOnPool(sql, params),
+    run: async (sql, params) => {
+      assertOpen();
+      if (effectiveTenantId === null) {
+        return runOnPool(sql, params);
+      }
+      return withTenantClient(effectiveTenantId, (client) => runOnClient(client, sql, params));
+    },
     all: async <T>(sql: string, params?: readonly SqlValue[]): Promise<T[]> => {
       assertOpen();
-      const result = await pool.query(translatePlaceholders(sql), normalizePostgresParams(params));
-      return result.rows as T[];
+      const translated = translatePlaceholders(sql);
+      const values = normalizePostgresParams(params);
+      if (effectiveTenantId === null) {
+        const result = await pool.query(translated, values);
+        return result.rows as T[];
+      }
+      return withTenantClient(effectiveTenantId, async (client) => {
+        const result = await client.query(translated, values);
+        return result.rows as T[];
+      });
     },
     get: async <T>(sql: string, params?: readonly SqlValue[]): Promise<T | undefined> => {
       assertOpen();
-      const result = await pool.query(translatePlaceholders(sql), normalizePostgresParams(params));
-      return result.rows[0] as T | undefined;
+      const translated = translatePlaceholders(sql);
+      const values = normalizePostgresParams(params);
+      if (effectiveTenantId === null) {
+        const result = await pool.query(translated, values);
+        return result.rows[0] as T | undefined;
+      }
+      return withTenantClient(effectiveTenantId, async (client) => {
+        const result = await client.query(translated, values);
+        return result.rows[0] as T | undefined;
+      });
     },
     exec: (sql) =>
       enqueue(async () => {
         assertOpen();
-        await pool.query(sql);
+        if (effectiveTenantId === null) {
+          await pool.query(sql);
+          return;
+        }
+        await withTenantClient(effectiveTenantId, async (client) => {
+          await client.query(sql);
+        });
       }),
     transaction: <T>(fn: (tx: Storage) => Promise<T>): Promise<T> =>
       enqueue(async () => {
@@ -364,6 +441,11 @@ export function openPostgresStorage(options: PostgresStorageOptions = {}): Stora
         try {
           try {
             await client.query("BEGIN");
+            if (effectiveTenantId !== null) {
+              await client.query("SELECT set_config('app.tenant_id', $1, true)", [
+                effectiveTenantId,
+              ]);
+            }
           } catch (error) {
             destroyClient = true;
             throw error;
