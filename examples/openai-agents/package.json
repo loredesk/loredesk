@@ -1,0 +1,22 @@
+{
+  "name": "loredesk-example-openai-agents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "start": "node --experimental-strip-types src/agent.ts",
+    "smoke": "node --experimental-strip-types src/smoke.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@openai/agents": "^0.23.2",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "~6.0.3"
+  }
+}
