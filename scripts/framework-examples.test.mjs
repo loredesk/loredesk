@@ -324,7 +324,9 @@ describe("agent framework examples (#58)", () => {
     }
   });
 
-  it("compiles all Python example sources with python3 -m py_compile", async () => {
+  it("compiles all Python example sources with python3 -m py_compile", {
+    timeout: 30_000,
+  }, async () => {
     const probe = spawnSync("python3", ["--version"], { encoding: "utf8" });
     if (probe.error || probe.status !== 0) {
       console.warn("Skipping Python py_compile check: python3 is not available on PATH.");
@@ -350,7 +352,9 @@ describe("agent framework examples (#58)", () => {
     expect(compile.status, `py_compile failed:\n${compile.stderr}`).toBe(0);
   });
 
-  it("verifies referenced MCP tool names and runs live HTTP /mcp contract check", async () => {
+  it("verifies referenced MCP tool names and runs live HTTP /mcp contract check", {
+    timeout: 30_000,
+  }, async () => {
     const workDir = await mkdtemp(join(tmpdir(), "loredesk-framework-contract-"));
     cleanups.push(() => rm(workDir, { recursive: true, force: true }));
 

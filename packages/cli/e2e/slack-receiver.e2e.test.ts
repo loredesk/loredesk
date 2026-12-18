@@ -131,6 +131,19 @@ async function waitFor<T>(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
 
+async function readReceiverStateThreads(
+  statePath: string,
+): Promise<Record<string, string> | undefined> {
+  try {
+    const parsed = JSON.parse(await readFile(statePath, "utf8")) as {
+      threads?: Record<string, string>;
+    };
+    return parsed.threads;
+  } catch {
+    return undefined;
+  }
+}
+
 describe("examples/slack-receiver", () => {
   const cleanups: (() => Promise<void>)[] = [];
 
@@ -345,10 +358,11 @@ describe("examples/slack-receiver", () => {
     expect(posted.text).toContain("Reply in this thread to answer and complete this task.");
 
     // Verify mapping was persisted in state file.
-    const stateJson = JSON.parse(await readFile(statePath, "utf8")) as {
-      threads: Record<string, string>;
-    };
-    expect(stateJson.threads[`${slackChannel}:${posted.returnedTs}`]).toBe(askTask.id);
+    const threadKey = `${slackChannel}:${posted.returnedTs}`;
+    const mappedTaskId = await waitFor(
+      async () => (await readReceiverStateThreads(statePath))?.[threadKey],
+    );
+    expect(mappedTaskId).toBe(askTask.id);
 
     // Helper to send signed Slack event_callback payloads.
     const postSlackEvent = async (bodyObj: Record<string, unknown>, tsOverride?: number) => {
@@ -705,10 +719,11 @@ describe("examples/slack-receiver", () => {
   });
 
   it("enforces allowed users / team id, handles pre-claimed and already-done tasks, and runs under strip-types", async () => {
-    const { deskServer, receiver, slack, slackSigningSecret, slackChannel } = await setupHarness({
-      slackAllowedUsers: ["U_ALLOWED"],
-      slackTeamId: "T_EXPECTED",
-    });
+    const { deskServer, receiver, slack, statePath, slackSigningSecret, slackChannel } =
+      await setupHarness({
+        slackAllowedUsers: ["U_ALLOWED"],
+        slackTeamId: "T_EXPECTED",
+      });
 
     const own = await deskServer.desk.tasks.taskCreate("agent:ops", {
       title: "Run migration",
@@ -726,6 +741,12 @@ describe("examples/slack-receiver", () => {
     const posted = await waitFor(() =>
       slack.messages.length === 1 ? slack.messages[0] : undefined,
     );
+    // Wait until the receiver has persisted the thread mapping before sending replies.
+    const mappedTaskId = await waitFor(
+      async () =>
+        (await readReceiverStateThreads(statePath))?.[`${slackChannel}:${posted.returnedTs}`],
+    );
+    expect(mappedTaskId).toBe(ask.id);
 
     // Pre-claim the task as human:local before Slack reply arrives.
     await deskServer.desk.tasks.taskClaim("human:local", { id: ask.id });
