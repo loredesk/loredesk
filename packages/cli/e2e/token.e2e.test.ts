@@ -81,10 +81,13 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
 
     expect(server.banner).toContain("Auth:     token (Bearer token required)");
 
-    // Health endpoint stays unauthenticated and reports auth mode = "token"
+    // Health endpoint stays unauthenticated and reports opaque desk_id + auth mode (never db path)
     const healthRes = await fetch(`${server.url}/api/v1/health`);
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toMatchObject({ ok: true, auth: "token" });
+    const tokenHealth = (await healthRes.json()) as Record<string, unknown>;
+    expect(tokenHealth).toMatchObject({ ok: true, auth: "token" });
+    expect(tokenHealth.desk_id).toMatch(/^desk_[0-9a-f]{32}$/);
+    expect("db" in tokenHealth).toBe(false);
 
     // 1. REST without Authorization (including with spoofed X-Loredesk-Actor) -> 401 UNAUTHORIZED
     await expectUnauthorized(await fetch(`${server.url}/api/v1/concepts`));
@@ -216,7 +219,10 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
 
     const healthRes = await fetch(`${server.url}/api/v1/health`);
     expect(healthRes.status).toBe(200);
-    expect(await healthRes.json()).toMatchObject({ ok: true, auth: "token" });
+    const envHealth = (await healthRes.json()) as Record<string, unknown>;
+    expect(envHealth).toMatchObject({ ok: true, auth: "token" });
+    expect(envHealth.desk_id).toMatch(/^desk_[0-9a-f]{32}$/);
+    expect("db" in envHealth).toBe(false);
 
     await expectUnauthorized(await fetch(`${server.url}/api/v1/concepts`));
   });
@@ -251,12 +257,13 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
       "Auth:     public-read (anonymous read-only; writes require Bearer token)",
     );
 
-    // Health shows auth: "public-read" and hides db for anonymous, includes db for valid token
+    // Health shows auth: "public-read" and opaque desk_id without db for both anonymous and valid token
     const anonHealth = (await (await fetch(`${server.url}/api/v1/health`)).json()) as Record<
       string,
       unknown
     >;
-    expect(anonHealth).toEqual({ ok: true, auth: "public-read" });
+    expect(anonHealth).toMatchObject({ ok: true, auth: "public-read" });
+    expect(anonHealth.desk_id).toMatch(/^desk_[0-9a-f]{32}$/);
     expect("db" in anonHealth).toBe(false);
 
     const authedHealth = (await (
@@ -264,7 +271,12 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
         headers: { authorization: `Bearer ${validToken}` },
       })
     ).json()) as Record<string, unknown>;
-    expect(authedHealth).toMatchObject({ ok: true, auth: "public-read", db: dbPath });
+    expect(authedHealth).toEqual({
+      ok: true,
+      desk_id: anonHealth.desk_id,
+      auth: "public-read",
+    });
+    expect("db" in authedHealth).toBe(false);
 
     // Anonymous read -> 200
     const anonConceptsRes = await fetch(`${server.url}/api/v1/concepts`);

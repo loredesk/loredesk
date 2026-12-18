@@ -238,24 +238,29 @@ describe("public-read auth mode contract tests", () => {
       authMode: "public-read",
     });
 
-    // 1. Health hides db path for anonymous, exposes it for valid Bearer token
+    const deskId = await desk.getDeskId();
+    // 1. Health exposes opaque desk_id and never exposes db path (anonymous or authenticated)
     const anonHealthRes = await app.request("/api/v1/health", {
       headers: { host: "public.example.com", "x-forwarded-for": "203.0.113.10" },
     });
     expect(anonHealthRes.status).toBe(200);
     const anonHealth = (await anonHealthRes.json()) as Record<string, unknown>;
-    expect(anonHealth).toEqual({ ok: true, auth: "public-read" });
+    expect(anonHealth).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
     expect("db" in anonHealth).toBe(false);
+    expect(JSON.stringify(anonHealth)).not.toContain("/var/private/company-lore.db");
 
     const authedHealthRes = await app.request("/api/v1/health", {
       headers: { authorization: `Bearer ${ownerToken}` },
     });
     expect(authedHealthRes.status).toBe(200);
-    expect(await authedHealthRes.json()).toEqual({
+    const authedHealth = (await authedHealthRes.json()) as Record<string, unknown>;
+    expect(authedHealth).toEqual({
       ok: true,
-      db: "/var/private/company-lore.db",
+      desk_id: deskId,
       auth: "public-read",
     });
+    expect("db" in authedHealth).toBe(false);
+    expect(JSON.stringify(authedHealth)).not.toContain("/var/private/company-lore.db");
 
     // 2. Non-loopback Host and proxy headers are allowed; non-JSON Content-Type still gets 415
     const badCtRes = await app.request("/api/v1/tasks", {
@@ -701,10 +706,15 @@ describe("public-read auth mode contract tests", () => {
     }
 
     // Many anonymous /api/v1/health requests never 429 and do not consume the API bucket
+    const rateLimitDeskId = await desk.getDeskId();
     for (let i = 0; i < 10; i++) {
       const healthRes = await app.request("/api/v1/health");
       expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toEqual({ ok: true, auth: "public-read" });
+      expect(await healthRes.json()).toEqual({
+        ok: true,
+        desk_id: rateLimitDeskId,
+        auth: "public-read",
+      });
     }
     expect((await app.request("/api/v1/health", { method: "HEAD" })).status).toBe(200);
 
@@ -731,7 +741,11 @@ describe("public-read auth mode contract tests", () => {
     for (let i = 0; i < 5; i++) {
       const healthRes = await app.request("/api/v1/health");
       expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toEqual({ ok: true, auth: "public-read" });
+      expect(await healthRes.json()).toEqual({
+        ok: true,
+        desk_id: rateLimitDeskId,
+        auth: "public-read",
+      });
     }
     expect((await app.request("/")).status).toBe(200);
     expect((await app.request("/assets/app.js")).status).toBe(200);
@@ -1515,6 +1529,7 @@ describe("public-read auth mode contract tests", () => {
     // Sanity check: table must cover every REST GET route in the canonical list
     expect(new Set(restCases.map((c) => c.route))).toEqual(new Set(ALL_REST_GET_ROUTE_KEYS));
 
+    const serverDeskId = await server.desk.getDeskId();
     for (const tc of restCases) {
       const res = await fetch(`${server.url}${tc.path}`);
       expect(res.status, `GET ${tc.path}`).toBe(tc.expectedStatus);
@@ -1524,6 +1539,16 @@ describe("public-read auth mode contract tests", () => {
         bodyText,
         tc.echoesRequestedDraftId ? NON_ECHOED_SECRET_MARKERS : ALL_SECRET_MARKERS,
       );
+      if (tc.route === "health") {
+        const parsedHealth = JSON.parse(bodyText) as Record<string, unknown>;
+        expect(parsedHealth).toEqual({
+          ok: true,
+          desk_id: serverDeskId,
+          auth: "public-read",
+        });
+        expect("db" in parsedHealth).toBe(false);
+        expect(bodyText).not.toContain(server.dbPath);
+      }
     }
 
     // Verify specific structural guarantees on REST responses

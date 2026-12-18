@@ -15,6 +15,7 @@ import {
   LoredeskError,
   openDesk,
   parseActorId,
+  readDeskIdFromFile,
   type SleepStatus,
   validateAclAccess,
   validateDeskTimezone,
@@ -37,7 +38,6 @@ import {
   formatDbMismatchError,
   formatRejectedTokenError,
   formatUnverifiedDbNote,
-  isSameDatabasePath,
   normalizeBaseUrl,
   type RollbackConnectTokenStatus,
   resolveCustomDbPath,
@@ -684,22 +684,64 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         const parsedBaseUrl = new URL(baseUrl);
         const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
 
-        // Pre-check which database the desk at --url actually uses before opening/creating
+        if (localDbPath === ":memory:") {
+          throw new Error(
+            formatDbMismatchError({
+              actor: normalizedActor,
+              baseUrl,
+              localDbPath,
+              reason: "memory",
+              rotate: flags.rotate,
+              ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+            }),
+          );
+        }
+
+        assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+
+        // Pre-check which database the desk at --url actually serves before opening/creating
         // any local SQLite file or rotating an existing token in the wrong database.
         // Use manual redirects so 3xx responses stay inconclusive instead of producing false decisions.
         const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
           redirect: "manual",
         });
         let dbConfirmed = false;
-        if (health?.db !== undefined) {
-          const sameDb = await isSameDatabasePath(localDbPath, health.db);
-          if (!sameDb) {
+        // A missing local database can never be the desk's database, so refuse even when
+        // the health probe is inconclusive (never create a new database file here).
+        const local = readDeskIdFromFile(localDbPath);
+        if (local.status === "missing") {
+          throw new Error(
+            formatDbMismatchError({
+              actor: normalizedActor,
+              baseUrl,
+              localDbPath,
+              reason: "missing",
+              rotate: flags.rotate,
+              ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+            }),
+          );
+        }
+        if (health?.desk_id !== undefined) {
+          if (local.status === "error") {
             throw new Error(
               formatDbMismatchError({
                 actor: normalizedActor,
                 baseUrl,
                 localDbPath,
-                serverDbPath: health.db,
+                reason: "unreadable",
+                detail: local.message,
+                rotate: flags.rotate,
+                ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+              }),
+            );
+          }
+          if (local.status !== "found" || local.deskId !== health.desk_id) {
+            throw new Error(
+              formatDbMismatchError({
+                actor: normalizedActor,
+                baseUrl,
+                localDbPath,
+                reason: "mismatch",
                 rotate: flags.rotate,
                 ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
               }),

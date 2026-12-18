@@ -379,6 +379,15 @@ export {
   type SleepStatus,
 } from "./sleep/sleep-service.js";
 export {
+  DESK_ID_PATTERN,
+  DESK_ID_SETTING_KEY,
+  ensureDeskId,
+  generateDeskId,
+  type ReadDeskIdFileResult,
+  readDeskId,
+  readDeskIdFromFile,
+} from "./storage/desk-id.js";
+export {
   loadBundledMigrations,
   type Migration,
   type MigrationStep,

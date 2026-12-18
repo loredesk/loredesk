@@ -323,6 +323,6 @@ export interface TagOutput {
 
 export interface HealthOutput {
   ok: boolean;
-  db?: string;
+  desk_id?: string;
   auth: "local" | "token" | "public-read";
 }

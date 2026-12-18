@@ -180,10 +180,17 @@ describe("@loredesk/ui", () => {
           headers: { "content-type": "application/json" },
         });
       }
-      return new Response(JSON.stringify({ ok: true, db: "./lore.db", auth: "local" }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          desk_id: "desk_0123456789abcdef0123456789abcdef",
+          auth: "local",
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
     }) as typeof globalThis.fetch;
 
     try {
@@ -191,7 +198,11 @@ describe("@loredesk/ui", () => {
       const tagRes = await api.createTag("v1-release");
       const healthRes = await api.health();
       expect(tagRes).toEqual({ name: "v1-release", change: "c-9" });
-      expect(healthRes).toEqual({ ok: true, db: "./lore.db", auth: "local" });
+      expect(healthRes).toEqual({
+        ok: true,
+        desk_id: "desk_0123456789abcdef0123456789abcdef",
+        auth: "local",
+      });
       expect(calls).toEqual([
         { method: "POST", url: "http://127.0.0.1:4747/api/v1/tags" },
         { method: "GET", url: "http://127.0.0.1:4747/api/v1/health" },
@@ -295,10 +306,17 @@ describe("@loredesk/ui", () => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
       recorded.push({ url, headers: { ...headers } });
       if (url.endsWith("/api/v1/health")) {
-        return new Response(JSON.stringify({ ok: true, db: "./lore.db", auth: "token" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            desk_id: "desk_0123456789abcdef0123456789abcdef",
+            auth: "token",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
       }
       if (headers.authorization === "Bearer ld_revoked") {
         return new Response(
@@ -362,15 +380,22 @@ describe("@loredesk/ui", () => {
     }
   });
 
-  it("handles public-read health without db and invokes onPublicReadOnly on 403 PUBLIC_READ_ONLY", async () => {
+  it("handles public-read health with desk_id and invokes onPublicReadOnly on 403 PUBLIC_READ_ONLY", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/api/v1/health")) {
-        return new Response(JSON.stringify({ ok: true, auth: "public-read" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            desk_id: "desk_0123456789abcdef0123456789abcdef",
+            auth: "public-read",
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        );
       }
       if (init?.method === "POST") {
         return new Response(
@@ -394,7 +419,11 @@ describe("@loredesk/ui", () => {
         onPublicReadOnly: (err) => readOnlyErrors.push(err),
       });
       const health = await anonApi.health();
-      expect(health).toEqual({ ok: true, auth: "public-read" });
+      expect(health).toEqual({
+        ok: true,
+        desk_id: "desk_0123456789abcdef0123456789abcdef",
+        auth: "public-read",
+      });
       await expect(anonApi.createTag("v1")).rejects.toThrow(ApiError);
       expect(readOnlyErrors).toHaveLength(1);
       expect(readOnlyErrors[0]?.status).toBe(403);

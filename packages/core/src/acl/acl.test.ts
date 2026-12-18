@@ -366,9 +366,10 @@ describe("AclService & migration 015_acl", () => {
       clock.now(),
     ]);
 
-    const applied = await migrate(pre, all, clock.now);
+    const upTo015 = all.filter((m) => m.id <= "015_acl");
+    const applied = await migrate(pre, upTo015, clock.now);
     expect(applied).toEqual(["015_acl"]);
-    expect(await migrate(pre, all, clock.now)).toEqual([]);
+    expect(await migrate(pre, upTo015, clock.now)).toEqual([]);
 
     // No rows backfilled
     const count = await pre.get<{ n: number }>("SELECT COUNT(*) AS n FROM acl");

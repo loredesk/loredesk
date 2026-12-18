@@ -95,7 +95,10 @@ describe("loredesk packed CLI e2e", () => {
     expect(spaRes.headers.get("content-type")).toContain("text/html");
 
     const restClient = createClient({ baseUrl: liveServer.url, actor: "human:e2e" });
-    expect(await restClient.health()).toMatchObject({ ok: true });
+    const health = await restClient.health();
+    expect(health).toMatchObject({ ok: true, auth: "local" });
+    expect(health.desk_id).toMatch(/^desk_[0-9a-f]{32}$/);
+    expect("db" in health).toBe(false);
     const graphOut = await restClient.graph();
     expect(graphOut.nodes.map((n) => n.id)).toContain("company/pricing");
     const pricing = await restClient.readConcept("company/pricing");
