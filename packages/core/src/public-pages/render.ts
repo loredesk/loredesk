@@ -1,5 +1,14 @@
 import type { Concept } from "../concepts/types.js";
 import { isValidConceptId } from "../ids.js";
+import {
+  BADGE_SVG_HEIGHT,
+  BADGE_SVG_PATH,
+  BADGE_SVG_WIDTH,
+  PUBLIC_BUNDLE_PATH,
+  PUBLIC_EMBED_PATH,
+  type PublicBadgeTheme,
+  renderEmbedSnippets,
+} from "./badge.js";
 import { escapeHtml, escapeXml } from "./escape.js";
 import { buildPageDescription, renderMarkdownToHtml } from "./markdown.js";
 
@@ -79,8 +88,93 @@ const PAGE_CSS = [
   ".slug{font-size:.85rem;color:var(--muted);margin-left:.5rem}",
   ".desc{display:block;font-size:.9rem;color:var(--muted);margin-top:.15rem}",
   ".notice{padding:.75rem 1rem;border:1px solid var(--border);border-radius:6px;color:var(--muted);margin:1rem 0}",
+  "details.share-box{margin-top:2rem;padding:.75rem 1rem;border:1px solid var(--border);border-radius:8px;font-size:.9rem}",
+  "details.share-box summary{cursor:pointer;font-weight:600;color:var(--fg)}",
+  "details.share-box .share-body{margin-top:.85rem}",
+  "details.share-box h3{font-size:.85rem;margin:.85rem 0 .35rem;color:var(--muted);text-transform:uppercase;letter-spacing:.03em}",
+  "details.share-box pre{margin:.25rem 0 .5rem;padding:.6rem .75rem;background:var(--code-bg);border-radius:6px;overflow-x:auto;font-size:.8rem}",
+  "details.share-box code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}",
+  "details.share-box .badge-preview{display:inline-flex;align-items:center;margin:.25rem 0 .5rem}",
   "footer{max-width:74ch;margin:0 auto;padding:1.25rem;border-top:1px solid var(--border);font-size:.85rem;color:var(--muted)}",
 ].join("");
+
+function buildEmbedCss(theme?: PublicBadgeTheme): string {
+  const palette =
+    theme === "dark"
+      ? ":root{color-scheme:dark;--bg:#09090b;--fg:#f4f4f5;--muted:#a1a1aa;--border:#27272a;--accent:#60a5fa;--code-bg:#18181b}"
+      : theme === "light"
+        ? ":root{color-scheme:light;--bg:#fff;--fg:#18181b;--muted:#52525b;--border:#e4e4e7;--accent:#2563eb;--code-bg:#f4f4f5}"
+        : [
+            ":root{color-scheme:light dark;--bg:#fff;--fg:#18181b;--muted:#52525b;--border:#e4e4e7;--accent:#2563eb;--code-bg:#f4f4f5}",
+            "@media(prefers-color-scheme:dark){:root{--bg:#09090b;--fg:#f4f4f5;--muted:#a1a1aa;--border:#27272a;--accent:#60a5fa;--code-bg:#18181b}}",
+          ].join("");
+  return [
+    palette,
+    "*{box-sizing:border-box}",
+    "body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}",
+    ".embed-bar{display:flex;justify-content:space-between;align-items:center;gap:.75rem;padding:.65rem 1rem;border-bottom:1px solid var(--border);font-size:.85rem;color:var(--muted)}",
+    ".embed-bar .embed-nav{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+    ".embed-bar .embed-open{flex-shrink:0;font-weight:500}",
+    "main{padding:1rem 1rem 1.5rem}",
+    "a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}",
+    "header h1{margin:0 0 .35rem;font-size:1.45rem;line-height:1.25}",
+    ".meta{font-size:.8rem;color:var(--muted);margin:0 0 1rem}",
+    "article h1,article h2,article h3{line-height:1.3;margin-top:1.25rem}",
+    "article pre{background:var(--code-bg);padding:.75rem;border-radius:6px;overflow-x:auto}",
+    "article code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em}",
+    "article :not(pre)>code{background:var(--code-bg);padding:.12em .3em;border-radius:4px}",
+    "article blockquote{margin:.75rem 0;padding:.2rem .85rem;border-left:3px solid var(--border);color:var(--muted)}",
+    "article img{max-width:100%;height:auto;border-radius:4px}",
+    "article hr{border:0;border-top:1px solid var(--border);margin:1.5rem 0}",
+    "section.extra{margin-top:1.5rem;padding-top:.85rem;border-top:1px solid var(--border)}",
+    "section.extra h2{font-size:1rem;margin:0 0 .5rem}",
+    "ul.list{list-style:none;padding:0;margin:0}ul.list li{padding:.3rem 0;border-bottom:1px solid var(--border)}",
+    "ul.list li:last-child{border-bottom:0}",
+    ".slug{font-size:.8rem;color:var(--muted);margin-left:.45rem}",
+    ".desc{display:block;font-size:.85rem;color:var(--muted);margin-top:.1rem}",
+    ".notice{padding:.6rem .85rem;border:1px solid var(--border);border-radius:6px;color:var(--muted);margin:.75rem 0}",
+    "footer{padding:.65rem 1rem;border-top:1px solid var(--border);font-size:.8rem;color:var(--muted)}",
+  ].join("");
+}
+
+function renderShareBox(options: {
+  baseUrl: string;
+  deskTitle: string;
+  conceptId?: string;
+  summaryLabel: string;
+}): string {
+  const snippets = renderEmbedSnippets({
+    baseUrl: options.baseUrl,
+    deskTitle: options.deskTitle,
+    ...(options.conceptId !== undefined ? { conceptId: options.conceptId } : {}),
+  });
+  return [
+    '<details class="share-box" id="share">',
+    `<summary>${escapeHtml(options.summaryLabel)}</summary>`,
+    '<div class="share-body">',
+    "<h3>Badge</h3>",
+    `<p class="badge-preview"><a href="${escapeHtml(LOREDESK_REPO_URL)}" rel="noopener noreferrer"><img src="${BADGE_SVG_PATH}" alt="Knowledge by Loredesk" width="${BADGE_SVG_WIDTH}" height="${BADGE_SVG_HEIGHT}"></a></p>`,
+    "<h3>Markdown badge</h3>",
+    `<pre><code>${escapeHtml(snippets.markdownBadge)}</code></pre>`,
+    "<h3>HTML badge</h3>",
+    `<pre><code>${escapeHtml(snippets.htmlBadge)}</code></pre>`,
+    "<h3>Embed iframe</h3>",
+    `<pre><code>${escapeHtml(snippets.iframeHtml)}</code></pre>`,
+    "<h3>Clone this desk</h3>",
+    `<p><a href="${PUBLIC_BUNDLE_PATH}" download="loredesk-public-bundle.tar.gz">Download public OKF bundle (.tar.gz)</a></p>`,
+    `<pre><code>${escapeHtml(snippets.cloneCommand)}</code></pre>`,
+    "</div>",
+    "</details>",
+  ].join("\n");
+}
+
+function formatEmbedThemeQuery(theme?: PublicBadgeTheme): string {
+  return theme === "light" || theme === "dark" ? `?theme=${theme}` : "";
+}
+
+function renderEmbedFooter(): string {
+  return `<footer><a href="${escapeHtml(LOREDESK_REPO_URL)}" target="_blank" rel="noopener noreferrer">Knowledge by Loredesk</a></footer>`;
+}
 
 function normalizeOrigin(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
@@ -196,6 +290,12 @@ export function renderConceptPageHtml(options: {
     "</header>",
     `<article>${bodyHtml}</article>`,
     backlinksHtml,
+    renderShareBox({
+      baseUrl: origin,
+      deskTitle,
+      conceptId: concept.id,
+      summaryLabel: "Embed & clone",
+    }),
     "</main>",
     renderFooter(),
     "</body>",
@@ -291,6 +391,11 @@ export function renderIndexPageHtml(options: {
     "</header>",
     sectionsHtml,
     pagesHtml,
+    renderShareBox({
+      baseUrl: origin,
+      deskTitle,
+      summaryLabel: "Share, embed & clone",
+    }),
     "</main>",
     renderFooter(),
     "</body>",
@@ -323,6 +428,174 @@ export function renderNotFoundPageHtml(options: { deskTitle?: string } = {}): st
     '<p>The requested page does not exist. Return to the <a href="/p/">index</a>.</p>',
     "</main>",
     renderFooter(),
+    "</body>",
+    "</html>",
+  ].join("\n");
+}
+
+/**
+ * Renders a compact, iframe-ready desk index view (`/p/embed`).
+ * Contains zero JavaScript, supports optional `?theme=light|dark`, keeps internal links
+ * inside `/p/embed/<id>`, and opens external links and full desk links in a new tab.
+ */
+export function renderEmbedIndexPageHtml(options: {
+  index: PublicPageIndex;
+  baseUrl: string;
+  deskTitle?: string;
+  limit?: number;
+  theme?: PublicBadgeTheme;
+}): string {
+  const { index, theme } = options;
+  const deskTitle = options.deskTitle?.trim() || DEFAULT_DESK_TITLE;
+  const limit = options.limit ?? DEFAULT_PUBLIC_PAGES_INDEX_LIMIT;
+  const themeQuery = formatEmbedThemeQuery(theme);
+  const description =
+    index.total > 0
+      ? `Public knowledge base (${index.total} ${index.total === 1 ? "page" : "pages"}).`
+      : `${deskTitle} public knowledge base.`;
+
+  const truncationHtml = index.truncated
+    ? `<p class="notice">Showing the first ${escapeHtml(String(Math.min(index.pages.length, limit)))} of ${escapeHtml(String(index.total))} published pages.</p>`
+    : "";
+
+  const pagesHtml =
+    index.pages.length > 0
+      ? [
+          '<section aria-label="Pages">',
+          truncationHtml,
+          '<ul class="list">',
+          ...index.pages.map((page) => {
+            const label = escapeHtml(page.title?.trim() || page.id);
+            const href = `${PUBLIC_EMBED_PATH}/${escapeHtml(page.id)}${themeQuery}`;
+            const slugSuffix =
+              page.title && page.title.trim() !== "" && page.title.trim() !== page.id
+                ? `<span class="slug">${escapeHtml(page.id)}</span>`
+                : "";
+            const descHtml =
+              page.description && page.description.trim() !== ""
+                ? `<span class="desc">${escapeHtml(page.description.trim())}</span>`
+                : "";
+            return `<li><a href="${href}">${label}</a>${slugSuffix}${descHtml}</li>`;
+          }),
+          "</ul>",
+          "</section>",
+        ]
+          .filter((part) => part !== "")
+          .join("\n")
+      : '<p class="notice">No published pages yet.</p>';
+
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${escapeHtml(deskTitle)}</title>`,
+    `<style>${buildEmbedCss(theme)}</style>`,
+    "</head>",
+    "<body>",
+    `<div class="embed-bar"><span class="embed-nav"><strong>${escapeHtml(deskTitle)}</strong></span><a class="embed-open" href="/p/" target="_blank" rel="noopener noreferrer">Open full desk</a></div>`,
+    "<main>",
+    `<p class="meta">${escapeHtml(description)}</p>`,
+    pagesHtml,
+    "</main>",
+    renderEmbedFooter(),
+    "</body>",
+    "</html>",
+  ].join("\n");
+}
+
+/**
+ * Renders a compact, iframe-ready concept page view (`/p/embed/<id>`).
+ */
+export function renderEmbedConceptPageHtml(options: {
+  data: PublicPageData;
+  baseUrl: string;
+  deskTitle?: string;
+  theme?: PublicBadgeTheme;
+}): string {
+  const { concept, backlinks, publicPageIds } = options.data;
+  const { theme } = options;
+  const deskTitle = options.deskTitle?.trim() || DEFAULT_DESK_TITLE;
+  const conceptTitle = concept.title?.trim() || concept.id;
+  const themeQuery = formatEmbedThemeQuery(theme);
+  const updatedDate = formatUpdatedDate(concept.updated_at);
+
+  const bodyHtml = renderMarkdownToHtml(concept.body, {
+    fromId: concept.id,
+    publicPageIds,
+    conceptHrefPrefix: `${PUBLIC_EMBED_PATH}/`,
+    conceptHrefQuery: themeQuery,
+    externalLinkTargetBlank: true,
+  });
+
+  const backlinksHtml =
+    backlinks.length > 0
+      ? [
+          '<section class="extra" aria-label="Backlinks">',
+          "<h2>Backlinks</h2>",
+          '<ul class="list">',
+          ...backlinks.map((bl) => {
+            const label = escapeHtml(bl.title?.trim() || bl.id);
+            const href = `${PUBLIC_EMBED_PATH}/${escapeHtml(bl.id)}${themeQuery}`;
+            return `<li><a href="${href}">${label}</a></li>`;
+          }),
+          "</ul>",
+          "</section>",
+        ].join("\n")
+      : "";
+
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${escapeHtml(conceptTitle)} · ${escapeHtml(deskTitle)}</title>`,
+    `<style>${buildEmbedCss(theme)}</style>`,
+    "</head>",
+    "<body>",
+    `<div class="embed-bar"><nav class="embed-nav" aria-label="Breadcrumb"><a href="${PUBLIC_EMBED_PATH}${themeQuery}">${escapeHtml(deskTitle)}</a> / ${escapeHtml(concept.id)}</nav><a class="embed-open" href="/p/${escapeHtml(concept.id)}" target="_blank" rel="noopener noreferrer">Open full page</a></div>`,
+    "<main>",
+    "<header>",
+    `<h1>${escapeHtml(conceptTitle)}</h1>`,
+    `<p class="meta">Updated <time datetime="${escapeHtml(concept.updated_at)}">${escapeHtml(updatedDate)}</time></p>`,
+    "</header>",
+    `<article>${bodyHtml}</article>`,
+    backlinksHtml,
+    "</main>",
+    renderEmbedFooter(),
+    "</body>",
+    "</html>",
+  ]
+    .filter((part) => part !== "")
+    .join("\n");
+}
+
+/**
+ * Renders a fixed, compact HTML 404 page for `/p/embed/*` without echoing the requested path.
+ */
+export function renderEmbedNotFoundPageHtml(
+  options: { deskTitle?: string; theme?: PublicBadgeTheme } = {},
+): string {
+  const deskTitle = options.deskTitle?.trim() || DEFAULT_DESK_TITLE;
+  const themeQuery = formatEmbedThemeQuery(options.theme);
+  return [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>Not found · ${escapeHtml(deskTitle)}</title>`,
+    `<style>${buildEmbedCss(options.theme)}</style>`,
+    "</head>",
+    "<body>",
+    `<div class="embed-bar"><nav class="embed-nav" aria-label="Breadcrumb"><a href="${PUBLIC_EMBED_PATH}${themeQuery}">${escapeHtml(deskTitle)}</a></nav><a class="embed-open" href="/p/" target="_blank" rel="noopener noreferrer">Open full desk</a></div>`,
+    "<main>",
+    "<header><h1>Not found</h1></header>",
+    `<p>The requested page does not exist. Return to the <a href="${PUBLIC_EMBED_PATH}${themeQuery}">index</a>.</p>`,
+    "</main>",
+    renderEmbedFooter(),
     "</body>",
     "</html>",
   ].join("\n");

@@ -4,13 +4,14 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
-import { openDesk } from "@loredesk/core";
+import { createTarGz, openDesk } from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   type ConnectOutput,
   formatHelp,
   formatStartupBanner,
+  normalizeCloneBundleUrl,
   parseCliArgs,
   runCli,
 } from "./index.js";
@@ -1870,5 +1871,235 @@ describe("loredesk CLI", () => {
     } finally {
       await desk.close();
     }
+  });
+
+  it("normalizes clone bundle URLs and rejects invalid protocols, credentials, and base queries/fragments", () => {
+    expect(normalizeCloneBundleUrl("https://kb.example.com")).toBe(
+      "https://kb.example.com/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("https://kb.example.com/")).toBe(
+      "https://kb.example.com/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("https://kb.example.com/p")).toBe(
+      "https://kb.example.com/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("https://kb.example.com/p/")).toBe(
+      "https://kb.example.com/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("https://kb.example.com/team/p/")).toBe(
+      "https://kb.example.com/team/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("http://127.0.0.1:4747/p/bundle.tar.gz")).toBe(
+      "http://127.0.0.1:4747/p/bundle.tar.gz",
+    );
+    expect(normalizeCloneBundleUrl("https://kb.example.com/snapshots/v1.tgz")).toBe(
+      "https://kb.example.com/snapshots/v1.tgz",
+    );
+
+    expect(() => normalizeCloneBundleUrl("")).toThrow(/empty/i);
+    expect(() => normalizeCloneBundleUrl("ftp://kb.example.com/p/bundle.tar.gz")).toThrow(
+      /http: or https:/i,
+    );
+    expect(() => normalizeCloneBundleUrl("file:///etc/passwd")).toThrow(/http: or https:/i);
+    expect(() => normalizeCloneBundleUrl("https://user:pass@kb.example.com")).toThrow(
+      /credentials/i,
+    );
+    expect(() => normalizeCloneBundleUrl("https://kb.example.com/p/?a=1")).toThrow(
+      /query string or fragment/i,
+    );
+    expect(() => normalizeCloneBundleUrl("https://kb.example.com#frag")).toThrow(
+      /query string or fragment/i,
+    );
+  });
+
+  it("clones from a live public-read HTTP server (base, /p/, /p/bundle.tar.gz), local .tar.gz, and local dir with redaction and --on-existing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-clone-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    // Seed a source desk with published, pending-draft fallback, draft-only, task, and project
+    const sourceDbPath = join(dir, "source.db");
+    const sourceDesk = await openDesk({ path: sourceDbPath });
+    cleanups.push(() => sourceDesk.close());
+
+    await sourceDesk.actors.addActor("agent:secret-author", {
+      name: "Secret Author",
+      withToken: true,
+    });
+    await sourceDesk.changes.write("agent:secret-author", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard discount cap is 10%.",
+      status: "published",
+    });
+    await sourceDesk.changes.write("agent:secret-author", {
+      id: "company/roadmap",
+      type: "Plan",
+      title: "Public Roadmap v1",
+      body: "Public Q1 milestone.",
+      status: "published",
+    });
+    await sourceDesk.changes.write("agent:secret-author", {
+      id: "company/roadmap",
+      type: "Plan",
+      title: "DRAFT_CANARY_TITLE",
+      body: "DRAFT_CANARY_BODY",
+      status: "draft",
+      expected_version: 1,
+    });
+    await sourceDesk.changes.write("agent:secret-author", {
+      id: "internal/secret-draft",
+      type: "Note",
+      title: "Secret Draft",
+      body: "Never exported.",
+      status: "draft",
+    });
+    await sourceDesk.projects.projectCreate("human:owner", {
+      slug: "launch",
+      title: "Launch",
+      goal: "Private project",
+    });
+    await sourceDesk.tasks.taskCreate("agent:secret-author", {
+      title: "Private task",
+      body: "Private task body",
+      project: "projects/launch",
+    });
+
+    const server = await startNodeServer({
+      desk: sourceDesk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicRateLimit: 0,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // 1. Clone via base URL (--json)
+    const dbFromBase = join(dir, "from-base.db");
+    const baseRes = await captureCli([
+      "clone",
+      server.url,
+      "--db",
+      dbFromBase,
+      "--as",
+      "human:cloner",
+      "--json",
+    ]);
+    expect(baseRes.code).toBe(0);
+    const parsedBase = JSON.parse(baseRes.stdout) as {
+      source: string;
+      change: string;
+      concepts: string[];
+      created: number;
+    };
+    expect(parsedBase.source).toBe(`${server.url}/p/bundle.tar.gz`);
+    expect(parsedBase.change).toBe("c-1");
+    expect(parsedBase.concepts).toEqual(["company/pricing", "company/roadmap"]);
+    expect(parsedBase.created).toBe(2);
+
+    // Verify redaction in cloned DB
+    const clonedDesk = await openDesk({ path: dbFromBase });
+    cleanups.push(() => clonedDesk.close());
+    const clonedRead = await clonedDesk.changes.read({
+      ids: ["company/pricing", "company/roadmap", "internal/secret-draft", "projects/launch"],
+    });
+    expect(clonedRead.concepts.map((c) => c.id)).toEqual(["company/pricing", "company/roadmap"]);
+    expect(clonedRead.missing).toEqual(["internal/secret-draft", "projects/launch"]);
+    const clonedRoadmap = clonedRead.concepts.find((c) => c.id === "company/roadmap");
+    expect(clonedRoadmap?.title).toBe("Public Roadmap v1");
+    expect(clonedRoadmap?.body).toBe("Public Q1 milestone.");
+    expect(clonedRoadmap?.author).toBe("human:cloner");
+
+    // 2. Re-cloning with --on-existing skip / update / error
+    const skipRes = await captureCli(["clone", `${server.url}/p/`, "--db", dbFromBase, "--json"]);
+    expect(skipRes.code).toBe(0);
+    const parsedSkip = JSON.parse(skipRes.stdout) as { created: number; updated: number };
+    expect(parsedSkip.created).toBe(0);
+    expect(parsedSkip.updated).toBe(0);
+
+    const errExisting = await captureCli([
+      "clone",
+      `${server.url}/p/bundle.tar.gz`,
+      "--db",
+      dbFromBase,
+      "--on-existing",
+      "error",
+    ]);
+    expect(errExisting.code).toBe(1);
+    expect(errExisting.stderr).toMatch(/already exists/i);
+
+    await sourceDesk.changes.write("agent:secret-author", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy v2",
+      body: "Standard discount cap is 15%.",
+      status: "published",
+      expected_version: 1,
+    });
+    const updateRes = await captureCli([
+      "clone",
+      `${server.url}/p/bundle.tar.gz`,
+      "--db",
+      dbFromBase,
+      "--on-existing",
+      "update",
+      "--json",
+    ]);
+    expect(updateRes.code).toBe(0);
+    const parsedUpdate = JSON.parse(updateRes.stdout) as { updated: number };
+    expect(parsedUpdate.updated).toBe(1);
+
+    // 3. Clone from local .tar.gz file
+    const localTarPath = join(dir, "local-bundle.tar.gz");
+    await writeFile(
+      localTarPath,
+      createTarGz(
+        new Map([
+          ["guides/start.md", "---\ntype: Guide\ntitle: Start Here\n---\n\nWelcome!\n"],
+          ["index.md", "---\nokf_version: '0.1'\ntitle: Index\n---\n\n# Index\n"],
+        ]),
+        "2026-12-16T00:00:00Z",
+      ),
+    );
+    const dbFromTar = join(dir, "from-tar.db");
+    const tarRes = await captureCli(["clone", localTarPath, "--db", dbFromTar]);
+    expect(tarRes.code).toBe(0);
+    expect(tarRes.stdout).toContain("Cloned 1 concept(s) (1 created, 0 updated");
+
+    // 4. Clone from local OKF bundle directory
+    const exportDir = join(dir, "exported-dir");
+    const expRes = await captureCli(["export", exportDir, "--db", dbFromTar]);
+    expect(expRes.code).toBe(0);
+    const dbFromDir = join(dir, "from-dir.db");
+    const dirRes = await captureCli(["clone", exportDir, "--db", dbFromDir, "--json"]);
+    expect(dirRes.code).toBe(0);
+    expect((JSON.parse(dirRes.stdout) as { concepts: string[] }).concepts).toEqual([
+      "guides/start",
+    ]);
+
+    // 5. Error cases: missing arg, missing file, bad archive, HTTP 404, bad URL
+    expect((await captureCli(["clone"])).code).toBe(1);
+    expect(
+      (await captureCli(["clone", join(dir, "does-not-exist.tar.gz"), "--db", dbFromTar])).code,
+    ).toBe(1);
+    const badTarPath = join(dir, "corrupt.tar.gz");
+    await writeFile(badTarPath, "not a tar archive", "utf8");
+    const badTarRes = await captureCli(["clone", badTarPath, "--db", join(dir, "bad.db")]);
+    expect(badTarRes.code).toBe(1);
+    expect(existsSync(join(dir, "bad.db"))).toBe(false);
+
+    const notFoundUrlRes = await captureCli([
+      "clone",
+      `${server.url}/missing.tar.gz`,
+      "--db",
+      join(dir, "notfound.db"),
+    ]);
+    expect(notFoundUrlRes.code).toBe(1);
+    expect(notFoundUrlRes.stderr).toContain("HTTP 404");
+    expect(existsSync(join(dir, "notfound.db"))).toBe(false);
+
+    expect(formatHelp()).toContain("loredesk clone <source>");
   });
 });

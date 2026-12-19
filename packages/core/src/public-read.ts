@@ -25,6 +25,7 @@ import {
   conceptFromState,
   DEFAULT_LINK_WEIGHT,
   frontmatterChanges,
+  loadSectionDescriptions,
   loadState,
 } from "./concepts/change-service.js";
 import { decodeMeta, loadRevisionState } from "./concepts/revisions.js";
@@ -50,7 +51,7 @@ import type {
   TaskListItem,
 } from "./contracts/rest.js";
 import { LoredeskError } from "./errors.js";
-import type { ConceptStatus } from "./frontmatter.js";
+import { type ConceptStatus, conceptToDocument, serializeConceptFile } from "./frontmatter.js";
 import type {
   GraphHealthQuery,
   GraphHealthResult,
@@ -72,6 +73,8 @@ import {
   extractPublicLinks,
   resolveDraftLinkTarget,
 } from "./links.js";
+import { renderIndex } from "./okf/export.js";
+import type { RenderedBundle } from "./okf/types.js";
 import {
   DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
   isPublicPageConceptId,
@@ -114,6 +117,14 @@ import type {
 export interface PublicActorSummary {
   id: string;
   name: string;
+}
+
+/** Options for rendering a redacted public OKF bundle (`GET /p/bundle.tar.gz`). */
+export interface RenderPublicBundleOptions {
+  /** Title for root `index.md`. Default: `"Knowledge Index"`. */
+  title?: string;
+  /** Optional intro description for root `index.md`. */
+  description?: string;
 }
 
 export { createHiddenIdTokenRedactor, REDACTED, redactHiddenIdTokens, redactMarkdownLinks };
@@ -2687,6 +2698,95 @@ export class PublicReadService {
 
     return { concept, backlinks, publicPageIds };
   }
+
+  /**
+   * Renders a redacted OKF v0.1 bundle containing ONLY published knowledge concepts
+   * visible to anonymous visitors (no drafts, archived concepts, tasks, projects,
+   * ACL-hidden concepts, actor ids, or private event history). Uses published-fallback
+   * revisions when a published concept has a newer pending draft.
+   */
+  async renderPublicBundle(options: RenderPublicBundleOptions = {}): Promise<RenderedBundle> {
+    const db = this.#storage;
+    const acl = await loadAnonymousAcl(db);
+    const [entries, ctx, rawSections] = await Promise.all([
+      this.#loadAllPublicPageEntries(acl),
+      loadRedactionContext(db, acl),
+      loadSectionDescriptions(db),
+    ]);
+
+    const ids = entries.map((entry) => entry.id);
+    const readResult =
+      ids.length > 0 ? await this.#readWithAcl({ ids }, acl) : { concepts: [], missing: [] };
+
+    const exportedConcepts: Concept[] = [];
+    for (const concept of readResult.concepts) {
+      if (
+        concept.status !== "published" ||
+        concept.task !== undefined ||
+        concept.project !== undefined ||
+        !isPublicPageConceptId(concept.id)
+      ) {
+        continue;
+      }
+      exportedConcepts.push(stripAuthorMetadata(concept));
+    }
+    exportedConcepts.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+    const files = new Map<string, string>();
+    const exportedFolders = new Set<string>();
+    for (const concept of exportedConcepts) {
+      files.set(`${concept.id}.md`, serializeConceptFile(conceptToDocument(concept)));
+      const slash = concept.id.lastIndexOf("/");
+      if (slash !== -1) {
+        exportedFolders.add(concept.id.slice(0, slash));
+      }
+    }
+
+    const sectionDescriptions: Record<string, string> = {};
+    for (const [folder, desc] of Object.entries(rawSections)) {
+      if (!exportedFolders.has(folder)) continue;
+      if (acl !== null && !canReadSectionPath(acl, folder)) continue;
+      const redacted = ctx.redactMarkdown(desc, "").trim();
+      if (redacted !== "") {
+        sectionDescriptions[folder] = redacted;
+      }
+    }
+
+    files.set(
+      "index.md",
+      renderIndex(exportedConcepts, {
+        ...options,
+        sectionDescriptions,
+      }),
+    );
+    files.set("log.md", "# Change Log\n\nNo events recorded.\n");
+
+    return {
+      files,
+      concepts: exportedConcepts.length,
+      events: 0,
+    };
+  }
+}
+
+function stripAuthorMetadata(concept: Concept): Concept {
+  const { author: _ignored, ...rest } = concept;
+  let extra = concept.extra;
+  if (
+    extra.loredesk !== null &&
+    typeof extra.loredesk === "object" &&
+    !Array.isArray(extra.loredesk)
+  ) {
+    const loredeskExtra = { ...(extra.loredesk as Record<string, unknown>) };
+    delete loredeskExtra.author;
+    extra = { ...extra };
+    if (Object.keys(loredeskExtra).length === 0) {
+      delete extra.loredesk;
+    } else {
+      extra.loredesk = loredeskExtra;
+    }
+  }
+  return { ...rest, extra };
 }
 
 async function sanitizePublicEventPayload(options: {

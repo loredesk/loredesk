@@ -1,3 +1,18 @@
+export {
+  BADGE_SVG_HEIGHT,
+  BADGE_SVG_PATH,
+  BADGE_SVG_WIDTH,
+  type EmbedSnippets,
+  type EmbedSnippetsOptions,
+  PUBLIC_BADGE_CSP,
+  PUBLIC_BUNDLE_PATH,
+  PUBLIC_EMBED_CSP,
+  PUBLIC_EMBED_PATH,
+  type PublicBadgeTheme,
+  type RenderBadgeSvgOptions,
+  renderBadgeSvg,
+  renderEmbedSnippets,
+} from "./badge.js";
 export { escapeHtml, escapeXml } from "./escape.js";
 export {
   buildPageDescription,
@@ -21,6 +36,9 @@ export {
   type PublicPageIndex,
   type PublicPageSection,
   renderConceptPageHtml,
+  renderEmbedConceptPageHtml,
+  renderEmbedIndexPageHtml,
+  renderEmbedNotFoundPageHtml,
   renderIndexPageHtml,
   renderNotFoundPageHtml,
   renderRobotsTxt,

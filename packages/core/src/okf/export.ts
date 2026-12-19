@@ -52,7 +52,7 @@ function normalizeFolderKey(folder: string): string {
   return folder.replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
-function renderIndex(
+export function renderIndex(
   concepts: readonly Concept[],
   options: Pick<RenderBundleOptions, "sectionDescriptions" | "title" | "description">,
 ): string {
