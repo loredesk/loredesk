@@ -1689,8 +1689,8 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Contributing
 
-Issues and PRs welcome. Read [`AGENTS.md`](../AGENTS.md) if you contribute with a coding agent (you probably do).
+Issues and PRs welcome. See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for how to contribute, and read [`AGENTS.md`](../AGENTS.md) if you contribute with a coding agent (you probably do).
 
 ## License
 
-MIT
+MIT. See [LICENSE](../LICENSE).
