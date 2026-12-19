@@ -54,11 +54,21 @@ export {
   ActorService,
   type AddActorOptions,
   type AddActorResult,
+  type BootstrapAdminOptions,
+  type BootstrapAdminResult,
+  bootstrapAdminFromEnv,
+  type CreateActorOptions,
+  type CreateActorResult,
+  DEFAULT_BOOTSTRAP_ACTOR,
+  type EnsureActorWithTokenHashResult,
   generateActorToken,
   hashActorToken,
   type IssueTokenOptions,
   type IssueTokenResult,
   isActorRole,
+  MIN_ADMIN_TOKEN_LENGTH,
+  type RemoveActorResult,
+  type RevokeTokensResult,
 } from "./actors.js";
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {

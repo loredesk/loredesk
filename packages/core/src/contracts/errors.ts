@@ -7,6 +7,9 @@ import { type ErrorCode, isLoredeskError } from "../errors.js";
 export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   NOT_FOUND: 404,
   VERSION_CONFLICT: 409,
+  CONFLICT: 409,
+  LAST_ADMIN: 409,
+  EMBEDDINGS_NOT_CONFIGURED: 503,
   LEASE_HELD: 409,
   INVALID_TRANSITION: 409,
   RESERVED_ID: 400,

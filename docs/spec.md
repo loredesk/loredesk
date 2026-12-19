@@ -770,7 +770,7 @@ Twenty-one tools for every agent, three more for the sleeper. Every desk decisio
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
 
 ### `orient`
 
@@ -1370,7 +1370,14 @@ The same operations over HTTP for your own runtime or scripts.
 | `POST` | `/api/v1/changes/{target}/revert` | `revert` (undo a whole change `c-<n>` or restore a concept version `{id}@{version}`) |
 | `GET` | `/api/v1/events?concept_id=&kind=&limit=` | `events` (recorded events such as task comments and activity) |
 | `GET` | `/api/v1/actors` | `actors` (list registered actors + visible `acl` rules; anonymous response redacted to `{ id, name }` without `acl`; never exposes tokens or hashes) |
+| `POST` | `/api/v1/actors` | create actor (`human:*` admin only; `Cache-Control: no-store`; returns `201`, optional one-time `token` when `issue_token: true`; `409 CONFLICT` on duplicate) |
+| `DELETE` | `/api/v1/actors/{id}` | remove or deactivate actor (`human:*` admin only; `Cache-Control: no-store`; revokes bearer & OAuth tokens, roles, ACL; hard-deletes if unreferenced else deactivates; `409 LAST_ADMIN` protects last active human admin) |
+| `POST` | `/api/v1/actors/{id}/tokens` | issue or rotate bearer token for existing actor (`human:*` admin only; `Cache-Control: no-store`; `rotate` defaults `true`, `rotate: false` returns `409 CONFLICT` if active token exists; returns `201` with one-time `token`) |
+| `DELETE` | `/api/v1/actors/{id}/tokens` | revoke actor's static bearer token and delete OAuth tokens/codes (`human:*` admin only; `Cache-Control: no-store`) |
 | `GET` | `/api/v1/acl` | read-only ACL inspection (`{ rules: { actor, prefix, access }[] }`: own rules for `agent:*`, all rules for `human:*`; denied anonymously with `403 PUBLIC_READ_ONLY`; no MCP tool) |
+| `POST` | `/api/v1/acl` | create or update path-prefix ACL rule (`human:*` admin only; `Cache-Control: no-store`; returns `201` with deterministic URL-safe `id`, `actor`, `prefix`, `access`) |
+| `DELETE` | `/api/v1/acl/{id}` | remove path-prefix ACL rule by rule `id` (`human:*` admin only; `Cache-Control: no-store`; `404 NOT_FOUND` if unknown or malformed) |
+| `POST` | `/api/v1/embed` | trigger on-demand vector embedding reindex (`human:*` admin only; `Cache-Control: no-store`; optional `{ limit?, force?, batch_size? }`; returns `503 EMBEDDINGS_NOT_CONFIGURED` when no embedding provider is configured) |
 | `POST` | `/api/v1/tags` | `tag` (tag the current state) |
 | `POST` | `/api/v1/sleeps` | `sleep_begin` (returns HTTP `201`; sleeper role required) |
 | `PATCH` | `/api/v1/sleeps/{id}` | `sleep_apply` (body `{ "ops": [...] }`) or `sleep_end` (body `{ "end": { "commit": true|false, "summary": "..." } }`); sleeper role required |
@@ -1386,7 +1393,16 @@ The same operations over HTTP for your own runtime or scripts.
 | `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; `human:*` only) |
 | `DELETE` | `/api/v1/webhooks/{id}` | remove webhook registration (`human:*` only) |
 
-MCP over HTTP is served at `/mcp` using the same auth resolver as REST. The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless disabled via `--no-mcp` / `LOREDESK_NO_MCP=1`). The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+
+### Headless API sidecar mode, env bootstrap, and admin REST CRUD
+
+Loredesk can run as a headless HTTP sidecar without serving the Web UI or public HTML pages:
+
+- **Headless mode (`--headless` / `LOREDESK_HEADLESS=1`):** disables static Web UI serving (`/` and `/assets/*`), public pages (`/p/*`), `/sitemap.xml`, and `/robots.txt` (even in `public-read` mode or if a `uiDir` exists). Unmatched routes return JSON `{ "error": { "code": "NOT_FOUND", "message": "Not found" } }` with HTTP `404` and `Cache-Control: no-store`. `/api/v1/*` and `/mcp` (unless `--no-mcp` is also set) remain active.
+- **Disabling MCP HTTP (`--no-mcp` / `LOREDESK_NO_MCP=1`):** skips registering `/mcp`, returning JSON `404 NOT_FOUND` with `Cache-Control: no-store` on `/mcp` while keeping `/api/v1/*` active.
+- **Idempotent env admin bootstrap (`LOREDESK_ADMIN_TOKEN`, `LOREDESK_BOOTSTRAP_ACTOR`):** when `LOREDESK_ADMIN_TOKEN` is set at server startup (`startNodeServer` / `loredesk serve`), Loredesk validates that the token is at least 16 characters long (failing with `INVALID_INPUT` without logging or echoing the token), validates `LOREDESK_BOOTSTRAP_ACTOR` (default `human:admin`, must be a `human:*` actor), and idempotently creates or updates that actor's stored SHA-256 `token_hash` (preserving existing `name` and `created_at`, and skipping the SQL `UPDATE` when the hash already matches). The raw token and its hash are never returned or logged.
+- **Admin REST RBAC & caching:** `POST /api/v1/actors`, `DELETE /api/v1/actors/{id}`, `POST /api/v1/actors/{id}/tokens`, `DELETE /api/v1/actors/{id}/tokens`, `POST /api/v1/acl`, `DELETE /api/v1/acl/{id}`, and `POST /api/v1/embed` require an authenticated `human:*` actor (`401 UNAUTHORIZED` when unauthenticated in `token` mode, `403 PUBLIC_READ_ONLY` when anonymous in `public-read` mode, `403 FORBIDDEN` for `agent:*` actors) and always set `Cache-Control: no-store` on both success and error responses. `DELETE /api/v1/actors/{id}` protects the last active `human:*` admin with `409 LAST_ADMIN` (`409 CONFLICT` is returned for duplicate actor creation or `rotate: false` on an existing token, and `503 EMBEDDINGS_NOT_CONFIGURED` is returned by `POST /api/v1/embed` when no embedding provider is configured).
 
 Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id}` returns the concept when `{id}` itself is an existing concept (or when `as_of` / `with_backlinks` is passed), and treats trailing `/history` or `/diff` as the history or diff sub-route otherwise (supplying `from` and `to` always selects the diff sub-route; calling `/diff` without `from` and `to` returns `404 NOT_FOUND` when the concept does not exist and `400 INVALID_INPUT` when it does). To unambiguously request a concept's history or diff even when a child concept named `{id}/history` or `{id}/diff` exists, pass `?view=history` or `?view=diff&from=<v1>&to=<v2>` on `GET /api/v1/concepts/{id}`.
 
@@ -1508,8 +1524,11 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--db <path>` | `LOREDESK_DB` | `./lore.db` | SQLite database path |
 | `--port <port>` | `LOREDESK_PORT` | `4747` | HTTP port |
 | `--host <host>` | `LOREDESK_HOST` | `127.0.0.1` | HTTP bind host (non-loopback enables `token` auth automatically) |
+| `--auth <mode>` | – | – | Explicit HTTP auth mode (`local`, `token`, or `public-read`; `token` sets `--require-token`, `public-read` sets `--public-read`) |
 | `--require-token` | `LOREDESK_REQUIRE_TOKEN` | `0` | Require Bearer token auth even on loopback (for `serve` and `mcp`, e.g. behind a reverse proxy or tunnel) |
 | `--public-read` | `LOREDESK_PUBLIC_READ` | `0` | Allow anonymous read-only access (redacted, no drafts/scratch); writes require Bearer tokens (wins over `--require-token` / non-loopback `token`) |
+| `--headless` | `LOREDESK_HEADLESS` | `0` | Headless API sidecar mode: disable static Web UI, `/p/*`, `/sitemap.xml`, and `/robots.txt` (returns JSON 404 with `Cache-Control: no-store`) |
+| `--no-mcp` | `LOREDESK_NO_MCP` | `0` | Disable MCP Streamable HTTP endpoint at `/mcp` while keeping `/api/v1/*` active |
 | `--public-rate-limit <rpm>` | `LOREDESK_PUBLIC_RATE_LIMIT` | `600` | Anonymous requests per minute per client IP in `public-read` mode (`0` disables; covers `/api/v1/*`, `/mcp`, `/p/*`, `/sitemap.xml`, and `/robots.txt`; token requests, `GET /api/v1/health`, and static UI assets are never limited) |
 | `--public-url <url>` | `LOREDESK_PUBLIC_URL` | – | Public base URL (`http(s)` without credentials, query, or fragment; trailing slash stripped) for canonical, Open Graph, `/sitemap.xml`, and `/robots.txt` URLs in `public-read` mode; falls back to request origin when unset (set behind a reverse proxy since `Host` is client-controlled) |
 | `--trust-proxy` | `LOREDESK_TRUST_PROXY` | `0` | In `public-read` mode, key anonymous rate limits by `CF-Connecting-IP` then left-most valid `X-Forwarded-For` IP (fallback socket IP). Enable **only** behind a trusted reverse proxy/tunnel that sets or overwrites those headers; otherwise clients can spoof IPs to bypass the rate limit |
@@ -1541,6 +1560,8 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--sleep-max-ops <n>` | `LOREDESK_SLEEP_MAX_OPS` | `200` | Maximum staged ops per sleep cycle (recorded on the `sleeps` row at `sleep_begin`) |
 | `--sleep-protect <mode>` | `LOREDESK_SLEEP_PROTECT` | `human` | `human` (default) or `none`; `none` disables only human-author protection while draft protection always stays active |
 | `--sleep-reads-scratch` | `LOREDESK_SLEEP_READS_SCRATCH` | `0` (off) | Opt-in: allow the sleeper to read non-expired `agent:*` (`agent` and `task` scope) scratchpads as `scratch_candidates` and stage `promote` ops creating new `draft` concepts; off by default, recorded on each `sleeps` row and persisted for `loredesk sleep --status` |
+| – | `LOREDESK_ADMIN_TOKEN` | – | Idempotently bootstrap a `human:*` admin Bearer token at server start (at least 16 chars; stored only as SHA-256 hash, never returned or logged) |
+| – | `LOREDESK_BOOTSTRAP_ACTOR` | `human:admin` | Target `human:*` actor id for `LOREDESK_ADMIN_TOKEN` bootstrap |
 | – | `LOREDESK_WEBHOOK_ALLOW_PRIVATE` | `0` (off) | Opt-in: permit loopback and private network webhook targets (for local runtimes); link-local/metadata, unspecified, and multicast/reserved targets remain blocked |
 
 ### History retention & events archive (`loredesk retention`)

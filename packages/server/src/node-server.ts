@@ -4,6 +4,7 @@ import { serve } from "@hono/node-server";
 import {
   type AgentWriteMode,
   ANONYMOUS_ACL_ACTOR,
+  bootstrapAdminFromEnv,
   type Clock,
   createEmbeddingProviderFromEnv,
   type Desk,
@@ -65,6 +66,12 @@ export interface StartNodeServerOptions {
   authMode?: AuthMode;
   /** Directory containing built static web UI (`index.html`), or `false` to disable. */
   uiDir?: string | false;
+  /** Disable Web UI, public pages (`/p/*`), `/sitemap.xml`, and `/robots.txt` (headless API sidecar mode). */
+  headless?: boolean;
+  /** Enable MCP Streamable HTTP endpoint at `/mcp` (default `true`). */
+  mcp?: boolean;
+  /** Optional environment map used for admin bootstrap and env-backed server settings (defaults to `process.env`). */
+  env?: Record<string, string | undefined>;
   /** Write `<dbPath>.server.json` for single-writer stdio MCP discovery (default true for file DBs). */
   writeDiscovery?: boolean;
   /** Optional sleep trigger and guardrail settings. */
@@ -127,12 +134,13 @@ export async function startNodeServer(
     ...(options.authMode !== undefined ? { authMode: options.authMode } : {}),
   });
 
-  const envAllowPrivate = parseWebhookAllowPrivateEnv(process.env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
+  const env = options.env ?? process.env;
+  const envAllowPrivate = parseWebhookAllowPrivateEnv(env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
   const webhookAllowPrivate = options.webhooks?.allowPrivate ?? envAllowPrivate;
 
   const ownsDesk = options.desk === undefined;
   const embeddingProvider = ownsDesk
-    ? (options.embeddingProvider ?? createEmbeddingProviderFromEnv())
+    ? (options.embeddingProvider ?? createEmbeddingProviderFromEnv(env))
     : undefined;
   const desk =
     options.desk ??
@@ -150,6 +158,13 @@ export async function startNodeServer(
         ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
       },
     }));
+
+  try {
+    await bootstrapAdminFromEnv(desk, env);
+  } catch (error) {
+    if (ownsDesk) await desk.close();
+    throw error;
+  }
 
   const effectiveAllowPrivate =
     options.webhooks?.allowPrivate ?? (ownsDesk ? webhookAllowPrivate : desk.webhooks.allowPrivate);
@@ -175,7 +190,13 @@ export async function startNodeServer(
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
     ...(options.publicUrl !== undefined ? { publicUrl: options.publicUrl } : {}),
     ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
-    ...(options.uiDir !== undefined ? { uiDir: options.uiDir } : {}),
+    ...(options.headless !== undefined ? { headless: options.headless } : {}),
+    ...(options.mcp !== undefined ? { mcp: options.mcp } : {}),
+    ...(options.headless
+      ? { uiDir: false }
+      : options.uiDir !== undefined
+        ? { uiDir: options.uiDir }
+        : {}),
   });
 
   await desk.scheduler.persistConfig();

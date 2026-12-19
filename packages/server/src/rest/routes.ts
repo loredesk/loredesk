@@ -1,6 +1,12 @@
 import {
+  AdminCreateAclBodySchema,
+  AdminCreateActorBodySchema,
+  AdminEmbedBodySchema,
+  AdminIssueTokenBodySchema,
   assertNoDueInTaskUpdate,
   type Desk,
+  decodeAclRuleId,
+  encodeAclRuleId,
   GraphAgentViewQuerySchema,
   type GraphHealthFixInput,
   GraphHealthFixInputSchema,
@@ -18,6 +24,7 @@ import {
   mapError,
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
+  parseActorId,
   RestSleepPatchBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
@@ -156,6 +163,29 @@ function assertPublicReadAllowed(tool: ToolName): void {
   }
 }
 
+function setNoStore(c: Context): void {
+  c.header("Cache-Control", "no-store");
+}
+
+function isAdminRestRoute(method: string, path: string): boolean {
+  if (
+    method === "POST" &&
+    (path === "/api/v1/actors" || path === "/api/v1/acl" || path === "/api/v1/embed")
+  ) {
+    return true;
+  }
+  if (
+    method === "DELETE" &&
+    (path.startsWith("/api/v1/actors/") || path.startsWith("/api/v1/acl/"))
+  ) {
+    return true;
+  }
+  if (method === "POST" && /^\/api\/v1\/actors\/[^/]+\/tokens$/.test(path)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Registers the Loredesk REST API routes from docs/spec.md under `/api/v1`.
  */
@@ -180,6 +210,22 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
     return principal;
   };
+  const requireAdminActor = async (c: Context): Promise<string> => {
+    const principal = await actorPrincipalOf(c);
+    if (parseActorId(principal.actor).kind !== "human") {
+      throw new LoredeskError("FORBIDDEN", "Only human admin actors can perform this operation", {
+        actor: principal.actor,
+      });
+    }
+    return principal.actor;
+  };
+
+  app.use("/api/v1/*", async (c, next) => {
+    if (isAdminRestRoute(c.req.method.toUpperCase(), c.req.path)) {
+      setNoStore(c);
+    }
+    await next();
+  });
 
   if (authMode === "public-read" || options.resolveBearerToken !== undefined) {
     app.use("/api/v1/*", async (c, next) => {
@@ -691,12 +737,160 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
+  // POST /api/v1/actors (admin-only; optional one-time token returned once)
+  app.post("/api/v1/actors", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const input = AdminCreateActorBodySchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.actors.createActor(input.id, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        withToken: input.issue_token ?? false,
+        ...(input.role !== undefined ? { role: input.role } : {}),
+      });
+      return c.json(
+        {
+          actor: {
+            id: result.id,
+            kind: result.kind,
+            name: result.name,
+            has_token: result.has_token,
+            created_at: result.created_at,
+          },
+          ...(result.token !== undefined ? { token: result.token } : {}),
+          ...(result.role !== undefined ? { role: result.role } : {}),
+        },
+        201,
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/actors/:id/tokens (admin-only; issue or rotate bearer token)
+  app.post("/api/v1/actors/:id/tokens", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const id = decodePathParam(c.req.param("id"));
+      const input = AdminIssueTokenBodySchema.parse(await parseJsonBody(c.req.raw, true));
+      const result = await desk.actors.issueTokenForExisting(id, {
+        rotate: input.rotate ?? true,
+      });
+      return c.json(
+        {
+          actor: {
+            id: result.id,
+            kind: result.kind,
+            name: result.name,
+            has_token: result.has_token,
+            created_at: result.created_at,
+          },
+          token: result.token,
+          rotated: result.rotated,
+        },
+        201,
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // DELETE /api/v1/actors/:id/tokens (admin-only; revoke static & OAuth tokens)
+  app.delete("/api/v1/actors/:id/tokens", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const id = decodePathParam(c.req.param("id"));
+      const result = await desk.actors.revokeTokens(id);
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // DELETE /api/v1/actors/:id (admin-only; removes or deactivates actor with last-admin protection)
+  app.delete("/api/v1/actors/:id", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const id = decodePathParam(c.req.param("id"));
+      const result = await desk.actors.removeActor(id);
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
   // GET /api/v1/acl (read-only inspection per D7; denied anonymously with PUBLIC_READ_ONLY)
   app.get("/api/v1/acl", async (c) => {
     try {
       const actor = await actorOf(c);
       const rules = await desk.acl.listVisibleTo(actor);
       return c.json({ rules });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/acl (admin-only; create or update path-prefix ACL rule)
+  app.post("/api/v1/acl", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const input = AdminCreateAclBodySchema.parse(await parseJsonBody(c.req.raw));
+      const rule = await desk.acl.set(input.actor, input.prefix, input.access);
+      return c.json(
+        {
+          id: encodeAclRuleId(rule.actor, rule.prefix),
+          actor: rule.actor,
+          prefix: rule.prefix,
+          access: rule.access,
+        },
+        201,
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // DELETE /api/v1/acl/:id (admin-only; remove path-prefix ACL rule by encoded rule id)
+  app.delete("/api/v1/acl/:id", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const rawId = decodePathParam(c.req.param("id"));
+      const decoded = decodeAclRuleId(rawId);
+      if (decoded === null) {
+        throw new LoredeskError("NOT_FOUND", `ACL rule '${rawId}' not found`, { id: rawId });
+      }
+      const result = await desk.acl.unset(decoded.actor, decoded.prefix);
+      return c.json({ id: rawId, ...result });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/embed (admin-only; trigger on-demand vector embedding reindex)
+  app.post("/api/v1/embed", async (c) => {
+    setNoStore(c);
+    try {
+      await requireAdminActor(c);
+      const input = AdminEmbedBodySchema.parse(await parseJsonBody(c.req.raw, true));
+      if (!desk.embeddings.enabled) {
+        throw new LoredeskError(
+          "EMBEDDINGS_NOT_CONFIGURED",
+          "Embedding provider is not configured. Set LOREDESK_EMBEDDING_API_KEY to enable vector indexing.",
+        );
+      }
+      const result = await desk.embeddings.reindex(
+        stripUndefined({
+          limit: input.limit,
+          force: input.force,
+          batchSize: input.batch_size,
+        }),
+      );
+      return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
     }

@@ -4,6 +4,16 @@ export {
   AclListOutputSchema,
   type AclRuleOutput,
   AclRuleSchema,
+  type AdminCreateAclBody,
+  AdminCreateAclBodySchema,
+  type AdminCreateActorBody,
+  AdminCreateActorBodySchema,
+  type AdminEmbedBody,
+  AdminEmbedBodySchema,
+  type AdminIssueTokenBody,
+  AdminIssueTokenBodySchema,
+  decodeAclRuleId,
+  encodeAclRuleId,
 } from "./acl.js";
 export {
   BlockerSummarySchema,

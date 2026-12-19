@@ -50,6 +50,10 @@ export interface CreateAppOptions {
   version?: string;
   /** Directory containing the built static web UI (`index.html`). Omit to auto-detect; `false` disables UI serving. */
   uiDir?: string | false;
+  /** Disable Web UI, public pages (`/p/*`), `/sitemap.xml`, and `/robots.txt`, returning JSON 404 with `Cache-Control: no-store`. */
+  headless?: boolean;
+  /** Enable MCP Streamable HTTP endpoint at `/mcp` (default `true`). */
+  mcp?: boolean;
   /** Optional fallback Bearer token resolver (e.g. OAuth 2.1 access tokens) tried after CLI actor tokens. */
   resolveBearerToken?: ResolveBearerToken;
   /** Optional RFC 9728 protected resource metadata URL advertised in `WWW-Authenticate` on HTTP 401. */
@@ -79,6 +83,8 @@ export function createApp(options: CreateAppOptions): Hono {
     options.publicUrl !== undefined ? normalizePublicUrl(options.publicUrl) : undefined;
   const requireHttps = options.requireHttps ?? false;
   const oauthEnabled = options.oauth !== undefined && options.oauth.enabled !== false;
+  const headless = options.headless ?? false;
+  const mcpEnabled = options.mcp ?? true;
 
   let corsConfig: CorsConfig | undefined;
   if (options.corsOrigins !== undefined || oauthEnabled) {
@@ -206,12 +212,16 @@ export function createApp(options: CreateAppOptions): Hono {
       await next();
     };
 
-    // API (excluding GET/HEAD /api/v1/health), MCP, and public pages/sitemap/robots count toward the anonymous rate limit; static UI assets do not.
+    // API (excluding GET/HEAD /api/v1/health), MCP (when enabled), and public pages/sitemap/robots (when not headless) count toward the anonymous rate limit; static UI assets do not.
     app.use("/api/v1/*", rateLimitMiddleware);
-    app.use("/mcp", rateLimitMiddleware);
-    app.use("/p/*", rateLimitMiddleware);
-    app.use("/sitemap.xml", rateLimitMiddleware);
-    app.use("/robots.txt", rateLimitMiddleware);
+    if (mcpEnabled) {
+      app.use("/mcp", rateLimitMiddleware);
+    }
+    if (!headless) {
+      app.use("/p/*", rateLimitMiddleware);
+      app.use("/sitemap.xml", rateLimitMiddleware);
+      app.use("/robots.txt", rateLimitMiddleware);
+    }
   }
 
   if (oauthEnabled) {
@@ -258,28 +268,47 @@ export function createApp(options: CreateAppOptions): Hono {
       : {}),
   });
 
-  app.all("/mcp", (c) => {
-    const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
-    return handleMcpHttpRequest(c.req.raw, {
-      desk: options.desk,
-      defaultActor,
-      authMode,
-      ...(options.version !== undefined ? { version: options.version } : {}),
-      ...(effectiveResolveBearerToken !== undefined
-        ? { resolveBearerToken: effectiveResolveBearerToken }
-        : {}),
-      ...(resourceMetadataUrl !== undefined ? { resourceMetadataUrl } : {}),
-    });
-  });
-
-  if (authMode === "public-read") {
-    registerPublicPageRoutes(app, {
-      desk: options.desk,
-      ...(publicUrl !== undefined ? { publicUrl } : {}),
+  if (mcpEnabled) {
+    app.all("/mcp", (c) => {
+      const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
+      return handleMcpHttpRequest(c.req.raw, {
+        desk: options.desk,
+        defaultActor,
+        authMode,
+        ...(options.version !== undefined ? { version: options.version } : {}),
+        ...(effectiveResolveBearerToken !== undefined
+          ? { resolveBearerToken: effectiveResolveBearerToken }
+          : {}),
+        ...(resourceMetadataUrl !== undefined ? { resourceMetadataUrl } : {}),
+      });
     });
   }
 
-  registerStaticUi(app, options.uiDir);
+  if (headless) {
+    app.notFound((c) => {
+      c.header("Cache-Control", "no-store");
+      return c.json({ error: { code: "NOT_FOUND", message: "Not found" } }, 404);
+    });
+  } else {
+    if (authMode === "public-read") {
+      registerPublicPageRoutes(app, {
+        desk: options.desk,
+        ...(publicUrl !== undefined ? { publicUrl } : {}),
+      });
+    }
+
+    registerStaticUi(app, options.uiDir);
+
+    if (!mcpEnabled) {
+      app.notFound((c) => {
+        if (c.req.path === "/mcp") {
+          c.header("Cache-Control", "no-store");
+          return c.json({ error: { code: "NOT_FOUND", message: "Not found" } }, 404);
+        }
+        return c.text("404 Not Found", 404);
+      });
+    }
+  }
 
   return app;
 }
