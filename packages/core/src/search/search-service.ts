@@ -122,7 +122,10 @@ interface Doc {
   status: ConceptStatus;
 }
 
-function filterSql(dialect: Dialect, filters: SearchFilters): { sql: string; params: SqlValue[] } {
+export function filterSql(
+  dialect: Dialect,
+  filters: SearchFilters,
+): { sql: string; params: SqlValue[] } {
   const clauses = [`c.status IN (${filters.statuses.map(() => "?").join(", ")})`];
   const params: SqlValue[] = [...filters.statuses];
   if (filters.type !== undefined) {
@@ -677,7 +680,17 @@ export class SearchService {
       let doc = rawDoc;
       if (sanitizeDoc) {
         doc = sanitizeDoc(id, rawDoc);
-        if (!docMatchesTerms(id, doc, terms)) continue;
+        const tagsChanged =
+          doc.tags.length !== rawDoc.tags.length ||
+          doc.tags.some((t, idx) => t !== rawDoc.tags[idx]);
+        if (
+          doc.body !== rawDoc.body ||
+          doc.title !== rawDoc.title ||
+          doc.description !== rawDoc.description ||
+          tagsChanged
+        ) {
+          if (!docMatchesTerms(id, doc, terms)) continue;
+        }
       } else if (aclBodyRedactor?.isReadOnlyLive(id)) {
         const redactedBody = aclBodyRedactor.redactBody(rawDoc.body, id);
         const redactedTitle =

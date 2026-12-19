@@ -2102,4 +2102,17 @@ describe("loredesk CLI", () => {
 
     expect(formatHelp()).toContain("loredesk clone <source>");
   });
+
+  it("documents `loredesk embed` in help and reports disabled cleanly when unconfigured", async () => {
+    expect(formatHelp()).toContain("loredesk embed");
+
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-embed-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    const res = await captureCli(["embed", "--db", dbPath], { env: {} });
+    expect(res.code).toBe(1);
+    expect(res.stderr).toContain("LOREDESK_EMBEDDING_API_KEY");
+    expect(res.stderr).toContain("LOREDESK_EMBEDDING_BASE_URL");
+  });
 });

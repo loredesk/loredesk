@@ -8,7 +8,12 @@ import { PublicReadService } from "./public-read.js";
 import { RetentionService } from "./retention/index.js";
 import { Scheduler, type SleepConfig } from "./scheduler/index.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
+import type { EmbeddingProvider } from "./search/embeddings.js";
 import { SearchService } from "./search/search-service.js";
+import {
+  VectorEmbeddingService,
+  type VectorEmbeddingServiceOptions,
+} from "./search/vector-search.js";
 import { SleepService } from "./sleep/sleep-service.js";
 import { ensureDeskId } from "./storage/desk-id.js";
 import { openDatabase } from "./storage/open.js";
@@ -24,6 +29,11 @@ export type WebhookDeskOptions = Pick<
   "allowPrivate" | "lookup" | "backoffMs" | "maxAttempts" | "maxConsecutiveFailures"
 >;
 
+export type EmbeddingsDeskOptions = Pick<
+  VectorEmbeddingServiceOptions,
+  "provider" | "autoSync" | "minSimilarity" | "onError"
+>;
+
 export interface DeskOptions {
   storage: Storage;
   clock?: Clock;
@@ -36,6 +46,10 @@ export interface DeskOptions {
   schedulerTickMs?: number;
   /** Optional webhook SSRF / retry configuration. */
   webhooks?: WebhookDeskOptions;
+  /** Optional hybrid vector embeddings configuration (off by default). */
+  embeddings?: EmbeddingsDeskOptions;
+  /** Shorthand for `embeddings: { provider }` (off by default). */
+  embeddingProvider?: EmbeddingProvider;
 }
 
 export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
@@ -51,6 +65,7 @@ export interface Desk {
   readonly acl: AclService;
   readonly changes: ChangeService;
   readonly search: SearchService;
+  readonly embeddings: VectorEmbeddingService;
   readonly projects: ProjectService;
   readonly tasks: TaskService;
   readonly inbox: InboxService;
@@ -75,8 +90,32 @@ export function createDesk(options: DeskOptions): Desk {
   const agentWrites: AgentWriteMode = options.agentWrites ?? "published";
   const actors = new ActorService({ storage: options.storage, clock });
   const acl = new AclService({ storage: options.storage, clock });
-  const changes = new ChangeService({ storage: options.storage, clock, agentWrites });
-  const search = new SearchService({ storage: options.storage, clock });
+  const embeddingProvider = options.embeddings?.provider ?? options.embeddingProvider;
+  const embeddings = new VectorEmbeddingService({
+    storage: options.storage,
+    clock,
+    ...(embeddingProvider !== undefined ? { provider: embeddingProvider } : {}),
+    ...(options.embeddings?.autoSync !== undefined
+      ? { autoSync: options.embeddings.autoSync }
+      : {}),
+    ...(options.embeddings?.minSimilarity !== undefined
+      ? { minSimilarity: options.embeddings.minSimilarity }
+      : {}),
+    ...(options.embeddings?.onError !== undefined ? { onError: options.embeddings.onError } : {}),
+  });
+  const changes = new ChangeService({
+    storage: options.storage,
+    clock,
+    agentWrites,
+    ...(embeddings.enabled && embeddings.autoSync
+      ? { onConceptsChanged: (ids) => embeddings.enqueue(ids) }
+      : {}),
+  });
+  const search = new SearchService({
+    storage: options.storage,
+    clock,
+    ...(embeddings.enabled ? { extraRetrievers: [embeddings.createRetriever()] } : {}),
+  });
   const projects = new ProjectService({ changes });
   const tasks = new TaskService(
     options.random === undefined
@@ -145,6 +184,7 @@ export function createDesk(options: DeskOptions): Desk {
     acl,
     changes,
     search,
+    embeddings,
     projects,
     tasks,
     inbox,
@@ -162,6 +202,7 @@ export function createDesk(options: DeskOptions): Desk {
     flushReadStats: () => changes.flushReadStats(),
     close: async () => {
       scheduler.stop();
+      await embeddings.close();
       await changes.close();
       await options.storage.close();
     },
@@ -181,5 +222,9 @@ export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
   if (options.sleep !== undefined) deskOptions.sleep = options.sleep;
   if (options.schedulerTickMs !== undefined) deskOptions.schedulerTickMs = options.schedulerTickMs;
   if (options.webhooks !== undefined) deskOptions.webhooks = options.webhooks;
+  if (options.embeddings !== undefined) deskOptions.embeddings = options.embeddings;
+  if (options.embeddingProvider !== undefined) {
+    deskOptions.embeddingProvider = options.embeddingProvider;
+  }
   return createDesk(deskOptions);
 }

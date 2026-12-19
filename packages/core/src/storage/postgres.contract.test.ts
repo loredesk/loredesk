@@ -2,6 +2,14 @@ import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
+import { createDesk } from "../desk.js";
+import {
+  type EmbeddingProvider,
+  getConceptEmbedding,
+  listConceptEmbeddings,
+  upsertConceptEmbedding,
+} from "../search/embeddings.js";
+import { computeEmbeddingContentHash } from "../search/vector.js";
 import { defineStorageContractTests } from "./contract.js";
 import { DESK_ID_PATTERN, readDeskId } from "./desk-id.js";
 import { sumInt } from "./dialect.js";
@@ -67,13 +75,13 @@ if (!POSTGRES_URL) {
         }
       });
 
-      it("applies all 18 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
+      it("applies all 19 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
         const storage = await createStorage();
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
         const sqliteMigrations = getBundledMigrations();
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(18);
+        expect(pgMigrations).toHaveLength(19);
         expect(pgMigrations.map((m) => m.id)).toEqual(sqliteMigrations.map((m) => m.id));
         expect(pgMigrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf(
           "function",
@@ -242,7 +250,7 @@ if (!POSTGRES_URL) {
 
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(18);
+        expect(pgMigrations).toHaveLength(19);
 
         const [a1, a2, a3] = await Promise.all([
           migrate(s1, pgMigrations, () => clock.now()),
@@ -310,6 +318,104 @@ if (!POSTGRES_URL) {
           { k: "k-2", v: "v-2" },
           { k: "k-3", v: "v-3" },
         ]);
+      });
+
+      it("supports concept_embeddings BYTEA round-trip, ON DELETE CASCADE, and hybrid RRF search with ACL/filters", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-18T12:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+
+        const provider: EmbeddingProvider = {
+          model: "pg-mock-embed-v1",
+          dimensions: 3,
+          async embed(texts) {
+            return texts.map((text) => {
+              const lower = text.toLowerCase();
+              if (/(pricing|discount|invoice|tariff)/.test(lower)) return [1, 0, 0];
+              if (/(secret|vault|token|credential)/.test(lower)) return [0, 1, 0];
+              return [0, 0, 1];
+            });
+          },
+        };
+
+        const desk = createDesk({ storage, clock, embeddingProvider: provider });
+
+        await desk.changes.write("human:patryk", {
+          id: "company/pricing",
+          type: "Policy",
+          title: "Pricing",
+          tags: ["billing"],
+          body: "Standard enterprise discount policy.",
+        });
+        await desk.changes.write("human:patryk", {
+          id: "company/pricing-draft",
+          type: "Policy",
+          title: "Draft Pricing",
+          tags: ["billing"],
+          status: "draft",
+          body: "Draft enterprise discount plan.",
+        });
+        await desk.changes.write("human:patryk", {
+          id: "secret/vault",
+          type: "Secret",
+          title: "Vault",
+          tags: ["security"],
+          body: "Production secret tokens.",
+        });
+        await desk.embeddings.flush();
+
+        // Verify BYTEA round-trip and listConceptEmbeddings on Postgres.
+        const rec = await getConceptEmbedding(storage, "company/pricing");
+        expect(rec).not.toBeNull();
+        expect(rec?.model).toBe("pg-mock-embed-v1");
+        expect(rec?.dimensions).toBe(3);
+        expect([...(rec?.embedding ?? [])]).toEqual([1, 0, 0]);
+        expect(
+          (await listConceptEmbeddings(storage, { model: "pg-mock-embed-v1", dimensions: 3 })).map(
+            (r) => r.conceptId,
+          ),
+        ).toEqual(["company/pricing", "company/pricing-draft", "secret/vault"]);
+
+        // Upsert updates existing BYTEA row cleanly.
+        const customHash = computeEmbeddingContentHash({
+          id: "company/pricing",
+          title: "Pricing",
+          tags: ["billing"],
+          body: "Standard enterprise discount policy.",
+        });
+        await upsertConceptEmbedding(storage, {
+          conceptId: "company/pricing",
+          contentHash: customHash,
+          model: "pg-mock-embed-v1",
+          embedding: [0.9, 0.1, 0],
+          updatedAt: clock.now(),
+        });
+        const updatedRec = await getConceptEmbedding(storage, "company/pricing");
+        expect(updatedRec?.embedding[0]).toBeCloseTo(0.9, 5);
+        expect(updatedRec?.embedding[1]).toBeCloseTo(0.1, 5);
+
+        // Zero-lexical-overlap semantic query finds company/pricing on Postgres, respecting draft & ACL filters.
+        const semantic = await desk.search.search({ query: "invoice tariff" });
+        expect(semantic.hits.map((h) => h.id)).toEqual(["company/pricing"]);
+
+        const semanticWithDrafts = await desk.search.search({
+          query: "invoice tariff",
+          include_drafts: true,
+          tags: ["billing"],
+          under: "company",
+        });
+        expect(semanticWithDrafts.hits.map((h) => h.id)).toContain("company/pricing");
+        expect(semanticWithDrafts.hits.map((h) => h.id)).toContain("company/pricing-draft");
+
+        await desk.actors.addActor("agent:limited", { withToken: false });
+        await desk.acl.set("agent:limited", "secret/", "none");
+        const limitedAcl = await desk.acl.viewFor("agent:limited");
+        const aclBlocked = await desk.search.search({ query: "credential" }, { acl: limitedAcl });
+        expect(aclBlocked.hits.map((h) => h.id)).not.toContain("secret/vault");
+
+        // ON DELETE CASCADE removes concept_embeddings when concept is deleted.
+        await desk.changes.delete("human:patryk", { id: "secret/vault", expected_version: 1 });
+        expect(await getConceptEmbedding(storage, "secret/vault")).toBeNull();
       });
     });
   });

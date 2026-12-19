@@ -5,7 +5,9 @@ import {
   type AgentWriteMode,
   ANONYMOUS_ACL_ACTOR,
   type Clock,
+  createEmbeddingProviderFromEnv,
   type Desk,
+  type EmbeddingProvider,
   hasReadRestrictions,
   openDesk,
   type SleepConfig,
@@ -71,6 +73,8 @@ export interface StartNodeServerOptions {
   schedulerTickMs?: number;
   /** Optional webhook SSRF / dispatcher settings. */
   webhooks?: StartNodeServerWebhookOptions;
+  /** Optional embedding provider for hybrid vector search (defaults to LOREDESK_EMBEDDING_* env vars; off by default). */
+  embeddingProvider?: EmbeddingProvider;
   /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
   stderr?: (text: string) => void;
 }
@@ -127,6 +131,9 @@ export async function startNodeServer(
   const webhookAllowPrivate = options.webhooks?.allowPrivate ?? envAllowPrivate;
 
   const ownsDesk = options.desk === undefined;
+  const embeddingProvider = ownsDesk
+    ? (options.embeddingProvider ?? createEmbeddingProviderFromEnv())
+    : undefined;
   const desk =
     options.desk ??
     (await openDesk({
@@ -137,6 +144,7 @@ export async function startNodeServer(
       ...(options.schedulerTickMs !== undefined
         ? { schedulerTickMs: options.schedulerTickMs }
         : {}),
+      ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
       webhooks: {
         allowPrivate: webhookAllowPrivate,
         ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
