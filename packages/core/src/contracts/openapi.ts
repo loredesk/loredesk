@@ -1,0 +1,1142 @@
+import { z } from "zod";
+import { ACTOR_ROLES } from "../actors.js";
+import {
+  AclListOutputSchema,
+  AclRuleSchema,
+  AdminCreateAclBodySchema,
+  AdminCreateActorBodySchema,
+  AdminEmbedBodySchema,
+  AdminIssueTokenBodySchema,
+} from "./acl.js";
+import { ConceptSchema } from "./common.js";
+import { ErrorEnvelopeSchema } from "./errors.js";
+import {
+  ActorSummarySchema,
+  ConceptHistoryOutputSchema,
+  DiffOutputSchema,
+  EventItemSchema,
+  GraphAgentViewOutputSchema,
+  GraphHealthFixInputSchema,
+  GraphHealthFixOutputSchema,
+  GraphHealthOutputSchema,
+  GraphHeatOutputSchema,
+  GraphLastNightOutputSchema,
+  GraphOutputSchema,
+  ListActorsOutputSchema,
+  ListChangesOutputSchema,
+  ListConceptsOutputSchema,
+  ListEventsOutputSchema,
+  ListProjectsOutputSchema,
+  ListTasksOutputSchema,
+  RestSleepPatchBodySchema,
+  RestTaskUpdateBodySchema,
+  RestWriteBodySchema,
+  RevertInputSchema,
+  RevertOutputSchema,
+  TagInputSchema,
+  TagOutputSchema,
+} from "./rest.js";
+import {
+  InboxOutputSchema,
+  OrientOutputSchema,
+  ProjectCreateInputSchema,
+  ProjectCreateOutputSchema,
+  ScratchInputSchema,
+  ScratchOutputSchema,
+  SearchOutputSchema,
+  SleepApplyOutputSchema,
+  SleepBeginInputSchema,
+  SleepBeginOutputSchema,
+  SleepEndOutputSchema,
+  TaskClaimInputSchema,
+  TaskClaimOutputSchema,
+  TaskCreateInputSchema,
+  TaskCreateOutputSchema,
+  TaskUpdateOutputSchema,
+  WriteOutputSchema,
+} from "./tools.js";
+import {
+  WebhookCreateInputSchema,
+  WebhookCreateOutputSchema,
+  WebhookDeleteOutputSchema,
+  WebhookListOutputSchema,
+  WebhookPatchInputSchema,
+  WebhookSummarySchema,
+} from "./webhooks.js";
+
+const DEFAULT_OPENAPI_VERSION = "0.2.2";
+
+const HealthOutputSchema = z.object({
+  ok: z.literal(true),
+  desk_id: z.string(),
+  auth: z.enum(["local", "token", "public-read"]),
+});
+
+const AdminCreateActorOutputSchema = z.object({
+  actor: ActorSummarySchema,
+  token: z.string().optional(),
+  role: z.enum(ACTOR_ROLES).optional(),
+});
+
+const AdminDeleteActorOutputSchema = z.object({
+  id: z.string(),
+  deleted: z.boolean(),
+  deactivated: z.boolean(),
+  tokens_revoked: z.boolean(),
+});
+
+const AdminIssueTokenOutputSchema = z.object({
+  actor: ActorSummarySchema,
+  token: z.string(),
+  rotated: z.boolean(),
+});
+
+const AdminRevokeTokensOutputSchema = z.object({
+  id: z.string(),
+  revoked: z.boolean(),
+  oauth_tokens_revoked: z.number().int().nonnegative(),
+});
+
+const AdminCreateAclOutputSchema = AclRuleSchema.extend({
+  id: z.string(),
+});
+
+const AdminDeleteAclOutputSchema = z.object({
+  id: z.string(),
+  actor: z.string(),
+  prefix: z.string(),
+  removed: z.literal(true),
+});
+
+const AdminEmbedOutputSchema = z.object({
+  enabled: z.boolean(),
+  model: z.string().optional(),
+  processed: z.number().int().nonnegative(),
+  embedded: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  deleted: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+});
+
+const ImportWarningSchema = z.object({
+  code: z.enum([
+    "BROKEN_LINK",
+    "INVALID_FRONTMATTER",
+    "INVALID_ID",
+    "MISSING_TYPE",
+    "INVALID_NAMESPACE",
+    "SKIPPED_EXISTING",
+    "ID_COLLISION",
+  ]),
+  path: z.string(),
+  message: z.string(),
+  target: z.string().optional(),
+});
+
+const ImportResultSchema = z.object({
+  change: z.string().optional(),
+  concepts: z.array(z.string()),
+  created: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  unchanged: z.number().int().nonnegative(),
+  sections_updated: z.number().int().nonnegative().optional(),
+  skipped: z.array(z.string()),
+  warnings: z.array(ImportWarningSchema),
+});
+
+const RestSleepPatchOutputSchema = z.union([SleepApplyOutputSchema, SleepEndOutputSchema]);
+
+export interface OpenApiOptions {
+  /** API version string placed in `info.version` (defaults to `"0.2.2"`). */
+  version?: string;
+}
+
+export interface OpenApiDocument {
+  openapi: "3.1.0";
+  info: {
+    title: string;
+    version: string;
+    description: string;
+  };
+  security: Record<string, string[]>[];
+  components: {
+    securitySchemes: {
+      bearerAuth: {
+        type: "http";
+        scheme: "bearer";
+        description: string;
+      };
+    };
+    schemas: Record<string, Record<string, unknown>>;
+  };
+  paths: Record<string, Record<string, unknown>>;
+}
+
+function stripDollarSchema(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripDollarSchema);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "$schema") continue;
+      out[k] = stripDollarSchema(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function toOpenApiSchema(schema: z.ZodType): Record<string, unknown> {
+  const raw = z.toJSONSchema(schema, { target: "draft-2020-12" });
+  return stripDollarSchema(raw) as Record<string, unknown>;
+}
+
+function schemaRef(name: string): { $ref: string } {
+  return { $ref: `#/components/schemas/${name}` };
+}
+
+function jsonContent(schemaName: string): Record<string, unknown> {
+  return {
+    "application/json": {
+      schema: schemaRef(schemaName),
+    },
+  };
+}
+
+function jsonResponse(description: string, schemaName: string): Record<string, unknown> {
+  return {
+    description,
+    content: jsonContent(schemaName),
+  };
+}
+
+function errorResponseDoc(description: string): Record<string, unknown> {
+  return jsonResponse(description, "ErrorEnvelope");
+}
+
+function jsonRequestBody(schemaName: string, required = true): Record<string, unknown> {
+  return {
+    required,
+    content: jsonContent(schemaName),
+  };
+}
+
+function queryParam(
+  name: string,
+  schema: Record<string, unknown>,
+  description: string,
+  required = false,
+): Record<string, unknown> {
+  return {
+    name,
+    in: "query",
+    required,
+    description,
+    schema,
+  };
+}
+
+function pathParam(name: string, description: string): Record<string, unknown> {
+  return {
+    name,
+    in: "path",
+    required: true,
+    description,
+    schema: { type: "string" },
+  };
+}
+
+function headerParam(
+  name: string,
+  schema: Record<string, unknown>,
+  description: string,
+): Record<string, unknown> {
+  return {
+    name,
+    in: "header",
+    required: false,
+    description,
+    schema,
+  };
+}
+
+const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
+  ErrorEnvelope: ErrorEnvelopeSchema,
+  HealthOutput: HealthOutputSchema,
+  OrientOutput: OrientOutputSchema,
+  SearchOutput: SearchOutputSchema,
+  Concept: ConceptSchema,
+  ListConceptsOutput: ListConceptsOutputSchema,
+  RestWriteBody: RestWriteBodySchema,
+  WriteOutput: WriteOutputSchema,
+  ConceptHistoryOutput: ConceptHistoryOutputSchema,
+  DiffOutput: DiffOutputSchema,
+  ListProjectsOutput: ListProjectsOutputSchema,
+  ProjectCreateInput: ProjectCreateInputSchema,
+  ProjectCreateOutput: ProjectCreateOutputSchema,
+  ListTasksOutput: ListTasksOutputSchema,
+  TaskCreateInput: TaskCreateInputSchema,
+  TaskCreateOutput: TaskCreateOutputSchema,
+  TaskClaimInput: TaskClaimInputSchema,
+  TaskClaimOutput: TaskClaimOutputSchema,
+  RestTaskUpdateBody: RestTaskUpdateBodySchema,
+  TaskUpdateOutput: TaskUpdateOutputSchema,
+  InboxOutput: InboxOutputSchema,
+  ScratchInput: ScratchInputSchema,
+  ScratchOutput: ScratchOutputSchema,
+  ListChangesOutput: ListChangesOutputSchema,
+  RevertInput: RevertInputSchema,
+  RevertOutput: RevertOutputSchema,
+  TagInput: TagInputSchema,
+  TagOutput: TagOutputSchema,
+  EventItem: EventItemSchema,
+  ListEventsOutput: ListEventsOutputSchema,
+  ActorSummary: ActorSummarySchema,
+  ListActorsOutput: ListActorsOutputSchema,
+  AdminCreateActorBody: AdminCreateActorBodySchema,
+  AdminCreateActorOutput: AdminCreateActorOutputSchema,
+  AdminDeleteActorOutput: AdminDeleteActorOutputSchema,
+  AdminIssueTokenBody: AdminIssueTokenBodySchema,
+  AdminIssueTokenOutput: AdminIssueTokenOutputSchema,
+  AdminRevokeTokensOutput: AdminRevokeTokensOutputSchema,
+  AclRule: AclRuleSchema,
+  AclListOutput: AclListOutputSchema,
+  AdminCreateAclBody: AdminCreateAclBodySchema,
+  AdminCreateAclOutput: AdminCreateAclOutputSchema,
+  AdminDeleteAclOutput: AdminDeleteAclOutputSchema,
+  AdminEmbedBody: AdminEmbedBodySchema,
+  AdminEmbedOutput: AdminEmbedOutputSchema,
+  GraphOutput: GraphOutputSchema,
+  GraphLastNightOutput: GraphLastNightOutputSchema,
+  GraphHealthOutput: GraphHealthOutputSchema,
+  GraphHealthFixInput: GraphHealthFixInputSchema,
+  GraphHealthFixOutput: GraphHealthFixOutputSchema,
+  GraphAgentViewOutput: GraphAgentViewOutputSchema,
+  GraphHeatOutput: GraphHeatOutputSchema,
+  SleepBeginInput: SleepBeginInputSchema,
+  SleepBeginOutput: SleepBeginOutputSchema,
+  RestSleepPatchBody: RestSleepPatchBodySchema,
+  RestSleepPatchOutput: RestSleepPatchOutputSchema,
+  WebhookCreateInput: WebhookCreateInputSchema,
+  WebhookCreateOutput: WebhookCreateOutputSchema,
+  WebhookSummary: WebhookSummarySchema,
+  WebhookListOutput: WebhookListOutputSchema,
+  WebhookPatchInput: WebhookPatchInputSchema,
+  WebhookDeleteOutput: WebhookDeleteOutputSchema,
+  ImportResult: ImportResultSchema,
+};
+
+/**
+ * Generates an OpenAPI 3.1.0 specification document for the Loredesk REST API (`/api/v1/*`)
+ * directly from the shared Zod contract schemas (zero external dependencies).
+ */
+export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocument {
+  const version = options.version ?? DEFAULT_OPENAPI_VERSION;
+
+  const schemas: Record<string, Record<string, unknown>> = {};
+  for (const [name, zodSchema] of Object.entries(COMPONENT_SCHEMAS)) {
+    schemas[name] = toOpenApiSchema(zodSchema);
+  }
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Loredesk API",
+      version,
+      description:
+        "HTTP REST API for Loredesk — a versioned system of record for OKF knowledge concepts, projects, and tasks.",
+    },
+    security: [{ bearerAuth: [] }],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          description:
+            "Actor bearer token (`Authorization: Bearer <token>`). Required in `token` mode and for writes / private endpoints in `public-read` mode.",
+        },
+      },
+      schemas,
+    },
+    paths: {
+      "/api/v1/health": {
+        get: {
+          operationId: "getHealth",
+          summary: "Health and auth mode discovery",
+          tags: ["System"],
+          security: [],
+          responses: {
+            "200": jsonResponse("Server health and auth mode", "HealthOutput"),
+          },
+        },
+      },
+      "/api/v1/openapi.json": {
+        get: {
+          operationId: "getOpenApiSpec",
+          summary: "OpenAPI 3.1.0 specification",
+          tags: ["System"],
+          responses: {
+            "200": {
+              description: "OpenAPI 3.1.0 JSON document",
+              content: {
+                "application/json": {
+                  schema: { type: "object" },
+                },
+              },
+            },
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/orient": {
+        get: {
+          operationId: "orient",
+          summary: "Orient snapshot for the calling actor",
+          tags: ["Knowledge"],
+          responses: {
+            "200": jsonResponse("Actor orientation snapshot", "OrientOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/search": {
+        get: {
+          operationId: "search",
+          summary: "Full-text and hybrid search across concepts",
+          tags: ["Knowledge"],
+          parameters: [
+            queryParam("q", { type: "string" }, "Search query string (alias: `query`)"),
+            queryParam("type", { type: "string" }, "Filter by OKF concept type"),
+            queryParam("tags", { type: "string" }, "Comma-separated tags (all required)"),
+            queryParam("under", { type: "string" }, "Limit to concepts under a folder prefix"),
+            queryParam("include_drafts", { type: "boolean" }, "Include draft concepts"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 50 }, "Max hits"),
+            queryParam("as_of", { type: "string" }, "Historical change id, tag, or ISO date"),
+          ],
+          responses: {
+            "200": jsonResponse("Search results", "SearchOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/concepts": {
+        get: {
+          operationId: "listConcepts",
+          summary: "List concepts",
+          tags: ["Concepts"],
+          parameters: [
+            queryParam("under", { type: "string" }, "Filter by folder prefix"),
+            queryParam("type", { type: "string" }, "Filter by OKF concept type"),
+            queryParam(
+              "status",
+              { type: "string", enum: ["draft", "published", "archived"] },
+              "Filter by concept status",
+            ),
+            queryParam(
+              "include_archived",
+              { type: "boolean" },
+              "Include archived concepts when status is omitted",
+            ),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 500 }, "Max concepts"),
+          ],
+          responses: {
+            "200": jsonResponse("Concept list", "ListConceptsOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/concepts/{id}": {
+        get: {
+          operationId: "getConcept",
+          summary: "Read a concept by id (or its history/diff via ?view=)",
+          tags: ["Concepts"],
+          parameters: [
+            pathParam("id", "Concept id (slash-separated path without .md)"),
+            queryParam("with_backlinks", { type: "boolean" }, "Include inbound link ids"),
+            queryParam("as_of", { type: "string" }, "Historical change id, tag, or ISO date"),
+            queryParam(
+              "view",
+              { type: "string", enum: ["history", "diff"] },
+              "Explicitly select history or diff view even when child concepts share those names",
+            ),
+            queryParam("from", { type: "integer", minimum: 1 }, "From version when view=diff"),
+            queryParam("to", { type: "integer", minimum: 1 }, "To version when view=diff"),
+          ],
+          responses: {
+            "200": jsonResponse("Concept document", "Concept"),
+            "400": errorResponseDoc("Invalid input or concept id"),
+            "401": errorResponseDoc("Unauthorized"),
+            "404": errorResponseDoc("Concept not found"),
+          },
+        },
+        put: {
+          operationId: "writeConcept",
+          summary: "Create or update a concept",
+          tags: ["Concepts"],
+          parameters: [
+            pathParam("id", "Concept id (slash-separated path without .md)"),
+            headerParam(
+              "If-Match",
+              { type: "string" },
+              'Expected current version (e.g. `"3"` or `3`) for optimistic concurrency',
+            ),
+          ],
+          requestBody: jsonRequestBody("RestWriteBody"),
+          responses: {
+            "200": jsonResponse("Concept updated", "WriteOutput"),
+            "201": jsonResponse("Concept created", "WriteOutput"),
+            "400": errorResponseDoc("Invalid input or concept id"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "409": errorResponseDoc("Version conflict"),
+          },
+        },
+      },
+      "/api/v1/concepts/{id}/history": {
+        get: {
+          operationId: "getConceptHistory",
+          summary: "List revisions of a concept",
+          tags: ["Concepts"],
+          parameters: [pathParam("id", "Concept id")],
+          responses: {
+            "200": jsonResponse("Concept revision history", "ConceptHistoryOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "404": errorResponseDoc("Concept not found"),
+          },
+        },
+      },
+      "/api/v1/concepts/{id}/diff": {
+        get: {
+          operationId: "getConceptDiff",
+          summary: "Diff two revisions of a concept",
+          tags: ["Concepts"],
+          parameters: [
+            pathParam("id", "Concept id"),
+            queryParam("from", { type: "integer", minimum: 1 }, "Source revision version", true),
+            queryParam("to", { type: "integer", minimum: 1 }, "Target revision version", true),
+          ],
+          responses: {
+            "200": jsonResponse("Unified diff and field changes", "DiffOutput"),
+            "400": errorResponseDoc("Invalid version parameters"),
+            "401": errorResponseDoc("Unauthorized"),
+            "404": errorResponseDoc("Concept or revision not found"),
+          },
+        },
+      },
+      "/api/v1/projects": {
+        get: {
+          operationId: "listProjects",
+          summary: "List projects with task counts",
+          tags: ["Projects"],
+          responses: {
+            "200": jsonResponse("Project list", "ListProjectsOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+        post: {
+          operationId: "createProject",
+          summary: "Create a project",
+          tags: ["Projects"],
+          requestBody: jsonRequestBody("ProjectCreateInput"),
+          responses: {
+            "201": jsonResponse("Project created", "ProjectCreateOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "409": errorResponseDoc("Project already exists"),
+          },
+        },
+      },
+      "/api/v1/tasks": {
+        get: {
+          operationId: "listTasks",
+          summary: "List tasks",
+          tags: ["Tasks"],
+          parameters: [
+            queryParam("project", { type: "string" }, "Filter by project concept id"),
+            queryParam("assignee", { type: "string" }, "Filter by assignee actor id"),
+            queryParam(
+              "state",
+              { type: "string", enum: ["open", "claimed", "blocked", "done", "cancelled"] },
+              "Filter by task state",
+            ),
+            queryParam("kind", { type: "string" }, "Filter by task kind"),
+            queryParam("parent", { type: "string" }, "Filter by parent task id"),
+            queryParam("blocks", { type: "string" }, "Filter by blocked actor or task id"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 500 }, "Max tasks"),
+          ],
+          responses: {
+            "200": jsonResponse("Task list", "ListTasksOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+        post: {
+          operationId: "createTask",
+          summary: "Create a task",
+          tags: ["Tasks"],
+          requestBody: jsonRequestBody("TaskCreateInput"),
+          responses: {
+            "201": jsonResponse("Task created", "TaskCreateOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+      },
+      "/api/v1/tasks/claim": {
+        post: {
+          operationId: "claimTask",
+          summary: "Claim a ready task with a timed lease",
+          tags: ["Tasks"],
+          requestBody: jsonRequestBody("TaskClaimInput", false),
+          responses: {
+            "200": jsonResponse("Claimed task and context", "TaskClaimOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Nothing to claim"),
+            "409": errorResponseDoc("Lease held or not ready"),
+          },
+        },
+      },
+      "/api/v1/tasks/{id}": {
+        patch: {
+          operationId: "updateTask",
+          summary: "Update task state, assignment, comment, or metadata",
+          tags: ["Tasks"],
+          parameters: [pathParam("id", "Task concept id (`tasks/t-xxxxxx` or `t-xxxxxx`)")],
+          requestBody: jsonRequestBody("RestTaskUpdateBody"),
+          responses: {
+            "200": jsonResponse("Updated task result", "TaskUpdateOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or not assigned"),
+            "404": errorResponseDoc("Task not found"),
+            "409": errorResponseDoc("Invalid transition, lease held, or cycle detected"),
+          },
+        },
+      },
+      "/api/v1/inbox": {
+        get: {
+          operationId: "getInbox",
+          summary: "Read actor inbox events since a cursor",
+          tags: ["Inbox"],
+          parameters: [
+            queryParam("since", { type: "integer", minimum: 0 }, "Last seen event seq cursor"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 200 }, "Max events"),
+          ],
+          responses: {
+            "200": jsonResponse("Inbox events and next cursor", "InboxOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Public read only"),
+          },
+        },
+      },
+      "/api/v1/scratch": {
+        post: {
+          operationId: "scratch",
+          summary: "Read or mutate ephemeral actor/task scratchpad entries",
+          tags: ["Scratch"],
+          requestBody: jsonRequestBody("ScratchInput"),
+          responses: {
+            "200": jsonResponse("Scratchpad response", "ScratchOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Scratch not enabled or forbidden"),
+            "413": errorResponseDoc("Scratch quota exceeded"),
+          },
+        },
+      },
+      "/api/v1/changes": {
+        get: {
+          operationId: "listChanges",
+          summary: "List recorded desk changes newest-first",
+          tags: ["History"],
+          parameters: [
+            queryParam("actor", { type: "string" }, "Filter by actor id"),
+            queryParam(
+              "kind",
+              { type: "string", enum: ["write", "import", "revert", "sleep", "task"] },
+              "Filter by change kind",
+            ),
+            queryParam("before", { type: "string" }, "Pagination cursor (`c-<n>` or integer)"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 200 }, "Max changes"),
+          ],
+          responses: {
+            "200": jsonResponse("Change history page", "ListChangesOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/changes/{target}/revert": {
+        post: {
+          operationId: "revertChange",
+          summary: "Revert a change (`c-<n>`) or restore a concept version (`{id}@{version}`)",
+          tags: ["History"],
+          parameters: [
+            pathParam("target", "Change id (`c-<n>`) or concept revision (`{id}@{version}`)"),
+          ],
+          requestBody: jsonRequestBody("RevertInput", false),
+          responses: {
+            "200": jsonResponse("Revert result", "RevertOutput"),
+            "400": errorResponseDoc("Invalid target or input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Change or revision not found"),
+          },
+        },
+      },
+      "/api/v1/tags": {
+        post: {
+          operationId: "createTag",
+          summary: "Tag the latest change",
+          tags: ["History"],
+          requestBody: jsonRequestBody("TagInput"),
+          responses: {
+            "201": jsonResponse("Created tag", "TagOutput"),
+            "400": errorResponseDoc("Invalid or duplicate tag name"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Public read only"),
+            "404": errorResponseDoc("No changes to tag yet"),
+          },
+        },
+      },
+      "/api/v1/events": {
+        get: {
+          operationId: "listEvents",
+          summary: "List recorded desk events",
+          tags: ["Events"],
+          parameters: [
+            queryParam("concept_id", { type: "string" }, "Filter by concept id"),
+            queryParam("kind", { type: "string" }, "Filter by exact event kind"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 200 }, "Max events"),
+          ],
+          responses: {
+            "200": jsonResponse("Recorded events", "ListEventsOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/events/stream": {
+        get: {
+          operationId: "streamEvents",
+          summary: "Subscribe to live post-commit desk events over Server-Sent Events (SSE)",
+          tags: ["Events"],
+          parameters: [
+            queryParam(
+              "types",
+              { type: "string" },
+              "Optional comma-separated event kinds or prefix globs (e.g. `concept.written,task.*`)",
+            ),
+          ],
+          responses: {
+            "200": {
+              description:
+                "SSE event stream (`id: <seq>\\nevent: <kind>\\ndata: <EventItem JSON>\\n\\n`)",
+              content: {
+                "text/event-stream": {
+                  schema: { type: "string" },
+                },
+              },
+            },
+            "400": errorResponseDoc("Malformed types filter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/actors": {
+        get: {
+          operationId: "listActors",
+          summary: "List registered actors and visible ACL rules",
+          tags: ["Admin"],
+          responses: {
+            "200": jsonResponse("Actors and visible ACL rules", "ListActorsOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+        post: {
+          operationId: "createActor",
+          summary: "Create an actor (human admin only)",
+          tags: ["Admin"],
+          requestBody: jsonRequestBody("AdminCreateActorBody"),
+          responses: {
+            "201": jsonResponse(
+              "Created actor and optional one-time token",
+              "AdminCreateActorOutput",
+            ),
+            "400": errorResponseDoc("Invalid actor id or body"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "409": errorResponseDoc("Actor already exists"),
+          },
+        },
+      },
+      "/api/v1/actors/{id}": {
+        delete: {
+          operationId: "deleteActor",
+          summary: "Delete or deactivate an actor (human admin only)",
+          tags: ["Admin"],
+          parameters: [pathParam("id", "Actor id (`human:<slug>` or `agent:<slug>`)")],
+          responses: {
+            "200": jsonResponse("Actor removal or deactivation result", "AdminDeleteActorOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "404": errorResponseDoc("Actor not found"),
+            "409": errorResponseDoc("Cannot remove last active human admin"),
+          },
+        },
+      },
+      "/api/v1/actors/{id}/tokens": {
+        post: {
+          operationId: "issueActorToken",
+          summary: "Issue or rotate a bearer token for an actor (human admin only)",
+          tags: ["Admin"],
+          parameters: [pathParam("id", "Actor id")],
+          requestBody: jsonRequestBody("AdminIssueTokenBody", false),
+          responses: {
+            "201": jsonResponse("Issued one-time bearer token", "AdminIssueTokenOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "404": errorResponseDoc("Actor not found"),
+            "409": errorResponseDoc("Token already exists when rotate=false"),
+          },
+        },
+        delete: {
+          operationId: "revokeActorTokens",
+          summary: "Revoke all bearer and OAuth tokens for an actor (human admin only)",
+          tags: ["Admin"],
+          parameters: [pathParam("id", "Actor id")],
+          responses: {
+            "200": jsonResponse("Token revocation summary", "AdminRevokeTokensOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "404": errorResponseDoc("Actor not found"),
+          },
+        },
+      },
+      "/api/v1/acl": {
+        get: {
+          operationId: "listAcl",
+          summary: "List visible path-prefix ACL rules",
+          tags: ["Admin"],
+          responses: {
+            "200": jsonResponse("Visible ACL rules", "AclListOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Public read only"),
+          },
+        },
+        post: {
+          operationId: "upsertAclRule",
+          summary: "Create or update a path-prefix ACL rule (human admin only)",
+          tags: ["Admin"],
+          requestBody: jsonRequestBody("AdminCreateAclBody"),
+          responses: {
+            "201": jsonResponse("Created or updated ACL rule", "AdminCreateAclOutput"),
+            "400": errorResponseDoc("Invalid actor, prefix, or access level"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+          },
+        },
+      },
+      "/api/v1/acl/{id}": {
+        delete: {
+          operationId: "deleteAclRule",
+          summary: "Delete a path-prefix ACL rule by rule id (human admin only)",
+          tags: ["Admin"],
+          parameters: [pathParam("id", "Deterministic base64url ACL rule id")],
+          responses: {
+            "200": jsonResponse("Deleted ACL rule", "AdminDeleteAclOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "404": errorResponseDoc("ACL rule not found"),
+          },
+        },
+      },
+      "/api/v1/embed": {
+        post: {
+          operationId: "reindexEmbeddings",
+          summary: "Trigger on-demand vector embedding reindex (human admin only)",
+          tags: ["Admin"],
+          requestBody: jsonRequestBody("AdminEmbedBody", false),
+          responses: {
+            "200": jsonResponse("Embedding reindex summary", "AdminEmbedOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "503": errorResponseDoc("Embeddings provider not configured"),
+          },
+        },
+      },
+      "/api/v1/graph": {
+        get: {
+          operationId: "getGraph",
+          summary: "Query knowledge graph nodes and weighted edges",
+          tags: ["Graph"],
+          parameters: [
+            queryParam("center", { type: "string" }, "Center concept id for local graph"),
+            queryParam("depth", { type: "integer", minimum: 1, maximum: 3 }, "Local graph depth"),
+            queryParam("as_of", { type: "string" }, "Historical change id, tag, or ISO date"),
+            queryParam("folders", { type: "string" }, "Comma-separated top-level folders"),
+            queryParam("types", { type: "string" }, "Comma-separated OKF types"),
+            queryParam("include_archived", { type: "boolean" }, "Include archived concepts"),
+            queryParam("limit", { type: "integer", minimum: 1, maximum: 10000 }, "Max nodes"),
+          ],
+          responses: {
+            "200": jsonResponse("Graph nodes and edges", "GraphOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/graph/last-night": {
+        get: {
+          operationId: "getGraphLastNight",
+          summary: "Concept, salience, and link deltas from the latest committed sleep",
+          tags: ["Graph"],
+          parameters: [
+            queryParam("sleep_id", { type: "integer", minimum: 1 }, "Specific sleep run id"),
+            queryParam("include_archived", { type: "boolean" }, "Include archived concepts"),
+            queryParam("limit", { type: "integer", minimum: 1 }, "Max nodes"),
+          ],
+          responses: {
+            "200": jsonResponse("Last night sleep deltas", "GraphLastNightOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/graph/health": {
+        get: {
+          operationId: "getGraphHealth",
+          summary: "Graph health diagnostics: orphans, islands, and duplicates",
+          tags: ["Graph"],
+          parameters: [
+            queryParam("folders", { type: "string" }, "Comma-separated top-level folders"),
+            queryParam("types", { type: "string" }, "Comma-separated OKF types"),
+            queryParam("include_archived", { type: "boolean" }, "Include archived concepts"),
+            queryParam("limit", { type: "integer", minimum: 1 }, "Max entries"),
+            queryParam("island_max_size", { type: "integer", minimum: 2 }, "Max island size"),
+          ],
+          responses: {
+            "200": jsonResponse("Graph health report", "GraphHealthOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/graph/health/fix": {
+        post: {
+          operationId: "applyGraphHealthFix",
+          summary: "Apply a versioned graph health fix (link, archive, or merge_duplicate)",
+          tags: ["Graph"],
+          requestBody: jsonRequestBody("GraphHealthFixInput"),
+          responses: {
+            "200": jsonResponse("Applied health fix result", "GraphHealthFixOutput"),
+            "400": errorResponseDoc("Invalid input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Concept not found"),
+          },
+        },
+      },
+      "/api/v1/graph/agent-view": {
+        get: {
+          operationId: "getGraphAgentView",
+          summary: "Inspect effective per-concept ACL visibility for an actor",
+          tags: ["Graph"],
+          parameters: [
+            queryParam("actor", { type: "string" }, "Target actor id (defaults to caller)"),
+            queryParam("folders", { type: "string" }, "Comma-separated top-level folders"),
+            queryParam("types", { type: "string" }, "Comma-separated OKF types"),
+            queryParam("include_archived", { type: "boolean" }, "Include archived concepts"),
+            queryParam("limit", { type: "integer", minimum: 1 }, "Max nodes"),
+          ],
+          responses: {
+            "200": jsonResponse("Agent ACL graph view", "GraphAgentViewOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+      },
+      "/api/v1/graph/heat": {
+        get: {
+          operationId: "getGraphHeat",
+          summary: "Normalized concept usage heat over a time window",
+          tags: ["Graph"],
+          parameters: [
+            queryParam(
+              "window",
+              { type: "string", enum: ["7d", "30d", "90d", "all"] },
+              "Aggregation window",
+            ),
+            queryParam("folders", { type: "string" }, "Comma-separated top-level folders"),
+            queryParam("types", { type: "string" }, "Comma-separated OKF types"),
+            queryParam("include_archived", { type: "boolean" }, "Include archived concepts"),
+            queryParam("limit", { type: "integer", minimum: 1 }, "Max nodes"),
+          ],
+          responses: {
+            "200": jsonResponse("Concept usage heat", "GraphHeatOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+          },
+        },
+      },
+      "/api/v1/sleeps": {
+        post: {
+          operationId: "beginSleep",
+          summary: "Begin a consolidation sleep cycle (sleeper role required)",
+          tags: ["Sleep"],
+          requestBody: jsonRequestBody("SleepBeginInput", false),
+          responses: {
+            "201": jsonResponse("Started sleep cycle and dream packet", "SleepBeginOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Not sleeper or public-read-only"),
+            "409": errorResponseDoc("Sleep already running or nothing to do"),
+          },
+        },
+      },
+      "/api/v1/sleeps/{id}": {
+        patch: {
+          operationId: "patchSleep",
+          summary: "Stage sleep operations or commit/abort a sleep cycle (sleeper role required)",
+          tags: ["Sleep"],
+          parameters: [pathParam("id", "Positive integer sleep run id")],
+          requestBody: jsonRequestBody("RestSleepPatchBody"),
+          responses: {
+            "200": jsonResponse("Staged ops or sleep end result", "RestSleepPatchOutput"),
+            "400": errorResponseDoc("Invalid sleep id or body"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Not sleeper or public-read-only"),
+            "409": errorResponseDoc("Sleep not running"),
+          },
+        },
+      },
+      "/api/v1/webhooks": {
+        get: {
+          operationId: "listWebhooks",
+          summary: "List registered webhooks without secrets (human only)",
+          tags: ["Webhooks"],
+          responses: {
+            "200": jsonResponse("Registered webhooks", "WebhookListOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+        post: {
+          operationId: "createWebhook",
+          summary: "Register a webhook (human only; returns signing secret once)",
+          tags: ["Webhooks"],
+          requestBody: jsonRequestBody("WebhookCreateInput"),
+          responses: {
+            "201": jsonResponse("Created webhook with one-time secret", "WebhookCreateOutput"),
+            "400": errorResponseDoc("Invalid URL or input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+      },
+      "/api/v1/webhooks/{id}": {
+        patch: {
+          operationId: "enableWebhook",
+          summary: "Re-enable a disabled webhook (human only)",
+          tags: ["Webhooks"],
+          parameters: [pathParam("id", "Webhook id")],
+          requestBody: jsonRequestBody("WebhookPatchInput"),
+          responses: {
+            "200": jsonResponse("Re-enabled webhook summary", "WebhookSummary"),
+            "400": errorResponseDoc("Invalid body"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Webhook not found"),
+          },
+        },
+        delete: {
+          operationId: "deleteWebhook",
+          summary: "Delete a webhook registration (human only)",
+          tags: ["Webhooks"],
+          parameters: [pathParam("id", "Webhook id")],
+          responses: {
+            "200": jsonResponse("Deleted webhook confirmation", "WebhookDeleteOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Webhook not found"),
+          },
+        },
+      },
+      "/api/v1/export": {
+        get: {
+          operationId: "exportBundle",
+          summary: "Export the desk as an OKF .tar.gz archive",
+          tags: ["Transfer"],
+          parameters: [
+            queryParam("as_of", { type: "string" }, "Historical change id, tag, or ISO date"),
+            queryParam("include_drafts", { type: "boolean" }, "Include draft concepts"),
+          ],
+          responses: {
+            "200": {
+              description: "Gzipped POSIX ustar OKF archive",
+              content: {
+                "application/gzip": {
+                  schema: { type: "string", format: "binary" },
+                },
+              },
+            },
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Public read only"),
+          },
+        },
+      },
+      "/api/v1/import": {
+        post: {
+          operationId: "importBundle",
+          summary: "Import an OKF .tar.gz archive into the desk (human admin only, 10 MiB max)",
+          tags: ["Transfer", "Admin"],
+          parameters: [
+            queryParam(
+              "onExisting",
+              { type: "string", enum: ["skip", "update", "error"], default: "update" },
+              "Behaviour when a concept id already exists",
+            ),
+            queryParam(
+              "default_type",
+              { type: "string" },
+              "Default OKF type when frontmatter omits type",
+            ),
+            queryParam(
+              "default_status",
+              { type: "string", enum: ["published", "draft", "archived"] },
+              "Default status when loredesk.status is absent",
+            ),
+            queryParam("log", { type: "string" }, "Optional change message for the import"),
+          ],
+          requestBody: {
+            required: true,
+            description: "Gzipped tar archive (.tar.gz) up to 10 MiB",
+            content: {
+              "application/gzip": {
+                schema: { type: "string", format: "binary" },
+              },
+              "application/x-gzip": {
+                schema: { type: "string", format: "binary" },
+              },
+              "application/octet-stream": {
+                schema: { type: "string", format: "binary" },
+              },
+            },
+          },
+          responses: {
+            "200": jsonResponse("Import summary", "ImportResult"),
+            "400": errorResponseDoc("Invalid archive, path traversal, or invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden (human admin required) or public-read-only"),
+            "409": errorResponseDoc("Concept already exists when onExisting=error"),
+            "413": errorResponseDoc("Archive exceeds 10 MiB limit"),
+            "415": errorResponseDoc("Unsupported media type"),
+          },
+        },
+      },
+    },
+  };
+}

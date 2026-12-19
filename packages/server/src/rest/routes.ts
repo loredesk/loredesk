@@ -4,9 +4,12 @@ import {
   AdminEmbedBodySchema,
   AdminIssueTokenBodySchema,
   assertNoDueInTaskUpdate,
+  type ConceptStatus,
   type Desk,
   decodeAclRuleId,
+  type EventItem,
   encodeAclRuleId,
+  extractTarGz,
   GraphAgentViewQuerySchema,
   type GraphHealthFixInput,
   GraphHealthFixInputSchema,
@@ -14,7 +17,12 @@ import {
   GraphHeatQuerySchema,
   GraphLastNightQuerySchema,
   GraphQuerySchema,
+  generateOpenApiSpec,
+  hasReadRestrictions,
+  type ImportExistingStrategy,
   InboxInputSchema,
+  importFiles,
+  isConceptStatus,
   isPublicReadTool,
   ListChangesQuerySchema,
   ListConceptsQuerySchema,
@@ -58,7 +66,101 @@ export interface RegisterRestOptions {
   desk: Desk;
   defaultActor?: string;
   authMode?: AuthMode;
+  version?: string;
   resolveBearerToken?: ResolveBearerToken;
+}
+
+const MAX_IMPORT_ARCHIVE_BYTES = 10 * 1024 * 1024;
+const IMPORT_EXISTING_STRATEGIES = new Set<ImportExistingStrategy>(["skip", "update", "error"]);
+const SSE_KEEPALIVE_MS = 15_000;
+const SSE_TYPE_FILTER_RE = /^(?:\*|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\.\*)?)$/;
+
+function parseEventTypeFilters(url: URL): string[] | undefined {
+  const rawParams = url.searchParams.getAll("types");
+  if (rawParams.length === 0) return undefined;
+  const patterns: string[] = [];
+  for (const raw of rawParams) {
+    const parts = raw.split(",");
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed === "" || !SSE_TYPE_FILTER_RE.test(trimmed)) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Invalid event type filter '${trimmed}': expected event kind or prefix glob (e.g. 'concept.written', 'task.*')`,
+        );
+      }
+      patterns.push(trimmed);
+    }
+  }
+  return patterns.length > 0 ? patterns : undefined;
+}
+
+function matchesEventTypeFilters(kind: string, filters: readonly string[]): boolean {
+  for (const filter of filters) {
+    if (filter === "*") return true;
+    if (filter.endsWith(".*")) {
+      if (kind.startsWith(filter.slice(0, -1))) return true;
+    } else if (kind === filter) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function readBoundedImportBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+  const rawContentLength = request.headers.get("content-length");
+  if (rawContentLength !== null && /^\d+$/.test(rawContentLength.trim())) {
+    const declaredBytes = Number(rawContentLength.trim());
+    if (declaredBytes > maxBytes) {
+      throw new LoredeskError(
+        "PAYLOAD_TOO_LARGE",
+        `Import archive exceeds maximum size of ${maxBytes} bytes (10 MiB)`,
+        { max_bytes: maxBytes, content_length: declaredBytes },
+      );
+    }
+  }
+
+  const body = request.body;
+  if (body === null) {
+    return new Uint8Array(0);
+  }
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value === undefined || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore stream cancellation errors after enforcing the size limit.
+        }
+        throw new LoredeskError(
+          "PAYLOAD_TOO_LARGE",
+          `Import archive exceeds maximum size of ${maxBytes} bytes (10 MiB)`,
+          { max_bytes: maxBytes },
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1 && chunks[0] !== undefined) return chunks[0];
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function errorResponse(c: Context, error: unknown): Response {
@@ -170,7 +272,10 @@ function setNoStore(c: Context): void {
 function isAdminRestRoute(method: string, path: string): boolean {
   if (
     method === "POST" &&
-    (path === "/api/v1/actors" || path === "/api/v1/acl" || path === "/api/v1/embed")
+    (path === "/api/v1/actors" ||
+      path === "/api/v1/acl" ||
+      path === "/api/v1/embed" ||
+      path === "/api/v1/import")
   ) {
     return true;
   }
@@ -274,6 +379,20 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       await next();
     });
   }
+
+  const openApiSpec = generateOpenApiSpec(
+    options.version !== undefined ? { version: options.version } : {},
+  );
+
+  // GET /api/v1/openapi.json
+  app.get("/api/v1/openapi.json", async (c) => {
+    try {
+      await principalOf(c);
+      return c.json(openApiSpec);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
 
   // GET /api/v1/orient
   app.get("/api/v1/orient", async (c) => {
@@ -690,6 +809,126 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         acl,
       });
       return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/events/stream?types= (SSE post-commit live event stream)
+  app.get("/api/v1/events/stream", async (c) => {
+    try {
+      const principal = await principalOf(c);
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("events");
+      }
+      const acl = principal.kind === "actor" ? await resolvePrincipalAcl(principal, desk) : null;
+      const url = new URL(c.req.url);
+      const typeFilters = parseEventTypeFilters(url);
+
+      const encoder = new TextEncoder();
+      const signal = c.req.raw.signal;
+      let closed = false;
+      let unsubscribe: (() => void) | undefined;
+      let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+      let deliveryChain = Promise.resolve();
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (unsubscribe !== undefined) {
+          unsubscribe();
+          unsubscribe = undefined;
+        }
+        if (keepaliveTimer !== undefined) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = undefined;
+        }
+        signal.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        try {
+          streamController?.close();
+        } catch {
+          // Stream may already be closed or cancelled.
+        }
+      };
+
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          if (signal.aborted) {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // Ignore close errors on already-aborted streams.
+            }
+            return;
+          }
+
+          signal.addEventListener("abort", onAbort, { once: true });
+
+          try {
+            controller.enqueue(encoder.encode(": connected\n\n"));
+          } catch {
+            cleanup();
+            return;
+          }
+
+          unsubscribe = desk.changes.subscribeEvents((event: EventItem) => {
+            if (closed) return;
+            if (typeFilters !== undefined && !matchesEventTypeFilters(event.kind, typeFilters)) {
+              return;
+            }
+            deliveryChain = deliveryChain
+              .then(async () => {
+                if (closed) return;
+                let visible: EventItem | null = event;
+                if (principal.kind === "anonymous") {
+                  visible = await desk.publicRead.filterPublicEvent(event);
+                } else if (hasReadRestrictions(acl)) {
+                  visible = await desk.changes.filterEventForAcl(event, acl);
+                }
+                if (closed || visible === null) return;
+                const frame = `id: ${visible.seq}\nevent: ${visible.kind}\ndata: ${JSON.stringify(visible)}\n\n`;
+                try {
+                  controller.enqueue(encoder.encode(frame));
+                } catch {
+                  cleanup();
+                }
+              })
+              .catch(() => {
+                // Keep delivery chain alive across transient filter errors.
+              });
+          });
+
+          keepaliveTimer = setInterval(() => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+            } catch {
+              cleanup();
+            }
+          }, SSE_KEEPALIVE_MS);
+          keepaliveTimer.unref?.();
+        },
+        cancel() {
+          cleanup();
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        },
+      });
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -1148,6 +1387,62 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const id = c.req.param("id");
       const result = await desk.webhooks.remove(actor, id);
       return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/import?onExisting=skip|update|error&default_type=&default_status=&log=
+  app.post("/api/v1/import", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireAdminActor(c);
+      const url = new URL(c.req.url);
+
+      const rawOnExisting = url.searchParams.get("onExisting");
+      let onExisting: ImportExistingStrategy = "update";
+      if (rawOnExisting !== null) {
+        if (!IMPORT_EXISTING_STRATEGIES.has(rawOnExisting as ImportExistingStrategy)) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Invalid onExisting strategy '${rawOnExisting}': expected 'skip', 'update', or 'error'`,
+          );
+        }
+        onExisting = rawOnExisting as ImportExistingStrategy;
+      }
+
+      const defaultType = nonEmptyParam(url.searchParams.get("default_type"));
+      const rawDefaultStatus = url.searchParams.get("default_status");
+      let defaultStatus: ConceptStatus | undefined;
+      if (rawDefaultStatus !== null && rawDefaultStatus !== "") {
+        if (!isConceptStatus(rawDefaultStatus)) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Invalid default_status '${rawDefaultStatus}': expected 'published', 'draft', or 'archived'`,
+          );
+        }
+        defaultStatus = rawDefaultStatus;
+      }
+      const log = nonEmptyParam(url.searchParams.get("log"));
+
+      const archiveBytes = await readBoundedImportBody(c.req.raw, MAX_IMPORT_ARCHIVE_BYTES);
+      if (archiveBytes.byteLength === 0) {
+        throw new LoredeskError("INVALID_INPUT", "Import archive body must not be empty");
+      }
+
+      const files = extractTarGz(archiveBytes, { maxArchiveBytes: MAX_IMPORT_ARCHIVE_BYTES });
+      const result = await importFiles(
+        desk.changes,
+        actor,
+        files,
+        stripUndefined({
+          onExisting,
+          defaultType,
+          defaultStatus,
+          log,
+        }),
+      );
+      return c.json(result, 200);
     } catch (error) {
       return errorResponse(c, error);
     }

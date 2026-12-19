@@ -70,6 +70,26 @@ export {
   type RemoveActorResult,
   type RevokeTokensResult,
 } from "./actors.js";
+export {
+  type ClientCreateAclResponse,
+  type ClientCreateActorResponse,
+  type ClientDeleteAclResponse,
+  type ClientDiffQuery,
+  type ClientEventStreamOptions,
+  type ClientExportQuery,
+  type ClientGetConceptQuery,
+  type ClientHealthResponse,
+  type ClientImportOptions,
+  type ClientIssueTokenResponse,
+  type ClientSearchQuery,
+  type ClientTaskUpdateOptions,
+  type ClientWriteConceptOptions,
+  type ClientWriteConceptResponse,
+  createLoredeskClient,
+  type LoredeskClient,
+  LoredeskClientError,
+  type LoredeskClientOptions,
+} from "./client.js";
 export { type Clock, createFakeClock, type FakeClock, systemClock } from "./clock.js";
 export {
   conceptAt,
@@ -92,6 +112,7 @@ export {
   contentAuthorOfRevision,
   DEFAULT_LINK_WEIGHT,
   DEFAULT_READ_STATS_FLUSH_MS,
+  type EventListener,
   loadSectionDescriptions,
   normalizeSectionPath,
   type PutOptions,

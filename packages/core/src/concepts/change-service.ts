@@ -90,6 +90,9 @@ import type {
 
 export type ChangeKind = "write" | "import" | "revert" | "sleep" | "task";
 
+/** Post-commit listener invoked for each event persisted by a committed ChangeService transaction. */
+export type EventListener = (event: EventItem) => void;
+
 /** Policy controlling whether agents may publish concepts directly or must write drafts. */
 export type AgentWriteMode = "draft" | "published";
 
@@ -470,6 +473,7 @@ export class ChangeService {
   readonly #agentWrites: AgentWriteMode;
   readonly #readStatsFlushMs: number;
   readonly #onConceptsChanged: ((conceptIds: readonly string[]) => void) | undefined;
+  readonly #eventListeners = new Set<EventListener>();
   #pendingReads = new Map<string, PendingReadStat>();
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #flushInFlight: Promise<void> | undefined;
@@ -490,6 +494,65 @@ export class ChangeService {
     } catch {
       // Post-commit listeners must never fail a committed write.
     }
+  }
+
+  #notifyEvents(events: readonly EventItem[]): void {
+    if (this.#eventListeners.size === 0 || events.length === 0) return;
+    const listeners = [...this.#eventListeners];
+    for (const event of events) {
+      for (const listener of listeners) {
+        try {
+          listener(event);
+        } catch {
+          // Post-commit listeners must never fail a committed write.
+        }
+      }
+    }
+  }
+
+  /**
+   * Subscribes to post-commit desk events emitted by `ChangeService`.
+   * Returns an idempotent unsubscribe function.
+   */
+  subscribeEvents(listener: EventListener): () => void {
+    this.#eventListeners.add(listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      this.#eventListeners.delete(listener);
+    };
+  }
+
+  /** Number of currently registered post-commit event listeners. */
+  get eventListenerCount(): number {
+    return this.#eventListeners.size;
+  }
+
+  /**
+   * Filters and sanitizes a single event for an authenticated actor's ACL view.
+   * Returns `null` when the event is hidden from the actor.
+   */
+  async filterEventForAcl(event: EventItem, acl: AclView): Promise<EventItem | null> {
+    if (!hasReadRestrictions(acl)) {
+      return event;
+    }
+    const eventCtx = await createEventAclContext(this.#storage, acl);
+    const cleanPayload = await eventCtx.sanitizeEventPayload(
+      event.kind,
+      event.concept_id ?? null,
+      event.payload,
+    );
+    if (cleanPayload === undefined) return null;
+    const item: EventItem = {
+      seq: event.seq,
+      at: event.at,
+      kind: event.kind,
+      payload: cleanPayload,
+    };
+    if (event.actor !== undefined) item.actor = event.actor;
+    if (event.concept_id !== undefined) item.concept_id = event.concept_id;
+    return item;
   }
 
   #clearFlushTimer(): void {
@@ -601,6 +664,7 @@ export class ChangeService {
       seen.add(input.id);
     }
     const changedIds: string[] = [];
+    const emittedEvents: EventItem[] = [];
     const batchResult = await this.#storage.transaction(async (tx) => {
       const plans: PlannedWrite[] = [];
       for (const input of inputs) plans.push(await planWrite(tx, input, draftOnly, writeAcl));
@@ -611,10 +675,19 @@ export class ChangeService {
         change = await openChange(tx, this.#clock, actor, options.kind ?? "write", message, null);
         const readyQueue: ReadyTransition[] = [];
         for (const plan of changed) {
-          await putConcept(tx, change, plan.input.id, plan.next, plan.current, {}, readyQueue);
+          await putConcept(
+            tx,
+            change,
+            plan.input.id,
+            plan.next,
+            plan.current,
+            {},
+            readyQueue,
+            emittedEvents,
+          );
           changedIds.push(plan.input.id);
         }
-        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
+        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue, emittedEvents);
       }
       const visibility = readAcl ? await loadCurrentAclVisibility(tx, readAcl) : undefined;
       const results: WriteResult[] = [];
@@ -643,6 +716,7 @@ export class ChangeService {
       return out;
     });
     this.#notifyConceptsChanged(changedIds);
+    this.#notifyEvents(emittedEvents);
     return batchResult;
   }
 
@@ -656,6 +730,7 @@ export class ChangeService {
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    const emittedEvents: EventItem[] = [];
     const deleteResult = await this.#storage.transaction(async (tx) => {
       if (acl !== null) {
         const idAccess = acl.accessFor(input.id);
@@ -698,10 +773,20 @@ export class ChangeService {
         );
       }
       const change = await openChange(tx, this.#clock, actor, "write", input.log ?? null, null);
-      const version = await putConcept(tx, change, input.id, null, current);
+      const version = await putConcept(
+        tx,
+        change,
+        input.id,
+        null,
+        current,
+        {},
+        undefined,
+        emittedEvents,
+      );
       return { id: input.id, version, change: formatChangeId(change.id) };
     });
     this.#notifyConceptsChanged([deleteResult.id]);
+    this.#notifyEvents(emittedEvents);
     return deleteResult;
   }
 
@@ -733,6 +818,7 @@ export class ChangeService {
   ): Promise<T> {
     if (actor !== null) parseActorId(actor);
     const changedIds = new Set<string>();
+    const emittedEvents: EventItem[] = [];
     const txResult = await this.#storage.transaction(async (tx) => {
       const now = this.#clock.now();
       if (actor !== null) await ensureActor(tx, actor, now);
@@ -757,6 +843,7 @@ export class ChangeService {
             await getRow(tx, id),
             options,
             readyQueue,
+            emittedEvents,
           );
           changedIds.add(id);
           return version;
@@ -825,8 +912,16 @@ export class ChangeService {
           });
           return true;
         },
-        event: (eventKind, conceptId, payload) =>
-          appendEvent(tx, change ?? { id: 0, actor, at: now }, eventKind, conceptId, payload),
+        event: async (eventKind, conceptId, payload) => {
+          await appendEvent(
+            tx,
+            change ?? { id: 0, actor, at: now },
+            eventKind,
+            conceptId,
+            payload,
+            emittedEvents,
+          );
+        },
         read: (input, readOptions) =>
           readConcepts(
             tx,
@@ -842,13 +937,14 @@ export class ChangeService {
       };
       const result = await fn(scope);
       if (change && readyQueue.length > 0) {
-        await emitReadyEvents(tx, change, readyQueue);
+        await emitReadyEvents(tx, change, readyQueue, emittedEvents);
       }
       return result;
     });
     if (changedIds.size > 0) {
       this.#notifyConceptsChanged([...changedIds]);
     }
+    this.#notifyEvents(emittedEvents);
     return txResult;
   }
 
@@ -1036,6 +1132,7 @@ export class ChangeService {
         },
       );
     }
+    const emittedEvents: EventItem[] = [];
     const revertResult = await this.#storage.transaction(async (tx) => {
       const wanted: { id: string; state: ConceptState | null; contentAuthor?: string | null }[] =
         [];
@@ -1282,6 +1379,7 @@ export class ChangeService {
           current,
           putOptions,
           readyQueue,
+          emittedEvents,
         );
         reverted.push({ id: item.id, version, deleted: item.state === null });
       }
@@ -1403,18 +1501,26 @@ export class ChangeService {
       const result: RevertResult = { reverted, overwritten };
       if (change) {
         result.change = formatChangeId(change.id);
-        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
-        await appendEvent(tx, change, "change.reverted", null, {
-          change: result.change,
-          target,
-          concepts: reverted.map((r) => r.id),
-        });
+        if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue, emittedEvents);
+        await appendEvent(
+          tx,
+          change,
+          "change.reverted",
+          null,
+          {
+            change: result.change,
+            target,
+            concepts: reverted.map((r) => r.id),
+          },
+          emittedEvents,
+        );
       }
       return result;
     });
     if (revertResult.reverted.length > 0) {
       this.#notifyConceptsChanged(revertResult.reverted.map((r) => r.id));
     }
+    this.#notifyEvents(emittedEvents);
     return revertResult;
   }
 
@@ -2461,7 +2567,8 @@ async function appendEvent(
   kind: string,
   conceptId: string | null,
   payload: Record<string, unknown>,
-): Promise<void> {
+  emittedEvents?: EventItem[],
+): Promise<EventItem> {
   let leaseOwner: string | null = null;
   if (conceptId !== null && kind.startsWith("task.")) {
     const task = await tx.get<Pick<TaskRow, "state" | "lease_owner" | "lease_until">>(
@@ -2472,16 +2579,30 @@ async function appendEvent(
       leaseOwner = task.lease_owner;
     }
   }
-  await tx.run(
-    "INSERT INTO events (at, actor, kind, concept_id, payload, lease_owner) VALUES (?, ?, ?, ?, ?, ?)",
+  const inserted = await tx.get<{ seq: number }>(
+    "INSERT INTO events (at, actor, kind, concept_id, payload, lease_owner) VALUES (?, ?, ?, ?, ?, ?) RETURNING seq",
     [change.at, change.actor, kind, conceptId, JSON.stringify(payload), leaseOwner],
   );
+  if (inserted === undefined) {
+    throw new Error("INSERT INTO events RETURNING seq returned no row");
+  }
+  const item: EventItem = {
+    seq: Number(inserted.seq),
+    at: change.at,
+    kind,
+    payload: { ...payload },
+  };
+  if (change.actor !== null) item.actor = change.actor;
+  if (conceptId !== null) item.concept_id = conceptId;
+  emittedEvents?.push(item);
+  return item;
 }
 
 async function emitReadyEvents(
   tx: Storage,
   change: ChangeContext,
   transitions: readonly ReadyTransition[],
+  emittedEvents?: EventItem[],
 ): Promise<void> {
   const seen = new Set<string>();
   for (const t of transitions) {
@@ -2494,7 +2615,7 @@ async function emitReadyEvents(
     if (row?.ready !== 1 || isFinished(row.state)) continue;
     const payload: Record<string, unknown> = { title: t.title };
     if (t.by !== undefined) payload.by = t.by;
-    await appendEvent(tx, change, "task.ready", t.id, payload);
+    await appendEvent(tx, change, "task.ready", t.id, payload, emittedEvents);
   }
 }
 
@@ -2510,6 +2631,7 @@ export async function putConcept(
   current: ConceptRow | undefined,
   options: PutOptions = {},
   readyQueue?: ReadyTransition[],
+  emittedEvents?: EventItem[],
 ): Promise<number> {
   let version: number;
   if (current) version = current.version + 1;
@@ -2553,13 +2675,20 @@ export async function putConcept(
     if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);
     const becameReady = await refreshTaskReady(tx, dependents, id);
     // ASSUMPTION: README has no concept.deleted event; a delete is concept.written with deleted: true.
-    await appendEvent(tx, change, "concept.written", id, {
-      change: formatChangeId(change.id),
-      version,
-      deleted: true,
-    });
+    await appendEvent(
+      tx,
+      change,
+      "concept.written",
+      id,
+      {
+        change: formatChangeId(change.id),
+        version,
+        deleted: true,
+      },
+      emittedEvents,
+    );
     if (readyQueue) readyQueue.push(...becameReady);
-    else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady);
+    else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady, emittedEvents);
     return version;
   }
 
@@ -2621,20 +2750,34 @@ export async function putConcept(
   }
   if (affectedCited.size > 0) await refreshCitedByTasks(tx, affectedCited);
 
-  await appendEvent(tx, change, "concept.written", id, {
-    change: formatChangeId(change.id),
-    version,
-    status: next.status,
-  });
-  if (current && current.status !== next.status) {
-    await appendEvent(tx, change, "concept.status_changed", id, {
+  await appendEvent(
+    tx,
+    change,
+    "concept.written",
+    id,
+    {
       change: formatChangeId(change.id),
-      from: current.status,
-      to: next.status,
-    });
+      version,
+      status: next.status,
+    },
+    emittedEvents,
+  );
+  if (current && current.status !== next.status) {
+    await appendEvent(
+      tx,
+      change,
+      "concept.status_changed",
+      id,
+      {
+        change: formatChangeId(change.id),
+        from: current.status,
+        to: next.status,
+      },
+      emittedEvents,
+    );
   }
   if (readyQueue) readyQueue.push(...becameReady);
-  else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady);
+  else if (becameReady.length > 0) await emitReadyEvents(tx, change, becameReady, emittedEvents);
   return version;
 }
 

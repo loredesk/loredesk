@@ -263,6 +263,7 @@ export function createApp(options: CreateAppOptions): Hono {
     desk: options.desk,
     defaultActor,
     authMode,
+    ...(options.version !== undefined ? { version: options.version } : {}),
     ...(effectiveResolveBearerToken !== undefined
       ? { resolveBearerToken: effectiveResolveBearerToken }
       : {}),
