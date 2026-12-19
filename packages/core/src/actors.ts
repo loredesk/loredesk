@@ -9,6 +9,54 @@ import type { Storage } from "./storage/types.js";
 export const ACTOR_ROLES = ["sleeper"] as const;
 export type ActorRole = (typeof ACTOR_ROLES)[number];
 
+/** Default actor id created/updated by `bootstrapAdminFromEnv` when `LOREDESK_BOOTSTRAP_ACTOR` is unset. */
+export const DEFAULT_BOOTSTRAP_ACTOR = "human:admin";
+
+/** Minimum length for `LOREDESK_ADMIN_TOKEN` env bootstrap secret. */
+export const MIN_ADMIN_TOKEN_LENGTH = 16;
+
+export interface BootstrapAdminOptions {
+  env?: Record<string, string | undefined>;
+}
+
+export type BootstrapAdminResult =
+  | { bootstrapped: false }
+  | {
+      bootstrapped: true;
+      actor: ActorRecord;
+      created: boolean;
+      tokenUpdated: boolean;
+    };
+
+export interface EnsureActorWithTokenHashResult {
+  actor: ActorRecord;
+  created: boolean;
+  tokenUpdated: boolean;
+}
+
+export interface CreateActorOptions {
+  name?: string;
+  withToken?: boolean;
+  role?: ActorRole;
+}
+
+export interface CreateActorResult extends AddActorResult {
+  role?: ActorRole;
+}
+
+export interface RevokeTokensResult {
+  id: string;
+  revoked: boolean;
+  oauth_tokens_revoked: number;
+}
+
+export interface RemoveActorResult {
+  id: string;
+  deleted: boolean;
+  deactivated: boolean;
+  tokens_revoked: boolean;
+}
+
 export interface ActorRoleRecord {
   actor: string;
   role: ActorRole;
@@ -300,6 +348,315 @@ export class ActorService {
     return this.issueToken(id, { ...options, rotate: true });
   }
 
+  /**
+   * Idempotently ensures an actor exists with the given precomputed SHA-256 token hash.
+   * Preserves existing `name` and `created_at` when updating an existing actor's token hash,
+   * and skips the `UPDATE` when the hash already matches.
+   */
+  async ensureActorWithTokenHash(
+    id: string,
+    tokenHash: string,
+    options: { name?: string } = {},
+  ): Promise<EnsureActorWithTokenHashResult> {
+    const ref = parseActorId(id);
+    return this.#storage.transaction(async (tx) => {
+      if (ref.id === ANONYMOUS_ACL_ACTOR) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+          { actor: ref.id },
+        );
+      }
+
+      const existing = await tx.get<{
+        id: string;
+        kind: ActorKind;
+        name: string;
+        token_hash: string | null;
+        created_at: string;
+      }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id = ?", [ref.id]);
+
+      if (!existing) {
+        const name = options.name ?? ref.slug;
+        const now = this.#clock.now();
+        await tx.run(
+          "INSERT INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+          [ref.id, ref.kind, name, tokenHash, now],
+        );
+        return {
+          actor: {
+            id: ref.id,
+            kind: ref.kind,
+            name,
+            has_token: true,
+            created_at: now,
+          },
+          created: true,
+          tokenUpdated: true,
+        };
+      }
+
+      if (existing.token_hash === tokenHash) {
+        return {
+          actor: {
+            id: existing.id,
+            kind: existing.kind,
+            name: existing.name,
+            has_token: true,
+            created_at: existing.created_at,
+          },
+          created: false,
+          tokenUpdated: false,
+        };
+      }
+
+      await tx.run("UPDATE actors SET token_hash = ? WHERE id = ?", [tokenHash, ref.id]);
+      return {
+        actor: {
+          id: existing.id,
+          kind: existing.kind,
+          name: existing.name,
+          has_token: true,
+          created_at: existing.created_at,
+        },
+        created: false,
+        tokenUpdated: true,
+      };
+    });
+  }
+
+  /**
+   * Creates a new actor, failing with `CONFLICT` if the actor already exists.
+   * Optionally issues a one-time bearer token (stored only as SHA-256) and/or grants a role.
+   */
+  async createActor(id: string, options: CreateActorOptions = {}): Promise<CreateActorResult> {
+    return this.#storage.transaction(async (tx) => {
+      const ref = parseActorId(id);
+      if (ref.id === ANONYMOUS_ACL_ACTOR && (options.withToken || options.role !== undefined)) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token or role`,
+          { actor: ref.id },
+        );
+      }
+      const validRole = options.role !== undefined ? assertActorRole(options.role) : undefined;
+
+      const existing = await tx.get<{ id: string }>("SELECT id FROM actors WHERE id = ?", [ref.id]);
+      if (existing) {
+        throw new LoredeskError("CONFLICT", `Actor '${ref.id}' already exists`, { actor: ref.id });
+      }
+
+      const name = options.name ?? ref.slug;
+      const now = this.#clock.now();
+      const token = options.withToken ? generateActorToken() : undefined;
+      const tokenHash = token !== undefined ? hashActorToken(token) : null;
+
+      await tx.run(
+        "INSERT INTO actors (id, kind, name, token_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+        [ref.id, ref.kind, name, tokenHash, now],
+      );
+      if (validRole !== undefined) {
+        await tx.run("INSERT INTO actor_roles (actor, role, granted_at) VALUES (?, ?, ?)", [
+          ref.id,
+          validRole,
+          now,
+        ]);
+      }
+
+      const result: CreateActorResult = {
+        id: ref.id,
+        kind: ref.kind,
+        name,
+        has_token: tokenHash !== null,
+        created_at: now,
+      };
+      if (token !== undefined) result.token = token;
+      if (validRole !== undefined) result.role = validRole;
+      return result;
+    });
+  }
+
+  /**
+   * Issues or rotates a bearer token for an existing actor.
+   * Fails with `NOT_FOUND` if the actor does not exist, or `CONFLICT` if the actor already
+   * has an active token and `options.rotate === false`.
+   */
+  async issueTokenForExisting(
+    id: string,
+    options: { rotate?: boolean } = {},
+  ): Promise<IssueTokenResult> {
+    return this.#storage.transaction(async (tx) => {
+      const ref = parseActorId(id);
+      if (ref.id === ANONYMOUS_ACL_ACTOR) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+          { actor: ref.id },
+        );
+      }
+
+      const existing = await tx.get<{
+        id: string;
+        kind: ActorKind;
+        name: string;
+        token_hash: string | null;
+        created_at: string;
+      }>("SELECT id, kind, name, token_hash, created_at FROM actors WHERE id = ?", [ref.id]);
+
+      if (!existing) {
+        throw new LoredeskError("NOT_FOUND", `Actor '${ref.id}' not found`, { actor: ref.id });
+      }
+      if (existing.token_hash !== null && options.rotate === false) {
+        throw new LoredeskError(
+          "CONFLICT",
+          `Actor '${ref.id}' already has an active token; pass rotate: true to replace it`,
+          { actor: ref.id },
+        );
+      }
+
+      const token = generateActorToken();
+      const tokenHash = hashActorToken(token);
+      await tx.run("UPDATE actors SET token_hash = ? WHERE id = ?", [tokenHash, ref.id]);
+      return {
+        id: existing.id,
+        kind: existing.kind,
+        name: existing.name,
+        has_token: true,
+        created_at: existing.created_at,
+        token,
+        tokenIssued: true,
+        rotated: existing.token_hash !== null,
+        existedBefore: true,
+        previousTokenHash: existing.token_hash,
+      };
+    });
+  }
+
+  /**
+   * Revokes an actor's static bearer token and deletes all OAuth tokens and authorization codes
+   * issued for that actor. Throws `NOT_FOUND` if the actor does not exist.
+   */
+  async revokeTokens(id: string): Promise<RevokeTokensResult> {
+    return this.#storage.transaction(async (tx) => {
+      const ref = parseActorId(id);
+      const existing = await tx.get<{ id: string; token_hash: string | null }>(
+        "SELECT id, token_hash FROM actors WHERE id = ?",
+        [ref.id],
+      );
+      if (!existing) {
+        throw new LoredeskError("NOT_FOUND", `Actor '${ref.id}' not found`, { actor: ref.id });
+      }
+
+      const hadToken = existing.token_hash !== null;
+      await tx.run("UPDATE actors SET token_hash = NULL WHERE id = ?", [ref.id]);
+      const oauthRes = await tx.run("DELETE FROM oauth_tokens WHERE actor_id = ?", [ref.id]);
+      await tx.run("DELETE FROM oauth_codes WHERE actor_id = ?", [ref.id]);
+      return {
+        id: ref.id,
+        revoked: hadToken || oauthRes.changes > 0,
+        oauth_tokens_revoked: oauthRes.changes,
+      };
+    });
+  }
+
+  /**
+   * Removes or deactivates an actor.
+   * - Protects the last active `human:*` admin with `LAST_ADMIN` (409).
+   * - Always revokes bearer/OAuth tokens, roles, and ACL rules.
+   * - Hard-deletes the `actors` row when unreferenced by content/audit tables; otherwise keeps
+   *   the row deactivated (`token_hash = NULL`) to preserve referential integrity and history.
+   */
+  async removeActor(id: string): Promise<RemoveActorResult> {
+    return this.#storage.transaction(async (tx) => {
+      const ref = parseActorId(id);
+      if (ref.id === ANONYMOUS_ACL_ACTOR) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot be removed`,
+          { actor: ref.id },
+        );
+      }
+
+      const existing = await tx.get<{
+        id: string;
+        kind: ActorKind;
+        token_hash: string | null;
+      }>("SELECT id, kind, token_hash FROM actors WHERE id = ?", [ref.id]);
+      if (!existing) {
+        throw new LoredeskError("NOT_FOUND", `Actor '${ref.id}' not found`, { actor: ref.id });
+      }
+
+      if (existing.kind === "human") {
+        const totalRow = await tx.get<{ cnt: number | string }>(
+          "SELECT COUNT(*) AS cnt FROM actors WHERE kind = 'human' AND id <> ?",
+          [ref.id],
+        );
+        const tokenizedRow = await tx.get<{ cnt: number | string }>(
+          "SELECT COUNT(*) AS cnt FROM actors WHERE kind = 'human' AND id <> ? AND token_hash IS NOT NULL",
+          [ref.id],
+        );
+        const otherHumansTotal = Number(totalRow?.cnt ?? 0);
+        const otherTokenizedHumans = Number(tokenizedRow?.cnt ?? 0);
+        if (
+          (existing.token_hash !== null && otherTokenizedHumans === 0) ||
+          otherHumansTotal === 0
+        ) {
+          throw new LoredeskError(
+            "LAST_ADMIN",
+            "Cannot delete or deactivate the last active admin actor",
+            { actor: ref.id },
+          );
+        }
+      }
+
+      await tx.run("UPDATE actors SET token_hash = NULL WHERE id = ?", [ref.id]);
+      await tx.run("DELETE FROM oauth_tokens WHERE actor_id = ?", [ref.id]);
+      await tx.run("DELETE FROM oauth_codes WHERE actor_id = ?", [ref.id]);
+      await tx.run("DELETE FROM actor_roles WHERE actor = ?", [ref.id]);
+      await tx.run("DELETE FROM acl WHERE actor = ?", [ref.id]);
+
+      const refChecks: readonly [string, readonly string[]][] = [
+        ["SELECT 1 AS found FROM concepts WHERE author = ? LIMIT 1", [ref.id]],
+        ["SELECT 1 AS found FROM changes WHERE actor = ? LIMIT 1", [ref.id]],
+        ["SELECT 1 AS found FROM concept_revisions WHERE content_author = ? LIMIT 1", [ref.id]],
+        ["SELECT 1 AS found FROM projects WHERE owner = ? LIMIT 1", [ref.id]],
+        [
+          "SELECT 1 AS found FROM tasks WHERE assignee = ? OR created_by = ? OR lease_owner = ? LIMIT 1",
+          [ref.id, ref.id, ref.id],
+        ],
+        ["SELECT 1 AS found FROM scratch WHERE actor = ? LIMIT 1", [ref.id]],
+        ["SELECT 1 AS found FROM sleeps WHERE actor = ? LIMIT 1", [ref.id]],
+        ["SELECT 1 AS found FROM webhooks WHERE created_by = ? LIMIT 1", [ref.id]],
+      ];
+
+      let referenced = false;
+      for (const [sql, params] of refChecks) {
+        const hit = await tx.get<{ found: number }>(sql, [...params]);
+        if (hit !== undefined) {
+          referenced = true;
+          break;
+        }
+      }
+
+      if (!referenced) {
+        await tx.run("DELETE FROM actors WHERE id = ?", [ref.id]);
+        return {
+          id: ref.id,
+          deleted: true,
+          deactivated: false,
+          tokens_revoked: true,
+        };
+      }
+
+      return {
+        id: ref.id,
+        deleted: false,
+        deactivated: true,
+        tokens_revoked: true,
+      };
+    });
+  }
+
   /** Resolves a plaintext bearer token to its actor id, or undefined if unknown. */
   async resolveToken(token: string): Promise<string | undefined> {
     if (token.trim() === "") return undefined;
@@ -426,4 +783,47 @@ export class ActorService {
       "SELECT actor, role, granted_at FROM actor_roles ORDER BY actor ASC, role ASC",
     );
   }
+}
+
+/**
+ * Idempotently bootstraps a `human:*` admin actor from `LOREDESK_ADMIN_TOKEN` (and optional
+ * `LOREDESK_BOOTSTRAP_ACTOR`, defaulting to `human:admin`).
+ * Never returns or logs the raw token or its hash.
+ */
+export async function bootstrapAdminFromEnv(
+  desk: { actors: ActorService },
+  env: Record<string, string | undefined> = process.env,
+): Promise<BootstrapAdminResult> {
+  const rawToken = env.LOREDESK_ADMIN_TOKEN?.trim();
+  if (rawToken === undefined || rawToken === "") {
+    return { bootstrapped: false };
+  }
+  if (rawToken.length < MIN_ADMIN_TOKEN_LENGTH) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `LOREDESK_ADMIN_TOKEN must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters long`,
+    );
+  }
+  const rawActor = env.LOREDESK_BOOTSTRAP_ACTOR?.trim();
+  const actorId = rawActor !== undefined && rawActor !== "" ? rawActor : DEFAULT_BOOTSTRAP_ACTOR;
+  const ref = parseActorId(actorId);
+  if (ref.kind !== "human") {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      "LOREDESK_BOOTSTRAP_ACTOR must be a human:* actor (e.g. human:admin)",
+      { actor: ref.id },
+    );
+  }
+  const tokenHash = hashActorToken(rawToken);
+  const { actor, created, tokenUpdated } = await desk.actors.ensureActorWithTokenHash(
+    ref.id,
+    tokenHash,
+    { name: ref.slug },
+  );
+  return {
+    bootstrapped: true,
+    actor,
+    created,
+    tokenUpdated,
+  };
 }

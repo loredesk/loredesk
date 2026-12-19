@@ -1650,12 +1650,11 @@ describe("REST API contract tests", () => {
       "SLEEP_NOT_RUNNING",
     );
 
-    // 8. Never via REST: no route grants actor roles (returns 404/405 and leaves actor_roles unchanged)
+    // 8. Non-admin agents cannot grant roles or create actors over REST (403 on POST /api/v1/actors, 404/405 on nonexistent role routes)
     for (const [method, path] of [
       ["POST", "/api/v1/actors/agent:evil/roles"],
       ["PUT", "/api/v1/actors/agent:evil/roles"],
       ["PATCH", "/api/v1/actors/agent:evil/roles"],
-      ["POST", "/api/v1/actors"],
       ["PUT", "/api/v1/actors"],
       ["PATCH", "/api/v1/actors"],
     ] as const) {
@@ -1665,6 +1664,12 @@ describe("REST API contract tests", () => {
       });
       expect([404, 405]).toContain(res.status);
     }
+    const agentCreateRes = await req(app, "POST", "/api/v1/actors", {
+      actor: "agent:night",
+      body: { id: "agent:evil", role: "sleeper" },
+    });
+    expect(agentCreateRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await agentCreateRes.json()).error.code).toBe("FORBIDDEN");
     expect(await desk.actors.hasRole("agent:evil", "sleeper")).toBe(false);
   });
 
@@ -1973,8 +1978,19 @@ describe("REST API contract tests", () => {
     );
     expect(ownerActors.acl).toEqual(ownerAcl.rules);
 
-    // ACL cannot be mutated over REST
-    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    // Non-admin agents cannot mutate ACL over REST (403 FORBIDDEN); unsupported methods return 404
+    const agentPostAcl = await tokenApp.request("/api/v1/acl", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${shopper.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ actor: "agent:reader", prefix: "finance/", access: "none" }),
+    });
+    expect(agentPostAcl.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await agentPostAcl.json()).error.code).toBe("FORBIDDEN");
+
+    for (const method of ["PUT", "PATCH", "DELETE"]) {
       const res = await tokenApp.request("/api/v1/acl", {
         method,
         headers: {

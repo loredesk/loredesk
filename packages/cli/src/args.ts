@@ -39,6 +39,8 @@ export interface CliConfig {
   publicRateLimit: number;
   publicUrl: string | undefined;
   trustProxy: boolean;
+  headless: boolean;
+  noMcp: boolean;
   sleep: CliSleepConfig;
 }
 
@@ -240,6 +242,15 @@ function parseCommaTagsFlag(raw: string | undefined): string[] | undefined {
   return tags;
 }
 
+function parseAuthFlag(raw: string | undefined): "local" | "token" | "public-read" | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "local" || normalized === "token" || normalized === "public-read") {
+    return normalized;
+  }
+  throw new Error(`Invalid --auth value: '${raw}' (expected 'local', 'token', or 'public-read')`);
+}
+
 const STRING_OPTION_NAMES = new Set([
   "db",
   "port",
@@ -248,6 +259,7 @@ const STRING_OPTION_NAMES = new Set([
   "agent-writes",
   "url",
   "token",
+  "auth",
   "public-rate-limit",
   "public-url",
   "sleep-every",
@@ -321,11 +333,14 @@ function parseRawArgs(argv: readonly string[]) {
         "agent-writes": { type: "string" },
         url: { type: "string" },
         token: { type: "string" },
+        auth: { type: "string" },
         "require-token": { type: "boolean", default: false },
         "public-read": { type: "boolean", default: false },
         "public-rate-limit": { type: "string" },
         "public-url": { type: "string" },
         "trust-proxy": { type: "boolean", default: false },
+        headless: { type: "boolean", default: false },
+        "no-mcp": { type: "boolean", default: false },
         "sleep-every": { type: "string" },
         "sleep-after": { type: "string" },
         "sleep-max-ops": { type: "string" },
@@ -424,6 +439,8 @@ export function parseCliArgs(
   if (sleepEvery !== undefined) sleepConfig.every = sleepEvery;
   if (sleepAfter !== undefined) sleepConfig.after = sleepAfter;
 
+  const authFlag = parseAuthFlag(values.auth);
+
   const config: CliConfig = {
     dbPath: explicitDb ?? "./lore.db",
     port: parsePort(values.port ?? env.LOREDESK_PORT, 4747),
@@ -433,10 +450,13 @@ export function parseCliArgs(
     url: values.url ?? env.LOREDESK_URL,
     token: values.token ?? env.LOREDESK_TOKEN,
     requireToken:
+      authFlag === "token" ||
       values["require-token"] ||
       parseBooleanEnv("LOREDESK_REQUIRE_TOKEN", env.LOREDESK_REQUIRE_TOKEN),
     publicRead:
-      values["public-read"] || parseBooleanEnv("LOREDESK_PUBLIC_READ", env.LOREDESK_PUBLIC_READ),
+      authFlag === "public-read" ||
+      values["public-read"] ||
+      parseBooleanEnv("LOREDESK_PUBLIC_READ", env.LOREDESK_PUBLIC_READ),
     publicRateLimit: parsePublicRateLimit(
       values["public-rate-limit"] ?? env.LOREDESK_PUBLIC_RATE_LIMIT,
       DEFAULT_PUBLIC_RATE_LIMIT,
@@ -444,6 +464,8 @@ export function parseCliArgs(
     publicUrl: parseOptionalPublicUrl(values["public-url"], env.LOREDESK_PUBLIC_URL),
     trustProxy:
       values["trust-proxy"] || parseBooleanEnv("LOREDESK_TRUST_PROXY", env.LOREDESK_TRUST_PROXY),
+    headless: values.headless || parseBooleanEnv("LOREDESK_HEADLESS", env.LOREDESK_HEADLESS),
+    noMcp: values["no-mcp"] || parseBooleanEnv("LOREDESK_NO_MCP", env.LOREDESK_NO_MCP),
     sleep: sleepConfig,
   };
 

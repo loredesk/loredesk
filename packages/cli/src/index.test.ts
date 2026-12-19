@@ -68,6 +68,8 @@ describe("loredesk CLI", () => {
       publicRateLimit: 600,
       publicUrl: undefined,
       trustProxy: false,
+      headless: false,
+      noMcp: false,
       sleep: {
         maxOps: 200,
         protect: "human",
@@ -2228,5 +2230,139 @@ describe("loredesk CLI", () => {
         "",
       ].join("\n"),
     );
+  });
+
+  it("parses --headless, LOREDESK_HEADLESS, --no-mcp, LOREDESK_NO_MCP, and --auth flags", () => {
+    const fromFlags = parseCliArgs(["serve", "--headless", "--no-mcp", "--auth", "token"], {});
+    expect(fromFlags.config.headless).toBe(true);
+    expect(fromFlags.config.noMcp).toBe(true);
+    expect(fromFlags.config.requireToken).toBe(true);
+    expect(fromFlags.config.publicRead).toBe(false);
+
+    const fromEnv = parseCliArgs(["serve"], {
+      LOREDESK_HEADLESS: "1",
+      LOREDESK_NO_MCP: "true",
+    });
+    expect(fromEnv.config.headless).toBe(true);
+    expect(fromEnv.config.noMcp).toBe(true);
+
+    const authPublicRead = parseCliArgs(["serve", "--auth", "public-read"], {});
+    expect(authPublicRead.config.publicRead).toBe(true);
+    expect(authPublicRead.config.requireToken).toBe(false);
+
+    const authLocal = parseCliArgs(["serve", "--auth", "local"], {});
+    expect(authLocal.config.requireToken).toBe(false);
+    expect(authLocal.config.publicRead).toBe(false);
+
+    expect(() => parseCliArgs(["serve", "--auth", "bogus"], {})).toThrow(/Invalid --auth value/);
+    expect(() => parseCliArgs(["serve"], { LOREDESK_HEADLESS: "maybe" })).toThrow(
+      /Invalid LOREDESK_HEADLESS/,
+    );
+    expect(() => parseCliArgs(["serve"], { LOREDESK_NO_MCP: "maybe" })).toThrow(
+      /Invalid LOREDESK_NO_MCP/,
+    );
+
+    const help = formatHelp();
+    expect(help).toContain("--headless");
+    expect(help).toContain("--no-mcp");
+    expect(help).toContain("--auth");
+    expect(help).toContain("LOREDESK_ADMIN_TOKEN");
+    expect(help).toContain("LOREDESK_BOOTSTRAP_ACTOR");
+
+    const headlessBanner = formatStartupBanner({
+      url: "http://127.0.0.1:4747",
+      host: "127.0.0.1",
+      dbPath: "/tmp/lore.db",
+      firstRun: true,
+      agentWrites: "published",
+      authMode: "token",
+      headless: true,
+      mcp: false,
+    });
+    expect(headlessBanner).not.toContain("Web UI:");
+    expect(headlessBanner).not.toContain("MCP HTTP:");
+    expect(headlessBanner).toContain("headless");
+    expect(headlessBanner).toContain("REST API: http://127.0.0.1:4747/api/v1");
+  });
+
+  it("bootstraps admin token from LOREDESK_ADMIN_TOKEN in headless serve without logging the secret", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-headless-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+    const adminSecret = "ld_cli_headless_super_secret_token_999";
+
+    // Test startNodeServer directly with headless + no-mcp + LOREDESK_ADMIN_TOKEN
+    const server = await startNodeServer({
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      headless: true,
+      mcp: false,
+      writeDiscovery: false,
+      env: {
+        LOREDESK_ADMIN_TOKEN: adminSecret,
+        LOREDESK_BOOTSTRAP_ACTOR: "human:sidecar-admin",
+      },
+    });
+    cleanups.push(() => server.close());
+
+    const rootRes = await fetch(`${server.url}/`);
+    expect(rootRes.status).toBe(404);
+    expect(rootRes.headers.get("cache-control")).toBe("no-store");
+
+    const mcpRes = await fetch(`${server.url}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminSecret}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+    });
+    expect(mcpRes.status).toBe(404);
+
+    const createActorRes = await fetch(`${server.url}/api/v1/actors`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminSecret}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ id: "agent:sidecar-worker", issue_token: true }),
+    });
+    expect(createActorRes.status).toBe(201);
+    expect(createActorRes.headers.get("cache-control")).toBe("no-store");
+
+    await server.close();
+
+    // Test CLI serve command: verify banner omits UI URL and NEVER prints LOREDESK_ADMIN_TOKEN
+    const ac = new AbortController();
+    let stdout = "";
+    let stderr = "";
+    const cliPromise = runCli(
+      ["serve", "--db", dbPath, "--port", "0", "--headless", "--no-mcp", "--auth", "token"],
+      {
+        stdout: (chunk) => {
+          stdout += chunk;
+          if (stdout.includes("Press Ctrl+C to stop.")) {
+            ac.abort();
+          }
+        },
+        stderr: (chunk) => {
+          stderr += chunk;
+        },
+        env: {
+          LOREDESK_ADMIN_TOKEN: adminSecret,
+          LOREDESK_BOOTSTRAP_ACTOR: "human:sidecar-admin",
+        },
+        signal: ac.signal,
+      },
+    );
+
+    const exitCode = await cliPromise;
+    expect(exitCode).toBe(0);
+    expect(stdout).not.toContain("Web UI:");
+    expect(stdout).not.toContain("MCP HTTP:");
+    expect(stdout).not.toContain(adminSecret);
+    expect(stderr).not.toContain(adminSecret);
   });
 });

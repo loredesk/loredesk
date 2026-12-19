@@ -1,4 +1,11 @@
 export {
+  type BootstrapAdminOptions,
+  type BootstrapAdminResult,
+  bootstrapAdminFromEnv,
+  DEFAULT_BOOTSTRAP_ACTOR,
+  MIN_ADMIN_TOKEN_LENGTH,
+} from "@loredesk/core";
+export {
   ACTOR_HEADER,
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,

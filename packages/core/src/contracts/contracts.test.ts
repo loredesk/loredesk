@@ -388,12 +388,16 @@ describe("MCP tool contracts", () => {
 });
 
 describe("error mapping", () => {
-  it("maps every documented domain error code to a 4xx HTTP status", () => {
+  it("maps every documented domain error code to its documented HTTP error status", () => {
     expect(Object.keys(ERROR_HTTP_STATUS).sort()).toEqual([...ERROR_CODES].sort());
     for (const code of ERROR_CODES) {
       const status = ERROR_HTTP_STATUS[code];
       expect(status).toBeGreaterThanOrEqual(400);
-      expect(status).toBeLessThan(500);
+      if (code === "EMBEDDINGS_NOT_CONFIGURED") {
+        expect(status).toBe(503);
+      } else {
+        expect(status).toBeLessThan(500);
+      }
       const mapped = mapError(new LoredeskError(code, `Failed with ${code}`));
       expect(mapped.status).toBe(status);
       expect(ErrorEnvelopeSchema.parse(mapped.body)).toEqual({

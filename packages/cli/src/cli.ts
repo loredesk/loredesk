@@ -148,8 +148,11 @@ export function formatHelp(): string {
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
     "  --port <port>                 HTTP port (LOREDESK_PORT, default 4747)",
     "  --host <host>                 HTTP host (LOREDESK_HOST, default 127.0.0.1)",
+    "  --auth <mode>                 HTTP auth mode: local | token | public-read",
     "  --require-token               Require Bearer token auth even on loopback (LOREDESK_REQUIRE_TOKEN=1)",
     "  --public-read                 Allow anonymous read-only access; writes need Bearer token (LOREDESK_PUBLIC_READ=1)",
+    "  --headless                    Headless API sidecar mode: disable Web UI, /p/*, /sitemap.xml, and /robots.txt (LOREDESK_HEADLESS=1)",
+    "  --no-mcp                      Disable MCP Streamable HTTP endpoint at /mcp (LOREDESK_NO_MCP=1)",
     "  --public-rate-limit <rpm>     Anonymous requests/min in public-read mode (LOREDESK_PUBLIC_RATE_LIMIT, default 600; 0 disables)",
     "  --public-url <url>            Public base URL for canonical/OG/sitemap/robots in public-read mode (LOREDESK_PUBLIC_URL)",
     "  --trust-proxy                 Trust CF-Connecting-IP / X-Forwarded-For for public-read rate limiting (LOREDESK_TRUST_PROXY=1; only behind a trusted proxy)",
@@ -185,6 +188,8 @@ export function formatHelp(): string {
     "  -v, --version                 Print version",
     "",
     "Environment:",
+    "  LOREDESK_ADMIN_TOKEN              Idempotently bootstrap a human:* admin Bearer token at server start (>= 16 chars; stored hashed, never logged)",
+    "  LOREDESK_BOOTSTRAP_ACTOR          Admin actor id for LOREDESK_ADMIN_TOKEN bootstrap (default human:admin)",
     "  LOREDESK_WEBHOOK_ALLOW_PRIVATE=1  Permit loopback/private webhook targets (default off; link-local/metadata stay blocked)",
     "",
   ].join("\n");
@@ -219,11 +224,15 @@ export function formatStartupBanner(options: {
   firstRun: boolean;
   agentWrites: string;
   authMode?: AuthMode;
+  headless?: boolean;
+  mcp?: boolean;
   /** Optional override for non-internal IPv4 example addresses shown for unspecified bind hosts. */
   lanAddresses?: readonly string[];
 }): string {
   const dbStatus = options.firstRun ? "created" : "opened";
   const authMode: AuthMode = options.authMode ?? "local";
+  const headless = options.headless ?? false;
+  const mcpEnabled = options.mcp ?? true;
   const parsedUrl = tryParseUrl(options.url);
   const effectiveHost = options.host ?? parsedUrl?.hostname;
   const unspecifiedBind = effectiveHost !== undefined && isUnspecifiedHost(effectiveHost);
@@ -236,14 +245,18 @@ export function formatStartupBanner(options: {
       : authMode === "token"
         ? "  Auth:     token (Bearer token required)"
         : "  Auth:     local (loopback; X-Loredesk-Actor or default human:local)";
-  const lines = [
-    `Loredesk v${CLI_VERSION} listening on ${displayUrl}`,
-    `  Web UI:   ${displayUrl}`,
-    `  Database: ${options.dbPath} (${dbStatus})`,
-    `  REST API: ${displayUrl}/api/v1`,
-    `  MCP HTTP: ${displayUrl}/mcp`,
-    authLine,
-  ];
+  const lines = [`Loredesk v${CLI_VERSION} listening on ${displayUrl}`];
+  if (headless) {
+    lines.push("  Mode:     headless API sidecar (Web UI and public pages disabled)");
+  } else {
+    lines.push(`  Web UI:   ${displayUrl}`);
+  }
+  lines.push(`  Database: ${options.dbPath} (${dbStatus})`);
+  lines.push(`  REST API: ${displayUrl}/api/v1`);
+  if (mcpEnabled) {
+    lines.push(`  MCP HTTP: ${displayUrl}/mcp`);
+  }
+  lines.push(authLine);
   if (options.agentWrites === "draft") {
     lines.push("  Policy:   agents write drafts only (--agent-writes draft)");
   }
@@ -709,7 +722,8 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const dbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
   const firstRun = dbPath !== ":memory:" && !existsSync(dbPath);
-  const embeddingProvider = createEmbeddingProviderFromEnv(io.env ?? process.env);
+  const env = io.env ?? process.env;
+  const embeddingProvider = createEmbeddingProviderFromEnv(env);
   const running = await startNodeServer({
     dbPath,
     host: config.host,
@@ -719,6 +733,9 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     publicRead: config.publicRead,
     publicRateLimit: config.publicRateLimit,
     trustProxy: config.trustProxy,
+    headless: config.headless,
+    mcp: !config.noMcp,
+    env,
     sleep: config.sleep,
     stderr: io.stderr,
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
@@ -734,6 +751,8 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
       firstRun,
       agentWrites: config.agentWrites,
       authMode: running.authMode,
+      headless: config.headless,
+      mcp: !config.noMcp,
     }),
   );
 
