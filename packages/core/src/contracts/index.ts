@@ -50,6 +50,11 @@ export {
   mapError,
 } from "./errors.js";
 export {
+  generateOpenApiSpec,
+  type OpenApiDocument,
+  type OpenApiOptions,
+} from "./openapi.js";
+export {
   type ActorSummary,
   ActorSummarySchema,
   ChangeKindSchema,

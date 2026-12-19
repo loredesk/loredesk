@@ -1264,6 +1264,7 @@ describe("public-read auth mode contract tests", () => {
     // Canonical list of all REST GET routes in Loredesk (allow-listed + explicitly denied)
     const ALL_REST_GET_ROUTE_KEYS = [
       "health",
+      "openapi",
       "orient",
       "search",
       "concepts",
@@ -1303,6 +1304,7 @@ describe("public-read auth mode contract tests", () => {
 
     const restCases: RestLeakCase[] = [
       { route: "health", path: "/api/v1/health", expectedStatus: 200 },
+      { route: "openapi", path: "/api/v1/openapi.json", expectedStatus: 200 },
       { route: "orient", path: "/api/v1/orient", expectedStatus: 200 },
       // search variations
       {

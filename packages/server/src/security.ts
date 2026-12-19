@@ -35,6 +35,11 @@ export const PROXY_HEADERS = [
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const JSON_SUFFIX_RE = /^[a-z0-9!#$&^_.-]+\/[a-z0-9!#$&^_.-]+\+json$/;
+const IMPORT_MEDIA_TYPES = new Set([
+  "application/gzip",
+  "application/x-gzip",
+  "application/octet-stream",
+]);
 
 function forbiddenResponse(c: Context, message: string): Response {
   return c.json(
@@ -95,6 +100,13 @@ export function isJsonContentType(rawContentType: string | null): boolean {
   if (rawContentType === null) return false;
   const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   return mediaType === "application/json" || JSON_SUFFIX_RE.test(mediaType);
+}
+
+/** Returns true for binary archive media types accepted by `POST /api/v1/import`. */
+export function isImportContentType(rawContentType: string | null): boolean {
+  if (rawContentType === null) return false;
+  const mediaType = rawContentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return IMPORT_MEDIA_TYPES.has(mediaType);
 }
 
 async function requestCarriesBody(request: Request): Promise<boolean> {
@@ -174,8 +186,30 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
 
   // 4. Require JSON Content-Type on REST writes carrying a body (runs after CSRF guard so
   //    foreign Origin + text/plain returns 403 rather than 415).
+  //    POST /api/v1/import accepts binary tar.gz media types and MUST NEVER call
+  //    requestCarriesBody / request.clone().arrayBuffer() so >10 MiB chunked uploads are
+  //    never buffered unbounded in middleware.
   app.use("/api/v1/*", async (c, next) => {
-    if (UNSAFE_METHODS.has(c.req.method.toUpperCase())) {
+    const method = c.req.method.toUpperCase();
+    if (method === "POST" && c.req.path === "/api/v1/import") {
+      const contentType = c.req.raw.headers.get("content-type");
+      if (!isImportContentType(contentType)) {
+        c.header("Cache-Control", "no-store");
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message:
+                "Unsupported Media Type: POST /api/v1/import requires Content-Type: application/gzip, application/x-gzip, or application/octet-stream",
+            },
+          },
+          415,
+        );
+      }
+      await next();
+      return;
+    }
+    if (UNSAFE_METHODS.has(method)) {
       const contentType = c.req.raw.headers.get("content-type");
       if (!isJsonContentType(contentType)) {
         const hasExplicitContentType = contentType !== null && contentType.trim() !== "";

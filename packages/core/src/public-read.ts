@@ -2461,6 +2461,138 @@ export class PublicReadService {
     return out;
   }
 
+  /**
+   * Filters and redacts a single live event using the exact same visibility and
+   * redaction rules as `listEvents` for anonymous `public-read` callers.
+   * Returns `null` when the event must be hidden.
+   */
+  async filterPublicEvent(event: EventItem): Promise<EventItem | null> {
+    if (!PUBLIC_EVENT_KIND_SET.has(event.kind)) {
+      return null;
+    }
+    if (event.kind === "concept.written" && event.payload.status === "draft") {
+      return null;
+    }
+    if (
+      event.kind === "concept.status_changed" &&
+      (event.payload.from === "draft" || event.payload.to === "draft")
+    ) {
+      return null;
+    }
+
+    const db = this.#storage;
+    const dialect = db.dialect;
+    const acl = await loadAnonymousAcl(db);
+    const ctx = await loadRedactionContext(db, acl);
+    const conceptId = event.concept_id ?? null;
+
+    if (conceptId !== null) {
+      if (ctx.draftOnlyIds.has(conceptId) || !ctx.publicConceptIds.has(conceptId)) {
+        return null;
+      }
+    }
+
+    if (acl === null) {
+      const isPublicRevision = async (cid: string, version: number): Promise<boolean> => {
+        const hit = await db.get<{ x: number }>(
+          `SELECT 1 AS x FROM concept_revisions r
+           WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql(dialect, "r")}
+           LIMIT 1`,
+          [cid, version],
+        );
+        return hit !== undefined;
+      };
+      const isPublicChangeId = async (changeId: number): Promise<boolean> => {
+        const hit = await db.get<{ x: number }>(
+          `SELECT 1 AS x FROM changes ch WHERE ch.id = ? AND ${publicChangeExistsSql(dialect, "ch")} LIMIT 1`,
+          [changeId],
+        );
+        return hit !== undefined;
+      };
+
+      const cleanPayload = await sanitizePublicEventPayload({
+        kind: event.kind,
+        conceptId,
+        payload: event.payload,
+        ctx,
+        isPublicRevision,
+        isPublicChangeId,
+      });
+      if (cleanPayload === undefined) return null;
+
+      const item: EventItem = {
+        seq: event.seq,
+        at: event.at,
+        kind: event.kind,
+        payload: cleanPayload,
+      };
+      if (event.actor !== undefined) item.actor = event.actor;
+      if (event.concept_id !== undefined) item.concept_id = event.concept_id;
+      return item;
+    }
+
+    const visibility = await loadCurrentAclVisibility(db, acl);
+    const canReadPublicConcept = createPublicConceptAclChecker(db, acl, visibility);
+    if (conceptId !== null && !(await canReadPublicConcept(conceptId))) {
+      return null;
+    }
+
+    const isPublicRevision = async (cid: string, version: number): Promise<boolean> => {
+      if (!acl.canRead(cid)) return false;
+      const rev = await db.get<{ snapshot: string | null }>(
+        `SELECT r.snapshot FROM concept_revisions r
+         WHERE r.concept_id = ? AND r.version = ? AND ${publicRevisionSql(dialect, "r")}
+         LIMIT 1`,
+        [cid, version],
+      );
+      if (!rev) return false;
+      if (rev.snapshot !== null) {
+        return canReadConceptState(acl, cid, decodeMeta(rev.snapshot));
+      }
+      const prev = await db.get<{ snapshot: string }>(
+        `SELECT snapshot FROM concept_revisions
+         WHERE concept_id = ? AND version < ? AND snapshot IS NOT NULL
+           AND ${snapshotNotDraftSql(dialect, "snapshot")}
+         ORDER BY version DESC LIMIT 1`,
+        [cid, version],
+      );
+      return prev === undefined ? true : canReadConceptState(acl, cid, decodeMeta(prev.snapshot));
+    };
+
+    const isPublicChangeId = async (changeId: number): Promise<boolean> => {
+      const classified = await classifyPublicChangesForAcl(
+        db,
+        [changeId],
+        acl,
+        ctx,
+        visibility,
+        canReadPublicConcept,
+      );
+      return classified.get(changeId)?.visible ?? false;
+    };
+
+    const cleanPayload = await sanitizePublicEventPayload({
+      kind: event.kind,
+      conceptId,
+      payload: event.payload,
+      ctx,
+      isPublicRevision,
+      isPublicChangeId,
+      canReadConcept: canReadPublicConcept,
+    });
+    if (cleanPayload === undefined) return null;
+
+    const item: EventItem = {
+      seq: event.seq,
+      at: event.at,
+      kind: event.kind,
+      payload: cleanPayload,
+    };
+    if (event.actor !== undefined) item.actor = event.actor;
+    if (event.concept_id !== undefined) item.concept_id = event.concept_id;
+    return item;
+  }
+
   async listActors(): Promise<PublicActorSummary[]> {
     const acl = await loadAnonymousAcl(this.#storage);
     const ctx = await loadRedactionContext(this.#storage, acl);
