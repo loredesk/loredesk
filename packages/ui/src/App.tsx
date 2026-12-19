@@ -1,6 +1,7 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  IconClose,
   IconGraph,
   IconHistory,
   IconInbox,
@@ -13,6 +14,13 @@ import {
   LoredeskLogo,
 } from "./components/Icons.js";
 import { Link } from "./components/Link.js";
+import {
+  MOBILE_NAV_BREAKPOINT_PX,
+  MOBILE_NAV_DRAWER_ID,
+  MOBILE_NAV_MEDIA_QUERY,
+  MobileNavContext,
+  nextMobileNavState,
+} from "./components/MobileNavContext.js";
 import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
 import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
 import {
@@ -190,10 +198,39 @@ function DeskShell({
 
   const [globalSearch, setGlobalSearch] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const actorFooterRef = useRef<HTMLDivElement>(null);
   const gPrefixRef = useRef<number>(0);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  const mobileNavOpenRef = useRef(false);
+  mobileNavOpenRef.current = mobileNavOpen;
+
+  const closeMobileNav = useCallback(() => {
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "close" }));
+    menuTriggerRef.current?.focus();
+  }, []);
+
+  const dismissMobileNavOnNavigate = useCallback(() => {
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "nav_click" }));
+  }, []);
+
+  const toggleMobileNav = useCallback(() => {
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "toggle" }));
+  }, []);
+
+  const mobileNavContextValue = useMemo(
+    () => ({
+      isOpen: mobileNavOpen,
+      drawerId: MOBILE_NAV_DRAWER_ID,
+      toggle: toggleMobileNav,
+      close: closeMobileNav,
+      triggerRef: menuTriggerRef,
+    }),
+    [mobileNavOpen, toggleMobileNav, closeMobileNav],
+  );
 
   const isAuthenticatedToken = token !== undefined && token !== "";
   const actor = readOnly ? "" : isAuthenticatedToken ? (tokenActor ?? "") : localActor;
@@ -229,6 +266,47 @@ function DeskShell({
     const sync = () => setRoute(parseRoute(window.location.pathname, window.location.search));
     window.addEventListener("popstate", sync);
     return () => window.removeEventListener("popstate", sync);
+  }, []);
+
+  // Close mobile drawer when route changes
+  useEffect(() => {
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "route_change" }));
+  }, [route]);
+
+  // Lock background scroll while drawer is open and move focus into the drawer
+  useEffect(() => {
+    document.body.classList.toggle("mobile-nav-open", mobileNavOpen);
+    let frameId: number | undefined;
+    if (mobileNavOpen) {
+      drawerCloseRef.current?.focus();
+      if (typeof window.requestAnimationFrame === "function") {
+        frameId = window.requestAnimationFrame(() => {
+          drawerCloseRef.current?.focus();
+        });
+      }
+    }
+    return () => {
+      if (frameId !== undefined) window.cancelAnimationFrame(frameId);
+      document.body.classList.remove("mobile-nav-open");
+    };
+  }, [mobileNavOpen]);
+
+  // Close mobile drawer automatically when crossing above mobile breakpoint
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(MOBILE_NAV_MEDIA_QUERY);
+    const onMediaChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) {
+        setMobileNavOpen((open) =>
+          nextMobileNavState(open, {
+            type: "viewport_change",
+            viewportWidth: MOBILE_NAV_BREAKPOINT_PX + 1,
+          }),
+        );
+      }
+    };
+    mql.addEventListener("change", onMediaChange);
+    return () => mql.removeEventListener("change", onMediaChange);
   }, []);
 
   // Close actor popover on outside click
@@ -281,6 +359,11 @@ function DeskShell({
       if (e.key === "Escape") {
         setShowShortcuts(false);
         setShowActorPopover(false);
+        if (mobileNavOpenRef.current) {
+          setMobileNavOpen((open) => nextMobileNavState(open, { type: "escape" }));
+          menuTriggerRef.current?.focus();
+          return;
+        }
         if (inInput && target) target.blur();
         return;
       }
@@ -340,6 +423,7 @@ function DeskShell({
 
   const handleGlobalSearchSubmit = (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "search_submit" }));
     const q = globalSearch.trim();
     navigateTo(q ? `/?q=${encodeURIComponent(q)}` : "/");
   };
@@ -356,349 +440,385 @@ function DeskShell({
   const isDark = theme === "dark";
 
   return (
-    <div class="shell">
-      <aside class="sidebar" aria-label="Sidebar">
-        <Link href="/" class="sidebar-brand">
-          <LoredeskLogo size={26} variant={isDark ? "indigo" : "ink"} />
-          <span class="sidebar-brand-text">
-            <span class="sidebar-desk-name">{deskName}</span>
-            <span class="sidebar-desk-sub">Loredesk · {authMode}</span>
-          </span>
-        </Link>
-
-        <form class="sidebar-search" onSubmit={handleGlobalSearchSubmit}>
-          <div class="sidebar-search-inner">
-            <span class="sidebar-search-icon">
-              <IconSearch size={13} />
-            </span>
-            <input
-              ref={searchInputRef}
-              type="search"
-              placeholder="Search knowledge"
-              aria-label="Global search"
-              value={globalSearch}
-              onInput={(e) => setGlobalSearch(e.currentTarget.value)}
-            />
-            <span class="kbd-hint">/</span>
-          </div>
-        </form>
-
-        <nav class="sidebar-nav" aria-label="Primary navigation">
-          <Link href="/tasks" class={`sidebar-nav-link${route.page === "tasks" ? " active" : ""}`}>
-            <span class="sidebar-nav-icon">
-              <IconInbox />
-            </span>
-            <span class="sidebar-nav-label">{readOnly ? "Tasks" : "My tasks"}</span>
-            {!readOnly && openTaskCount > 0 && <span class="nav-badge">{openTaskCount}</span>}
-          </Link>
-
-          <Link
-            href="/"
-            class={`sidebar-nav-link${route.page === "home" || route.page === "concept" ? " active" : ""}`}
-          >
-            <span class="sidebar-nav-icon">
-              <IconKnowledge />
-            </span>
-            <span class="sidebar-nav-label">Knowledge</span>
-          </Link>
-
-          <Link href="/graph" class={`sidebar-nav-link${route.page === "graph" ? " active" : ""}`}>
-            <span class="sidebar-nav-icon">
-              <IconGraph />
-            </span>
-            <span class="sidebar-nav-label">Graph</span>
-          </Link>
-
-          <Link
-            href="/projects"
-            class={`sidebar-nav-link${route.page === "projects" || route.page === "project" ? " active" : ""}`}
-          >
-            <span class="sidebar-nav-icon">
-              <IconProjects />
-            </span>
-            <span class="sidebar-nav-label">Projects</span>
-          </Link>
-
-          <Link
-            href="/history"
-            class={`sidebar-nav-link${route.page === "history" ? " active" : ""}`}
-          >
-            <span class="sidebar-nav-icon">
-              <IconHistory />
-            </span>
-            <span class="sidebar-nav-label">History</span>
-          </Link>
-        </nav>
-
-        {agentStatuses.length > 0 && (
-          <div class="sidebar-section">
-            <div class="sidebar-section-title">Agents</div>
-            <div class="sidebar-agents-list">
-              {agentStatuses.map(({ actor: ag, status, label }) => (
-                <div key={ag.id} class="sidebar-agent-row" title={`${ag.id} — ${label}`}>
-                  <span class="sidebar-agent-left">
-                    <span class={`agent-dot agent-dot-${status}`} />
-                    <span class="sidebar-agent-name">{stripActorPrefix(ag.id)}</span>
-                  </span>
-                  <span class="sidebar-agent-status">{label}</span>
-                </div>
-              ))}
-            </div>
-          </div>
+    <MobileNavContext.Provider value={mobileNavContextValue}>
+      <div class="shell">
+        {mobileNavOpen && (
+          <div class="sidebar-backdrop" aria-hidden="true" onClick={closeMobileNav} />
         )}
+        <aside
+          id={MOBILE_NAV_DRAWER_ID}
+          class={mobileNavOpen ? "sidebar sidebar-open" : "sidebar"}
+          aria-label="Sidebar"
+        >
+          <div class="sidebar-header">
+            <Link href="/" class="sidebar-brand" onClick={dismissMobileNavOnNavigate}>
+              <LoredeskLogo size={26} variant={isDark ? "indigo" : "ink"} />
+              <span class="sidebar-brand-text">
+                <span class="sidebar-desk-name">{deskName}</span>
+                <span class="sidebar-desk-sub">Loredesk · {authMode}</span>
+              </span>
+            </Link>
+            <button
+              ref={drawerCloseRef}
+              type="button"
+              class="sidebar-close-btn"
+              aria-label="Close navigation menu"
+              onClick={closeMobileNav}
+            >
+              <IconClose size={16} />
+            </button>
+          </div>
 
-        <div class="sidebar-footer" ref={actorFooterRef}>
-          {authMode === "local" && showActorPopover && (
-            <div class="actor-popover" role="dialog" aria-label="Switch acting actor">
-              <div class="field-label">Acting as</div>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (isValidActorId(actorInput)) applyActor(actorInput);
-                }}
-              >
-                <input
-                  id="actor-switcher"
-                  class="input mono"
-                  style={{ fontSize: "12px", padding: "5px 8px" }}
-                  value={actorInput}
-                  aria-label="Current actor"
-                  placeholder="human:local"
-                  onInput={(e) => setActorInput(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && isValidActorId(actorInput)) {
-                      e.preventDefault();
-                      applyActor(actorInput);
-                    }
-                  }}
-                />
-              </form>
-              <div class="actor-popover-list">
-                {!actors.some((a) => a.id === DEFAULT_ACTOR) && (
-                  <button
-                    type="button"
-                    class={`actor-option-btn${actor === DEFAULT_ACTOR ? " active" : ""}`}
-                    onClick={() => applyActor(DEFAULT_ACTOR)}
-                  >
-                    <strong>Local</strong>
-                    <span class="mono muted" style={{ fontSize: "10.5px" }}>
-                      {DEFAULT_ACTOR}
+          <form class="sidebar-search" onSubmit={handleGlobalSearchSubmit}>
+            <div class="sidebar-search-inner">
+              <span class="sidebar-search-icon">
+                <IconSearch size={13} />
+              </span>
+              <input
+                ref={searchInputRef}
+                type="search"
+                placeholder="Search knowledge"
+                aria-label="Global search"
+                value={globalSearch}
+                onInput={(e) => setGlobalSearch(e.currentTarget.value)}
+              />
+              <span class="kbd-hint">/</span>
+            </div>
+          </form>
+
+          <nav class="sidebar-nav" aria-label="Primary navigation">
+            <Link
+              href="/tasks"
+              class={`sidebar-nav-link${route.page === "tasks" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconInbox />
+              </span>
+              <span class="sidebar-nav-label">{readOnly ? "Tasks" : "My tasks"}</span>
+              {!readOnly && openTaskCount > 0 && <span class="nav-badge">{openTaskCount}</span>}
+            </Link>
+
+            <Link
+              href="/"
+              class={`sidebar-nav-link${route.page === "home" || route.page === "concept" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconKnowledge />
+              </span>
+              <span class="sidebar-nav-label">Knowledge</span>
+            </Link>
+
+            <Link
+              href="/graph"
+              class={`sidebar-nav-link${route.page === "graph" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconGraph />
+              </span>
+              <span class="sidebar-nav-label">Graph</span>
+            </Link>
+
+            <Link
+              href="/projects"
+              class={`sidebar-nav-link${route.page === "projects" || route.page === "project" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconProjects />
+              </span>
+              <span class="sidebar-nav-label">Projects</span>
+            </Link>
+
+            <Link
+              href="/history"
+              class={`sidebar-nav-link${route.page === "history" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconHistory />
+              </span>
+              <span class="sidebar-nav-label">History</span>
+            </Link>
+          </nav>
+
+          {agentStatuses.length > 0 && (
+            <div class="sidebar-section">
+              <div class="sidebar-section-title">Agents</div>
+              <div class="sidebar-agents-list">
+                {agentStatuses.map(({ actor: ag, status, label }) => (
+                  <div key={ag.id} class="sidebar-agent-row" title={`${ag.id} — ${label}`}>
+                    <span class="sidebar-agent-left">
+                      <span class={`agent-dot agent-dot-${status}`} />
+                      <span class="sidebar-agent-name">{stripActorPrefix(ag.id)}</span>
                     </span>
-                  </button>
-                )}
-                {actors.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    class={`actor-option-btn${actor === a.id ? " active" : ""}`}
-                    onClick={() => applyActor(a.id)}
-                  >
-                    <strong>{actorDisplayName(a.id, a.name)}</strong>
-                    <span class="mono muted" style={{ fontSize: "10.5px" }}>
-                      {a.id}
-                    </span>
-                  </button>
+                    <span class="sidebar-agent-status">{label}</span>
+                  </div>
                 ))}
               </div>
             </div>
           )}
 
-          <div class="sidebar-actor-row">
-            {authMode === "local" ? (
+          <div class="sidebar-footer" ref={actorFooterRef}>
+            {authMode === "local" && showActorPopover && (
+              <div class="actor-popover" role="dialog" aria-label="Switch acting actor">
+                <div class="field-label">Acting as</div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (isValidActorId(actorInput)) applyActor(actorInput);
+                  }}
+                >
+                  <input
+                    id="actor-switcher"
+                    class="input mono"
+                    style={{ fontSize: "12px", padding: "5px 8px" }}
+                    value={actorInput}
+                    aria-label="Current actor"
+                    placeholder="human:local"
+                    onInput={(e) => setActorInput(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && isValidActorId(actorInput)) {
+                        e.preventDefault();
+                        applyActor(actorInput);
+                      }
+                    }}
+                  />
+                </form>
+                <div class="actor-popover-list">
+                  {!actors.some((a) => a.id === DEFAULT_ACTOR) && (
+                    <button
+                      type="button"
+                      class={`actor-option-btn${actor === DEFAULT_ACTOR ? " active" : ""}`}
+                      onClick={() => applyActor(DEFAULT_ACTOR)}
+                    >
+                      <strong>Local</strong>
+                      <span class="mono muted" style={{ fontSize: "10.5px" }}>
+                        {DEFAULT_ACTOR}
+                      </span>
+                    </button>
+                  )}
+                  {actors.map((a) => (
+                    <button
+                      key={a.id}
+                      type="button"
+                      class={`actor-option-btn${actor === a.id ? " active" : ""}`}
+                      onClick={() => applyActor(a.id)}
+                    >
+                      <strong>{actorDisplayName(a.id, a.name)}</strong>
+                      <span class="mono muted" style={{ fontSize: "10.5px" }}>
+                        {a.id}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div class="sidebar-actor-row">
+              {authMode === "local" ? (
+                <button
+                  type="button"
+                  class="sidebar-actor-btn"
+                  title="Switch acting actor"
+                  onClick={() => {
+                    setActorInput(actor);
+                    setShowActorPopover((v) => !v);
+                  }}
+                >
+                  <span class="actor-avatar">{currentInitials}</span>
+                  <span class="actor-meta">
+                    <span class="actor-name">{currentDisplayName}</span>
+                    <span class="actor-id-sub">{actor}</span>
+                  </span>
+                </button>
+              ) : readOnly ? (
+                <div class="sidebar-actor-static" title="Browsing publicly (read-only)">
+                  <span class="actor-avatar">RO</span>
+                  <span class="actor-meta">
+                    <span class="actor-name">Visitor</span>
+                    <span class="actor-id-sub">read-only</span>
+                  </span>
+                </div>
+              ) : (
+                <div
+                  class="sidebar-actor-static"
+                  title={`Authenticated as ${actor} via Bearer token`}
+                >
+                  <span class="actor-avatar">{currentInitials}</span>
+                  <span class="actor-meta">
+                    <span class="actor-name">{currentDisplayName}</span>
+                    <span class="actor-id-sub">{actor}</span>
+                  </span>
+                </div>
+              )}
+
               <button
                 type="button"
-                class="sidebar-actor-btn"
-                title="Switch acting actor"
-                onClick={() => {
-                  setActorInput(actor);
-                  setShowActorPopover((v) => !v);
-                }}
+                class="sidebar-icon-btn"
+                title={isDark ? "Light theme" : "Dark theme"}
+                aria-label={isDark ? "Light theme" : "Dark theme"}
+                onClick={onToggleTheme}
               >
-                <span class="actor-avatar">{currentInitials}</span>
-                <span class="actor-meta">
-                  <span class="actor-name">{currentDisplayName}</span>
-                  <span class="actor-id-sub">{actor}</span>
-                </span>
+                {isDark ? <IconSun /> : <IconMoon />}
               </button>
-            ) : readOnly ? (
-              <div class="sidebar-actor-static" title="Browsing publicly (read-only)">
-                <span class="actor-avatar">RO</span>
-                <span class="actor-meta">
-                  <span class="actor-name">Visitor</span>
-                  <span class="actor-id-sub">read-only</span>
-                </span>
-              </div>
-            ) : (
-              <div
-                class="sidebar-actor-static"
-                title={`Authenticated as ${actor} via Bearer token`}
+
+              <button
+                type="button"
+                class="sidebar-icon-btn"
+                title="Keyboard shortcuts (?)"
+                aria-label="Keyboard shortcuts"
+                onClick={() => setShowShortcuts((v) => !v)}
               >
-                <span class="actor-avatar">{currentInitials}</span>
-                <span class="actor-meta">
-                  <span class="actor-name">{currentDisplayName}</span>
-                  <span class="actor-id-sub">{actor}</span>
-                </span>
-              </div>
-            )}
-
-            <button
-              type="button"
-              class="sidebar-icon-btn"
-              title={isDark ? "Light theme" : "Dark theme"}
-              aria-label={isDark ? "Light theme" : "Dark theme"}
-              onClick={onToggleTheme}
-            >
-              {isDark ? <IconSun /> : <IconMoon />}
-            </button>
-
-            <button
-              type="button"
-              class="sidebar-icon-btn"
-              title="Keyboard shortcuts (?)"
-              aria-label="Keyboard shortcuts"
-              onClick={() => setShowShortcuts((v) => !v)}
-            >
-              ?
-            </button>
-          </div>
-
-          {!readOnly && isAuthenticatedToken && onSignOut && (
-            <button
-              type="button"
-              class="sidebar-signout-btn"
-              title="Sign out or switch actor token"
-              onClick={onSignOut}
-            >
-              <IconLogOut size={13} />
-              <span>Sign out</span>
-            </button>
-          )}
-        </div>
-      </aside>
-
-      <main class="shell-main">
-        {readOnly && (
-          <div class="public-read-banner" data-testid="public-read-banner" role="status">
-            <span>Read-only public desk</span>
-            {onSignIn && (
-              <button type="button" class="public-read-signin-btn" onClick={onSignIn}>
-                Sign in
-              </button>
-            )}
-          </div>
-        )}
-        {readOnlyNotice && (
-          <div
-            class="banner banner-warn space-between"
-            role="alert"
-            style={{ margin: "12px 24px 0" }}
-          >
-            <span>{readOnlyNotice}</span>
-            <button type="button" class="btn btn-sm" onClick={() => setReadOnlyNotice(null)}>
-              Dismiss
-            </button>
-          </div>
-        )}
-        {route.page === "home" && (
-          <HomePage
-            api={api}
-            deskName={deskName}
-            initialQuery={route.query}
-            initialFolder={route.folder}
-            readOnly={readOnly}
-            onOrientLoaded={handleOrientLoaded}
-          />
-        )}
-        {route.page === "concept" && (
-          <ConceptPage
-            api={api}
-            conceptId={route.id}
-            initialEdit={readOnly ? false : route.edit}
-            {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
-            isDark={isDark}
-            readOnly={readOnly}
-          />
-        )}
-        {route.page === "tasks" && (
-          <MyTasksPage
-            api={api}
-            deskName={deskName}
-            {...(route.selected !== undefined ? { selectedId: route.selected } : {})}
-            readOnly={readOnly}
-            onTasksChanged={refreshShell}
-          />
-        )}
-        {route.page === "projects" && (
-          <ProjectsPage api={api} deskName={deskName} readOnly={readOnly} />
-        )}
-        {route.page === "project" && (
-          <ProjectDetailPage
-            api={api}
-            projectId={route.id}
-            readOnly={readOnly}
-            onTasksChanged={refreshShell}
-          />
-        )}
-        {route.page === "graph" && (
-          <ExploreGraphPage
-            api={api}
-            isDark={isDark}
-            readOnly={readOnly}
-            {...(route.limit !== undefined ? { initialLimit: route.limit } : {})}
-            {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
-            {...(route.center !== undefined ? { initialCenter: route.center } : {})}
-            {...(route.depth !== undefined ? { initialDepth: route.depth } : {})}
-            {...(route.select !== undefined ? { initialSelect: route.select } : {})}
-            {...(route.mode !== undefined ? { initialMode: route.mode } : {})}
-          />
-        )}
-        {route.page === "history" && (
-          <HistoryPage
-            api={api}
-            deskName={deskName}
-            readOnly={readOnly}
-            onDeskChanged={refreshShell}
-          />
-        )}
-      </main>
-
-      {showShortcuts && (
-        <div class="modal-backdrop">
-          <div class="modal stack" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-            <div class="space-between">
-              <strong>Keyboard shortcuts</strong>
-              <button type="button" class="btn btn-sm" onClick={() => setShowShortcuts(false)}>
-                Close
+                ?
               </button>
             </div>
-            <dl class="frontmatter-dl" style={{ fontSize: "13px" }}>
-              <dt class="mono">/</dt>
-              <dd>Focus search</dd>
-              <dt class="mono">g h</dt>
-              <dd>Go to Knowledge</dd>
-              <dt class="mono">g t</dt>
-              <dd>{readOnly ? "Go to Tasks" : "Go to My tasks"}</dd>
-              <dt class="mono">g p</dt>
-              <dd>Go to Projects</dd>
-              <dt class="mono">g e</dt>
-              <dd>Go to Graph</dd>
-              {!readOnly && (
-                <>
-                  <dt class="mono">e</dt>
-                  <dd>Toggle Edit mode on Concept page</dd>
-                  <dt class="mono">⌘↵</dt>
-                  <dd>Submit answer on My tasks</dd>
-                </>
-              )}
-              <dt class="mono">?</dt>
-              <dd>Show / hide this help</dd>
-              <dt class="mono">Esc</dt>
-              <dd>Close dialog / blur input</dd>
-            </dl>
+
+            {!readOnly && isAuthenticatedToken && onSignOut && (
+              <button
+                type="button"
+                class="sidebar-signout-btn"
+                title="Sign out or switch actor token"
+                onClick={onSignOut}
+              >
+                <IconLogOut size={13} />
+                <span>Sign out</span>
+              </button>
+            )}
           </div>
-        </div>
-      )}
-    </div>
+        </aside>
+
+        <main class="shell-main">
+          {readOnly && (
+            <div class="public-read-banner" data-testid="public-read-banner" role="status">
+              <span>Read-only public desk</span>
+              {onSignIn && (
+                <button type="button" class="public-read-signin-btn" onClick={onSignIn}>
+                  Sign in
+                </button>
+              )}
+            </div>
+          )}
+          {readOnlyNotice && (
+            <div
+              class="banner banner-warn space-between"
+              role="alert"
+              style={{ margin: "12px 24px 0" }}
+            >
+              <span>{readOnlyNotice}</span>
+              <button type="button" class="btn btn-sm" onClick={() => setReadOnlyNotice(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+          {route.page === "home" && (
+            <HomePage
+              api={api}
+              deskName={deskName}
+              initialQuery={route.query}
+              initialFolder={route.folder}
+              readOnly={readOnly}
+              onOrientLoaded={handleOrientLoaded}
+            />
+          )}
+          {route.page === "concept" && (
+            <ConceptPage
+              api={api}
+              conceptId={route.id}
+              initialEdit={readOnly ? false : route.edit}
+              {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
+              isDark={isDark}
+              readOnly={readOnly}
+            />
+          )}
+          {route.page === "tasks" && (
+            <MyTasksPage
+              api={api}
+              deskName={deskName}
+              {...(route.selected !== undefined ? { selectedId: route.selected } : {})}
+              readOnly={readOnly}
+              onTasksChanged={refreshShell}
+            />
+          )}
+          {route.page === "projects" && (
+            <ProjectsPage api={api} deskName={deskName} readOnly={readOnly} />
+          )}
+          {route.page === "project" && (
+            <ProjectDetailPage
+              api={api}
+              projectId={route.id}
+              readOnly={readOnly}
+              onTasksChanged={refreshShell}
+            />
+          )}
+          {route.page === "graph" && (
+            <ExploreGraphPage
+              api={api}
+              isDark={isDark}
+              readOnly={readOnly}
+              {...(route.limit !== undefined ? { initialLimit: route.limit } : {})}
+              {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
+              {...(route.center !== undefined ? { initialCenter: route.center } : {})}
+              {...(route.depth !== undefined ? { initialDepth: route.depth } : {})}
+              {...(route.select !== undefined ? { initialSelect: route.select } : {})}
+              {...(route.mode !== undefined ? { initialMode: route.mode } : {})}
+            />
+          )}
+          {route.page === "history" && (
+            <HistoryPage
+              api={api}
+              deskName={deskName}
+              readOnly={readOnly}
+              onDeskChanged={refreshShell}
+            />
+          )}
+        </main>
+
+        {showShortcuts && (
+          <div class="modal-backdrop">
+            <div
+              class="modal stack"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Keyboard shortcuts"
+            >
+              <div class="space-between">
+                <strong>Keyboard shortcuts</strong>
+                <button type="button" class="btn btn-sm" onClick={() => setShowShortcuts(false)}>
+                  Close
+                </button>
+              </div>
+              <dl class="frontmatter-dl" style={{ fontSize: "13px" }}>
+                <dt class="mono">/</dt>
+                <dd>Focus search</dd>
+                <dt class="mono">g h</dt>
+                <dd>Go to Knowledge</dd>
+                <dt class="mono">g t</dt>
+                <dd>{readOnly ? "Go to Tasks" : "Go to My tasks"}</dd>
+                <dt class="mono">g p</dt>
+                <dd>Go to Projects</dd>
+                <dt class="mono">g e</dt>
+                <dd>Go to Graph</dd>
+                {!readOnly && (
+                  <>
+                    <dt class="mono">e</dt>
+                    <dd>Toggle Edit mode on Concept page</dd>
+                    <dt class="mono">⌘↵</dt>
+                    <dd>Submit answer on My tasks</dd>
+                  </>
+                )}
+                <dt class="mono">?</dt>
+                <dd>Show / hide this help</dd>
+                <dt class="mono">Esc</dt>
+                <dd>Close dialog / blur input</dd>
+              </dl>
+            </div>
+          </div>
+        )}
+      </div>
+    </MobileNavContext.Provider>
   );
 }
 
