@@ -8,6 +8,7 @@ import {
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { callPublicReadTool, callTool } from "./dispatch.js";
+import { MCP_SERVER_INSTRUCTIONS } from "./instructions.js";
 
 export const MCP_SERVER_NAME = "loredesk";
 export const MCP_SERVER_VERSION = "0.2.2";
@@ -45,7 +46,7 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
   const scopes = options.anonymous ? undefined : options.scopes;
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} }, instructions: MCP_SERVER_INSTRUCTIONS },
   );
 
   const standardTools = generateMcpTools();
