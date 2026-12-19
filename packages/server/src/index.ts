@@ -41,6 +41,7 @@ export { handleMcpHttpRequest, type McpHttpOptions } from "./mcp/http.js";
 export {
   type CreateMcpServerOptions,
   createMcpServer,
+  MCP_SERVER_INSTRUCTIONS,
   MCP_SERVER_NAME,
   MCP_SERVER_VERSION,
 } from "./mcp/server.js";

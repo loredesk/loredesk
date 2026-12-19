@@ -24,8 +24,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
 import { discoveryFilePath } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
-import { createMcpServer } from "./server.js";
-import { startStdioMcp } from "./stdio.js";
+import { createMcpServer, MCP_SERVER_INSTRUCTIONS } from "./server.js";
+import { createMcpProxyServer, startStdioMcp } from "./stdio.js";
 
 interface ToolCallResult {
   isError?: boolean;
@@ -1837,5 +1837,59 @@ describe("MCP contract tests", () => {
     const orientUnblocked = await callOk(sales.client, "orient", {});
     expect(orientUnblocked.waiting_on).toEqual([]);
     expect(orientUnblocked.my_open_tasks.map((t) => t.id)).toEqual([quote.id]);
+  });
+
+  it("returns MCP_SERVER_INSTRUCTIONS on initialize over Streamable HTTP /mcp (Issue #9)", async () => {
+    const running = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+    cleanups.push(() => running.close());
+
+    const transport = new StreamableHTTPClientTransport(new URL(`${running.url}/mcp`), {
+      requestInit: { headers: { [ACTOR_HEADER]: "agent:http-instructions" } },
+    });
+    const client = new Client({ name: "http-instructions-test", version: "0.1.0" });
+    await client.connect(transport);
+    cleanups.push(() => client.close());
+
+    expect(client.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
+
+    const listed = await client.listTools();
+    const registeredNames = new Set(listed.tools.map((t) => t.name));
+    for (const match of MCP_SERVER_INSTRUCTIONS.matchAll(/`([a-z0-9_]+)`/g)) {
+      expect(registeredNames.has(match[1] ?? "")).toBe(true);
+    }
+  });
+
+  it("returns MCP_SERVER_INSTRUCTIONS on initialize over the stdio proxy (Issue #9)", async () => {
+    const running = await startNodeServer({ dbPath: ":memory:", port: 0, writeDiscovery: false });
+    cleanups.push(() => running.close());
+
+    // Direct createMcpProxyServer over InMemoryTransport against a live server
+    const [directClientTransport, directServerTransport] = InMemoryTransport.createLinkedPair();
+    const proxy = await createMcpProxyServer({
+      serverUrl: running.url,
+      actor: "agent:proxy-direct",
+    });
+    cleanups.push(() => proxy.close());
+    await proxy.server.connect(directServerTransport);
+
+    const directClient = new Client({ name: "proxy-direct-test", version: "0.1.0" });
+    await directClient.connect(directClientTransport);
+    cleanups.push(() => directClient.close());
+    expect(directClient.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
+
+    // startStdioMcp in proxy mode over InMemoryTransport against the same live server
+    const [stdioClientTransport, stdioServerTransport] = InMemoryTransport.createLinkedPair();
+    const handle = await startStdioMcp({
+      url: running.url,
+      actor: "agent:proxy-stdio",
+      transport: stdioServerTransport,
+    });
+    cleanups.push(() => handle.close());
+    expect(handle.mode).toBe("proxy");
+
+    const stdioClient = new Client({ name: "proxy-stdio-test", version: "0.1.0" });
+    await stdioClient.connect(stdioClientTransport);
+    cleanups.push(() => stdioClient.close());
+    expect(stdioClient.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
   });
 });
