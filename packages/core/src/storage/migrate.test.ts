@@ -133,6 +133,15 @@ describe("bundled migrations", () => {
       expect(sql, `${id} must not use bare REAL column type`).not.toMatch(/\sREAL\b/i);
       expect(sql, `${id} must not contain ? characters`).not.toContain("?");
     }
+
+    const sqliteVectors = getBundledMigrations().find((m) => m.id === "019_concept_vectors");
+    const pgVectors = pgMigrations.find((m) => m.id === "019_concept_vectors");
+    expect(sqliteVectors?.sql).toContain("CREATE TABLE IF NOT EXISTS concept_vectors");
+    expect(sqliteVectors?.sql).toContain("CREATE INDEX IF NOT EXISTS concept_vectors_model_dims");
+    expect(pgVectors?.sql).toContain("CREATE TABLE IF NOT EXISTS concept_vectors");
+    expect(pgVectors?.sql).toContain("CREATE INDEX IF NOT EXISTS concept_vectors_model_dims");
+    expect(pgVectors?.sql).toMatch(/concept_id\s+TEXT\s+COLLATE\s+"C"\s+PRIMARY\s+KEY\s*,/);
+    expect(pgVectors?.sql).not.toMatch(/\bREFERENCES\b/i);
   });
 
   it("applies all bundled migrations and afterSql steps cleanly against a fresh SQLite database", async () => {

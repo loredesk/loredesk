@@ -62,7 +62,7 @@ export async function getConceptEmbedding(
 ): Promise<ConceptEmbeddingRecord | null> {
   const row = await storage.get<ConceptEmbeddingRow>(
     `SELECT concept_id, content_hash, model, dimensions, embedding, updated_at
-     FROM concept_embeddings
+     FROM concept_vectors
      WHERE concept_id = ?`,
     [conceptId],
   );
@@ -77,7 +77,7 @@ export async function upsertConceptEmbedding(
   const bytes = encodeFloat32Embedding(record.embedding);
   const dimensions = record.embedding.length;
   await storage.run(
-    `INSERT INTO concept_embeddings (concept_id, content_hash, model, dimensions, embedding, updated_at)
+    `INSERT INTO concept_vectors (concept_id, content_hash, model, dimensions, embedding, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(concept_id) DO UPDATE SET
        content_hash = excluded.content_hash,
@@ -91,7 +91,7 @@ export async function upsertConceptEmbedding(
 
 /** Deletes a concept's stored embedding if present. */
 export async function deleteConceptEmbedding(storage: Storage, conceptId: string): Promise<void> {
-  await storage.run("DELETE FROM concept_embeddings WHERE concept_id = ?", [conceptId]);
+  await storage.run("DELETE FROM concept_vectors WHERE concept_id = ?", [conceptId]);
 }
 
 /** Lists stored concept embeddings filtered by model and optional dimensions, ordered by concept_id. */
@@ -107,7 +107,7 @@ export async function listConceptEmbeddings(
   }
   const rows = await storage.all<ConceptEmbeddingRow>(
     `SELECT concept_id, content_hash, model, dimensions, embedding, updated_at
-     FROM concept_embeddings
+     FROM concept_vectors
      WHERE ${clauses.join(" AND ")}
      ORDER BY concept_id ASC`,
     params,

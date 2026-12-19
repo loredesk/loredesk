@@ -143,7 +143,7 @@ export class VectorEmbeddingService {
 
     if (!options?.force) {
       const existing = await this.#storage.get<ExistingHashRow>(
-        "SELECT concept_id, content_hash, model, dimensions FROM concept_embeddings WHERE concept_id = ?",
+        "SELECT concept_id, content_hash, model, dimensions FROM concept_vectors WHERE concept_id = ?",
         [conceptId],
       );
       if (
@@ -217,7 +217,7 @@ export class VectorEmbeddingService {
     }
 
     const deletedRes = await this.#storage.run(
-      "DELETE FROM concept_embeddings WHERE concept_id IN (SELECT id FROM concepts WHERE status = 'archived')",
+      "DELETE FROM concept_vectors WHERE concept_id IN (SELECT id FROM concepts WHERE status = 'archived')",
     );
     const deleted = deletedRes.changes;
 
@@ -238,7 +238,7 @@ export class VectorEmbeddingService {
     );
 
     const existingRows = await this.#storage.all<ExistingHashRow>(
-      "SELECT concept_id, content_hash, model, dimensions FROM concept_embeddings",
+      "SELECT concept_id, content_hash, model, dimensions FROM concept_vectors",
     );
     const existingById = new Map(existingRows.map((r) => [r.concept_id, r]));
 
@@ -395,7 +395,7 @@ export class VectorEmbeddingService {
 
         const rows = await this.#storage.all<VectorCandidateRow>(
           `SELECT e.concept_id, e.dimensions, e.embedding
-           FROM concept_embeddings e
+           FROM concept_vectors e
            JOIN concepts c ON c.id = e.concept_id
            WHERE ${where.sql}${aclClause} AND e.model = ?${dimClause}`,
           params,

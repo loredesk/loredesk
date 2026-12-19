@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { type Desk, openDesk } from "../desk.js";
+import { isPostgresTestDialect } from "../testing.js";
 import { type EmbeddingProvider, getConceptEmbedding } from "./embeddings.js";
 
 const ACTOR = "human:patryk";
@@ -204,10 +205,58 @@ describe("VectorEmbeddingService and hybrid vector search", () => {
     expect(afterArchive.deleted).toBe(1);
     expect(await getConceptEmbedding(desk.storage, "company/pricing")).toBeNull();
 
-    // Deleting a concept cascades and removes its embedding.
+    // Deleting a concept removes its stored vector in the same transaction.
     await desk.changes.delete(ACTOR, { id: "ops/deploy", expected_version: 1 });
     expect(await getConceptEmbedding(desk.storage, "ops/deploy")).toBeNull();
   });
+
+  // SQLite-only: uses PRAGMA foreign_keys = OFF to bypass FK cascades and verify ChangeService's
+  // explicit transactional DELETE (PostgreSQL coverage lives in postgres.contract.test.ts).
+  it.skipIf(isPostgresTestDialect())(
+    "removes the concept_vectors row in the same transaction when deleting a concept",
+    async () => {
+      const { provider } = createTopicMockProvider({ dimensions: 4 });
+      const desk = await makeDesk({
+        embeddings: { provider, autoSync: false },
+      });
+      if (desk.storage.dialect !== "sqlite") return;
+
+      await desk.changes.write(ACTOR, {
+        id: "company/pricing",
+        type: "Policy",
+        title: "Pricing",
+        body: "Standard enterprise discount policy.",
+      });
+      await desk.changes.write(ACTOR, {
+        id: "ops/deploy",
+        type: "Runbook",
+        title: "Deploy",
+        body: "Kubernetes rollout guide.",
+      });
+      await desk.embeddings.reindex();
+
+      expect(
+        await desk.storage.get<{ concept_id: string }>(
+          "SELECT concept_id FROM concept_vectors WHERE concept_id = ?",
+          ["company/pricing"],
+        ),
+      ).toEqual({ concept_id: "company/pricing" });
+
+      // Disable SQLite FK cascades so this explicitly verifies ChangeService's transactional DELETE.
+      await desk.storage.exec("PRAGMA foreign_keys = OFF");
+      await desk.changes.delete(ACTOR, { id: "company/pricing", expected_version: 1 });
+
+      expect(
+        await desk.storage.get<{ concept_id: string }>(
+          "SELECT concept_id FROM concept_vectors WHERE concept_id = ?",
+          ["company/pricing"],
+        ),
+      ).toBeUndefined();
+      expect(await getConceptEmbedding(desk.storage, "company/pricing")).toBeNull();
+      // Other concepts' vectors remain intact.
+      expect(await getConceptEmbedding(desk.storage, "ops/deploy")).not.toBeNull();
+    },
+  );
 
   it("background auto-sync updates embeddings on write, delete, and revert after flush()", async () => {
     const { provider } = createTopicMockProvider({ dimensions: 4 });

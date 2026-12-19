@@ -2547,6 +2547,7 @@ export async function putConcept(
     // Clear sleep dream-journal FK references before tombstoning (e.g. when reverting a sleep change).
     await tx.run("UPDATE sleeps SET report_id = NULL WHERE report_id = ?", [id]);
     await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps, concept_stats cascade
+    await tx.run("DELETE FROM concept_vectors WHERE concept_id = ?", [id]);
     if (wasTask) await clearTaskTimeMarkers(tx, id);
     await indexConcept(tx, id, null);
     if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);

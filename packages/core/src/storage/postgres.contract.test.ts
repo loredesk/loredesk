@@ -320,7 +320,7 @@ if (!POSTGRES_URL) {
         ]);
       });
 
-      it("supports concept_embeddings BYTEA round-trip, ON DELETE CASCADE, and hybrid RRF search with ACL/filters", async () => {
+      it("supports concept_vectors BYTEA round-trip, transactional delete cleanup, and hybrid RRF search with ACL/filters", async () => {
         const storage = await createStorage();
         const clock = createFakeClock("2026-12-18T12:00:00.000Z");
         await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
@@ -413,9 +413,62 @@ if (!POSTGRES_URL) {
         const aclBlocked = await desk.search.search({ query: "credential" }, { acl: limitedAcl });
         expect(aclBlocked.hits.map((h) => h.id)).not.toContain("secret/vault");
 
-        // ON DELETE CASCADE removes concept_embeddings when concept is deleted.
+        // Deleting a concept removes its concept_vectors row in the same transaction (no FK on Postgres).
         await desk.changes.delete("human:patryk", { id: "secret/vault", expected_version: 1 });
         expect(await getConceptEmbedding(storage, "secret/vault")).toBeNull();
+        expect(await getConceptEmbedding(storage, "company/pricing")).not.toBeNull();
+      });
+
+      it("removes the concept_vectors row in the same transaction on delete without background auto-sync", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-18T12:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+
+        const provider: EmbeddingProvider = {
+          model: "pg-mock-embed-v1",
+          dimensions: 3,
+          async embed(texts) {
+            return texts.map(() => [1, 0, 0]);
+          },
+        };
+
+        const desk = createDesk({
+          storage,
+          clock,
+          embeddings: { provider, autoSync: false },
+        });
+
+        await desk.changes.write("human:patryk", {
+          id: "company/pricing",
+          type: "Policy",
+          title: "Pricing",
+          body: "Standard enterprise discount policy.",
+        });
+        await desk.changes.write("human:patryk", {
+          id: "ops/deploy",
+          type: "Runbook",
+          title: "Deploy",
+          body: "Cluster rollout guide.",
+        });
+        await desk.embeddings.reindex();
+
+        expect(
+          await storage.get<{ concept_id: string }>(
+            "SELECT concept_id FROM concept_vectors WHERE concept_id = ?",
+            ["company/pricing"],
+          ),
+        ).toEqual({ concept_id: "company/pricing" });
+
+        await desk.changes.delete("human:patryk", { id: "company/pricing", expected_version: 1 });
+
+        expect(
+          await storage.get<{ concept_id: string }>(
+            "SELECT concept_id FROM concept_vectors WHERE concept_id = ?",
+            ["company/pricing"],
+          ),
+        ).toBeUndefined();
+        expect(await getConceptEmbedding(storage, "company/pricing")).toBeNull();
+        expect(await getConceptEmbedding(storage, "ops/deploy")).not.toBeNull();
       });
     });
   });
