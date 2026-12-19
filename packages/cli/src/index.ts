@@ -4,6 +4,7 @@ export {
   type CliIo,
   formatHelp,
   formatStartupBanner,
+  normalizeCloneBundleUrl,
   runCli,
 } from "./cli.js";
 export {

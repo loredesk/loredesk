@@ -8,10 +8,14 @@ import {
   type ActorRole,
   ANONYMOUS_ACL_ACTOR,
   DEFAULT_CONCEPT_TYPE,
+  DEFAULT_MAX_ARCHIVE_BYTES,
   exportBundle,
+  extractTarGz,
   hashActorToken,
   type ImportExistingStrategy,
+  type ImportResult,
   importBundle,
+  importFiles,
   importFrom,
   isActorRole,
   isLoredeskError,
@@ -111,6 +115,7 @@ export function formatHelp(): string {
     "  loredesk connect <actor>      Print client setup snippets (pass --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import <path>        Import an OKF bundle, or --from obsidian|notion|confluence (folder or .zip)",
+    "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
     "  loredesk write <id>           Create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)",
@@ -316,6 +321,123 @@ function waitForShutdown(signal?: AbortSignal, watchStdin = false): Promise<void
       process.stdin.on("close", finish);
     }
   });
+}
+
+const CLONE_FETCH_TIMEOUT_MS = 30_000;
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+
+/**
+ * Validates and normalizes a remote `loredesk clone` URL to its public OKF `.tar.gz` bundle URL.
+ * Strictly requires `http:` or `https:` without embedded credentials.
+ * Direct `.tar.gz` / `.tgz` URLs are kept as-is; base desk URLs strip trailing `/p` or `/p/`
+ * and slashes, reject query/fragment strings, and append `/p/bundle.tar.gz`.
+ */
+export function normalizeCloneBundleUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    throw new Error("Invalid clone URL: URL must not be empty");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid clone URL '${raw}': expected an http:// or https:// URL`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Invalid clone URL '${raw}': protocol must be http: or https:`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error(`Invalid clone URL '${raw}': URL must not include credentials`);
+  }
+
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (lowerPath.endsWith(".tar.gz") || lowerPath.endsWith(".tgz")) {
+    return parsed.toString();
+  }
+
+  if (
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new Error(
+      `Invalid clone URL '${raw}': base desk URL must not include a query string or fragment`,
+    );
+  }
+
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname === "/p") {
+    pathname = "";
+  } else if (pathname.endsWith("/p")) {
+    pathname = pathname.slice(0, -"/p".length).replace(/\/+$/, "");
+  }
+  return `${parsed.origin}${pathname}/p/bundle.tar.gz`;
+}
+
+async function fetchBoundedBytes(url: string, maxBytes: number): Promise<Uint8Array> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      headers: { accept: "application/gzip, application/octet-stream" },
+      signal: AbortSignal.timeout(CLONE_FETCH_TIMEOUT_MS),
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to fetch bundle from '${url}': ${reason}`);
+  }
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`Failed to fetch bundle from '${url}': HTTP ${response.status}`);
+  }
+
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
+    const declared = Number(contentLengthHeader.trim());
+    if (declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
+      );
+    }
+  }
+
+  if (response.body === null) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
+      );
+    }
+    return bytes;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks);
 }
 
 function parseOnExisting(raw: string | undefined): ImportExistingStrategy {
@@ -1066,6 +1188,93 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
           }
         });
+        return 0;
+      }
+
+      case "clone": {
+        const source = positionals[0];
+        if (!source) {
+          throw new Error(
+            "Usage: loredesk clone <url|archive.tar.gz|dir> [--db <path>] [--as <actor>] [--on-existing skip|update|error] [--json]",
+          );
+        }
+        assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+        const onExisting = parseOnExisting(flags.onExisting);
+        const isUrl = URL_SCHEME_RE.test(source.trim());
+
+        let result: ImportResult;
+        let resolvedSource = source;
+
+        if (isUrl) {
+          const bundleUrl = normalizeCloneBundleUrl(source);
+          resolvedSource = bundleUrl;
+          const archiveBytes = await fetchBoundedBytes(bundleUrl, DEFAULT_MAX_ARCHIVE_BYTES);
+          const files = extractTarGz(archiveBytes);
+          result = await (async () => {
+            let imported!: ImportResult;
+            await runWithDesk(config, async (desk) => {
+              imported = await importFiles(desk.changes, defaultActor, files, {
+                onExisting,
+                log: flags.log ?? `clone ${bundleUrl}`,
+              });
+            });
+            return imported;
+          })();
+        } else {
+          const info = tryStatSync(source);
+          if (!info) {
+            throw new Error(`Clone source not found: '${source}'`);
+          }
+          if (info.isDirectory()) {
+            result = await (async () => {
+              let imported!: ImportResult;
+              await runWithDesk(config, async (desk) => {
+                imported = await importBundle(desk.changes, defaultActor, {
+                  dir: source,
+                  onExisting,
+                  log: flags.log ?? `clone ${source}`,
+                });
+              });
+              return imported;
+            })();
+          } else if (info.isFile()) {
+            if (info.size > DEFAULT_MAX_ARCHIVE_BYTES) {
+              throw new LoredeskError(
+                "INVALID_INPUT",
+                `Archive '${source}' exceeds maximum size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+              );
+            }
+            const archiveBytes = await readFile(source);
+            const files = extractTarGz(archiveBytes);
+            result = await (async () => {
+              let imported!: ImportResult;
+              await runWithDesk(config, async (desk) => {
+                imported = await importFiles(desk.changes, defaultActor, files, {
+                  onExisting,
+                  log: flags.log ?? `clone ${source}`,
+                });
+              });
+              return imported;
+            })();
+          } else {
+            throw new Error(`Unsupported clone source: '${source}'`);
+          }
+        }
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify({ source: resolvedSource, ...result }, null, 2)}\n`);
+          return 0;
+        }
+        const changeText = result.change ? ` (${result.change})` : "";
+        const sectionText = result.sections_updated
+          ? `, ${result.sections_updated} section(s) updated`
+          : "";
+        io.stdout(
+          `Cloned ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText}) from ${resolvedSource}${changeText}.\n`,
+        );
+        for (const w of result.warnings) {
+          io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
+        }
         return 0;
       }
 

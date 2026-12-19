@@ -1,11 +1,22 @@
 import {
+  BADGE_SVG_PATH,
+  createTarGz,
   DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
   type Desk,
   isValidConceptId,
   MAX_SITEMAP_URLS,
   OG_IMAGE_PATH,
+  PUBLIC_BADGE_CSP,
+  PUBLIC_BUNDLE_PATH,
+  PUBLIC_EMBED_CSP,
+  PUBLIC_EMBED_PATH,
   PUBLIC_PAGE_CSP,
+  type PublicBadgeTheme,
+  renderBadgeSvg,
   renderConceptPageHtml,
+  renderEmbedConceptPageHtml,
+  renderEmbedIndexPageHtml,
+  renderEmbedNotFoundPageHtml,
   renderIndexPageHtml,
   renderNotFoundPageHtml,
   renderRobotsTxt,
@@ -21,8 +32,12 @@ export interface RegisterPublicPageOptions {
 }
 
 const OG_IMAGE_CACHE_CONTROL = "public, max-age=86400";
+const BADGE_CACHE_CONTROL = "public, max-age=86400";
 const PUBLIC_PAGE_CACHE_CONTROL = "public, max-age=60";
 const NOT_FOUND_HTML = renderNotFoundPageHtml();
+const EMBED_NOT_FOUND_HTML_AUTO = renderEmbedNotFoundPageHtml();
+const EMBED_NOT_FOUND_HTML_LIGHT = renderEmbedNotFoundPageHtml({ theme: "light" });
+const EMBED_NOT_FOUND_HTML_DARK = renderEmbedNotFoundPageHtml({ theme: "dark" });
 
 /**
  * Validates and normalizes `--public-url` / `LOREDESK_PUBLIC_URL`:
@@ -67,23 +82,29 @@ function resolveBaseUrl(c: Context, configuredPublicUrl: string | undefined): st
   return new URL(c.req.url).origin;
 }
 
-function htmlResponse(html: string, status: 200 | 404): Response {
+function parseEmbedTheme(c: Context): PublicBadgeTheme | undefined {
+  const raw = c.req.query("theme");
+  if (raw === "light" || raw === "dark") return raw;
+  return undefined;
+}
+
+function htmlResponse(html: string, status: 200 | 404, csp = PUBLIC_PAGE_CSP): Response {
   return new Response(html, {
     status,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "x-content-type-options": "nosniff",
-      "content-security-policy": PUBLIC_PAGE_CSP,
+      "content-security-policy": csp,
       "referrer-policy": "no-referrer",
       "cache-control": status === 200 ? PUBLIC_PAGE_CACHE_CONTROL : "no-cache",
     },
   });
 }
 
-function decodeConceptTail(url: string): string | undefined {
+function decodeTailAfter(url: string, prefix: string): string | undefined {
   const pathname = new URL(url).pathname;
-  if (!pathname.startsWith("/p/")) return undefined;
-  const rawTail = pathname.slice("/p/".length);
+  if (!pathname.startsWith(prefix)) return undefined;
+  const rawTail = pathname.slice(prefix.length);
   if (rawTail === "") return undefined;
   try {
     return decodeURIComponent(rawTail);
@@ -92,9 +113,16 @@ function decodeConceptTail(url: string): string | undefined {
   }
 }
 
+function embedNotFoundHtml(theme: PublicBadgeTheme | undefined): string {
+  if (theme === "dark") return EMBED_NOT_FOUND_HTML_DARK;
+  if (theme === "light") return EMBED_NOT_FOUND_HTML_LIGHT;
+  return EMBED_NOT_FOUND_HTML_AUTO;
+}
+
 /**
  * Registers server-rendered public knowledge pages (`/p`, `/p/`, `/p/<id>`,
- * `/p/og-image.png`, `/sitemap.xml`, `/robots.txt`).
+ * `/p/og-image.png`, `/p/badge.svg`, `/p/bundle.tar.gz`, `/p/embed`, `/p/embed/<id>`,
+ * `/sitemap.xml`, `/robots.txt`).
  *
  * Caller MUST invoke this ONLY in `public-read` auth mode and BEFORE the static UI
  * catch-all. All data is fetched exclusively through `desk.publicRead` (always the
@@ -132,8 +160,74 @@ export function registerPublicPageRoutes(app: Hono, options: RegisterPublicPageO
     });
   });
 
+  app.get(BADGE_SVG_PATH, (c) => {
+    const theme: PublicBadgeTheme = c.req.query("theme") === "dark" ? "dark" : "light";
+    const svg = renderBadgeSvg({ theme });
+    return new Response(svg, {
+      status: 200,
+      headers: {
+        "content-type": "image/svg+xml; charset=utf-8",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": PUBLIC_BADGE_CSP,
+        "referrer-policy": "no-referrer",
+        "cache-control": BADGE_CACHE_CONTROL,
+      },
+    });
+  });
+
+  app.get(PUBLIC_BUNDLE_PATH, async () => {
+    const rendered = await desk.publicRead.renderPublicBundle();
+    const archive = createTarGz(rendered.files, desk.clock.now());
+    return new Response(new Uint8Array(archive), {
+      status: 200,
+      headers: {
+        "content-type": "application/gzip",
+        "content-disposition": 'attachment; filename="loredesk-public-bundle.tar.gz"',
+        "content-length": String(archive.byteLength),
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "cache-control": PUBLIC_PAGE_CACHE_CONTROL,
+      },
+    });
+  });
+
+  const serveEmbedIndex = async (c: Context): Promise<Response> => {
+    const theme = parseEmbedTheme(c);
+    const index = await desk.publicRead.listPublicPages({
+      limit: DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
+    });
+    const html = renderEmbedIndexPageHtml({
+      index,
+      baseUrl: resolveBaseUrl(c, configuredPublicUrl),
+      limit: DEFAULT_PUBLIC_PAGES_INDEX_LIMIT,
+      ...(theme !== undefined ? { theme } : {}),
+    });
+    return htmlResponse(html, 200, PUBLIC_EMBED_CSP);
+  };
+
+  app.get(PUBLIC_EMBED_PATH, serveEmbedIndex);
+  app.get(`${PUBLIC_EMBED_PATH}/`, serveEmbedIndex);
+
+  app.get(`${PUBLIC_EMBED_PATH}/*`, async (c) => {
+    const theme = parseEmbedTheme(c);
+    const id = decodeTailAfter(c.req.url, `${PUBLIC_EMBED_PATH}/`);
+    if (id === undefined || !isValidConceptId(id)) {
+      return htmlResponse(embedNotFoundHtml(theme), 404, PUBLIC_EMBED_CSP);
+    }
+    const data = await desk.publicRead.readPublicPage(id);
+    if (data === undefined) {
+      return htmlResponse(embedNotFoundHtml(theme), 404, PUBLIC_EMBED_CSP);
+    }
+    const html = renderEmbedConceptPageHtml({
+      data,
+      baseUrl: resolveBaseUrl(c, configuredPublicUrl),
+      ...(theme !== undefined ? { theme } : {}),
+    });
+    return htmlResponse(html, 200, PUBLIC_EMBED_CSP);
+  });
+
   app.get("/p/*", async (c) => {
-    const id = decodeConceptTail(c.req.url);
+    const id = decodeTailAfter(c.req.url, "/p/");
     if (id === undefined || !isValidConceptId(id)) {
       return htmlResponse(NOT_FOUND_HTML, 404);
     }

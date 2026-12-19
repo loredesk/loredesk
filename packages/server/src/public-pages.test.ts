@@ -2,11 +2,16 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  ANONYMOUS_ACL_ACTOR,
   createDesk,
   createFakeClock,
   ErrorEnvelopeSchema,
+  extractTarGz,
   hashActorToken,
+  importFiles,
   openDatabase,
+  PUBLIC_BADGE_CSP,
+  PUBLIC_EMBED_CSP,
   PUBLIC_PAGE_CSP,
 } from "@loredesk/core";
 import { afterEach, describe, expect, it } from "vitest";
@@ -575,5 +580,231 @@ describe("public pages (/p, /p/<id>, /p/og-image.png, /sitemap.xml, /robots.txt)
     const notFoundRes = await app.request("/p/internal/secret-draft");
     expect(notFoundRes.status).toBe(404);
     expect(await notFoundRes.text()).not.toContain("SPA_UI");
+  });
+
+  it("serves /p/badge.svg, /p/embed, /p/embed/<id>, and /p/bundle.tar.gz with strict headers, zero leaks, 404 parity, and clean round-trip import", async () => {
+    const { desk, clock, writerToken, taskId, reportId, forbiddenStrings } =
+      await seedPublicPagesDesk();
+    cleanups.push(() => desk.close());
+
+    // Also add an ACL-hidden published concept for agent:anonymous
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "restricted/", "none");
+    await desk.changes.write("agent:writer", {
+      id: "restricted/secret-plan",
+      type: "Plan",
+      title: "ACL_SECRET_TITLE_4411",
+      body: "ACL_SECRET_BODY_4411",
+      status: "published",
+    });
+
+    const allForbidden = [
+      ...forbiddenStrings,
+      "ACL_SECRET_TITLE_4411",
+      "ACL_SECRET_BODY_4411",
+      "restricted/secret-plan",
+    ];
+
+    const app = createApp({
+      desk,
+      authMode: "public-read",
+      publicRateLimit: 0,
+      publicUrl: "https://docs.example.com/",
+      uiDir: false,
+    });
+
+    // 1. /p/ and /p/<id> include share/embed/clone box while keeping PUBLIC_PAGE_CSP (frame-ancestors 'none')
+    const indexRes = await app.request("http://internal.local:4747/p/");
+    expect(indexRes.headers.get("content-security-policy")).toBe(PUBLIC_PAGE_CSP);
+    const indexHtml = await indexRes.text();
+    expect(indexHtml).toContain('<details class="share-box" id="share">');
+    expect(indexHtml).toContain('src="/p/badge.svg"');
+    expect(indexHtml).toContain('href="/p/bundle.tar.gz"');
+    expect(indexHtml).toContain("npx loredesk clone https://docs.example.com");
+
+    // 2. /p/badge.svg (light default & dark variant)
+    const badgeLightRes = await app.request("http://internal.local:4747/p/badge.svg");
+    expect(badgeLightRes.status).toBe(200);
+    expect(badgeLightRes.headers.get("content-type")).toBe("image/svg+xml; charset=utf-8");
+    expect(badgeLightRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(badgeLightRes.headers.get("content-security-policy")).toBe(PUBLIC_BADGE_CSP);
+    expect(badgeLightRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(badgeLightRes.headers.get("cache-control")).toBe("public, max-age=86400");
+    const badgeLightSvg = await badgeLightRes.text();
+    expect(badgeLightSvg).toContain("<title>Knowledge by Loredesk</title>");
+    expect(badgeLightSvg.toLowerCase()).not.toContain("<script");
+    expect(badgeLightSvg.toLowerCase()).not.toContain("<style");
+
+    const badgeDarkRes = await app.request("http://internal.local:4747/p/badge.svg?theme=dark");
+    expect(badgeDarkRes.status).toBe(200);
+    const badgeDarkSvg = await badgeDarkRes.text();
+    expect(badgeDarkSvg).toContain("<title>Knowledge by Loredesk</title>");
+    expect(badgeDarkSvg).not.toBe(badgeLightSvg);
+
+    // 3. /p/embed and /p/embed/
+    const embedNoSlash = await app.request("http://internal.local:4747/p/embed");
+    const embedSlash = await app.request("http://internal.local:4747/p/embed/?theme=dark");
+    expect(embedNoSlash.status).toBe(200);
+    expect(embedSlash.status).toBe(200);
+    expect(embedSlash.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(embedSlash.headers.get("content-security-policy")).toBe(PUBLIC_EMBED_CSP);
+    expect(embedSlash.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(embedSlash.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(embedSlash.headers.get("cache-control")).toBe("public, max-age=60");
+    const embedIndexHtml = await embedSlash.text();
+    expect(embedIndexHtml.toLowerCase()).not.toContain("<script");
+    expect(embedIndexHtml).toContain('href="/p/embed/company/pricing?theme=dark"');
+    expect(embedIndexHtml).toContain('href="/p/" target="_blank" rel="noopener noreferrer"');
+    expect(embedIndexHtml).toContain("Knowledge by Loredesk");
+
+    // 4. /p/embed/<id> (including published fallback on roadmap)
+    const embedPricingRes = await app.request(
+      "http://internal.local:4747/p/embed/company/pricing?theme=light",
+    );
+    expect(embedPricingRes.status).toBe(200);
+    expect(embedPricingRes.headers.get("content-security-policy")).toBe(PUBLIC_EMBED_CSP);
+    const embedPricingHtml = await embedPricingRes.text();
+    expect(embedPricingHtml).toContain('href="/p/embed/company/roadmap?theme=light"');
+    expect(embedPricingHtml).toContain(
+      '<a href="https://example.com/terms" target="_blank" rel="noopener noreferrer">External</a>',
+    );
+    expect(embedPricingHtml).toContain(
+      'href="/p/company/pricing" target="_blank" rel="noopener noreferrer"',
+    );
+
+    const embedRoadmapRes = await app.request("http://internal.local:4747/p/embed/company/roadmap");
+    expect(embedRoadmapRes.status).toBe(200);
+    const embedRoadmapHtml = await embedRoadmapRes.text();
+    expect(embedRoadmapHtml).toContain("Public Roadmap Q1");
+
+    // 5. /p/embed/* 404 parity across hidden/draft/ACL/archived/task/project/sleep/unknown/invalid ids
+    const embed404Paths = [
+      "/p/embed/internal/secret-draft",
+      "/p/embed/internal/sleep-promoted",
+      `/p/embed/${reportId}`,
+      "/p/embed/restricted/secret-plan",
+      "/p/embed/company/legacy",
+      `/p/embed/${taskId}`,
+      "/p/embed/projects/public-launch",
+      "/p/embed/company/does-not-exist",
+      "/p/embed/INVALID_ID",
+    ];
+    let baselineEmbed404: string | undefined;
+    for (const path of embed404Paths) {
+      const res = await app.request(`http://internal.local:4747${path}`);
+      expect(res.status, `GET ${path}`).toBe(404);
+      expect(res.headers.get("content-security-policy")).toBe(PUBLIC_EMBED_CSP);
+      expect(res.headers.get("cache-control")).toBe("no-cache");
+      const body = await res.text();
+      if (baselineEmbed404 === undefined) {
+        baselineEmbed404 = body;
+      } else {
+        expect(body, `404 parity mismatch on ${path}`).toBe(baselineEmbed404);
+      }
+      for (const secret of allForbidden) {
+        expect(body, `404 ${path} leaked ${secret}`).not.toContain(secret);
+      }
+    }
+
+    // 6. /p/bundle.tar.gz (redacted OKF archive + round-trip import into a new desk)
+    const bundleRes = await app.request("http://internal.local:4747/p/bundle.tar.gz");
+    expect(bundleRes.status).toBe(200);
+    expect(bundleRes.headers.get("content-type")).toBe("application/gzip");
+    expect(bundleRes.headers.get("content-disposition")).toBe(
+      'attachment; filename="loredesk-public-bundle.tar.gz"',
+    );
+    expect(bundleRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(bundleRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(bundleRes.headers.get("cache-control")).toBe("public, max-age=60");
+
+    const archiveBytes = new Uint8Array(await bundleRes.arrayBuffer());
+    const extracted = extractTarGz(archiveBytes);
+    expect(extracted.map((f) => f.path)).toEqual([
+      "company/pricing.md",
+      "company/roadmap.md",
+      "index.md",
+      "log.md",
+    ]);
+    const bundleText = extracted.map((f) => `${f.path}\n${f.content}`).join("\n---\n");
+    for (const secret of allForbidden) {
+      expect(bundleText, `/p/bundle.tar.gz leaked '${secret}'`).not.toContain(secret);
+    }
+    expect(extracted.find((f) => f.path === "log.md")?.content).toBe(
+      "# Change Log\n\nNo events recorded.\n",
+    );
+
+    // Round-trip import extracted files into a brand new desk
+    const freshStorage = await openDatabase({ path: ":memory:", clock });
+    const freshDesk = createDesk({ storage: freshStorage, clock });
+    cleanups.push(() => freshDesk.close());
+    const imported = await importFiles(freshDesk.changes, "human:cloner", extracted);
+    expect(imported.concepts).toEqual(["company/pricing", "company/roadmap"]);
+    const clonedRoadmap = await freshDesk.changes.read({ ids: ["company/roadmap"] });
+    expect(clonedRoadmap.concepts[0]?.title).toBe("Public Roadmap Q1");
+
+    // 7. Zero forbidden strings across embed views too
+    for (const [label, content] of [
+      ["/p/embed/", embedIndexHtml],
+      ["/p/embed/company/pricing", embedPricingHtml],
+      ["/p/embed/company/roadmap", embedRoadmapHtml],
+    ] as const) {
+      for (const secret of allForbidden) {
+        expect(content, `${label} leaked '${secret}'`).not.toContain(secret);
+      }
+    }
+
+    // 8. HEAD works on all new routes
+    for (const path of [
+      "/p/badge.svg",
+      "/p/embed",
+      "/p/embed/",
+      "/p/embed/company/pricing",
+      "/p/bundle.tar.gz",
+    ]) {
+      const headRes = await app.request(`http://internal.local:4747${path}`, { method: "HEAD" });
+      expect(headRes.status, `HEAD ${path}`).toBe(200);
+      expect(await headRes.text()).toBe("");
+    }
+
+    // 9. Anonymous GET /api/v1/export STILL returns 403 PUBLIC_READ_ONLY
+    const anonExport = await app.request("http://internal.local:4747/api/v1/export");
+    expect(anonExport.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await anonExport.json()).error.code).toBe("PUBLIC_READ_ONLY");
+
+    // 10. Rate-limiting applies to new /p/* routes while Bearer tokens bypass
+    const limitedApp = createApp({
+      desk,
+      authMode: "public-read",
+      publicRateLimit: 2,
+      uiDir: false,
+    });
+    expect((await limitedApp.request("/p/badge.svg")).status).toBe(200);
+    expect((await limitedApp.request("/p/embed")).status).toBe(200);
+    for (const path of [
+      "/p/badge.svg",
+      "/p/embed",
+      "/p/embed/company/pricing",
+      "/p/bundle.tar.gz",
+    ]) {
+      expect((await limitedApp.request(path)).status, `${path} should be 429`).toBe(429);
+    }
+    const authedBundle = await limitedApp.request("/p/bundle.tar.gz", {
+      headers: { authorization: `Bearer ${writerToken}` },
+    });
+    expect(authedBundle.status).toBe(200);
+
+    // 11. Local and token modes do NOT register these routes
+    for (const authMode of ["local", "token"] as const) {
+      const nonPublicApp = createApp({ desk, authMode, uiDir: false });
+      const headers = authMode === "local" ? { host: "127.0.0.1:4747" } : {};
+      for (const path of [
+        "/p/badge.svg",
+        "/p/embed",
+        "/p/embed/company/pricing",
+        "/p/bundle.tar.gz",
+      ]) {
+        const res = await nonPublicApp.request(`http://127.0.0.1:4747${path}`, { headers });
+        expect(res.status, `${authMode} ${path}`).toBe(404);
+      }
+    }
   });
 });

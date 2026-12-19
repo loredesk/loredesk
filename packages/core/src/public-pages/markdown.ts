@@ -9,6 +9,12 @@ export interface RenderMarkdownOptions {
   fromId: string;
   /** Set of concept ids that have public pages (`/p/<id>`). */
   publicPageIds: ReadonlySet<string>;
+  /** Prefix for internal public concept links. Default: `"/p/"`. */
+  conceptHrefPrefix?: string;
+  /** Optional query string (including leading `?`) appended to internal concept links before any `#fragment`. */
+  conceptHrefQuery?: string;
+  /** When true, external links include `target="_blank"` alongside `rel="noopener noreferrer"`. */
+  externalLinkTargetBlank?: boolean;
 }
 
 const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
@@ -148,7 +154,9 @@ function renderTextWithWikiLinks(
     if (resolvedId !== undefined) {
       const hashIdx = target.indexOf("#");
       const fragment = hashIdx >= 0 ? target.slice(hashIdx) : "";
-      out += `<a href="${escapeHtml(`/p/${resolvedId}${fragment}`)}">${escapeHtml(label)}</a>`;
+      const prefix = options.conceptHrefPrefix ?? "/p/";
+      const query = options.conceptHrefQuery ?? "";
+      out += `<a href="${escapeHtml(`${prefix}${resolvedId}${query}${fragment}`)}">${escapeHtml(label)}</a>`;
     } else {
       out += escapeHtml(label);
     }
@@ -233,7 +241,9 @@ function resolveLinkHref(rawUrl: string, options: RenderMarkdownOptions): Resolv
   // Check if this relative link points to a public concept (same resolution as core/src/links.ts).
   const publicConceptId = resolvePublicConceptTarget(trimmed, options);
   if (publicConceptId !== undefined) {
-    return { kind: "relative", href: `/p/${publicConceptId}${fragment}` };
+    const prefix = options.conceptHrefPrefix ?? "/p/";
+    const query = options.conceptHrefQuery ?? "";
+    return { kind: "relative", href: `${prefix}${publicConceptId}${query}${fragment}` };
   }
 
   // Target is a concept id (direct or UI/API route) that is not a public page
@@ -286,8 +296,13 @@ function renderLinkElement(
   const childrenHtml = renderInlineChildren(children, definitions, options, true);
   const titleAttr =
     typeof title === "string" && title.length > 0 ? ` title="${escapeHtml(title)}"` : "";
-  const relAttr = resolved.kind === "external" ? ' rel="noopener noreferrer"' : "";
-  return `<a href="${escapeHtml(resolved.href)}"${titleAttr}${relAttr}>${childrenHtml}</a>`;
+  const externalAttrs =
+    resolved.kind === "external"
+      ? options.externalLinkTargetBlank
+        ? ' target="_blank" rel="noopener noreferrer"'
+        : ' rel="noopener noreferrer"'
+      : "";
+  return `<a href="${escapeHtml(resolved.href)}"${titleAttr}${externalAttrs}>${childrenHtml}</a>`;
 }
 
 function renderImageElement(

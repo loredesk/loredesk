@@ -1,15 +1,27 @@
 import { describe, expect, it } from "vitest";
+import { ANONYMOUS_ACL_ACTOR } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
 import { openDatabase } from "../storage/open.js";
 import {
+  BADGE_SVG_PATH,
   buildPageDescription,
   escapeHtml,
   escapeXml,
   extractPlainText,
   isPublicPageConceptId,
+  LOREDESK_REPO_URL,
+  PUBLIC_BADGE_CSP,
+  PUBLIC_BUNDLE_PATH,
+  PUBLIC_EMBED_CSP,
+  PUBLIC_EMBED_PATH,
   PUBLIC_PAGE_CSP,
+  renderBadgeSvg,
   renderConceptPageHtml,
+  renderEmbedConceptPageHtml,
+  renderEmbedIndexPageHtml,
+  renderEmbedNotFoundPageHtml,
+  renderEmbedSnippets,
   renderIndexPageHtml,
   renderMarkdownToHtml,
   renderNotFoundPageHtml,
@@ -566,6 +578,278 @@ describe("PublicReadService public page queries", () => {
       expect(await desk.publicRead.readPublicPage(task.id)).toBeUndefined();
       expect(await desk.publicRead.readPublicPage("company/does-not-exist")).toBeUndefined();
       expect(await desk.publicRead.readPublicPage("../bad")).toBeUndefined();
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("renders Knowledge by Loredesk SVG badge (light & dark) and escaped embed/clone snippets", () => {
+    const light = renderBadgeSvg();
+    const dark = renderBadgeSvg({ theme: "dark" });
+
+    expect(light).toContain('<svg xmlns="http://www.w3.org/2000/svg"');
+    expect(light).toContain('role="img"');
+    expect(light).toContain('aria-label="Knowledge by Loredesk"');
+    expect(light).toContain("<title>Knowledge by Loredesk</title>");
+    expect(light).toContain("Knowledge by");
+    expect(light).toContain("Loredesk");
+    expect(light.toLowerCase()).not.toContain("<script");
+    expect(light.toLowerCase()).not.toContain("<style");
+
+    expect(dark).toContain('aria-label="Knowledge by Loredesk"');
+    expect(dark).toContain("<title>Knowledge by Loredesk</title>");
+    expect(dark).not.toBe(light);
+    expect(dark.toLowerCase()).not.toContain("<script");
+    expect(dark.toLowerCase()).not.toContain("<style");
+
+    expect(PUBLIC_BADGE_CSP).toBe("default-src 'none'; sandbox");
+    expect(PUBLIC_EMBED_CSP).toContain("frame-ancestors *");
+
+    const indexSnippets = renderEmbedSnippets({
+      baseUrl: "https://kb.example.com/",
+      deskTitle: `Acme "Docs" & <KB>`,
+    });
+    expect(indexSnippets.badgeUrl).toBe(`https://kb.example.com${BADGE_SVG_PATH}`);
+    expect(indexSnippets.targetUrl).toBe("https://kb.example.com/p/");
+    expect(indexSnippets.embedUrl).toBe(`https://kb.example.com${PUBLIC_EMBED_PATH}`);
+    expect(indexSnippets.bundleUrl).toBe(`https://kb.example.com${PUBLIC_BUNDLE_PATH}`);
+    expect(indexSnippets.cloneCommand).toBe("npx loredesk clone https://kb.example.com");
+    expect(indexSnippets.markdownBadge).toBe(
+      "[![Knowledge by Loredesk](https://kb.example.com/p/badge.svg)](https://kb.example.com/p/)",
+    );
+    expect(indexSnippets.htmlBadge).toContain('href="https://kb.example.com/p/"');
+    expect(indexSnippets.htmlBadge).toContain('src="https://kb.example.com/p/badge.svg"');
+    expect(indexSnippets.iframeHtml).toContain('src="https://kb.example.com/p/embed"');
+    expect(indexSnippets.iframeHtml).toContain('title="Acme &quot;Docs&quot; &amp; &lt;KB&gt;"');
+
+    const conceptSnippets = renderEmbedSnippets({
+      baseUrl: "https://kb.example.com",
+      conceptId: "company/pricing",
+    });
+    expect(conceptSnippets.targetUrl).toBe("https://kb.example.com/p/company/pricing");
+    expect(conceptSnippets.embedUrl).toBe("https://kb.example.com/p/embed/company/pricing");
+    expect(conceptSnippets.cloneCommand).toBe("npx loredesk clone https://kb.example.com");
+  });
+
+  it("renders embed index, concept, and 404 pages with theme propagation and share box on full pages", () => {
+    const indexHtml = renderIndexPageHtml({
+      index: {
+        pages: [
+          {
+            id: "company/pricing",
+            title: "Pricing",
+            type: "Policy",
+            updated_at: "2026-12-16T10:00:00.000Z",
+          },
+        ],
+        sections: [{ path: "company", concepts: 1 }],
+        total: 1,
+        truncated: false,
+      },
+      baseUrl: "https://kb.example.com",
+    });
+    expect(indexHtml).toContain('<details class="share-box" id="share">');
+    expect(indexHtml).toContain('src="/p/badge.svg"');
+    expect(indexHtml).toContain('href="/p/bundle.tar.gz" download="loredesk-public-bundle.tar.gz"');
+    expect(indexHtml).toContain("npx loredesk clone https://kb.example.com");
+    expect(indexHtml).toContain("Powered by");
+    expect(indexHtml.toLowerCase()).not.toContain("<script");
+
+    const embedIndex = renderEmbedIndexPageHtml({
+      index: {
+        pages: [
+          {
+            id: "company/pricing",
+            title: "Pricing",
+            type: "Policy",
+            updated_at: "2026-12-16T10:00:00.000Z",
+          },
+        ],
+        sections: [{ path: "company", concepts: 1 }],
+        total: 1,
+        truncated: false,
+      },
+      baseUrl: "https://kb.example.com",
+      theme: "dark",
+    });
+    expect(embedIndex.toLowerCase()).not.toContain("<script");
+    expect(embedIndex).toContain("color-scheme:dark");
+    expect(embedIndex).toContain('href="/p/embed/company/pricing?theme=dark"');
+    expect(embedIndex).toContain('href="/p/" target="_blank" rel="noopener noreferrer"');
+    expect(embedIndex).toContain(
+      `<a href="${LOREDESK_REPO_URL}" target="_blank" rel="noopener noreferrer">Knowledge by Loredesk</a>`,
+    );
+
+    const embedConcept = renderEmbedConceptPageHtml({
+      data: {
+        concept: {
+          id: "company/pricing",
+          type: "Policy",
+          title: "Pricing",
+          tags: [],
+          extra: {},
+          status: "published",
+          version: 1,
+          updated_at: "2026-12-16T10:00:00.000Z",
+          body: "See [Roadmap](./roadmap.md#q1), [[roadmap#q2|Q2]], and [Site](https://example.com).",
+          links: ["company/roadmap"],
+        },
+        backlinks: [{ id: "company/roadmap", title: "Roadmap" }],
+        publicPageIds: new Set(["company/pricing", "company/roadmap"]),
+      },
+      baseUrl: "https://kb.example.com",
+      theme: "light",
+    });
+    expect(embedConcept.toLowerCase()).not.toContain("<script");
+    expect(embedConcept).toContain("color-scheme:light");
+    expect(embedConcept).toContain('href="/p/embed?theme=light"');
+    expect(embedConcept).toContain('href="/p/embed/company/roadmap?theme=light#q1"');
+    expect(embedConcept).toContain('href="/p/embed/company/roadmap?theme=light#q2"');
+    expect(embedConcept).toContain(
+      '<a href="https://example.com" target="_blank" rel="noopener noreferrer">Site</a>',
+    );
+    expect(embedConcept).toContain(
+      'href="/p/company/pricing" target="_blank" rel="noopener noreferrer"',
+    );
+    expect(embedConcept).toContain('href="/p/embed/company/roadmap?theme=light">Roadmap</a>');
+
+    const embed404 = renderEmbedNotFoundPageHtml({ theme: "dark" });
+    expect(embed404.toLowerCase()).not.toContain("<script");
+    expect(embed404).toContain("Not found");
+    expect(embed404).toContain('href="/p/embed?theme=dark"');
+    expect(embed404).toContain("Knowledge by Loredesk");
+  });
+
+  it("renderPublicBundle redacts drafts, strips author metadata, respects anonymous ACLs, and filters section descriptions", async () => {
+    const clock = createFakeClock("2026-12-10T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    try {
+      await desk.actors.addActor("agent:writer", { name: "Writer", withToken: true });
+      await desk.actors.addActor("human:owner", { name: "Owner", withToken: true });
+
+      // Restrict private/ prefix for anonymous visitors
+      await desk.acl.set(ANONYMOUS_ACL_ACTOR, "private/", "none");
+
+      await desk.changes.write("agent:writer", {
+        id: "company/pricing",
+        type: "Policy",
+        title: "Pricing Policy",
+        description: "Public pricing rules",
+        body: "Cap is 10%. Ref [Secret](../internal/secret-draft.md) and [Private](../private/plan.md).",
+        extra: {
+          custom_key: "preserved",
+          loredesk: { author: "agent:leaked-extra-author", custom_flag: true },
+        },
+        status: "published",
+      });
+
+      clock.set("2026-12-11T09:00:00.000Z");
+      await desk.changes.write("agent:writer", {
+        id: "company/roadmap",
+        type: "Plan",
+        title: "Public Roadmap v1",
+        body: "Published v1 roadmap.",
+        status: "published",
+      });
+      clock.set("2026-12-15T09:00:00.000Z");
+      await desk.changes.write("agent:writer", {
+        id: "company/roadmap",
+        type: "Plan",
+        title: "DRAFT_CANARY_ROADMAP",
+        body: "DRAFT_CANARY_BODY",
+        status: "draft",
+        expected_version: 1,
+      });
+
+      await desk.changes.write("agent:writer", {
+        id: "internal/secret-draft",
+        type: "Note",
+        title: "Secret Draft",
+        body: "Secret draft body.",
+        status: "draft",
+      });
+
+      await desk.changes.write("agent:writer", {
+        id: "private/plan",
+        type: "Plan",
+        title: "Private ACL Plan",
+        body: "ACL hidden body.",
+        status: "published",
+      });
+
+      await desk.changes.write("human:owner", {
+        id: "company/archived-policy",
+        type: "Policy",
+        title: "Archived",
+        body: "Archived body.",
+        status: "archived",
+      });
+
+      await desk.projects.projectCreate("human:owner", {
+        slug: "launch",
+        title: "Launch",
+        goal: "Ship it.",
+        owner: "human:owner",
+      });
+      await desk.tasks.taskCreate("agent:writer", {
+        title: "Task item",
+        body: "Task body.",
+        project: "projects/launch",
+      });
+
+      // Section descriptions: one for exported folder (with hidden id mention), two for unexported folders
+      await desk.changes.setSectionDescription(
+        "company",
+        "Company docs (do not leak internal/secret-draft).",
+        "human:owner",
+      );
+      await desk.changes.setSectionDescription(
+        "private",
+        "Private folder description.",
+        "human:owner",
+      );
+      await desk.changes.setSectionDescription(
+        "internal",
+        "Internal folder description.",
+        "human:owner",
+      );
+
+      const bundle = await desk.publicRead.renderPublicBundle();
+      expect(bundle.concepts).toBe(2);
+      expect(bundle.events).toBe(0);
+      expect([...bundle.files.keys()].sort()).toEqual([
+        "company/pricing.md",
+        "company/roadmap.md",
+        "index.md",
+        "log.md",
+      ]);
+
+      const pricingMd = bundle.files.get("company/pricing.md") ?? "";
+      expect(pricingMd).toContain("custom_key: preserved");
+      expect(pricingMd).not.toContain("agent:writer");
+      expect(pricingMd).not.toContain("agent:leaked-extra-author");
+      expect(pricingMd).not.toContain("author:");
+      expect(pricingMd).not.toContain("internal/secret-draft");
+      expect(pricingMd).not.toContain("private/plan");
+
+      const roadmapMd = bundle.files.get("company/roadmap.md") ?? "";
+      expect(roadmapMd).toContain("Public Roadmap v1");
+      expect(roadmapMd).toContain("Published v1 roadmap.");
+      expect(roadmapMd).not.toContain("DRAFT_CANARY");
+      expect(roadmapMd).not.toContain("agent:writer");
+
+      const indexMd = bundle.files.get("index.md") ?? "";
+      expect(indexMd).toContain('okf_version: "0.1"');
+      expect(indexMd).toContain("## company/");
+      expect(indexMd).toContain("Company docs");
+      expect(indexMd).not.toContain("internal/secret-draft");
+      expect(indexMd).not.toContain("## private/");
+      expect(indexMd).not.toContain("Private folder description.");
+      expect(indexMd).not.toContain("## internal/");
+      expect(indexMd).not.toContain("Internal folder description.");
+
+      expect(bundle.files.get("log.md")).toBe("# Change Log\n\nNo events recorded.\n");
     } finally {
       await desk.close();
     }
