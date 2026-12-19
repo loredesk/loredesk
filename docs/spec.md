@@ -768,6 +768,8 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
+Both MCP entry points (Streamable HTTP at `/mcp` and stdio, embedded or proxying) return the same short `instructions` text in the `initialize` result, so clients that surface it tell the agent how to work with the desk before any tool call: start with `orient`, take a task with `task_claim` before working on it and finish it with `task_update`, and ask a human by creating a blocking task (`task_create` with `assignee: "human:<name>"` and `blocks: <my task>`), then pick up the answer from `inbox`. The text lives in one place (`packages/server/src/mcp/instructions.ts`).
+
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
 All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
