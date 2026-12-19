@@ -783,13 +783,28 @@ Start here. Progressive disclosure, like OKF `index.md`.
 {
   actor: "agent:sales",
   sections: { path: string; concepts: number; description?: string }[],
-  my_open_tasks: TaskSummary[],      // assigned to me, open or claimed by me
+  my_open_tasks: TaskSummary[],      // assigned to me, open or claimed by me (unchanged)
+  waiting_on: WaitingOnTask[],       // my blocked tasks and their open blockers
   inbox_cursor: number,
   recent_changes: { id: string; title: string; at: string; author: string }[]
+}
+
+type BlockerSummary = {
+  id: string;
+  title?: string;
+  state: TaskStateName;
+  assignee?: string;
+  claimed_by?: string;
+}
+
+type WaitingOnTask = TaskSummary & {
+  blockers: BlockerSummary[];
 }
 ```
 
 `sections` lists every folder prefix (both top-level such as `projects` and nested such as `projects/acme`) that contains at least one non-archived concept, sorted by `path`, with `concepts` reporting the subtree count of non-archived concepts under that prefix and optional `description` from `sections`.
+
+`my_open_tasks` is unchanged (open or claimed tasks assigned to or leased by the caller). `waiting_on` lists the actor's `blocked` tasks (assigned to the actor, leased by the actor, or unassigned tasks blocked by an unfinished task the actor created), each with its open (not `done` or `cancelled`) blockers across `blocks`, `depends_on`, and unfinished subtasks, deduplicated and ordered deterministically. Blockers unreadable under path-prefix ACL are omitted completely; anonymous `public-read` calls return `waiting_on: []`.
 
 ### `search`
 

@@ -22,6 +22,7 @@ import {
   TaskRollupSchema,
   TaskStateNameSchema,
   TaskSummarySchema,
+  WaitingOnTaskSchema,
 } from "./common.js";
 
 // --- 1. orient ---
@@ -32,6 +33,7 @@ export const OrientOutputSchema = z.object({
   actor: z.string(),
   sections: z.array(OrientSectionSchema),
   my_open_tasks: z.array(TaskSummarySchema),
+  waiting_on: z.array(WaitingOnTaskSchema),
   inbox_cursor: z.number().int().nonnegative(),
   recent_changes: z.array(RecentChangeSchema),
 });

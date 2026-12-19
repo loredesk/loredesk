@@ -1986,4 +1986,93 @@ describe("REST API contract tests", () => {
       expect(res.status, `${method} /api/v1/acl`).toBe(404);
     }
   });
+
+  it("returns waiting_on with blockers in GET /api/v1/orient matching OrientOutputSchema (Issue #10)", async () => {
+    const clock = createFakeClock("2026-12-17T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    const quoteRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "agent:sales",
+      body: {
+        title: "Draft quote",
+        body: "Draft ACME quote.",
+        assignee: "agent:sales",
+        priority: 1,
+      },
+    });
+    expect(quoteRes.status).toBe(201);
+    const quote = TaskCreateOutputSchema.parse(await quoteRes.json());
+
+    const claimQuote = await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "agent:sales",
+      body: { id: quote.id },
+    });
+    expect(claimQuote.status).toBe(200);
+
+    const askRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "agent:sales",
+      body: {
+        title: "Approve discount?",
+        body: "Please approve 12%.",
+        assignee: "human:patryk",
+        blocks: quote.id,
+      },
+    });
+    expect(askRes.status).toBe(201);
+    const ask = TaskCreateOutputSchema.parse(await askRes.json());
+
+    const orientRes1 = await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" });
+    expect(orientRes1.status).toBe(200);
+    const orient1 = OrientOutputSchema.parse(await orientRes1.json());
+    expect(orient1.my_open_tasks).toEqual([]);
+    expect(orient1.waiting_on).toEqual([
+      {
+        id: quote.id,
+        title: "Draft quote",
+        state: "blocked",
+        kind: "task",
+        priority: 1,
+        ready: true,
+        blockers: [
+          {
+            id: ask.id,
+            title: "Approve discount?",
+            state: "open",
+            assignee: "human:patryk",
+          },
+        ],
+      },
+    ]);
+
+    await req(app, "POST", "/api/v1/tasks/claim", {
+      actor: "human:patryk",
+      body: { id: ask.id },
+    });
+    const orientRes2 = await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" });
+    expect(orientRes2.status).toBe(200);
+    const orient2 = OrientOutputSchema.parse(await orientRes2.json());
+    expect(orient2.waiting_on[0]?.blockers).toEqual([
+      {
+        id: ask.id,
+        title: "Approve discount?",
+        state: "claimed",
+        assignee: "human:patryk",
+        claimed_by: "human:patryk",
+      },
+    ]);
+
+    await req(app, "PATCH", `/api/v1/tasks/${ask.id}`, {
+      actor: "human:patryk",
+      body: { state: "done", result: "Approved." },
+    });
+    const orientRes3 = await req(app, "GET", "/api/v1/orient", { actor: "agent:sales" });
+    expect(orientRes3.status).toBe(200);
+    const orient3 = OrientOutputSchema.parse(await orientRes3.json());
+    expect(orient3.waiting_on).toEqual([]);
+    expect(orient3.my_open_tasks.map((t) => t.id)).toEqual([quote.id]);
+  });
 });

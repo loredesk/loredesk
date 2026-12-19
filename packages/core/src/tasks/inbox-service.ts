@@ -54,6 +54,18 @@ export interface TaskSummary {
   lease_until?: string;
 }
 
+export interface BlockerSummary {
+  id: string;
+  title?: string;
+  state: TaskStateName;
+  assignee?: string;
+  claimed_by?: string;
+}
+
+export interface WaitingOnTask extends TaskSummary {
+  blockers: BlockerSummary[];
+}
+
 export interface OrientSection {
   path: string;
   concepts: number;
@@ -64,6 +76,7 @@ export interface OrientResult {
   actor: string;
   sections: OrientSection[];
   my_open_tasks: TaskSummary[];
+  waiting_on: WaitingOnTask[];
   inbox_cursor: number;
   recent_changes: { id: string; title: string; at: string; author: string }[];
 }
@@ -76,6 +89,32 @@ interface EventRow {
   concept_id: string | null;
   payload: string;
   title: string | null;
+}
+
+interface BlockerRow {
+  blocked_id: string;
+  concept_id: string;
+  title: string | null;
+  state: TaskStateName;
+  project_id: string | null;
+  assignee: string | null;
+  lease_owner: string | null;
+  lease_until: string | null;
+  priority: number;
+  due_at: string | null;
+  created_at: string;
+}
+
+function compareBlockerRows(a: BlockerRow, b: BlockerRow): number {
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  const aDueNull = a.due_at === null ? 1 : 0;
+  const bDueNull = b.due_at === null ? 1 : 0;
+  if (aDueNull !== bDueNull) return aDueNull - bDueNull;
+  if (a.due_at !== null && b.due_at !== null && a.due_at !== b.due_at) {
+    return a.due_at < b.due_at ? -1 : 1;
+  }
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  return a.concept_id < b.concept_id ? -1 : a.concept_id > b.concept_id ? 1 : 0;
 }
 
 function quote(text: unknown, max = 80): string {
@@ -462,6 +501,151 @@ export class InboxService {
         my_open_tasks.push(summary);
       }
 
+      const blockedTasks = await tx.all<{
+        concept_id: string;
+        title: string | null;
+        state: TaskStateName;
+        kind: string;
+        priority: number;
+        ready: number;
+        project_id: string | null;
+        due_at: string | null;
+        assignee: string | null;
+        lease_owner: string | null;
+        lease_until: string | null;
+      }>(
+        `SELECT t.concept_id, c.title, t.state, t.kind, t.priority, t.ready, t.project_id, t.due_at,
+                t.assignee, t.lease_owner, t.lease_until
+         FROM tasks t JOIN concepts c ON c.id = t.concept_id
+         WHERE t.state = 'blocked'
+           AND (
+             t.assignee = ?
+             OR t.lease_owner = ?
+             OR (
+               t.assignee IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM tasks b
+                 WHERE b.blocks = t.concept_id
+                   AND b.created_by = ?
+                   AND b.state NOT IN ('done', 'cancelled')
+               )
+             )
+           )
+         ORDER BY t.priority, t.due_at IS NULL, t.due_at, c.created_at, t.concept_id`,
+        [actor, actor, actor],
+      );
+
+      const aclReadableBlocked = blockedTasks.filter(
+        (t) => acl === null || canReadTask(acl, t.concept_id, t.project_id),
+      );
+
+      const unassignedMatchedIds = aclReadableBlocked
+        .filter((t) => acl !== null && t.assignee !== actor && t.lease_owner !== actor)
+        .map((t) => t.concept_id);
+      const verifiedUnassignedIds = new Set<string>();
+      if (acl !== null && unassignedMatchedIds.length > 0) {
+        const unassignedPlaceholders = unassignedMatchedIds.map(() => "?").join(", ");
+        const creatorBlockers = await tx.all<{
+          concept_id: string;
+          project_id: string | null;
+          blocks: string;
+        }>(
+          `SELECT concept_id, project_id, blocks
+           FROM tasks
+           WHERE blocks IN (${unassignedPlaceholders})
+             AND created_by = ?
+             AND state NOT IN ('done', 'cancelled')`,
+          [...unassignedMatchedIds, actor],
+        );
+        for (const b of creatorBlockers) {
+          if (canReadTask(acl, b.concept_id, b.project_id)) {
+            verifiedUnassignedIds.add(b.blocks);
+          }
+        }
+      }
+
+      const visibleBlockedTasks = aclReadableBlocked.filter(
+        (t) =>
+          acl === null ||
+          t.assignee === actor ||
+          t.lease_owner === actor ||
+          verifiedUnassignedIds.has(t.concept_id),
+      );
+
+      const blockersByTask = new Map<string, Map<string, BlockerRow>>();
+      if (visibleBlockedTasks.length > 0) {
+        const blockedIds = visibleBlockedTasks.map((t) => t.concept_id);
+        const placeholders = blockedIds.map(() => "?").join(", ");
+        const blockerRows = await tx.all<BlockerRow>(
+          `SELECT b.blocks AS blocked_id, b.concept_id, c.title, b.state, b.project_id,
+                  b.assignee, b.lease_owner, b.lease_until, b.priority, b.due_at, c.created_at
+           FROM tasks b
+           JOIN concepts c ON c.id = b.concept_id
+           WHERE b.blocks IN (${placeholders})
+             AND b.state NOT IN ('done', 'cancelled')
+           UNION ALL
+           SELECT d.task_id AS blocked_id, b.concept_id, c.title, b.state, b.project_id,
+                  b.assignee, b.lease_owner, b.lease_until, b.priority, b.due_at, c.created_at
+           FROM task_deps d
+           JOIN tasks b ON b.concept_id = d.depends_on
+           JOIN concepts c ON c.id = b.concept_id
+           WHERE d.task_id IN (${placeholders})
+             AND b.state NOT IN ('done', 'cancelled')
+           UNION ALL
+           SELECT b.parent_id AS blocked_id, b.concept_id, c.title, b.state, b.project_id,
+                  b.assignee, b.lease_owner, b.lease_until, b.priority, b.due_at, c.created_at
+           FROM tasks b
+           JOIN concepts c ON c.id = b.concept_id
+           WHERE b.parent_id IN (${placeholders})
+             AND b.state NOT IN ('done', 'cancelled')`,
+          [...blockedIds, ...blockedIds, ...blockedIds],
+        );
+        for (const b of blockerRows) {
+          if (acl && !canReadTask(acl, b.concept_id, b.project_id)) continue;
+          let map = blockersByTask.get(b.blocked_id);
+          if (!map) {
+            map = new Map<string, BlockerRow>();
+            blockersByTask.set(b.blocked_id, map);
+          }
+          if (!map.has(b.concept_id)) {
+            map.set(b.concept_id, b);
+          }
+        }
+      }
+
+      const waiting_on: WaitingOnTask[] = visibleBlockedTasks.map((t) => {
+        const blockers: BlockerSummary[] = [...(blockersByTask.get(t.concept_id)?.values() ?? [])]
+          .sort(compareBlockerRows)
+          .map((b) => {
+            const live = leaseLive(b, now);
+            const state: TaskStateName = live
+              ? "claimed"
+              : b.state === "claimed"
+                ? "open"
+                : b.state;
+            const summary: BlockerSummary = {
+              id: b.concept_id,
+              state,
+            };
+            if (b.title !== null) summary.title = b.title;
+            if (b.assignee !== null) summary.assignee = b.assignee;
+            if (live && b.lease_owner !== null) summary.claimed_by = b.lease_owner;
+            return summary;
+          });
+        const summary: WaitingOnTask = {
+          id: t.concept_id,
+          state: "blocked",
+          kind: t.kind,
+          priority: t.priority,
+          ready: t.ready === 1,
+          blockers,
+        };
+        if (t.title !== null) summary.title = t.title;
+        if (t.project_id !== null) summary.project = t.project_id;
+        if (t.due_at !== null) summary.due = t.due_at;
+        return summary;
+      });
+
       if (acl === null) {
         const head =
           (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
@@ -491,7 +675,7 @@ export class InboxService {
             author: change.actor ?? "system",
           });
         }
-        return { actor, sections, my_open_tasks, inbox_cursor: head, recent_changes };
+        return { actor, sections, my_open_tasks, waiting_on, inbox_cursor: head, recent_changes };
       }
 
       const eventCtx = await createEventAclContext(tx, acl, visibility);
@@ -547,7 +731,7 @@ export class InboxService {
         cursorId = lastInBatch.id;
       }
 
-      return { actor, sections, my_open_tasks, inbox_cursor: head, recent_changes };
+      return { actor, sections, my_open_tasks, waiting_on, inbox_cursor: head, recent_changes };
     });
   }
 }

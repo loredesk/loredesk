@@ -79,6 +79,18 @@ export interface TaskSummary {
   lease_until?: string;
 }
 
+export interface BlockerSummary {
+  id: string;
+  title?: string;
+  state: TaskStateName;
+  assignee?: string;
+  claimed_by?: string;
+}
+
+export interface WaitingOnTask extends TaskSummary {
+  blockers: BlockerSummary[];
+}
+
 export interface RecentChange {
   id: string;
   title: string;
@@ -90,6 +102,7 @@ export interface OrientOutput {
   actor: string;
   sections: OrientSection[];
   my_open_tasks: TaskSummary[];
+  waiting_on: WaitingOnTask[];
   inbox_cursor: number;
   recent_changes: RecentChange[];
 }

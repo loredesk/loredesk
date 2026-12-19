@@ -339,10 +339,12 @@ describe("public-read auth mode contract tests", () => {
       actor: string;
       sections: { path: string; concepts: number }[];
       my_open_tasks: unknown[];
+      waiting_on: unknown[];
       recent_changes: { id: string; title: string }[];
     };
     expect(orient.actor).toBe("anonymous");
     expect(orient.my_open_tasks).toEqual([]);
+    expect(orient.waiting_on).toEqual([]);
     expect(orient.sections.map((s) => s.path)).not.toContain("internal");
     expect(orient.sections.find((s) => s.path === "company")?.concepts).toBe(2);
     expect(JSON.stringify(orient)).not.toContain("secret");
@@ -563,8 +565,9 @@ describe("public-read auth mode contract tests", () => {
     // Every allow-listed read tool succeeds and redacts properly
     const orient = parseToolJson(
       (await anonClient.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
-    ) as { actor: string; sections: { path: string }[] };
+    ) as { actor: string; sections: { path: string }[]; waiting_on: unknown[] };
     expect(orient.actor).toBe("anonymous");
+    expect(orient.waiting_on).toEqual([]);
     expect(orient.sections.map((s) => s.path)).not.toContain("internal");
 
     const search = parseToolJson(
