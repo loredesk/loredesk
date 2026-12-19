@@ -7,6 +7,7 @@ import { createClient, LoredeskClientError } from "@loredesk/client";
 import {
   type ActorRole,
   ANONYMOUS_ACL_ACTOR,
+  createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
   DEFAULT_MAX_ARCHIVE_BYTES,
   exportBundle,
@@ -118,6 +119,7 @@ export function formatHelp(): string {
     "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
+    "  loredesk embed [--force]      Reindex optional vector embeddings (--force, --limit, --db, --json)",
     "  loredesk write <id>           Create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)",
     "  loredesk actor add <id>       Register an actor (--name <display-name>, --print-token, --role sleeper)",
     "  loredesk actor list           List registered actors (including display names)",
@@ -707,6 +709,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const dbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
   const firstRun = dbPath !== ":memory:" && !existsSync(dbPath);
+  const embeddingProvider = createEmbeddingProviderFromEnv(io.env ?? process.env);
   const running = await startNodeServer({
     dbPath,
     host: config.host,
@@ -718,6 +721,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     trustProxy: config.trustProxy,
     sleep: config.sleep,
     stderr: io.stderr,
+    ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
     ...(config.publicUrl !== undefined ? { publicUrl: config.publicUrl } : {}),
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
   });
@@ -778,11 +782,14 @@ async function runMcp(config: CliConfig, io: CliIo): Promise<number> {
 async function runWithDesk(
   config: CliConfig,
   fn: (desk: Awaited<ReturnType<typeof openDesk>>) => Promise<void>,
+  env: Record<string, string | undefined> = process.env,
 ): Promise<void> {
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+  const embeddingProvider = createEmbeddingProviderFromEnv(env);
   const desk = await openDesk({
     path: config.dbPath,
     agentWrites: config.agentWrites,
+    ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
   });
   try {
     await fn(desk);
@@ -1483,10 +1490,14 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         } else {
           const actor = parseActorId(defaultActor).id;
           let localResult: ToolOutput<"search"> | undefined;
-          await runWithDesk(config, async (desk) => {
-            const acl = await desk.acl.viewFor(actor);
-            localResult = await desk.search.search(input, { acl });
-          });
+          await runWithDesk(
+            config,
+            async (desk) => {
+              const acl = await desk.acl.viewFor(actor);
+              localResult = await desk.search.search(input, { acl });
+            },
+            io.env ?? process.env,
+          );
           result = localResult ?? { hits: [] };
         }
 
@@ -1541,28 +1552,32 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         } else {
           const actor = parseActorId(defaultActor).id;
           let localResult: ToolOutput<"write"> | undefined;
-          await runWithDesk(config, async (desk) => {
-            const acl = await desk.acl.viewFor(actor);
-            const readRes = await desk.changes.read({ ids: [id] }, { acl });
-            const existing = readRes.concepts[0];
-            const writeInput: WriteInput = {
-              id,
-              type: explicitType ?? existing?.type ?? DEFAULT_CONCEPT_TYPE,
-              body,
-              ...(flags.title !== undefined ? { title: flags.title } : {}),
-              ...(flags.tags !== undefined ? { tags: flags.tags } : {}),
-              ...(flags.conceptStatus !== undefined ? { status: flags.conceptStatus } : {}),
-              ...(flags.log !== undefined ? { log: flags.log } : {}),
-              ...(existing !== undefined ? { expected_version: existing.version } : {}),
-            };
-            const written = await desk.changes.write(actor, writeInput, { acl });
-            localResult = {
-              id: written.id,
-              version: written.version,
-              status: written.status,
-              broken_links: written.broken_links,
-            };
-          });
+          await runWithDesk(
+            config,
+            async (desk) => {
+              const acl = await desk.acl.viewFor(actor);
+              const readRes = await desk.changes.read({ ids: [id] }, { acl });
+              const existing = readRes.concepts[0];
+              const writeInput: WriteInput = {
+                id,
+                type: explicitType ?? existing?.type ?? DEFAULT_CONCEPT_TYPE,
+                body,
+                ...(flags.title !== undefined ? { title: flags.title } : {}),
+                ...(flags.tags !== undefined ? { tags: flags.tags } : {}),
+                ...(flags.conceptStatus !== undefined ? { status: flags.conceptStatus } : {}),
+                ...(flags.log !== undefined ? { log: flags.log } : {}),
+                ...(existing !== undefined ? { expected_version: existing.version } : {}),
+              };
+              const written = await desk.changes.write(actor, writeInput, { acl });
+              localResult = {
+                id: written.id,
+                version: written.version,
+                status: written.status,
+                broken_links: written.broken_links,
+              };
+            },
+            io.env ?? process.env,
+          );
           if (!localResult) {
             throw new Error("Write produced no result");
           }
@@ -2002,6 +2017,40 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         throw new Error(
           "Usage: loredesk retention [status | enable | disable | run] [--db <path>] [--json]",
         );
+      }
+
+      case "embed": {
+        if (config.url !== undefined) {
+          throw new Error(
+            "Vector embeddings can only be reindexed on the desk host with --db; --url is not supported",
+          );
+        }
+        if (positionals.length > 0) {
+          throw new Error("Usage: loredesk embed [--force] [--limit <n>] [--db <path>] [--json]");
+        }
+        await runWithDesk(
+          config,
+          async (desk) => {
+            if (!desk.embeddings.enabled) {
+              throw new Error(
+                "Vector embeddings are disabled (no provider configured). Set LOREDESK_EMBEDDING_API_KEY, or both LOREDESK_EMBEDDING_BASE_URL and LOREDESK_EMBEDDING_MODEL, to enable hybrid vector search.",
+              );
+            }
+            const result = await desk.embeddings.reindex({
+              ...(flags.force ? { force: true } : {}),
+              ...(flags.limit !== undefined ? { limit: flags.limit } : {}),
+            });
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+              return;
+            }
+            io.stdout(
+              `Embedded ${result.embedded} concept(s) with ${result.model} (processed ${result.processed}, skipped ${result.skipped}, deleted ${result.deleted}, failed ${result.failed}).\n`,
+            );
+          },
+          io.env ?? process.env,
+        );
+        return 0;
       }
 
       default:

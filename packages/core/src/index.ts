@@ -76,6 +76,7 @@ export {
   type ChangeKind,
   type ChangeScope,
   ChangeService,
+  type ChangeServiceOptions,
   type CurrentConcept,
   contentAuthorOf,
   contentAuthorOfRevision,
@@ -115,6 +116,7 @@ export {
   createDesk,
   type Desk,
   type DeskOptions,
+  type EmbeddingsDeskOptions,
   type OpenDeskOptions,
   openDesk,
   type WebhookDeskOptions,
@@ -379,6 +381,23 @@ export {
   type ScratchUsage,
   validateScratchKey,
 } from "./scratch/scratch-service.js";
+export {
+  type ConceptEmbeddingRecord,
+  createEmbeddingProviderFromEnv,
+  DEFAULT_EMBEDDING_BASE_URL,
+  DEFAULT_EMBEDDING_MODEL,
+  DEFAULT_EMBEDDING_TIMEOUT_MS,
+  deleteConceptEmbedding,
+  type EmbeddingProvider,
+  getConceptEmbedding,
+  listConceptEmbeddings,
+  OpenAiCompatibleEmbeddingProvider,
+  type OpenAiCompatibleEmbeddingProviderOptions,
+  redactEmbeddingSecret,
+  type UpsertConceptEmbeddingInput,
+  upsertConceptEmbedding,
+  validateEmbeddingBaseUrl,
+} from "./search/embeddings.js";
 export { foldDiacritics } from "./search/fold.js";
 export {
   makeSnippet,
@@ -410,6 +429,7 @@ export {
 } from "./search/ranking.js";
 export {
   DEFAULT_SEARCH_LIMIT,
+  filterSql,
   ftsTrigramRetriever,
   ftsWordRetriever,
   MAX_SEARCH_LIMIT,
@@ -423,6 +443,20 @@ export {
   type SearchResult,
   SearchService,
 } from "./search/search-service.js";
+export {
+  computeEmbeddingContentHash,
+  cosineSimilarity,
+  decodeFloat32Embedding,
+  type EmbeddingConceptInput,
+  encodeFloat32Embedding,
+  formatConceptEmbeddingText,
+} from "./search/vector.js";
+export {
+  type ReindexEmbeddingsOptions,
+  type ReindexEmbeddingsResult,
+  VectorEmbeddingService,
+  type VectorEmbeddingServiceOptions,
+} from "./search/vector-search.js";
 export {
   type DreamJournalInput,
   formatOpJournalLine,

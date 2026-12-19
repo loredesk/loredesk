@@ -451,6 +451,15 @@ interface PlannedWrite {
   noop: boolean;
 }
 
+export interface ChangeServiceOptions {
+  storage: Storage;
+  clock: Clock;
+  agentWrites?: AgentWriteMode;
+  readStatsFlushMs?: number;
+  /** Optional post-commit hook notified with concept ids modified by a committed transaction. */
+  onConceptsChanged?: (conceptIds: readonly string[]) => void;
+}
+
 /**
  * The only writer of concepts, concept_revisions, changes, links, tags, the FTS
  * index and events. Every mutation is one transaction that records a change.
@@ -460,21 +469,27 @@ export class ChangeService {
   readonly #clock: Clock;
   readonly #agentWrites: AgentWriteMode;
   readonly #readStatsFlushMs: number;
+  readonly #onConceptsChanged: ((conceptIds: readonly string[]) => void) | undefined;
   #pendingReads = new Map<string, PendingReadStat>();
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #flushInFlight: Promise<void> | undefined;
   #closed = false;
 
-  constructor(options: {
-    storage: Storage;
-    clock: Clock;
-    agentWrites?: AgentWriteMode;
-    readStatsFlushMs?: number;
-  }) {
+  constructor(options: ChangeServiceOptions) {
     this.#storage = options.storage;
     this.#clock = options.clock;
     this.#agentWrites = options.agentWrites ?? "published";
     this.#readStatsFlushMs = options.readStatsFlushMs ?? DEFAULT_READ_STATS_FLUSH_MS;
+    this.#onConceptsChanged = options.onConceptsChanged;
+  }
+
+  #notifyConceptsChanged(conceptIds: readonly string[]): void {
+    if (!this.#onConceptsChanged || conceptIds.length === 0) return;
+    try {
+      this.#onConceptsChanged(uniqueInOrder(conceptIds));
+    } catch {
+      // Post-commit listeners must never fail a committed write.
+    }
   }
 
   #clearFlushTimer(): void {
@@ -585,7 +600,8 @@ export class ChangeService {
       }
       seen.add(input.id);
     }
-    return this.#storage.transaction(async (tx) => {
+    const changedIds: string[] = [];
+    const batchResult = await this.#storage.transaction(async (tx) => {
       const plans: PlannedWrite[] = [];
       for (const input of inputs) plans.push(await planWrite(tx, input, draftOnly, writeAcl));
       const changed = plans.filter((p) => !p.noop);
@@ -596,6 +612,7 @@ export class ChangeService {
         const readyQueue: ReadyTransition[] = [];
         for (const plan of changed) {
           await putConcept(tx, change, plan.input.id, plan.next, plan.current, {}, readyQueue);
+          changedIds.push(plan.input.id);
         }
         if (readyQueue.length > 0) await emitReadyEvents(tx, change, readyQueue);
       }
@@ -625,6 +642,8 @@ export class ChangeService {
       if (change) out.change = formatChangeId(change.id);
       return out;
     });
+    this.#notifyConceptsChanged(changedIds);
+    return batchResult;
   }
 
   /** Deletes a concept as a tombstone revision; revert brings it back. */
@@ -637,7 +656,7 @@ export class ChangeService {
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
     const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
-    return this.#storage.transaction(async (tx) => {
+    const deleteResult = await this.#storage.transaction(async (tx) => {
       if (acl !== null) {
         const idAccess = acl.accessFor(input.id);
         if (idAccess === "none") {
@@ -682,6 +701,8 @@ export class ChangeService {
       const version = await putConcept(tx, change, input.id, null, current);
       return { id: input.id, version, change: formatChangeId(change.id) };
     });
+    this.#notifyConceptsChanged([deleteResult.id]);
+    return deleteResult;
   }
 
   /** Reads concepts by id, now or as_of a change, tag or date. */
@@ -711,7 +732,8 @@ export class ChangeService {
     fn: (scope: ChangeScope) => Promise<T>,
   ): Promise<T> {
     if (actor !== null) parseActorId(actor);
-    return this.#storage.transaction(async (tx) => {
+    const changedIds = new Set<string>();
+    const txResult = await this.#storage.transaction(async (tx) => {
       const now = this.#clock.now();
       if (actor !== null) await ensureActor(tx, actor, now);
       let change: ChangeContext | undefined;
@@ -727,7 +749,17 @@ export class ChangeService {
         put: async (id, next, options = {}) => {
           validateConceptId(id);
           change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-          return putConcept(tx, change, id, next, await getRow(tx, id), options, readyQueue);
+          const version = await putConcept(
+            tx,
+            change,
+            id,
+            next,
+            await getRow(tx, id),
+            options,
+            readyQueue,
+          );
+          changedIds.add(id);
+          return version;
         },
         setLease: (id, lease) => setLease(tx, id, lease, now),
         setSectionDescription: async (path, description) => {
@@ -814,6 +846,10 @@ export class ChangeService {
       }
       return result;
     });
+    if (changedIds.size > 0) {
+      this.#notifyConceptsChanged([...changedIds]);
+    }
+    return txResult;
   }
 
   async #loadVisibleHistoryRows(id: string, acl: AclView) {
@@ -1000,7 +1036,7 @@ export class ChangeService {
         },
       );
     }
-    return this.#storage.transaction(async (tx) => {
+    const revertResult = await this.#storage.transaction(async (tx) => {
       const wanted: { id: string; state: ConceptState | null; contentAuthor?: string | null }[] =
         [];
       const overwritten: string[] = [];
@@ -1376,6 +1412,10 @@ export class ChangeService {
       }
       return result;
     });
+    if (revertResult.reverted.length > 0) {
+      this.#notifyConceptsChanged(revertResult.reverted.map((r) => r.id));
+    }
+    return revertResult;
   }
 
   /** Names the current state (the latest change). */
@@ -2507,6 +2547,7 @@ export async function putConcept(
     // Clear sleep dream-journal FK references before tombstoning (e.g. when reverting a sleep change).
     await tx.run("UPDATE sleeps SET report_id = NULL WHERE report_id = ?", [id]);
     await tx.run("DELETE FROM concepts WHERE id = ?", [id]); // links, tasks, task_deps, concept_stats cascade
+    await tx.run("DELETE FROM concept_vectors WHERE concept_id = ?", [id]);
     if (wasTask) await clearTaskTimeMarkers(tx, id);
     await indexConcept(tx, id, null);
     if (oldTaskTargets.size > 0) await refreshCitedByTasks(tx, oldTaskTargets);

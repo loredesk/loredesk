@@ -73,6 +73,7 @@ export interface ParsedCli {
     tags: string[] | undefined;
     dryRun: boolean;
     apply: boolean;
+    force: boolean;
     versionDays: number | undefined;
     eventDays: number | undefined;
     archiveDir: string | undefined;
@@ -197,6 +198,19 @@ function parseSearchLimitFlag(raw: string | undefined): number | undefined {
     throw new Error(
       `Invalid --limit value: '${raw}' (expected integer between 1 and ${MAX_SEARCH_LIMIT})`,
     );
+  }
+  return value;
+}
+
+function parseEmbedLimitFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --limit value: '${raw}' (expected positive integer >= 1)`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Invalid --limit value: '${raw}' (expected positive integer >= 1)`);
   }
   return value;
 }
@@ -340,6 +354,7 @@ function parseRawArgs(argv: readonly string[]) {
         tags: { type: "string" },
         "dry-run": { type: "boolean", default: false },
         apply: { type: "boolean", default: false },
+        force: { type: "boolean", default: false },
         "version-days": { type: "string" },
         "event-days": { type: "string" },
         "archive-dir": { type: "string" },
@@ -456,7 +471,10 @@ export function parseCliArgs(
       name: values.name,
       template: values.template,
       role: values.role,
-      limit: parseSearchLimitFlag(values.limit),
+      limit:
+        command === "embed"
+          ? parseEmbedLimitFlag(values.limit)
+          : parseSearchLimitFlag(values.limit),
       type: values.type,
       title: values.title,
       body: values.body,
@@ -464,6 +482,7 @@ export function parseCliArgs(
       tags: parseCommaTagsFlag(values.tags),
       dryRun: values["dry-run"],
       apply: values.apply,
+      force: values.force,
       versionDays: parseStrictPositiveIntFlag("--version-days", values["version-days"]),
       eventDays: parseStrictPositiveIntFlag("--event-days", values["event-days"]),
       archiveDir: values["archive-dir"],
