@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+### Highlights
+
+- **Headless API & HTTP sidecar** (#143, #144, #145): `--headless` / `--no-mcp` / `--auth`, idempotent `LOREDESK_ADMIN_TOKEN` bootstrap, admin-only REST CRUD (`/api/v1/actors`, tokens, `/api/v1/acl`, `/api/v1/embed`), `GET /api/v1/openapi.json` (OpenAPI 3.1.0 generated from Zod contracts), typed zero-dependency TypeScript client `createLoredeskClient` (`@loredesk/core` and `@loredesk/core/client`), `POST /api/v1/import` (OKF `.tar.gz`, 10 MiB streaming limit, path traversal protection) and `GET /api/v1/events/stream` (live SSE with ACL filtering).
+- **Hybrid search** (#51, #140): optional pure-TypeScript hybrid FTS + vector search with zero native dependencies.
+- **PostgreSQL storage** (#61, #62, #63): `PostgresStorage` adapter over `pg`, PostgreSQL migrations and full FTS ranking parity alongside SQLite.
+- **Public desks & cloning** (#74, #139): "Knowledge by Loredesk" SVG badge, iframe embeds, redacted public OKF bundle and `loredesk clone`.
+- **MCP & agent ergonomics** (#9, #10, #135, #136, #138, #142, #148): shared `instructions` in MCP `initialize` (Streamable HTTP and stdio proxy), `waiting_on` in `orient`, CLI `search` / `write` commands and `actor add --name`.
+- **UI & security polish** (#7, #12, #93, #125, #126, #147): responsive 390 px mobile Web UI (off-canvas drawer, zero horizontal overflow), refreshed 16 px navigation icons, ACL hardening (sleeper/ACL exclusion, host merge rewiring, optional body redaction), `LICENSE` and `CONTRIBUTING.md` links.
+
 ### Added
 
 - CLI `loredesk search <query>` (`--type`, `--limit`, `--as`, `--db` / `--url` / `LOREDESK_URL`, `--token`, `--json`) and `loredesk write <id>` (`--title`, `--body` / `--file` / stdin, `--type`, `--tags`, `--status`, `--as`, `--agent-writes`, `--db` / `--url` / `LOREDESK_URL`, `--token`, `--json`) supporting both local SQLite (`SearchService` / `ChangeService` with core ACL and `--agent-writes` enforcement) and remote HTTP REST (`/api/v1/search` and `/api/v1/concepts`) (#135).
