@@ -768,6 +768,8 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
+During MCP initialization, the server returns `instructions` in the `initialize` result for both Streamable HTTP (`/mcp`) and stdio (including embedded and proxy modes), telling agents to start every session with `orient` (workspace context, open tasks, inbox cursor), call `task_claim` before working on a task and keep it updated with `task_update`, and ask a human a question by creating a blocking task with `task_create` assigned to the human and picking up the answer from `inbox`.
+
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
 All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `PAYLOAD_TOO_LARGE` (HTTP `413`), `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
