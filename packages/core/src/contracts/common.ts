@@ -121,6 +121,18 @@ export const TaskSummarySchema = z.object({
   lease_until: z.string().optional(),
 });
 
+export const BlockerSummarySchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  state: TaskStateNameSchema,
+  assignee: z.string().optional(),
+  claimed_by: z.string().optional(),
+});
+
+export const WaitingOnTaskSchema = TaskSummarySchema.extend({
+  blockers: z.array(BlockerSummarySchema),
+});
+
 export const OrientSectionSchema = z.object({
   path: z.string(),
   concepts: z.number().int().nonnegative(),

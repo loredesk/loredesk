@@ -1794,11 +1794,14 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         await runWithDesk(config, async (desk) => {
           const orient = await desk.inbox.orient(defaultActor);
           const tasks = orient.my_open_tasks;
+          const waitingOn = orient.waiting_on;
           if (flags.json) {
-            io.stdout(`${JSON.stringify({ actor: orient.actor, tasks }, null, 2)}\n`);
+            io.stdout(
+              `${JSON.stringify({ actor: orient.actor, tasks, waiting_on: waitingOn }, null, 2)}\n`,
+            );
             return;
           }
-          if (tasks.length === 0) {
+          if (tasks.length === 0 && waitingOn.length === 0) {
             io.stdout(`No open tasks for ${orient.actor}.\n`);
             return;
           }
@@ -1809,6 +1812,23 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             io.stdout(
               `${task.id}  [p${task.priority} ${task.state}]  ${task.kind}  ${title}${due}${ready}\n`,
             );
+          }
+          if (waitingOn.length > 0) {
+            if (tasks.length > 0) io.stdout("\n");
+            io.stdout("Waiting on:\n");
+            for (const task of waitingOn) {
+              const title = task.title ?? "(untitled)";
+              const due = task.due ? ` due:${task.due}` : "";
+              io.stdout(
+                `${task.id}  [p${task.priority} ${task.state}]  ${task.kind}  ${title}${due}\n`,
+              );
+              for (const b of task.blockers) {
+                const bTitle = b.title ?? "(untitled)";
+                const assignee = b.assignee ? ` (assignee: ${b.assignee})` : "";
+                const claimedBy = b.claimed_by ? ` (claimed by: ${b.claimed_by})` : "";
+                io.stdout(`  <- ${b.id} [${b.state}] ${bTitle}${assignee}${claimedBy}\n`);
+              }
+            }
           }
         });
         return 0;

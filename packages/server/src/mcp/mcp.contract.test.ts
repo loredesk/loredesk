@@ -1770,4 +1770,72 @@ describe("MCP contract tests", () => {
       { actor: "agent:shopper", prefix: "home/shopping/", access: "write" },
     ]);
   });
+
+  it("returns waiting_on with blockers in MCP orient for blocked tasks (Issue #10)", async () => {
+    const clock = createFakeClock("2026-12-17T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const sales = await connectInMemory(desk, "agent:sales");
+    cleanups.push(() => sales.close());
+    const patryk = await connectInMemory(desk, "human:patryk");
+    cleanups.push(() => patryk.close());
+
+    const quote = await callOk(sales.client, "task_create", {
+      title: "Draft quote",
+      body: "Draft ACME quote.",
+      assignee: "agent:sales",
+      priority: 1,
+    });
+    await callOk(sales.client, "task_claim", { id: quote.id });
+    const ask = await callOk(sales.client, "task_create", {
+      title: "Approve discount?",
+      body: "Please approve 12%.",
+      assignee: "human:patryk",
+      blocks: quote.id,
+    });
+
+    const orientBlocked = await callOk(sales.client, "orient", {});
+    expect(orientBlocked.my_open_tasks).toEqual([]);
+    expect(orientBlocked.waiting_on).toEqual([
+      {
+        id: quote.id,
+        title: "Draft quote",
+        state: "blocked",
+        kind: "task",
+        priority: 1,
+        ready: true,
+        blockers: [
+          {
+            id: ask.id,
+            title: "Approve discount?",
+            state: "open",
+            assignee: "human:patryk",
+          },
+        ],
+      },
+    ]);
+
+    await callOk(patryk.client, "task_claim", { id: ask.id });
+    const orientClaimed = await callOk(sales.client, "orient", {});
+    expect(orientClaimed.waiting_on[0]?.blockers).toEqual([
+      {
+        id: ask.id,
+        title: "Approve discount?",
+        state: "claimed",
+        assignee: "human:patryk",
+        claimed_by: "human:patryk",
+      },
+    ]);
+
+    await callOk(patryk.client, "task_update", {
+      id: ask.id,
+      state: "done",
+      result: "Approved.",
+    });
+    const orientUnblocked = await callOk(sales.client, "orient", {});
+    expect(orientUnblocked.waiting_on).toEqual([]);
+    expect(orientUnblocked.my_open_tasks.map((t) => t.id)).toEqual([quote.id]);
+  });
 });

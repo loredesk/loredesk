@@ -2115,4 +2115,118 @@ describe("loredesk CLI", () => {
     expect(res.stderr).toContain("LOREDESK_EMBEDDING_API_KEY");
     expect(res.stderr).toContain("LOREDESK_EMBEDDING_BASE_URL");
   });
+
+  it("displays waiting_on blocked tasks and blockers in `loredesk tasks` text and --json output", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-cli-tasks-waiting-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    let quoteId = "";
+    let askId = "";
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const quote = await desk.tasks.taskCreate("agent:sales", {
+        title: "Draft quote",
+        body: "Prepare quote for ACME.",
+        assignee: "agent:sales",
+        priority: 1,
+        due: "2026-12-20",
+      });
+      quoteId = quote.id;
+      await desk.tasks.taskClaim("agent:sales", { id: quote.id });
+      const ask = await desk.tasks.taskCreate("agent:sales", {
+        title: "Approve discount?",
+        body: "Approve 12% discount.",
+        assignee: "human:patryk",
+        blocks: quote.id,
+      });
+      askId = ask.id;
+      await desk.tasks.taskClaim("human:patryk", { id: ask.id });
+    } finally {
+      await desk.close();
+    }
+
+    // Only waiting_on (no open tasks): must NOT print "No open tasks"
+    const textOnlyWaiting = await captureCli(["tasks", "--db", dbPath, "--as", "agent:sales"]);
+    expect(textOnlyWaiting.code).toBe(0);
+    expect(textOnlyWaiting.stdout).not.toContain("No open tasks");
+    expect(textOnlyWaiting.stdout).toBe(
+      [
+        "Waiting on:",
+        `${quoteId}  [p1 blocked]  task  Draft quote due:2026-12-20`,
+        `  <- ${askId} [claimed] Approve discount? (assignee: human:patryk) (claimed by: human:patryk)`,
+        "",
+      ].join("\n"),
+    );
+
+    // JSON output includes tasks and waiting_on
+    const jsonRes = await captureCli(["tasks", "--db", dbPath, "--as", "agent:sales", "--json"]);
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as {
+      actor: string;
+      tasks: unknown[];
+      waiting_on: {
+        id: string;
+        title: string;
+        state: string;
+        blockers: {
+          id: string;
+          title: string;
+          state: string;
+          assignee?: string;
+          claimed_by?: string;
+        }[];
+      }[];
+    };
+    expect(parsed.actor).toBe("agent:sales");
+    expect(parsed.tasks).toEqual([]);
+    expect(parsed.waiting_on).toEqual([
+      {
+        id: quoteId,
+        title: "Draft quote",
+        state: "blocked",
+        kind: "task",
+        priority: 1,
+        ready: true,
+        due: "2026-12-20",
+        blockers: [
+          {
+            id: askId,
+            title: "Approve discount?",
+            state: "claimed",
+            assignee: "human:patryk",
+            claimed_by: "human:patryk",
+          },
+        ],
+      },
+    ]);
+
+    // When actor also has an open task, prints blank line between open tasks and "Waiting on:"
+    const desk2 = await openDesk({ path: dbPath });
+    let openId = "";
+    try {
+      const openTask = await desk2.tasks.taskCreate("human:patryk", {
+        title: "Follow up on renewal",
+        body: "",
+        assignee: "agent:sales",
+        priority: 2,
+      });
+      openId = openTask.id;
+    } finally {
+      await desk2.close();
+    }
+
+    const textBoth = await captureCli(["tasks", "--db", dbPath, "--as", "agent:sales"]);
+    expect(textBoth.code).toBe(0);
+    expect(textBoth.stdout).toBe(
+      [
+        `${openId}  [p2 open]  task  Follow up on renewal`,
+        "",
+        "Waiting on:",
+        `${quoteId}  [p1 blocked]  task  Draft quote due:2026-12-20`,
+        `  <- ${askId} [claimed] Approve discount? (assignee: human:patryk) (claimed by: human:patryk)`,
+        "",
+      ].join("\n"),
+    );
+  });
 });

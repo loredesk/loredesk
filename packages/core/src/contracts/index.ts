@@ -6,6 +6,7 @@ export {
   AclRuleSchema,
 } from "./acl.js";
 export {
+  BlockerSummarySchema,
   ConceptSchema,
   ConceptStatusSchema,
   EVENT_KINDS,
@@ -28,6 +29,7 @@ export {
   TaskRollupSchema,
   TaskStateNameSchema,
   TaskSummarySchema,
+  WaitingOnTaskSchema,
 } from "./common.js";
 export {
   ERROR_HTTP_STATUS,

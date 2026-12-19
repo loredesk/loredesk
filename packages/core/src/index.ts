@@ -572,6 +572,7 @@ export {
 export { openSqliteStorage, type SqliteStorageOptions } from "./storage/sqlite.js";
 export type { RunResult, SqlValue, Storage } from "./storage/types.js";
 export {
+  type BlockerSummary,
   DEFAULT_INBOX_LIMIT,
   type InboxEvent,
   type InboxInput,
@@ -582,6 +583,7 @@ export {
   type OrientSection,
   summarizeEvent,
   type TaskSummary,
+  type WaitingOnTask,
 } from "./tasks/inbox-service.js";
 export { ProjectService, validateKinds } from "./tasks/project-service.js";
 export {

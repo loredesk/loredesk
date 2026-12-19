@@ -1160,6 +1160,7 @@ export class PublicReadService {
         actor: "anonymous",
         sections,
         my_open_tasks: [],
+        waiting_on: [],
         inbox_cursor: 0,
         recent_changes,
       };
@@ -1249,6 +1250,7 @@ export class PublicReadService {
       actor: "anonymous",
       sections,
       my_open_tasks: [],
+      waiting_on: [],
       inbox_cursor: 0,
       recent_changes,
     };
