@@ -780,6 +780,13 @@ export function mergeCodexLoredeskToml(
 
   const parsed = parseTomlDocument(content, filePath);
 
+  if (parsed.definedOutsideTable && parsed.sectionSpan !== undefined) {
+    const target = filePath ? ` in ${filePath}` : "";
+    throw new Error(
+      `Found inline or dotted 'mcp_servers.loredesk' definition${target}; please convert it to a [mcp_servers.loredesk] section before running connect.`,
+    );
+  }
+
   if (codexEntryMatches(parsed.loredesk, desired)) {
     return {
       content,
@@ -787,7 +794,7 @@ export function mergeCodexLoredeskToml(
     };
   }
 
-  if (parsed.definedOutsideTable && parsed.sectionSpan === undefined) {
+  if (parsed.definedOutsideTable) {
     const target = filePath ? ` in ${filePath}` : "";
     throw new Error(
       `Found inline or dotted 'mcp_servers.loredesk' definition${target}; please convert it to a [mcp_servers.loredesk] section before running connect.`,

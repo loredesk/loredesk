@@ -51,6 +51,7 @@ export {
   mergeJsonMcpConfig,
   mergeManagedRuleContent,
   parseConnectClients,
+  redactConnectSecrets,
   resolveBackupPath,
   resolveClientConfigPath,
   resolveClientRulePath,

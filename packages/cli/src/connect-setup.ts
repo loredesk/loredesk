@@ -576,6 +576,47 @@ export function resolveBackupPath(filePath: string, now: () => Date = () => new 
   }
 }
 
+const BEARER_SECRET_RE = /\b(Bearer[ \t]+)([^\s"'`]+)/gi;
+const LD_TOKEN_RE = /\bld_[A-Za-z0-9_-]+/g;
+const ENV_PLACEHOLDER_RE = /^\$(?:\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/;
+
+export function redactConnectSecrets(text: string, knownSecrets: readonly string[] = []): string {
+  let out = text;
+  for (const secret of knownSecrets) {
+    const trimmed = secret.trim();
+    if (trimmed === "" || ENV_PLACEHOLDER_RE.test(trimmed)) continue;
+    out = out.replaceAll(`Bearer ${secret}`, "Bearer [REDACTED]");
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    if (jsonEscaped !== secret) {
+      out = out.replaceAll(`Bearer ${jsonEscaped}`, "Bearer [REDACTED]");
+    }
+  }
+  out = out.replace(BEARER_SECRET_RE, (match, prefix: string, value: string) => {
+    if (value === "[REDACTED]" || ENV_PLACEHOLDER_RE.test(value)) {
+      return match;
+    }
+    return `${prefix}[REDACTED]`;
+  });
+  out = out.replace(LD_TOKEN_RE, "[REDACTED]");
+  return out;
+}
+
+function contentContainsSecret(text: string): boolean {
+  if (/\bld_[A-Za-z0-9_-]+/.test(text)) return true;
+  for (const match of text.matchAll(BEARER_SECRET_RE)) {
+    const value = match[2];
+    if (value !== undefined && value !== "[REDACTED]" && !ENV_PLACEHOLDER_RE.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function bytesContainSecret(bytes: Buffer): boolean {
+  const text = bytes.toString("utf8");
+  return /\bld_/.test(text) || /\bBearer[ \t]+/i.test(text);
+}
+
 export async function writeFileAtomicallyWithBackup(options: {
   filePath: string;
   content: string;
@@ -589,9 +630,11 @@ export async function writeFileAtomicallyWithBackup(options: {
   if (options.existed) {
     backupPath = resolveBackupPath(options.filePath, options.now);
     const bytes = options.originalBytes ?? (await readFile(options.filePath));
-    await writeFile(backupPath, bytes);
-    if (options.originalMode !== undefined) {
-      await chmod(backupPath, options.originalMode).catch(() => {});
+    const backupMode =
+      options.containsSecret || bytesContainSecret(bytes) ? 0o600 : options.originalMode;
+    await writeFile(backupPath, bytes, backupMode !== undefined ? { mode: backupMode } : undefined);
+    if (backupMode !== undefined) {
+      await chmod(backupPath, backupMode).catch(() => {});
     }
   }
 
@@ -602,10 +645,10 @@ export async function writeFileAtomicallyWithBackup(options: {
     parentDir,
     `.${basename(options.filePath)}.loredesk-tmp.${process.pid}.${randomBytes(6).toString("hex")}`,
   );
-  const targetMode = options.existed
-    ? options.originalMode
-    : options.containsSecret
-      ? 0o600
+  const targetMode = options.containsSecret
+    ? 0o600
+    : options.existed
+      ? options.originalMode
       : undefined;
 
   try {
@@ -1348,6 +1391,8 @@ export async function applyConnectSetup(options: {
         });
       }
 
+      const knownSecrets = target.token !== null ? [target.token] : [];
+
       if (!merged.changed) {
         clientOutcomes.push({
           client: target.client,
@@ -1358,7 +1403,7 @@ export async function applyConnectSetup(options: {
           changed: false,
           backupPath: null,
           diff: null,
-          token: target.token,
+          token: options.dryRun ? null : target.token,
           tokenIssued: target.tokenIssued,
           rotated: target.rotated,
           error: null,
@@ -1366,7 +1411,7 @@ export async function applyConnectSetup(options: {
         continue;
       }
 
-      const diff = formatUnifiedDiff(configPath, existing.raw, merged.content);
+      const rawDiff = formatUnifiedDiff(configPath, existing.raw, merged.content);
 
       if (options.dryRun) {
         clientOutcomes.push({
@@ -1377,8 +1422,8 @@ export async function applyConnectSetup(options: {
           action: existing.existed ? "planned_update" : "planned_create",
           changed: true,
           backupPath: null,
-          diff,
-          token: target.token,
+          diff: redactConnectSecrets(rawDiff, knownSecrets),
+          token: null,
           tokenIssued: target.tokenIssued,
           rotated: target.rotated,
           error: null,
@@ -1386,7 +1431,7 @@ export async function applyConnectSetup(options: {
         continue;
       }
 
-      const containsSecret = /\bld_[A-Za-z0-9_-]+/.test(merged.content);
+      const containsSecret = contentContainsSecret(merged.content);
       const { backupPath } = await writeFileAtomicallyWithBackup({
         filePath: configPath,
         content: merged.content,
@@ -1405,7 +1450,7 @@ export async function applyConnectSetup(options: {
         action: existing.existed ? "updated" : "created",
         changed: true,
         backupPath,
-        diff,
+        diff: rawDiff,
         token: target.token,
         tokenIssued: target.tokenIssued,
         rotated: target.rotated,
@@ -1414,6 +1459,7 @@ export async function applyConnectSetup(options: {
     } catch (error) {
       hasError = true;
       const reason = error instanceof Error ? error.message : String(error);
+      const knownSecrets = target.token !== null ? [target.token] : [];
       clientOutcomes.push({
         client: target.client,
         displayName,
@@ -1423,10 +1469,10 @@ export async function applyConnectSetup(options: {
         changed: false,
         backupPath: null,
         diff: null,
-        token: target.token,
+        token: options.dryRun ? null : target.token,
         tokenIssued: target.tokenIssued,
         rotated: target.rotated,
-        error: reason,
+        error: options.dryRun ? redactConnectSecrets(reason, knownSecrets) : reason,
       });
     }
   }
@@ -1479,7 +1525,7 @@ export async function applyConnectSetup(options: {
             action: existing.existed ? "planned_update" : "planned_create",
             changed: true,
             backupPath: null,
-            diff,
+            diff: redactConnectSecrets(diff),
             error: null,
           });
           continue;
@@ -1608,7 +1654,7 @@ export function formatConnectSetupText(
     }
     if (result.dryRun && item.diff !== null && item.diff !== "") {
       lines.push("");
-      lines.push(item.diff.trimEnd());
+      lines.push(redactConnectSecrets(item.diff).trimEnd());
       lines.push("");
     }
   }
@@ -1632,7 +1678,7 @@ export function formatConnectSetupText(
       }
       if (result.dryRun && rule.diff !== null && rule.diff !== "") {
         lines.push("");
-        lines.push(rule.diff.trimEnd());
+        lines.push(redactConnectSecrets(rule.diff).trimEnd());
         lines.push("");
       }
     }

@@ -20,8 +20,10 @@ import {
   mergeManagedRuleContent,
   parseConnectClients,
   readCodexLoredeskEntry,
+  redactConnectSecrets,
   resolveClientConfigPath,
   runCli,
+  writeFileAtomicallyWithBackup,
 } from "./index.js";
 
 function captureCli(
@@ -199,6 +201,61 @@ describe("connect-toml: pure-TS TOML validator and merger", () => {
         "config.toml",
       ),
     ).toThrow(/duplicate \[mcp_servers\.loredesk\]/i);
+  });
+
+  it("rejects TOML mixing top-level dotted mcp_servers.loredesk keys with a [mcp_servers.loredesk] header", () => {
+    const mixedDifferent = [
+      'mcp_servers.loredesk.url = "https://old.example.com/mcp"',
+      "",
+      "[mcp_servers.loredesk]",
+      'bearer_token_env_var = "LOREDESK_TOKEN"',
+      "",
+    ].join("\n");
+
+    // Rejects when desired entry differs
+    expect(() =>
+      mergeCodexLoredeskToml(
+        mixedDifferent,
+        {
+          command: "npx",
+          args: ["-y", "loredesk", "mcp", "--as", "agent:codex"],
+        },
+        "config.toml",
+      ),
+    ).toThrow(/inline or dotted 'mcp_servers\.loredesk'/i);
+
+    // Rejects even when combined keys happen to match desired entry
+    expect(() =>
+      mergeCodexLoredeskToml(
+        mixedDifferent,
+        {
+          url: "https://old.example.com/mcp",
+          bearer_token_env_var: "LOREDESK_TOKEN",
+        },
+        "config.toml",
+      ),
+    ).toThrow(/inline or dotted 'mcp_servers\.loredesk'/i);
+
+    // Also rejects when dotted key appears under [mcp_servers] after [mcp_servers.loredesk]
+    const mixedAfter = [
+      "[mcp_servers.loredesk]",
+      'url = "https://old.example.com/mcp"',
+      "",
+      "[mcp_servers]",
+      'loredesk.bearer_token_env_var = "LOREDESK_TOKEN"',
+      "",
+    ].join("\n");
+
+    expect(() =>
+      mergeCodexLoredeskToml(
+        mixedAfter,
+        {
+          url: "https://new.example.com/mcp",
+          bearer_token_env_var: "LOREDESK_TOKEN",
+        },
+        "config.toml",
+      ),
+    ).toThrow(/inline or dotted 'mcp_servers\.loredesk'/i);
   });
 });
 
@@ -1077,4 +1134,296 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
       process.chdir(prevCwd);
     }
   });
+
+  it("redacts raw tokens and Bearer secrets in --dry-run (text and --json) and omits clients[].token", async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), "loredesk-c151-redact-home-"));
+    const tempCwd = await mkdtemp(join(tmpdir(), "loredesk-c151-redact-cwd-"));
+    cleanups.push(() => rm(tempHome, { recursive: true, force: true }));
+    cleanups.push(() => rm(tempCwd, { recursive: true, force: true }));
+
+    const existingLdToken = "ld_existing_secret_abc123XYZ";
+    const existingOtherBearer = "sk_other_bearer_secret_987";
+    const cliLdToken = "ld_explicit_cli_secret_456";
+    const envLdToken = "ld_env_secret_789";
+    const envCustomToken = "custom_non_ld_bearer_secret_555";
+
+    const claudePath = join(tempHome, ".claude.json");
+    const origClaude = `${JSON.stringify(
+      {
+        mcpServers: {
+          other: {
+            type: "http",
+            url: "https://other.example.com/mcp",
+            headers: {
+              Authorization: `Bearer ${existingOtherBearer}`,
+            },
+          },
+          loredesk: {
+            type: "http",
+            url: "https://old.example.com/mcp",
+            headers: {
+              Authorization: `Bearer ${existingLdToken}`,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    await writeFile(claudePath, origClaude, "utf8");
+
+    const prevCwd = process.cwd();
+    process.chdir(tempCwd);
+    try {
+      // 1. Existing ~/.claude.json with Bearer ld_... + explicit --token in --dry-run (text)
+      const cliText = await captureCli(
+        [
+          "connect",
+          "--client",
+          "claude",
+          "--dry-run",
+          "--url",
+          "https://new.example.com",
+          "--token",
+          cliLdToken,
+        ],
+        { env: { HOME: tempHome, PATH: "" } },
+      );
+      expect(cliText.code).toBe(0);
+      expect(cliText.stdout).toContain("Bearer [REDACTED]");
+      expect(cliText.stdout).not.toContain(existingLdToken);
+      expect(cliText.stdout).not.toContain(cliLdToken);
+      expect(cliText.stdout).not.toContain(existingOtherBearer);
+      expect(cliText.stderr).not.toContain(existingLdToken);
+      expect(cliText.stderr).not.toContain(cliLdToken);
+
+      // 2. Existing ~/.claude.json with Bearer ld_... + explicit --token in --dry-run (--json)
+      const cliJson = await captureCli(
+        [
+          "connect",
+          "--client",
+          "claude",
+          "--dry-run",
+          "--url",
+          "https://new.example.com",
+          "--token",
+          cliLdToken,
+          "--json",
+        ],
+        { env: { HOME: tempHome, PATH: "" } },
+      );
+      expect(cliJson.code).toBe(0);
+      expect(cliJson.stdout).not.toContain(existingLdToken);
+      expect(cliJson.stdout).not.toContain(cliLdToken);
+      expect(cliJson.stdout).not.toContain(existingOtherBearer);
+      const parsedCliJson = JSON.parse(cliJson.stdout) as ConnectSetupResult;
+      expect(parsedCliJson.clients[0]?.token).toBeNull();
+      expect(parsedCliJson.clients[0]?.diff).toContain("Bearer [REDACTED]");
+
+      // 3. Explicit LOREDESK_TOKEN env var (ld_ token) in --dry-run (text & --json)
+      const envText = await captureCli(
+        ["connect", "--client", "claude", "--dry-run", "--url", "https://new.example.com"],
+        { env: { HOME: tempHome, PATH: "", LOREDESK_TOKEN: envLdToken } },
+      );
+      expect(envText.code).toBe(0);
+      expect(envText.stdout).toContain("Bearer [REDACTED]");
+      expect(envText.stdout).not.toContain(existingLdToken);
+      expect(envText.stdout).not.toContain(envLdToken);
+
+      const envJson = await captureCli(
+        [
+          "connect",
+          "--client",
+          "claude",
+          "--dry-run",
+          "--url",
+          "https://new.example.com",
+          "--json",
+        ],
+        { env: { HOME: tempHome, PATH: "", LOREDESK_TOKEN: envLdToken } },
+      );
+      expect(envJson.code).toBe(0);
+      expect(envJson.stdout).not.toContain(existingLdToken);
+      expect(envJson.stdout).not.toContain(envLdToken);
+      const parsedEnvJson = JSON.parse(envJson.stdout) as ConnectSetupResult;
+      expect(parsedEnvJson.clients[0]?.token).toBeNull();
+      expect(parsedEnvJson.clients[0]?.diff).toContain("Bearer [REDACTED]");
+
+      // 4. Non-ld_ secret via LOREDESK_TOKEN in --dry-run (text & --json)
+      const customText = await captureCli(
+        ["connect", "--client", "claude", "--dry-run", "--url", "https://new.example.com"],
+        { env: { HOME: tempHome, PATH: "", LOREDESK_TOKEN: envCustomToken } },
+      );
+      expect(customText.code).toBe(0);
+      expect(customText.stdout).toContain("Bearer [REDACTED]");
+      expect(customText.stdout).not.toContain(envCustomToken);
+      expect(customText.stdout).not.toContain(existingLdToken);
+
+      const customJson = await captureCli(
+        [
+          "connect",
+          "--client",
+          "claude",
+          "--dry-run",
+          "--url",
+          "https://new.example.com",
+          "--json",
+        ],
+        { env: { HOME: tempHome, PATH: "", LOREDESK_TOKEN: envCustomToken } },
+      );
+      expect(customJson.code).toBe(0);
+      expect(customJson.stdout).not.toContain(envCustomToken);
+      expect(customJson.stdout).not.toContain(existingLdToken);
+      const parsedCustomJson = JSON.parse(customJson.stdout) as ConnectSetupResult;
+      expect(parsedCustomJson.clients[0]?.token).toBeNull();
+
+      // 5. Unchanged --dry-run --json with matching existing token still omits clients[].token
+      const unchangedJson = await captureCli(
+        [
+          "connect",
+          "--client",
+          "claude",
+          "--dry-run",
+          "--url",
+          "https://old.example.com",
+          "--token",
+          existingLdToken,
+          "--json",
+        ],
+        { env: { HOME: tempHome, PATH: "" } },
+      );
+      expect(unchangedJson.code).toBe(0);
+      expect(unchangedJson.stdout).not.toContain(existingLdToken);
+      const parsedUnchanged = JSON.parse(unchangedJson.stdout) as ConnectSetupResult;
+      expect(parsedUnchanged.clients[0]?.action).toBe("unchanged");
+      expect(parsedUnchanged.clients[0]?.token).toBeNull();
+
+      // 6. Local --dry-run diffing away an existing Bearer ld_... entry redacts the deleted token
+      const localDryText = await captureCli(["connect", "--client", "claude", "--dry-run"], {
+        env: { HOME: tempHome, PATH: "" },
+      });
+      expect(localDryText.code).toBe(0);
+      expect(localDryText.stdout).toContain("Bearer [REDACTED]");
+      expect(localDryText.stdout).not.toContain(existingLdToken);
+      expect(localDryText.stdout).not.toContain(existingOtherBearer);
+
+      // Helper preserves env placeholders while redacting raw secrets and standalone ld_ tokens
+      expect(
+        redactConnectSecrets(
+          `"Authorization": "Bearer \${LOREDESK_TOKEN}"\n"token": "ld_standalone_999"\n"other": "old_field"\n`,
+        ),
+      ).toBe(
+        `"Authorization": "Bearer \${LOREDESK_TOKEN}"\n"token": "[REDACTED]"\n"other": "old_field"\n`,
+      );
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "tightens existing 0o644 file to 0o600 when writing a secret and sets 0o600 on backups containing secrets",
+    async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), "loredesk-c151-mode-"));
+      cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
+
+      // 1. Existing 0o644 file without secret -> updated with containsSecret: true -> both file and backup become 0o600
+      const targetPath = join(tempDir, "claude.json");
+      const origPlain = Buffer.from('{"theme":"dark"}\n', "utf8");
+      await writeFile(targetPath, origPlain, { mode: 0o644 });
+      await chmod(targetPath, 0o644);
+      expect((await stat(targetPath)).mode & 0o777).toBe(0o644);
+
+      const res1 = await writeFileAtomicallyWithBackup({
+        filePath: targetPath,
+        content: '{"headers":{"Authorization":"Bearer ld_secret_123"}}\n',
+        existed: true,
+        originalBytes: origPlain,
+        originalMode: 0o644,
+        containsSecret: true,
+      });
+      expect((await stat(targetPath)).mode & 0o777).toBe(0o600);
+      expect(res1.backupPath).not.toBeNull();
+      expect((await stat(res1.backupPath ?? "")).mode & 0o777).toBe(0o600);
+
+      // 2. Existing 0o644 file WITH a Bearer/ld_ secret -> updated with containsSecret: false -> backup is still 0o600
+      const secretFilePath = join(tempDir, "secret-before.json");
+      const origWithSecret = Buffer.from(
+        '{"headers":{"Authorization":"Bearer ld_prior_secret_456"}}\n',
+        "utf8",
+      );
+      await writeFile(secretFilePath, origWithSecret, { mode: 0o644 });
+      await chmod(secretFilePath, 0o644);
+
+      const res2 = await writeFileAtomicallyWithBackup({
+        filePath: secretFilePath,
+        content: '{"command":"npx"}\n',
+        existed: true,
+        originalBytes: origWithSecret,
+        originalMode: 0o644,
+        containsSecret: false,
+      });
+      expect(res2.backupPath).not.toBeNull();
+      expect((await stat(res2.backupPath ?? "")).mode & 0o777).toBe(0o600);
+      expect((await stat(secretFilePath)).mode & 0o777).toBe(0o644);
+
+      // 3. Existing 0o644 file with non-ld_ Bearer secret -> backup is still 0o600
+      const bearerFilePath = join(tempDir, "bearer-before.json");
+      const origWithBearer = Buffer.from(
+        '{"headers":{"Authorization":"Bearer custom_secret_token"}}\n',
+        "utf8",
+      );
+      await writeFile(bearerFilePath, origWithBearer, { mode: 0o644 });
+      await chmod(bearerFilePath, 0o644);
+
+      const res3 = await writeFileAtomicallyWithBackup({
+        filePath: bearerFilePath,
+        content: '{"command":"npx"}\n',
+        existed: true,
+        originalBytes: origWithBearer,
+        originalMode: 0o644,
+        containsSecret: false,
+      });
+      expect(res3.backupPath).not.toBeNull();
+      expect((await stat(res3.backupPath ?? "")).mode & 0o777).toBe(0o600);
+
+      // 4. End-to-end CLI: existing 0o644 ~/.claude.json tightened to 0o600 after writing remote token
+      const tempHome = await mkdtemp(join(tmpdir(), "loredesk-c151-e2e-mode-home-"));
+      const tempCwd = await mkdtemp(join(tmpdir(), "loredesk-c151-e2e-mode-cwd-"));
+      cleanups.push(() => rm(tempHome, { recursive: true, force: true }));
+      cleanups.push(() => rm(tempCwd, { recursive: true, force: true }));
+
+      const claudePath = join(tempHome, ".claude.json");
+      await writeFile(claudePath, '{"existing":true}\n', { mode: 0o644 });
+      await chmod(claudePath, 0o644);
+      expect((await stat(claudePath)).mode & 0o777).toBe(0o644);
+
+      const dbPath = join(tempCwd, "lore.db");
+      const server = await startNodeServer({
+        dbPath,
+        host: "127.0.0.1",
+        port: 0,
+        requireToken: true,
+        uiDir: false,
+        writeDiscovery: false,
+      });
+      cleanups.push(() => server.close());
+
+      const prevCwd = process.cwd();
+      process.chdir(tempCwd);
+      try {
+        const res = await captureCli(
+          ["connect", "--client", "claude", "--url", server.url, "--db", dbPath, "--json"],
+          { env: { HOME: tempHome, PATH: "" } },
+        );
+        expect(res.code).toBe(0);
+        const parsed = JSON.parse(res.stdout) as ConnectSetupResult;
+        expect(parsed.clients[0]?.action).toBe("updated");
+        expect(parsed.clients[0]?.backupPath).not.toBeNull();
+        expect((await stat(claudePath)).mode & 0o777).toBe(0o600);
+        expect((await stat(parsed.clients[0]?.backupPath ?? "")).mode & 0o777).toBe(0o600);
+      } finally {
+        process.chdir(prevCwd);
+      }
+    },
+  );
 });
