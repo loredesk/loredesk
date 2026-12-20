@@ -1,6 +1,6 @@
 import type { TargetedEvent } from "preact";
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { IconClockAlert } from "../components/Icons.js";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { IconCheck, IconClockAlert, IconMoon, IconSun } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { TopBar } from "../components/TopBar.js";
@@ -10,12 +10,28 @@ import {
   formatClockTime,
   formatDueDate,
   formatListTime,
+  formatRelativeTime,
   isValidActorId,
   shortPriorityLabel,
   shortTaskId,
-  stripActorPrefix,
+  stripMarkdownSnippet,
 } from "../lib/format.js";
-import { conceptHref, navigateTo, projectHref, tasksHref } from "../lib/router.js";
+import {
+  buildQuickReplyChips,
+  deriveAgentPulse,
+  extractTaskOptions,
+  filterInboxTasks,
+  findTaskById,
+  formatResolvedBanner,
+  formatWaitDuration,
+  getApprovalActionLabels,
+  type InboxFilter,
+  isApprovalTask,
+  matchesTaskId,
+  sortInboxTasks,
+} from "../lib/mobile-inbox.js";
+import { copyTextToClipboard } from "../lib/onboarding.js";
+import { conceptHref, navigateTo, projectHref, sleepHref, tasksHref } from "../lib/router.js";
 import type {
   ActorSummary,
   Concept,
@@ -29,6 +45,9 @@ export interface MyTasksPageProps {
   deskName?: string;
   selectedId?: string;
   readOnly?: boolean;
+  pendingSleepCount?: number;
+  isDark?: boolean;
+  onToggleTheme?: () => void;
   onTasksChanged?: () => void;
 }
 
@@ -40,6 +59,22 @@ interface LinkedConceptMeta {
   status?: string;
 }
 
+interface PendingUndoAction {
+  task: TaskListItem;
+  action: "approve" | "reject" | "dismiss";
+  resultText?: string;
+  message: string;
+  tone: "working" | "muted";
+}
+
+interface ConfirmToastState {
+  message: string;
+}
+
+const UNDO_COMMIT_DELAY_MS = 4000;
+const CONFIRM_TOAST_MS = 4000;
+const PREFETCH_INBOX_LIMIT = 6;
+
 function isActiveTask(t: TaskListItem): boolean {
   return t.state === "open" || t.state === "claimed" || t.state === "blocked";
 }
@@ -48,25 +83,12 @@ function isFinishedTask(t: TaskListItem): boolean {
   return t.state === "done" || t.state === "cancelled";
 }
 
-function extractDecisionOptions(extra?: Record<string, unknown>): string[] {
-  if (!extra) return ["Approve", "Decline"];
-  const raw = extra.options ?? extra.choices ?? extra.decisions;
-  if (!Array.isArray(raw)) return ["Approve", "Decline"];
-  const parsed: string[] = [];
-  for (const item of raw) {
-    if (typeof item === "string" && item.trim() !== "") {
-      parsed.push(item.trim());
-    } else if (
-      typeof item === "object" &&
-      item !== null &&
-      "label" in item &&
-      typeof (item as { label?: unknown }).label === "string"
-    ) {
-      const label = (item as { label: string }).label.trim();
-      if (label !== "") parsed.push(label);
-    }
-  }
-  return parsed.length > 0 ? parsed : ["Approve", "Decline"];
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable) return true;
+  const tag = (el.tagName ?? "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
 function capitalize(str: string): string {
@@ -122,9 +144,13 @@ export function MyTasksPage({
   deskName = "Loredesk",
   selectedId,
   readOnly = false,
+  pendingSleepCount = 0,
+  isDark = false,
+  onToggleTheme,
   onTasksChanged,
 }: MyTasksPageProps) {
   const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
   const [allTasks, setAllTasks] = useState<TaskListItem[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [actors, setActors] = useState<ActorSummary[]>([]);
@@ -136,10 +162,37 @@ export function MyTasksPage({
   const [answerSent, setAnswerSent] = useState(false);
 
   const [activeId, setActiveId] = useState<string | undefined>(selectedId);
-  const [taskConcept, setTaskConcept] = useState<Concept | null>(null);
+  const [deepLinkedId, setDeepLinkedId] = useState<string | undefined>(selectedId);
+  const lastInternalSelectRef = useRef<string | undefined>(undefined);
+  const lastScrolledDeepLinkRef = useRef<string | undefined>(undefined);
+
+  const [conceptCache, setConceptCache] = useState<Record<string, Concept>>({});
+  const fetchedConceptKeysRef = useRef<Set<string>>(new Set());
   const [linkedMeta, setLinkedMeta] = useState<LinkedConceptMeta[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
 
+  // Inline inbox card state
+  const [expandedContextIds, setExpandedContextIds] = useState<Record<string, boolean>>({});
+  const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
+  const replyOpenIdRef = useRef<string | null>(null);
+  replyOpenIdRef.current = replyOpenId;
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [copiedLinkId, setCopiedLinkId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [lastResolvedMeta, setLastResolvedMeta] = useState<{ at: string; actor: string } | null>(
+    null,
+  );
+
+  // Optimistic removal + 4s deferred-commit undo toast state
+  const [pendingUndo, setPendingUndo] = useState<PendingUndoAction | null>(null);
+  const pendingUndoRef = useRef<PendingUndoAction | null>(null);
+  pendingUndoRef.current = pendingUndo;
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [committingIds, setCommittingIds] = useState<Set<string>>(() => new Set());
+  const [confirmToast, setConfirmToast] = useState<ConfirmToastState | null>(null);
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Detail / non-inbox form state
   const [selectedOption, setSelectedOption] = useState<string>("Approve");
   const [noteText, setNoteText] = useState("");
   const [commentText, setCommentText] = useState("");
@@ -147,33 +200,159 @@ export function MyTasksPage({
   const [reassignTo, setReassignTo] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const loadTasks = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    setLoadError(null);
-    try {
-      const [tasksRes, actorsRes, projectsRes] = await Promise.all([
-        api.listTasks({ limit: 500 }),
-        api.listActors(),
-        api.listProjects(),
-      ]);
-      setAllTasks(tasksRes.tasks);
-      setActors(actorsRes.actors);
-      setProjects(projectsRes.projects);
-    } catch (err: unknown) {
-      setLoadError(formatApiError(err, { includeCode: true }));
-    } finally {
-      setLoading(false);
-    }
-  }, [api]);
+  // Live clock for wait-duration badges
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const loadTasks = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
+      setError(null);
+      setLoadError(null);
+      try {
+        const [tasksRes, actorsRes, projectsRes] = await Promise.all([
+          api.listTasks({ limit: 500 }),
+          api.listActors(),
+          api.listProjects(),
+        ]);
+        setAllTasks(tasksRes.tasks);
+        setActors(actorsRes.actors);
+        setProjects(projectsRes.projects);
+      } catch (err: unknown) {
+        setLoadError(formatApiError(err, { includeCode: true }));
+      } finally {
+        if (!opts?.silent) setLoading(false);
+      }
+    },
+    [api],
+  );
 
   useEffect(() => {
     void loadTasks();
   }, [loadTasks]);
 
-  const needsYouTasks = useMemo(
-    () => allTasks.filter((t) => t.assignee === api.actor && isActiveTask(t)),
-    [allTasks, api.actor],
+  const showConfirmToast = useCallback((message: string) => {
+    if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+    setConfirmToast({ message });
+    confirmTimerRef.current = setTimeout(() => {
+      setConfirmToast(null);
+      confirmTimerRef.current = null;
+    }, CONFIRM_TOAST_MS);
+  }, []);
+
+  const commitPendingUndo = useCallback(async () => {
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const current = pendingUndoRef.current;
+    if (!current) return;
+    pendingUndoRef.current = null;
+    setPendingUndo(null);
+
+    const taskId = current.task.id;
+    setCommittingIds((prev) => {
+      const next = new Set(prev);
+      next.add(taskId);
+      return next;
+    });
+
+    try {
+      if (current.action === "dismiss") {
+        await api.updateTask(taskId, { state: "cancelled" });
+      } else {
+        if (current.task.state === "open") {
+          await api.claimTask({ id: taskId });
+        }
+        await api.updateTask(taskId, {
+          state: "done",
+          result: current.resultText ?? (current.action === "approve" ? "Approve" : "Reject"),
+        });
+      }
+      setLastResolvedMeta({ at: new Date().toISOString(), actor: current.task.created_by });
+      await loadTasks({ silent: true });
+      onTasksChanged?.();
+    } catch (err: unknown) {
+      setError(formatApiError(err, { includeCode: true }));
+    } finally {
+      setCommittingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
+  }, [api, loadTasks, onTasksChanged]);
+
+  // Flush any deferred commit on pagehide, visibilitychange (hidden), or unmount
+  useEffect(() => {
+    const onPageHide = () => {
+      if (pendingUndoRef.current) void commitPendingUndo();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden" && pendingUndoRef.current) {
+        void commitPendingUndo();
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
+      if (pendingUndoRef.current) void commitPendingUndo();
+    };
+  }, [commitPendingUndo]);
+
+  const hiddenInboxIds = useMemo(() => {
+    const set = new Set<string>(committingIds);
+    if (pendingUndo) set.add(pendingUndo.task.id);
+    return set;
+  }, [committingIds, pendingUndo]);
+
+  const rawNeedsYouTasks = useMemo(
+    () =>
+      allTasks.filter(
+        (t) => t.assignee === api.actor && isActiveTask(t) && !hiddenInboxIds.has(t.id),
+      ),
+    [allTasks, api.actor, hiddenInboxIds],
+  );
+
+  const sortedNeedsYou = useMemo(
+    () => sortInboxTasks(rawNeedsYouTasks, deepLinkedId),
+    [rawNeedsYouTasks, deepLinkedId],
+  );
+
+  const optionsMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const [id, concept] of Object.entries(conceptCache)) {
+      const opts = extractTaskOptions(concept.extra);
+      if (opts.length > 0) map.set(id, opts);
+    }
+    return map;
+  }, [conceptCache]);
+
+  const approvalCount = useMemo(
+    () =>
+      sortedNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "approval").length,
+    [sortedNeedsYou, optionsMap],
+  );
+
+  const questionCount = useMemo(
+    () =>
+      sortedNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "question").length,
+    [sortedNeedsYou, optionsMap],
+  );
+
+  const filteredNeedsYou = useMemo(
+    () => filterInboxTasks(sortedNeedsYou, inboxFilter, optionsMap),
+    [sortedNeedsYou, inboxFilter, optionsMap],
+  );
+
+  const blockingCount = useMemo(
+    () => sortedNeedsYou.filter((t) => Boolean(t.blocks)).length,
+    [sortedNeedsYou],
   );
 
   const waitingOnAgentsTasks = useMemo(
@@ -197,7 +376,7 @@ export function MyTasksPage({
   const tabTasks = useMemo(() => {
     switch (tab) {
       case "needs_you":
-        return needsYouTasks;
+        return filteredNeedsYou;
       case "waiting_on_agents":
         return waitingOnAgentsTasks;
       case "created_by_me":
@@ -207,38 +386,99 @@ export function MyTasksPage({
       case "all":
         return allTasks;
     }
-  }, [tab, needsYouTasks, waitingOnAgentsTasks, createdByMeTasks, doneTasks, allTasks]);
+  }, [tab, filteredNeedsYou, waitingOnAgentsTasks, createdByMeTasks, doneTasks, allTasks]);
 
-  // Keep active selection coherent with URL selectedId and current tab
+  // Track external URL deep links (ignoring clicks made inside MyTasksPage)
   useEffect(() => {
-    if (selectedId) {
-      setActiveId(selectedId);
-      const found = allTasks.find((t) => t.id === selectedId);
-      if (found && !tabTasks.some((t) => t.id === selectedId)) {
-        if (found.assignee === api.actor && isActiveTask(found)) setTab("needs_you");
-        else if (isFinishedTask(found)) setTab("done");
-        else if (
-          found.created_by === api.actor &&
-          (found.assignee?.startsWith("agent:") ?? false) &&
-          isActiveTask(found)
-        ) {
-          setTab("waiting_on_agents");
-        } else if (found.created_by === api.actor) setTab("created_by_me");
-        else setTab("all");
+    if (selectedId && selectedId !== lastInternalSelectRef.current) {
+      setDeepLinkedId(selectedId);
+    } else if (!selectedId) {
+      setDeepLinkedId(undefined);
+    }
+  }, [selectedId]);
+
+  // Keep active selection & tab coherent with URL selectedId (matching full or short ID)
+  useEffect(() => {
+    if (!selectedId || allTasks.length === 0) return;
+    const found = findTaskById(allTasks, selectedId);
+    if (!found) return;
+    setActiveId(found.id);
+
+    const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
+    if (isExternalDeepLink) {
+      if (!readOnly && found.assignee === api.actor && isActiveTask(found)) {
+        setTab("needs_you");
+        setInboxFilter("all");
+      } else if (isFinishedTask(found)) {
+        setTab(readOnly ? "all" : "done");
+      } else if (
+        !readOnly &&
+        found.created_by === api.actor &&
+        (found.assignee?.startsWith("agent:") ?? false) &&
+        isActiveTask(found)
+      ) {
+        setTab("waiting_on_agents");
+      } else if (!readOnly && found.created_by === api.actor) {
+        setTab("created_by_me");
+      } else {
+        setTab("all");
+      }
+
+      if (lastScrolledDeepLinkRef.current !== selectedId) {
+        lastScrolledDeepLinkRef.current = selectedId;
+        if (typeof window.scrollTo === "function") {
+          window.scrollTo({ top: 0, behavior: "auto" });
+        }
       }
     }
-  }, [selectedId, allTasks, api.actor, tabTasks]);
+  }, [selectedId, allTasks, api.actor, readOnly]);
 
+  // Default active selection to first visible item when current activeId is no longer in tab
   useEffect(() => {
     if (allTasks.length === 0) return;
     setActiveId((prev) => {
       if (prev && tabTasks.some((t) => t.id === prev)) return prev;
-      if (prev && allTasks.some((t) => t.id === prev) && selectedId === prev) return prev;
+      if (
+        prev &&
+        selectedId &&
+        matchesTaskId(prev, selectedId) &&
+        allTasks.some((t) => t.id === prev)
+      ) {
+        return prev;
+      }
       return tabTasks[0]?.id;
     });
   }, [tabTasks, allTasks, selectedId]);
 
-  const selectedTask = allTasks.find((t) => t.id === activeId);
+  // Prefetch readConcept for the top 6 Needs you tasks so options & linked concepts appear immediately
+  useEffect(() => {
+    let alive = true;
+    const targets = sortedNeedsYou.slice(0, PREFETCH_INBOX_LIMIT);
+    for (const task of targets) {
+      const cacheKey = `${task.id}@${task.updated_at}`;
+      if (fetchedConceptKeysRef.current.has(cacheKey)) continue;
+      fetchedConceptKeysRef.current.add(cacheKey);
+      api
+        .readConcept(task.id)
+        .then((concept) => {
+          if (!alive) return;
+          setConceptCache((prev) => ({ ...prev, [task.id]: concept }));
+        })
+        .catch(() => {
+          // Ignore prefetch errors; card renders cleanly from list metadata
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [api, sortedNeedsYou]);
+
+  const selectedTask = useMemo(() => {
+    if (!activeId) return tabTasks[0];
+    return findTaskById(allTasks, activeId) ?? tabTasks[0];
+  }, [allTasks, activeId, tabTasks]);
+
+  const selectedConcept = selectedTask ? (conceptCache[selectedTask.id] ?? null) : null;
 
   const projectMap = useMemo(() => {
     const map = new Map<string, ProjectSummary>();
@@ -252,15 +492,24 @@ export function MyTasksPage({
     return map;
   }, [allTasks]);
 
-  const decisionOptions = useMemo(
-    () => extractDecisionOptions(taskConcept?.extra),
-    [taskConcept?.extra],
+  const effectiveTasksForPulse = useMemo(
+    () => allTasks.filter((t) => !hiddenInboxIds.has(t.id)),
+    [allTasks, hiddenInboxIds],
   );
+
+  const agentPulse = useMemo(
+    () => deriveAgentPulse(actors, effectiveTasksForPulse, readOnly ? undefined : api.actor),
+    [actors, effectiveTasksForPulse, readOnly, api.actor],
+  );
+
+  const decisionOptions = useMemo(() => {
+    const explicit = extractTaskOptions(selectedConcept?.extra);
+    return explicit.length > 0 ? explicit : ["Approve", "Decline"];
+  }, [selectedConcept?.extra]);
 
   // Load selected task concept (links + extra) and activity events
   useEffect(() => {
     if (!selectedTask) {
-      setTaskConcept(null);
       setLinkedMeta([]);
       setEvents([]);
       return;
@@ -282,49 +531,59 @@ export function MyTasksPage({
         }
       });
 
-    api
-      .readConcept(selectedTask.id)
-      .then((concept) => {
-        if (!alive) return;
-        setTaskConcept(concept);
-        const opts = extractDecisionOptions(concept.extra);
-        setSelectedOption(opts[0] ?? "Approve");
-
-        const links = [...new Set(concept.links)].filter(
-          (id) => id !== selectedTask.id && id !== selectedTask.project,
-        );
-        if (links.length === 0) {
-          setLinkedMeta([]);
-          return;
-        }
-        setLinkedMeta(links.map((id) => ({ id })));
-        void Promise.all(
-          links.slice(0, 12).map(async (id): Promise<LinkedConceptMeta> => {
-            try {
-              const target = await api.readConcept(id);
-              return { id, version: target.version, status: target.status };
-            } catch {
-              return { id };
-            }
-          }),
-        ).then((meta) => {
-          if (alive) setLinkedMeta(meta);
-        });
-      })
-      .catch(() => {
-        if (alive) {
-          setTaskConcept(null);
-          setLinkedMeta([]);
-          setSelectedOption("Approve");
-        }
+    const populateLinks = (concept: Concept) => {
+      const explicit = extractTaskOptions(concept.extra);
+      setSelectedOption(explicit[0] ?? "Approve");
+      const links = [...new Set(concept.links)].filter(
+        (id) => id !== selectedTask.id && id !== selectedTask.project,
+      );
+      if (links.length === 0) {
+        setLinkedMeta([]);
+        return;
+      }
+      setLinkedMeta(links.map((id) => ({ id })));
+      void Promise.all(
+        links.slice(0, 12).map(async (id): Promise<LinkedConceptMeta> => {
+          try {
+            const target = await api.readConcept(id);
+            return { id, version: target.version, status: target.status };
+          } catch {
+            return { id };
+          }
+        }),
+      ).then((meta) => {
+        if (alive) setLinkedMeta(meta);
       });
+    };
+
+    const cached = conceptCache[selectedTask.id];
+    const cacheKey = `${selectedTask.id}@${selectedTask.updated_at}`;
+    if (cached && fetchedConceptKeysRef.current.has(cacheKey)) {
+      populateLinks(cached);
+    } else {
+      fetchedConceptKeysRef.current.add(cacheKey);
+      api
+        .readConcept(selectedTask.id)
+        .then((concept) => {
+          if (!alive) return;
+          setConceptCache((prev) => ({ ...prev, [selectedTask.id]: concept }));
+          populateLinks(concept);
+        })
+        .catch(() => {
+          if (alive) {
+            setLinkedMeta([]);
+            setSelectedOption("Approve");
+          }
+        });
+    }
 
     return () => {
       alive = false;
     };
   }, [api, selectedTask?.id, selectedTask?.updated_at]);
 
-  const selectTask = (id: string) => {
+  const selectTask = useCallback((id: string) => {
+    lastInternalSelectRef.current = id;
     setActiveId(id);
     setNotice(null);
     setAnswerSent(false);
@@ -332,10 +591,275 @@ export function MyTasksPage({
     setNoteText("");
     setShowReassign(false);
     navigateTo(tasksHref(id), true);
-  };
+  }, []);
+
+  const handleTabChange = useCallback(
+    (nextTab: TaskTab) => {
+      if (pendingUndoRef.current) void commitPendingUndo();
+      setTab(nextTab);
+      setReplyOpenId(null);
+      setNotice(null);
+      setError(null);
+    },
+    [commitPendingUndo],
+  );
+
+  // Queue a 1-tap Approve / Reject / Dismiss with optimistic removal + 4s Undo toast
+  const triggerQuickAction = useCallback(
+    (task: TaskListItem, action: "approve" | "reject" | "dismiss", resultLabel?: string) => {
+      if (readOnly || busy) return;
+      if (action !== "dismiss" && (!task.ready || task.state === "blocked")) return;
+
+      if (pendingUndoRef.current) {
+        void commitPendingUndo();
+      }
+      if (confirmTimerRef.current) {
+        clearTimeout(confirmTimerRef.current);
+        confirmTimerRef.current = null;
+      }
+      setConfirmToast(null);
+      setError(null);
+      setNotice(null);
+
+      if (replyOpenId === task.id) setReplyOpenId(null);
+
+      const shortId = shortTaskId(task.id);
+      let message: string;
+      let tone: "working" | "muted" = "working";
+      if (action === "approve") {
+        message = `Unblocked ${task.created_by} · ${resultLabel ?? "Approved"} ${shortId}`;
+      } else if (action === "reject") {
+        message = `${resultLabel ?? "Rejected"} ${shortId} · ${task.created_by}`;
+      } else {
+        message = `Dismissed ${shortId} · ${task.created_by}`;
+        tone = "muted";
+      }
+
+      const nextPending: PendingUndoAction = {
+        task,
+        action,
+        ...(resultLabel !== undefined ? { resultText: resultLabel } : {}),
+        message,
+        tone,
+      };
+      pendingUndoRef.current = nextPending;
+      setPendingUndo(nextPending);
+
+      // Advance focus to next card in filtered queue
+      const idx = filteredNeedsYou.findIndex((t) => t.id === task.id);
+      const remaining = filteredNeedsYou.filter((t) => t.id !== task.id);
+      const nextCard = remaining[Math.min(idx, remaining.length - 1)];
+      setActiveId(nextCard?.id);
+
+      undoTimerRef.current = setTimeout(() => {
+        void commitPendingUndo();
+      }, UNDO_COMMIT_DELAY_MS);
+    },
+    [readOnly, busy, commitPendingUndo, replyOpenId, filteredNeedsYou],
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const restored = pendingUndoRef.current;
+    if (!restored) return;
+    pendingUndoRef.current = null;
+    setPendingUndo(null);
+    setActiveId(restored.task.id);
+  }, []);
+
+  const focusReplyTextarea = useCallback((taskId: string) => {
+    const focusNow = () => {
+      const ta = document.querySelector<HTMLTextAreaElement>(
+        `textarea[data-reply-textarea="${CSS.escape(taskId)}"]`,
+      );
+      if (ta) ta.focus({ preventScroll: true });
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(focusNow);
+    } else {
+      focusNow();
+    }
+  }, []);
+
+  const openInlineReply = useCallback(
+    (taskId: string) => {
+      if (readOnly) return;
+      setActiveId(taskId);
+      replyOpenIdRef.current = taskId;
+      setReplyOpenId(taskId);
+      setError(null);
+      focusReplyTextarea(taskId);
+    },
+    [readOnly, focusReplyTextarea],
+  );
+
+  const submitInlineReply = useCallback(
+    async (task: TaskListItem) => {
+      if (readOnly || busy) return;
+      const draft = (replyDrafts[task.id] ?? "").trim();
+      if (!draft) return;
+
+      if (pendingUndoRef.current) {
+        await commitPendingUndo();
+      }
+
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        if (task.state === "open") {
+          await api.claimTask({ id: task.id });
+        }
+        const res = await api.updateTask(task.id, {
+          state: "done",
+          result: draft,
+        });
+        setReplyDrafts((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+        setReplyOpenId((prev) => (prev === task.id ? null : prev));
+        setLastResolvedMeta({ at: new Date().toISOString(), actor: task.created_by });
+
+        const toastMsg = res.unblocked_parent
+          ? `Answer sent to ${task.created_by} · unblocked ${shortTaskId(res.unblocked_parent)}`
+          : `Answer sent to ${task.created_by} · ${shortTaskId(task.id)}`;
+        showConfirmToast(toastMsg);
+
+        await loadTasks({ silent: true });
+        onTasksChanged?.();
+      } catch (err: unknown) {
+        setError(formatApiError(err, { includeCode: true }));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      readOnly,
+      busy,
+      replyDrafts,
+      commitPendingUndo,
+      api,
+      showConfirmToast,
+      loadTasks,
+      onTasksChanged,
+    ],
+  );
+
+  const toggleExpandContext = useCallback(
+    (task: TaskListItem) => {
+      setExpandedContextIds((prev) => ({ ...prev, [task.id]: !prev[task.id] }));
+      const cacheKey = `${task.id}@${task.updated_at}`;
+      if (!fetchedConceptKeysRef.current.has(cacheKey)) {
+        fetchedConceptKeysRef.current.add(cacheKey);
+        api
+          .readConcept(task.id)
+          .then((concept) => {
+            setConceptCache((prev) => ({ ...prev, [task.id]: concept }));
+          })
+          .catch(() => {});
+      }
+    },
+    [api],
+  );
+
+  const handleCopyDeepLink = useCallback(async (taskId: string) => {
+    const href = `${window.location.origin}${tasksHref(taskId)}`;
+    const ok = await copyTextToClipboard(href);
+    if (ok) {
+      setCopiedLinkId(taskId);
+      setTimeout(() => {
+        setCopiedLinkId((prev) => (prev === taskId ? null : prev));
+      }, 2000);
+    }
+  }, []);
+
+  // Desktop keyboard shortcuts for Needs you inbox: j/k/a/r/x/Esc/z
+  useEffect(() => {
+    if (tab !== "needs_you" || readOnly) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "Escape") {
+        if (replyOpenIdRef.current !== null) {
+          e.preventDefault();
+          replyOpenIdRef.current = null;
+          setReplyOpenId(null);
+        }
+        return;
+      }
+
+      if (isEditableElement(e.target)) return;
+
+      if (e.key === "z" && pendingUndoRef.current) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+
+      if (filteredNeedsYou.length === 0) return;
+      const currentIdx = filteredNeedsYou.findIndex((t) => t.id === selectedTask?.id);
+      const activeCard = currentIdx >= 0 ? filteredNeedsYou[currentIdx] : filteredNeedsYou[0];
+
+      if (e.key === "j") {
+        e.preventDefault();
+        const nextIdx = currentIdx < 0 ? 0 : Math.min(currentIdx + 1, filteredNeedsYou.length - 1);
+        const nextTask = filteredNeedsYou[nextIdx];
+        if (nextTask) selectTask(nextTask.id);
+      } else if (e.key === "k") {
+        e.preventDefault();
+        const prevIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
+        const prevTask = filteredNeedsYou[prevIdx];
+        if (prevTask) selectTask(prevTask.id);
+      } else if (e.key === "a" && activeCard) {
+        const opts = optionsMap.get(activeCard.id);
+        if (
+          isApprovalTask(activeCard, opts) === "approval" &&
+          activeCard.ready &&
+          activeCard.state !== "blocked"
+        ) {
+          e.preventDefault();
+          const { approveLabel } = getApprovalActionLabels(opts);
+          triggerQuickAction(activeCard, "approve", approveLabel);
+        }
+      } else if (e.key === "r" && activeCard) {
+        e.preventDefault();
+        openInlineReply(activeCard.id);
+      } else if (e.key === "x" && activeCard) {
+        e.preventDefault();
+        const opts = optionsMap.get(activeCard.id);
+        if (isApprovalTask(activeCard, opts) === "approval") {
+          if (activeCard.ready && activeCard.state !== "blocked") {
+            const { rejectLabel } = getApprovalActionLabels(opts);
+            triggerQuickAction(activeCard, "reject", rejectLabel);
+          }
+        } else {
+          triggerQuickAction(activeCard, "dismiss");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    tab,
+    readOnly,
+    replyOpenId,
+    filteredNeedsYou,
+    selectedTask?.id,
+    optionsMap,
+    handleUndo,
+    selectTask,
+    triggerQuickAction,
+    openInlineReply,
+  ]);
 
   const formatErr = (err: unknown): string => formatApiError(err, { includeCode: true });
 
+  // Non-inbox detail handlers (preserved for full parity on Waiting on agents / Created by me / Done / All)
   const isAssignedToOther =
     selectedTask !== undefined &&
     selectedTask.assignee !== undefined &&
@@ -398,7 +922,7 @@ export function MyTasksPage({
           ? `Answered ${shortTaskId(selectedTask.id)} and unblocked ${shortTaskId(res.unblocked_parent)}.`
           : `Completed ${shortTaskId(selectedTask.id)}.`,
       );
-      await loadTasks();
+      await loadTasks({ silent: true });
       onTasksChanged?.();
     } catch (err: unknown) {
       setError(formatErr(err));
@@ -421,7 +945,7 @@ export function MyTasksPage({
     try {
       await api.claimTask({ id: selectedTask.id });
       setNotice(`Claimed ${shortTaskId(selectedTask.id)}.`);
-      await loadTasks();
+      await loadTasks({ silent: true });
       onTasksChanged?.();
     } catch (err: unknown) {
       setError(formatErr(err));
@@ -439,7 +963,7 @@ export function MyTasksPage({
     try {
       await api.updateTask(selectedTask.id, { state: "open" });
       setNotice(`Released ${shortTaskId(selectedTask.id)} back to open.`);
-      await loadTasks();
+      await loadTasks({ silent: true });
       onTasksChanged?.();
     } catch (err: unknown) {
       setError(formatErr(err));
@@ -461,7 +985,7 @@ export function MyTasksPage({
           ? `Cancelled ${shortTaskId(selectedTask.id)} and unblocked ${shortTaskId(res.unblocked_parent)}.`
           : `Cancelled ${shortTaskId(selectedTask.id)}.`,
       );
-      await loadTasks();
+      await loadTasks({ silent: true });
       onTasksChanged?.();
     } catch (err: unknown) {
       setError(formatErr(err));
@@ -508,7 +1032,7 @@ export function MyTasksPage({
       await api.updateTask(selectedTask.id, { reassign: target });
       setShowReassign(false);
       setNotice(`Reassigned ${shortTaskId(selectedTask.id)} to ${target}.`);
-      await loadTasks();
+      await loadTasks({ silent: true });
       onTasksChanged?.();
     } catch (err: unknown) {
       setError(formatErr(err));
@@ -521,23 +1045,79 @@ export function MyTasksPage({
   const projectRecord = selectedTask?.project ? projectMap.get(selectedTask.project) : undefined;
   const tabCountsUnknown = loadError !== null || (loading && allTasks.length === 0);
 
+  const selectedInboxTask =
+    tab === "needs_you"
+      ? (filteredNeedsYou.find((t) => t.id === selectedTask?.id) ?? filteredNeedsYou[0])
+      : undefined;
+
+  const selectedInboxProject = selectedInboxTask?.project
+    ? projectMap.get(selectedInboxTask.project)
+    : undefined;
+
+  const selectedInboxBlocked = selectedInboxTask?.blocks
+    ? taskMap.get(selectedInboxTask.blocks)
+    : undefined;
+
+  const showDeepLinkResolvedBanner =
+    selectedTask !== undefined &&
+    isFinishedTask(selectedTask) &&
+    deepLinkedId !== undefined &&
+    matchesTaskId(selectedTask.id, deepLinkedId);
+
+  const lastResolvedText = useMemo(() => {
+    if (lastResolvedMeta) {
+      const rel = formatRelativeTime(lastResolvedMeta.at, nowMs);
+      return rel === "now"
+        ? `Last unblocked just now (${lastResolvedMeta.actor})`
+        : `Last unblocked ${rel} ago (${lastResolvedMeta.actor})`;
+    }
+    const latestDone = doneTasks
+      .filter((t) => t.assignee === api.actor)
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))[0];
+    if (!latestDone) return null;
+    const rel = formatRelativeTime(latestDone.updated_at, nowMs);
+    return rel === "now" ? "Last unblocked just now" : `Last unblocked ${rel} ago`;
+  }, [lastResolvedMeta, doneTasks, api.actor, nowMs]);
+
+  const topbarActions = onToggleTheme ? (
+    <button
+      type="button"
+      class="topbar-theme-btn"
+      aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+      onClick={onToggleTheme}
+    >
+      {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
+      <span class="topbar-theme-label">{isDark ? "Light" : "Dark"}</span>
+    </button>
+  ) : undefined;
+
+  const activeToastMessage = pendingUndo?.message ?? confirmToast?.message ?? null;
+
   return (
     <div class="tasks-page">
       <TopBar
         breadcrumbs={[{ label: deskName, href: "/" }, { label: readOnly ? "Tasks" : "My tasks" }]}
+        actions={topbarActions}
       />
 
       <div class="tasks-header-band">
         <div class="tasks-title-line">
           <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
           <span class="tasks-subline">
-            {loadError
-              ? "Tasks unavailable"
-              : readOnly
-                ? `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
-                : needsYouTasks.length > 0
-                  ? `Agents are waiting for ${needsYouTasks.length} ${needsYouTasks.length === 1 ? "decision" : "decisions"}.`
-                  : "No open decisions waiting on you."}
+            {loadError ? (
+              "Tasks unavailable"
+            ) : readOnly ? (
+              `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
+            ) : sortedNeedsYou.length > 0 ? (
+              <>
+                <strong>{sortedNeedsYou.length} waiting</strong>
+                {blockingCount > 0
+                  ? ` · ${blockingCount} blocking ${blockingCount === 1 ? "agent" : "agents"}`
+                  : ""}
+              </>
+            ) : (
+              "Inbox zero · all agents unblocked"
+            )}
           </span>
         </div>
 
@@ -549,11 +1129,11 @@ export function MyTasksPage({
                 role="tab"
                 aria-selected={tab === "needs_you"}
                 class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
-                onClick={() => setTab("needs_you")}
+                onClick={() => handleTabChange("needs_you")}
               >
                 Needs you{" "}
                 <span class="underline-tab-count">
-                  {tabCountsUnknown ? "–" : needsYouTasks.length}
+                  {tabCountsUnknown ? "–" : sortedNeedsYou.length}
                 </span>
               </button>
               <button
@@ -561,7 +1141,7 @@ export function MyTasksPage({
                 role="tab"
                 aria-selected={tab === "waiting_on_agents"}
                 class={`underline-tab${tab === "waiting_on_agents" ? " active" : ""}`}
-                onClick={() => setTab("waiting_on_agents")}
+                onClick={() => handleTabChange("waiting_on_agents")}
               >
                 Waiting on agents{" "}
                 <span class="underline-tab-count">
@@ -573,7 +1153,7 @@ export function MyTasksPage({
                 role="tab"
                 aria-selected={tab === "created_by_me"}
                 class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
-                onClick={() => setTab("created_by_me")}
+                onClick={() => handleTabChange("created_by_me")}
               >
                 Created by me{" "}
                 <span class="underline-tab-count">
@@ -587,7 +1167,7 @@ export function MyTasksPage({
             role="tab"
             aria-selected={tab === "done"}
             class={`underline-tab${tab === "done" ? " active" : ""}`}
-            onClick={() => setTab("done")}
+            onClick={() => handleTabChange("done")}
           >
             Done
           </button>
@@ -596,7 +1176,7 @@ export function MyTasksPage({
             role="tab"
             aria-selected={tab === "all"}
             class={`underline-tab${tab === "all" ? " active" : ""}`}
-            onClick={() => setTab("all")}
+            onClick={() => handleTabChange("all")}
           >
             All <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTasks.length}</span>
           </button>
@@ -604,7 +1184,7 @@ export function MyTasksPage({
       </div>
 
       {(error || notice) && (
-        <div style={{ padding: "12px 28px 0" }}>
+        <div class="tasks-alerts-band">
           {error && (
             <div class="banner banner-error" role="alert">
               {error}
@@ -622,484 +1202,1017 @@ export function MyTasksPage({
         </div>
       )}
 
-      <div class="tasks-split">
-        {/* Left column: task cards + Waiting on agents mini list */}
-        <div class="tasks-list-col">
-          {loading ? (
-            <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
-              <TurningPages mode="loop" size={24} />
-              <span>Loading tasks...</span>
-            </div>
-          ) : loadError ? (
-            <div
-              class="banner banner-error"
-              role="alert"
-              data-testid="tasks-load-error"
-              style={{ margin: "4px" }}
-            >
-              Could not load tasks. {loadError}
-            </div>
-          ) : tabTasks.length === 0 ? (
-            <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
-              <div>
-                {tab === "needs_you"
-                  ? `No open tasks assigned to ${api.actor}.`
-                  : "No tasks in this view."}
-              </div>
-              {!readOnly && allTasks.length === 0 && (
-                <div class="tasks-empty-tip">
-                  Tip: import GitHub issues with{" "}
-                  <span class="mono">loredesk import --from github owner/repo</span>
-                </div>
-              )}
-            </div>
-          ) : (
-            tabTasks.map((t) => {
-              const pill = priorityPillInfo(t);
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  class={`task-card${selectedTask?.id === t.id ? " selected" : ""}`}
-                  onClick={() => selectTask(t.id)}
-                >
-                  <div class="task-card-top">
-                    <span class="task-card-top-left">
-                      <span class={pill.cls}>{pill.label}</span>
-                      <span class="task-card-id">{shortTaskId(t.id)}</span>
-                    </span>
-                    <span class="task-card-time">{formatListTime(t.updated_at)}</span>
-                  </div>
-                  <div class="task-card-title">{t.title ?? t.id}</div>
-                  <div class="task-card-meta">
-                    <span class="task-card-creator">{t.created_by}</span>
-                    {t.blocks && (
-                      <>
-                        <span>·</span>
-                        <span>blocks 1 task</span>
-                      </>
-                    )}
-                    {t.due && (
-                      <>
-                        <span>·</span>
-                        <span>due {formatDueDate(t.due)}</span>
-                      </>
-                    )}
-                    {!t.ready && t.state === "open" && (
-                      <>
-                        <span>·</span>
-                        <span>waiting</span>
-                      </>
-                    )}
-                    {t.state !== "open" && (
-                      <>
-                        <span>·</span>
-                        <span>{t.state}</span>
-                      </>
-                    )}
-                  </div>
-                </button>
-              );
-            })
-          )}
-
-          {tab === "needs_you" && waitingOnAgentsTasks.length > 0 && (
-            <div class="waiting-mini-section">
-              <div class="waiting-mini-title">Waiting on agents</div>
-              {waitingOnAgentsTasks.slice(0, 6).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  class="waiting-mini-row"
-                  onClick={() => {
-                    setTab("waiting_on_agents");
-                    selectTask(t.id);
-                  }}
-                >
-                  <span class="waiting-mini-left">
-                    <span class="waiting-mini-dot" />
-                    <span class="waiting-mini-text">{t.title ?? t.id}</span>
-                  </span>
-                  {t.assignee && (
-                    <span class="waiting-mini-agent">{stripActorPrefix(t.assignee)}</span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Right column: selected task detail */}
-        <div class="task-detail-col">
-          {!selectedTask ? (
-            <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
-              {readOnly
-                ? "Select a task to inspect its details and activity."
-                : "Select a task to inspect, answer, comment, or reassign."}
-            </div>
-          ) : (
-            <div class="task-detail-inner">
-              <div class="task-detail-crumb">
-                <div class="row" style={{ gap: "6px" }}>
-                  <span class="mono">{selectedTask.id}</span>
-                  {selectedTask.project && (
-                    <>
-                      <span>·</span>
-                      <Link href={projectHref(selectedTask.project)}>
-                        {projectRecord?.title ?? selectedTask.project}
-                      </Link>
-                    </>
-                  )}
-                  <span>·</span>
-                  <span>{capitalize(selectedTask.kind)}</span>
-                </div>
-                <Link href={conceptHref(selectedTask.id)} class="btn btn-ghost btn-sm">
-                  Open concept
-                </Link>
-              </div>
-
-              <h2 class="task-detail-title">{selectedTask.title ?? selectedTask.id}</h2>
-
-              <div class="chip-row">
-                <span class="meta-chip">
-                  <span class="meta-chip-label">State</span>
-                  <strong>{capitalize(selectedTask.state)}</strong>
-                </span>
-                <span class="meta-chip">
-                  <span class="meta-chip-label">Assignee</span>
-                  <strong class={selectedTask.assignee === api.actor ? "" : "mono"}>
-                    {selectedTask.assignee === api.actor
-                      ? "You"
-                      : (selectedTask.assignee ?? "Anyone")}
-                  </strong>
-                </span>
-                {selectedTask.due && (
-                  <span class="meta-chip">
-                    <span class="meta-chip-label">Due</span>
-                    <strong>{formatDueDate(selectedTask.due)}</strong>
-                  </span>
-                )}
-                <span class="meta-chip">
-                  <span class="meta-chip-label">Created by</span>
-                  <strong
-                    class="mono"
-                    style={
-                      selectedTask.created_by.startsWith("agent:")
-                        ? { color: "var(--accent-text)" }
-                        : undefined
-                    }
+      {tab === "needs_you" && !readOnly ? (
+        <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
+          <div class="inbox-stream">
+            {!loading && !loadError && sortedNeedsYou.length > 0 && (
+              <div class="inbox-filter-strip">
+                <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
+                  <button
+                    type="button"
+                    class={`inbox-filter-pill${inboxFilter === "all" ? " active" : ""}`}
+                    aria-pressed={inboxFilter === "all"}
+                    onClick={() => setInboxFilter("all")}
                   >
-                    {selectedTask.created_by}
-                  </strong>
-                </span>
-                {selectedTask.lease_owner && selectedTask.state === "claimed" && (
-                  <span class="meta-chip">
-                    <span class="meta-chip-label">Lease</span>
-                    <strong class="mono">{selectedTask.lease_owner}</strong>
-                  </span>
+                    <span>All</span>
+                    <span class="inbox-pill-count">{sortedNeedsYou.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class={`inbox-filter-pill${inboxFilter === "approvals" ? " active" : ""}`}
+                    aria-pressed={inboxFilter === "approvals"}
+                    onClick={() => setInboxFilter("approvals")}
+                  >
+                    <span>Approvals</span>
+                    <span class="inbox-pill-count">{approvalCount}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class={`inbox-filter-pill${inboxFilter === "questions" ? " active" : ""}`}
+                    aria-pressed={inboxFilter === "questions"}
+                    onClick={() => setInboxFilter("questions")}
+                  >
+                    <span>Questions</span>
+                    <span class="inbox-pill-count">{questionCount}</span>
+                  </button>
+                </fieldset>
+
+                {pendingSleepCount > 0 && (
+                  <Link href={sleepHref()} class="inbox-brief-chip" data-testid="inbox-brief-chip">
+                    <IconMoon size={14} />
+                    <span>Brief · {pendingSleepCount}</span>
+                  </Link>
                 )}
               </div>
+            )}
 
-              {selectedTask.blocks && (
-                <div class="blocking-callout">
-                  <span class="blocking-callout-left">
-                    <IconClockAlert size={16} />
-                    <span>
-                      <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
-                      {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is
-                      blocked until you answer.
-                    </span>
-                  </span>
-                  <Link href={tasksHref(selectedTask.blocks)} class="blocking-callout-id">
-                    {shortTaskId(selectedTask.blocks)}
+            {loading ? (
+              <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
+                <TurningPages mode="loop" size={24} />
+                <span>Loading tasks...</span>
+              </div>
+            ) : loadError ? (
+              <div class="banner banner-error" role="alert" data-testid="tasks-load-error">
+                Could not load tasks. {loadError}
+              </div>
+            ) : sortedNeedsYou.length === 0 && pendingUndo !== null ? (
+              <div class="inbox-empty-card" data-testid="inbox-pending-commit">
+                <div class="inbox-empty-icon-tile" aria-hidden="true">
+                  <IconCheck size={22} />
+                </div>
+                <h2 class="inbox-empty-title">All caught up</h2>
+                <p class="inbox-empty-subtitle">
+                  Saving your last decision for{" "}
+                  <span class="mono">{pendingUndo.task.created_by}</span>. Tap Undo below to cancel.
+                </p>
+              </div>
+            ) : sortedNeedsYou.length === 0 ? (
+              <div class="inbox-empty-card" data-testid="inbox-zero">
+                <div class="inbox-empty-icon-tile" aria-hidden="true">
+                  <IconCheck size={22} />
+                </div>
+                <h2 class="inbox-empty-title">Inbox zero — all agents unblocked</h2>
+                <p class="inbox-empty-subtitle">
+                  No open decisions waiting on <span class="mono">{api.actor}</span>.
+                  {lastResolvedText ? ` ${lastResolvedText}.` : ""}
+                </p>
+
+                {agentPulse.length > 0 && (
+                  <section class="inbox-agent-pulse-box" aria-label="Agent pulse">
+                    {agentPulse.map((ag) => (
+                      <div key={ag.id} class="inbox-agent-pulse-row">
+                        <span class={`inbox-status-dot ${ag.status}`} />
+                        <span class="mono">{ag.id}</span>
+                        <span class="inbox-agent-pulse-status">{ag.label}</span>
+                      </div>
+                    ))}
+                  </section>
+                )}
+
+                <div class="inbox-empty-links">
+                  <Link href="/projects" class="btn inbox-empty-link-btn">
+                    Projects
+                  </Link>
+                  <Link href="/" class="btn inbox-empty-link-btn">
+                    Knowledge
+                  </Link>
+                  <Link href={sleepHref()} class="btn inbox-empty-link-btn">
+                    {pendingSleepCount > 0
+                      ? `Morning brief · ${pendingSleepCount}`
+                      : "Morning brief"}
                   </Link>
                 </div>
-              )}
 
-              <div>
-                <Markdown source={selectedTask.body} conceptId={selectedTask.id} />
-              </div>
-
-              {selectedTask.result && (
-                <div class="banner banner-success">
-                  <strong>Answer / Result</strong>
-                  <div style={{ marginTop: "6px" }}>
-                    <Markdown source={selectedTask.result} conceptId={selectedTask.id} />
+                {allTasks.length === 0 && (
+                  <div class="tasks-empty-tip">
+                    Tip: import GitHub issues with{" "}
+                    <span class="mono">loredesk import --from github owner/repo</span>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
+            ) : filteredNeedsYou.length === 0 ? (
+              <div class="inbox-empty-card">
+                <h2 class="inbox-empty-title">No matching items</h2>
+                <p class="inbox-empty-subtitle">
+                  Clear the filter to see all {sortedNeedsYou.length} waiting items.
+                </p>
+                <button
+                  type="button"
+                  class="btn inbox-action-btn"
+                  onClick={() => setInboxFilter("all")}
+                >
+                  Show all ({sortedNeedsYou.length})
+                </button>
+              </div>
+            ) : (
+              <div class="inbox-list">
+                {filteredNeedsYou.map((task) => {
+                  const cached = conceptCache[task.id];
+                  const taskOpts = optionsMap.get(task.id);
+                  const kind = isApprovalTask(task, taskOpts);
+                  const { approveLabel, rejectLabel } = getApprovalActionLabels(taskOpts);
+                  const wait = formatWaitDuration(task.updated_at, task.priority, nowMs);
+                  const isDeepLinked =
+                    deepLinkedId !== undefined && matchesTaskId(task.id, deepLinkedId);
+                  const isSelected = selectedInboxTask?.id === task.id;
+                  const isReplyOpen = replyOpenId === task.id;
+                  const isExpanded = Boolean(expandedContextIds[task.id]);
+                  const draft = replyDrafts[task.id] ?? "";
+                  const taskProject = task.project ? projectMap.get(task.project) : undefined;
+                  const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
+                  const cardLinks = cached
+                    ? [...new Set(cached.links)].filter(
+                        (id) => id !== task.id && id !== task.project,
+                      )
+                    : [];
+                  const questionPreview = stripMarkdownSnippet(task.body);
+                  const quickChips = buildQuickReplyChips(cached?.extra);
+                  const canCompleteNow = task.ready && task.state !== "blocked";
 
-              {linkedMeta.length > 0 && (
-                <div class="linked-knowledge-section">
-                  <div class="section-micro-label">Linked knowledge</div>
-                  <div class="linked-chips">
+                  return (
+                    <article
+                      key={task.id}
+                      data-testid="inbox-card"
+                      data-task-id={task.id}
+                      class={`inbox-card${isSelected ? " selected" : ""}${isDeepLinked ? " deep-linked" : ""}`}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        if (target?.closest("button, textarea, input, a")) return;
+                        selectTask(task.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          selectTask(task.id);
+                        }
+                      }}
+                    >
+                      {/* Row 1: Waiting context header */}
+                      <div class="inbox-card-top">
+                        <div class="inbox-card-agent-group">
+                          <span
+                            class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
+                            aria-hidden="true"
+                          />
+                          <span class="inbox-agent-id">{task.created_by}</span>
+                          <span
+                            class={`inbox-wait-badge${wait.urgency === "warn" ? " warn" : wait.urgency === "urgent" ? " urgent" : ""}`}
+                          >
+                            {wait.label}
+                          </span>
+                          {isDeepLinked && (
+                            <span class="inbox-notif-badge" data-testid="from-notification-badge">
+                              From notification
+                            </span>
+                          )}
+                        </div>
+                        <span class="inbox-task-id">{shortTaskId(task.id)}</span>
+                      </div>
+
+                      {/* Row 2: Project & blocking context strip */}
+                      {(task.project || task.blocks || task.due) && (
+                        <div class="inbox-card-context-row">
+                          {task.project && (
+                            <span class="inbox-project-chip">
+                              {taskProject?.title ?? task.project}
+                            </span>
+                          )}
+                          {task.blocks && (
+                            <span class="inbox-blocking-chip">
+                              Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
+                              {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
+                            </span>
+                          )}
+                          {task.due && (
+                            <span class="inbox-due-chip">Due {formatDueDate(task.due, nowMs)}</span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Row 3: Question / decision prompt */}
+                      <h2 class="inbox-card-title">{task.title ?? task.id}</h2>
+
+                      {!isExpanded && questionPreview && (
+                        <p class="inbox-card-question clamped">{questionPreview}</p>
+                      )}
+
+                      {isExpanded && (
+                        <div class="inbox-context-extra">
+                          <div class="inbox-context-markdown">
+                            <Markdown source={task.body} conceptId={task.id} />
+                          </div>
+                          {cardLinks.length > 0 && (
+                            <div class="inbox-linked-chips">
+                              {cardLinks.map((linkId) => (
+                                <Link
+                                  key={linkId}
+                                  href={conceptHref(linkId)}
+                                  class="inbox-linked-chip"
+                                >
+                                  {linkId}
+                                </Link>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {!canCompleteNow && (
+                        <div class="inbox-dep-note">
+                          Waiting on dependencies before this task can be completed.
+                        </div>
+                      )}
+
+                      {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
+                      {!isReplyOpen ? (
+                        <>
+                          <button
+                            type="button"
+                            class="inbox-context-toggle"
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleExpandContext(task)}
+                          >
+                            {isExpanded ? "Hide context" : "Show context & links"}
+                          </button>
+
+                          <div class="inbox-card-actions">
+                            {kind === "approval" ? (
+                              <>
+                                <button
+                                  type="button"
+                                  class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
+                                  disabled={busy || !canCompleteNow}
+                                  onClick={() => triggerQuickAction(task, "approve", approveLabel)}
+                                >
+                                  <span>{approveLabel}</span>
+                                  <span class="inbox-kbd-hint" aria-hidden="true">
+                                    a
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn inbox-action-btn inbox-btn-grow"
+                                  disabled={busy || !canCompleteNow}
+                                  onClick={() => openInlineReply(task.id)}
+                                >
+                                  <span>Answer</span>
+                                  <span class="inbox-kbd-hint" aria-hidden="true">
+                                    r
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn inbox-action-btn inbox-btn-danger-outline"
+                                  disabled={busy || !canCompleteNow}
+                                  onClick={() => triggerQuickAction(task, "reject", rejectLabel)}
+                                >
+                                  <span>{rejectLabel}</span>
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
+                                  disabled={busy || !canCompleteNow}
+                                  onClick={() => openInlineReply(task.id)}
+                                >
+                                  <span>Answer</span>
+                                  <span class="inbox-kbd-hint" aria-hidden="true">
+                                    r
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn inbox-action-btn inbox-btn-muted-outline"
+                                  disabled={busy}
+                                  onClick={() => triggerQuickAction(task, "dismiss")}
+                                >
+                                  <span>Dismiss</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </>
+                      ) : (
+                        <div class="inbox-reply-composer" data-testid="inbox-reply-composer">
+                          <div class="inbox-quick-chips-label">Quick replies (1 tap)</div>
+                          <div class="inbox-quick-chips">
+                            {quickChips.map((chip) => {
+                              const active = draft === chip;
+                              return (
+                                <button
+                                  key={chip}
+                                  type="button"
+                                  class={`inbox-quick-chip${active ? " active" : ""}`}
+                                  aria-pressed={active}
+                                  onClick={() => {
+                                    setReplyDrafts((prev) => ({ ...prev, [task.id]: chip }));
+                                    focusReplyTextarea(task.id);
+                                  }}
+                                >
+                                  {chip}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <textarea
+                            class="inbox-reply-textarea"
+                            data-reply-textarea={task.id}
+                            aria-label={`Answer for ${task.created_by}`}
+                            placeholder={`Type your answer for ${task.created_by}…`}
+                            value={draft}
+                            disabled={busy}
+                            onInput={(e) => {
+                              const val = e.currentTarget.value;
+                              setReplyDrafts((prev) => ({ ...prev, [task.id]: val }));
+                            }}
+                            onKeyDown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                e.preventDefault();
+                                void submitInlineReply(task);
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setReplyOpenId(null);
+                              }
+                            }}
+                          />
+                          <div class="inbox-composer-footer">
+                            <button
+                              type="button"
+                              class="btn btn-primary inbox-action-btn inbox-btn-grow"
+                              disabled={busy || draft.trim() === "" || !canCompleteNow}
+                              onClick={() => void submitInlineReply(task)}
+                            >
+                              <span>Send &amp; unblock</span>
+                              <span class="inbox-kbd-hint" aria-hidden="true">
+                                ⌘↵
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              class="btn inbox-action-btn"
+                              disabled={busy}
+                              onClick={() => setReplyOpenId(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Desktop Right Context Rail (>= 1180px) */}
+          <aside class="inbox-context-rail" aria-label="Selected task context">
+            {selectedInboxTask ? (
+              <div class="inbox-rail-card">
+                <div class="inbox-rail-heading">
+                  <span>Selected context</span>
+                  <span class="mono">{shortTaskId(selectedInboxTask.id)}</span>
+                </div>
+
+                <div class="inbox-rail-body">
+                  <Markdown source={selectedInboxTask.body} conceptId={selectedInboxTask.id} />
+                </div>
+
+                {linkedMeta.length > 0 && (
+                  <div class="inbox-linked-chips">
                     {linkedMeta.map((item) => (
-                      <Link key={item.id} href={conceptHref(item.id)} class="linked-chip">
+                      <Link key={item.id} href={conceptHref(item.id)} class="inbox-linked-chip">
                         <span>{item.id}</span>
-                        {item.status === "draft" ? (
-                          <span class="badge badge-draft">draft</span>
-                        ) : (
-                          item.version !== undefined && (
-                            <span class="linked-chip-ver">v{item.version}</span>
-                          )
+                        {item.version !== undefined && (
+                          <span class="linked-chip-ver">v{item.version}</span>
                         )}
                       </Link>
                     ))}
                   </div>
-                </div>
-              )}
+                )}
 
-              {/* Rule enforcement notices */}
-              {!readOnly && !isFinished && isAssignedToOther && (
-                <div class="banner banner-warn">
-                  Assigned to <span class="mono">{selectedTask.assignee}</span> — only the assignee
-                  can claim, complete, or cancel this task.
+                <dl class="inbox-rail-dl">
+                  <dt>Requested by</dt>
+                  <dd>{selectedInboxTask.created_by}</dd>
+                  {selectedInboxTask.project && (
+                    <>
+                      <dt>Project</dt>
+                      <dd>
+                        <Link href={projectHref(selectedInboxTask.project)}>
+                          {selectedInboxProject?.title ?? selectedInboxTask.project}
+                        </Link>
+                      </dd>
+                    </>
+                  )}
+                  {selectedInboxTask.blocks && (
+                    <>
+                      <dt>Blocks</dt>
+                      <dd>
+                        <Link href={tasksHref(selectedInboxTask.blocks)}>
+                          {shortTaskId(selectedInboxTask.blocks)}
+                          {selectedInboxBlocked?.title ? ` · ${selectedInboxBlocked.title}` : ""}
+                        </Link>
+                      </dd>
+                    </>
+                  )}
+                  <dt>Deep link</dt>
+                  <dd>{tasksHref(selectedInboxTask.id)}</dd>
+                </dl>
+
+                <div class="inbox-rail-actions">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onClick={() => void handleCopyDeepLink(selectedInboxTask.id)}
+                  >
+                    {copiedLinkId === selectedInboxTask.id ? "Copied link" : "Copy deep link"}
+                  </button>
+                  <Link href={conceptHref(selectedInboxTask.id)} class="btn btn-ghost btn-sm">
+                    Open concept
+                  </Link>
                 </div>
-              )}
-              {!readOnly && !isFinished && !isAssignedToOther && isClaimedByOther && (
-                <div class="banner banner-warn">
-                  Currently claimed by <span class="mono">{selectedTask.lease_owner}</span>.
-                </div>
-              )}
-              {!isFinished && !selectedTask.ready && (
-                <div class="banner banner-warn">
-                  Waiting on unfinished dependencies:{" "}
-                  {selectedTask.depends_on.map((dep, idx) => (
-                    <span key={dep}>
-                      {idx > 0 ? ", " : ""}
-                      <Link href={conceptHref(dep)} class="mono">
-                        {dep}
-                      </Link>
-                    </span>
+
+                {events.length > 0 && (
+                  <div class="inbox-rail-activity">
+                    <div class="inbox-rail-heading">Activity</div>
+                    <div class="inbox-rail-activity-list">
+                      {events.slice(0, 6).map((ev) => (
+                        <div key={ev.seq} class="inbox-rail-activity-row">
+                          <span class="inbox-rail-activity-text">
+                            <span class="mono">{ev.actor ?? "system"}</span> {describeEvent(ev)}
+                          </span>
+                          <span class="inbox-rail-activity-time">{formatClockTime(ev.at)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div class="inbox-rail-card">
+                <div class="inbox-rail-heading">Queue status</div>
+                <dl class="inbox-rail-dl">
+                  <dt>Waiting</dt>
+                  <dd>0</dd>
+                  <dt>Blocking</dt>
+                  <dd>0</dd>
+                  <dt>Agents</dt>
+                  <dd>{agentPulse.length}</dd>
+                </dl>
+              </div>
+            )}
+
+            {agentPulse.length > 0 && (
+              <div class="inbox-rail-card">
+                <div class="inbox-rail-heading">Agent pulse</div>
+                <div class="inbox-rail-agents">
+                  {agentPulse.map((ag) => (
+                    <div key={ag.id} class="inbox-agent-pulse-row">
+                      <span class={`inbox-status-dot ${ag.status}`} />
+                      <span class="mono">{ag.id}</span>
+                      <span class="inbox-agent-pulse-status">{ag.label}</span>
+                    </div>
                   ))}
                 </div>
-              )}
+              </div>
+            )}
 
-              {/* Decision card */}
-              {!readOnly && !isFinished && (
-                <form class="decision-card" onSubmit={handleAnswerSubmit}>
-                  <div class="decision-heading">Your decision</div>
-
-                  <div class="decision-options">
-                    {decisionOptions.map((opt) => {
-                      const active = selectedOption === opt;
-                      return (
-                        <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
-                          <input
-                            type="radio"
-                            name="task-decision"
-                            class="decision-radio-native"
-                            value={opt}
-                            checked={active}
-                            disabled={busy}
-                            onChange={() => setSelectedOption(opt)}
-                          />
-                          <span class="decision-radio" aria-hidden="true" />
-                          <span>{opt}</span>
-                        </label>
-                      );
-                    })}
+            <div class="inbox-rail-card">
+              <div class="inbox-rail-heading">Keyboard shortcuts</div>
+              <dl class="inbox-shortcut-grid">
+                <dt>j / k</dt>
+                <dd>Next / previous card</dd>
+                <dt>a</dt>
+                <dd>1-tap approve</dd>
+                <dt>r</dt>
+                <dd>Open inline reply</dd>
+                <dt>x</dt>
+                <dd>Reject / dismiss</dd>
+                <dt>⌘↵</dt>
+                <dd>Send &amp; unblock</dd>
+                <dt>Esc</dt>
+                <dd>Close reply</dd>
+                <dt>z</dt>
+                <dd>Undo last action</dd>
+              </dl>
+            </div>
+          </aside>
+        </div>
+      ) : (
+        <div class="tasks-split">
+          {/* Left column: task cards */}
+          <div class="tasks-list-col">
+            {loading ? (
+              <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
+                <TurningPages mode="loop" size={24} />
+                <span>Loading tasks...</span>
+              </div>
+            ) : loadError ? (
+              <div
+                class="banner banner-error"
+                role="alert"
+                data-testid="tasks-load-error"
+                style={{ margin: "4px" }}
+              >
+                Could not load tasks. {loadError}
+              </div>
+            ) : tabTasks.length === 0 ? (
+              <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
+                <div>No tasks in this view.</div>
+                {!readOnly && allTasks.length === 0 && (
+                  <div class="tasks-empty-tip">
+                    Tip: import GitHub issues with{" "}
+                    <span class="mono">loredesk import --from github owner/repo</span>
                   </div>
-
-                  <div class="field" style={{ marginBottom: 0 }}>
-                    <label for="task-answer-input">Note for the agent</label>
-                    <textarea
-                      id="task-answer-input"
-                      class="textarea"
-                      style={{ minHeight: "64px" }}
-                      placeholder="Add context or instructions for the agent..."
-                      value={noteText}
-                      disabled={
-                        busy ||
-                        !canCompleteOrCancel ||
-                        selectedTask.state === "blocked" ||
-                        !selectedTask.ready
-                      }
-                      onInput={(e) => setNoteText(e.currentTarget.value)}
-                      onKeyDown={(e) => {
-                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                          e.preventDefault();
-                          void submitAnswer();
-                        }
-                      }}
-                    />
-                  </div>
-
-                  <div class="decision-footer">
-                    <div class="decision-actions">
-                      <button
-                        type="submit"
-                        class="btn btn-primary"
-                        disabled={busy || !canSubmitDecision}
-                      >
-                        Send answer
-                      </button>
-                      <button
-                        type="button"
-                        class="btn"
-                        disabled={busy}
-                        onClick={() => setShowReassign((v) => !v)}
-                      >
-                        Reassign
-                      </button>
-                      {selectedTask.state === "open" && canClaim && (
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          disabled={busy}
-                          onClick={handleClaim}
-                        >
-                          Claim
-                        </button>
-                      )}
-                      {isClaimedByMe && (
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          disabled={busy}
-                          onClick={handleRelease}
-                        >
-                          Release claim
-                        </button>
-                      )}
-                      {canCompleteOrCancel && (
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          style={{ color: "var(--danger)" }}
-                          disabled={busy}
-                          onClick={handleCancel}
-                        >
-                          Cancel task
-                        </button>
-                      )}
+                )}
+              </div>
+            ) : (
+              tabTasks.map((t) => {
+                const pill = priorityPillInfo(t);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    class={`task-card${selectedTask?.id === t.id ? " selected" : ""}`}
+                    onClick={() => selectTask(t.id)}
+                  >
+                    <div class="task-card-top">
+                      <span class="task-card-top-left">
+                        <span class={pill.cls}>{pill.label}</span>
+                        <span class="task-card-id">{shortTaskId(t.id)}</span>
+                      </span>
+                      <span class="task-card-time">{formatListTime(t.updated_at, nowMs)}</span>
                     </div>
-                    <span class="decision-hint">
-                      {selectedTask.blocks && (
+                    <div class="task-card-title">{t.title ?? t.id}</div>
+                    <div class="task-card-meta">
+                      <span class="task-card-creator">{t.created_by}</span>
+                      {t.blocks && (
                         <>
-                          <span class="decision-hint-text">
-                            Unblocks {shortTaskId(selectedTask.blocks)}
-                          </span>
-                          <span class="decision-hint-sep" aria-hidden="true">
-                            ·
-                          </span>
+                          <span>·</span>
+                          <span>blocks 1 task</span>
                         </>
                       )}
-                      <span class="kbd-group" title="Shortcut: ⌘ + Enter">
-                        <kbd class="kbd-chip">⌘</kbd>
-                        <kbd class="kbd-chip">Enter</kbd>
+                      {t.due && (
+                        <>
+                          <span>·</span>
+                          <span>due {formatDueDate(t.due, nowMs)}</span>
+                        </>
+                      )}
+                      {!t.ready && t.state === "open" && (
+                        <>
+                          <span>·</span>
+                          <span>waiting</span>
+                        </>
+                      )}
+                      {t.state !== "open" && (
+                        <>
+                          <span>·</span>
+                          <span>{t.state}</span>
+                        </>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {/* Right column: selected task detail */}
+          <div class="task-detail-col">
+            {!selectedTask ? (
+              <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
+                {readOnly
+                  ? "Select a task to inspect its details and activity."
+                  : "Select a task to inspect, answer, comment, or reassign."}
+              </div>
+            ) : (
+              <div class="task-detail-inner">
+                {showDeepLinkResolvedBanner && (
+                  <div
+                    class="inbox-resolved-banner"
+                    role="status"
+                    data-testid="deep-link-resolved-banner"
+                  >
+                    <IconCheck size={15} />
+                    <span>{formatResolvedBanner(selectedTask, nowMs)}</span>
+                  </div>
+                )}
+
+                <div class="task-detail-crumb">
+                  <div class="row" style={{ gap: "6px" }}>
+                    <span class="mono">{selectedTask.id}</span>
+                    {selectedTask.project && (
+                      <>
+                        <span>·</span>
+                        <Link href={projectHref(selectedTask.project)}>
+                          {projectRecord?.title ?? selectedTask.project}
+                        </Link>
+                      </>
+                    )}
+                    <span>·</span>
+                    <span>{capitalize(selectedTask.kind)}</span>
+                  </div>
+                  <Link href={conceptHref(selectedTask.id)} class="btn btn-ghost btn-sm">
+                    Open concept
+                  </Link>
+                </div>
+
+                <h2 class="task-detail-title">{selectedTask.title ?? selectedTask.id}</h2>
+
+                <div class="chip-row">
+                  <span class="meta-chip">
+                    <span class="meta-chip-label">State</span>
+                    <strong>{capitalize(selectedTask.state)}</strong>
+                  </span>
+                  <span class="meta-chip">
+                    <span class="meta-chip-label">Assignee</span>
+                    <strong class={selectedTask.assignee === api.actor ? "" : "mono"}>
+                      {selectedTask.assignee === api.actor
+                        ? "You"
+                        : (selectedTask.assignee ?? "Anyone")}
+                    </strong>
+                  </span>
+                  {selectedTask.due && (
+                    <span class="meta-chip">
+                      <span class="meta-chip-label">Due</span>
+                      <strong>{formatDueDate(selectedTask.due, nowMs)}</strong>
+                    </span>
+                  )}
+                  <span class="meta-chip">
+                    <span class="meta-chip-label">Created by</span>
+                    <strong
+                      class="mono"
+                      style={
+                        selectedTask.created_by.startsWith("agent:")
+                          ? { color: "var(--accent-text)" }
+                          : undefined
+                      }
+                    >
+                      {selectedTask.created_by}
+                    </strong>
+                  </span>
+                  {selectedTask.lease_owner && selectedTask.state === "claimed" && (
+                    <span class="meta-chip">
+                      <span class="meta-chip-label">Lease</span>
+                      <strong class="mono">{selectedTask.lease_owner}</strong>
+                    </span>
+                  )}
+                </div>
+
+                {selectedTask.blocks && (
+                  <div class="blocking-callout">
+                    <span class="blocking-callout-left">
+                      <IconClockAlert size={16} />
+                      <span>
+                        <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
+                        {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is
+                        blocked until you answer.
                       </span>
                     </span>
+                    <Link href={tasksHref(selectedTask.blocks)} class="blocking-callout-id">
+                      {shortTaskId(selectedTask.blocks)}
+                    </Link>
                   </div>
+                )}
 
-                  {showReassign && (
-                    <div
-                      class="row"
-                      style={{
-                        borderTop: "1px solid var(--border)",
-                        paddingTop: "12px",
-                        flexWrap: "nowrap",
-                      }}
-                    >
-                      <input
-                        id="task-reassign-input"
-                        class="input mono"
-                        list="loredesk-actors-list"
-                        placeholder="human:patryk or agent:sales"
-                        value={reassignTo}
-                        disabled={busy}
-                        onInput={(e) => setReassignTo(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
-                          }
-                        }}
-                      />
-                      <datalist id="loredesk-actors-list">
-                        {actors.map((a) => (
-                          <option key={a.id} value={a.id} />
-                        ))}
-                      </datalist>
-                      <button
-                        type="button"
-                        class="btn btn-primary"
-                        disabled={busy || reassignTo.trim() === ""}
-                        onClick={(e) =>
-                          void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
-                        }
-                      >
-                        Apply
-                      </button>
+                <div>
+                  <Markdown source={selectedTask.body} conceptId={selectedTask.id} />
+                </div>
+
+                {selectedTask.result && (
+                  <div class="banner banner-success">
+                    <strong>Answer / Result</strong>
+                    <div style={{ marginTop: "6px" }}>
+                      <Markdown source={selectedTask.result} conceptId={selectedTask.id} />
                     </div>
-                  )}
-                </form>
-              )}
+                  </div>
+                )}
 
-              {/* Activity & Comment */}
-              <div class="activity-section">
-                <div class="section-micro-label">Activity</div>
-                {eventsError ? (
-                  <div class="banner banner-error" role="alert" data-testid="task-events-error">
-                    Could not load activity. {eventsError}
+                {linkedMeta.length > 0 && (
+                  <div class="linked-knowledge-section">
+                    <div class="section-micro-label">Linked knowledge</div>
+                    <div class="linked-chips">
+                      {linkedMeta.map((item) => (
+                        <Link key={item.id} href={conceptHref(item.id)} class="linked-chip">
+                          <span>{item.id}</span>
+                          {item.status === "draft" ? (
+                            <span class="badge badge-draft">draft</span>
+                          ) : (
+                            item.version !== undefined && (
+                              <span class="linked-chip-ver">v{item.version}</span>
+                            )
+                          )}
+                        </Link>
+                      ))}
+                    </div>
                   </div>
-                ) : events.length === 0 ? (
-                  <div class="muted" style={{ fontSize: "12.5px" }}>
-                    No recorded activity yet.
+                )}
+
+                {/* Rule enforcement notices */}
+                {!readOnly && !isFinished && isAssignedToOther && (
+                  <div class="banner banner-warn">
+                    Assigned to <span class="mono">{selectedTask.assignee}</span> — only the
+                    assignee can claim, complete, or cancel this task.
                   </div>
-                ) : (
-                  <div class="activity-list">
-                    {events.map((ev) => (
-                      <div key={ev.seq} class="activity-row">
-                        <span class="activity-left">
-                          <span
-                            class={`activity-dot${ev.kind === "task.created" || ev.kind === "task.done" ? " activity-dot-accent" : ""}`}
-                          />
-                          <span>
-                            <span
-                              class="mono"
-                              style={{
-                                color: ev.actor?.startsWith("agent:")
-                                  ? "var(--accent-text)"
-                                  : "var(--text)",
-                              }}
-                            >
-                              {ev.actor ?? "system"}
-                            </span>{" "}
-                            {describeEvent(ev)}
-                          </span>
-                        </span>
-                        <span class="activity-time">{formatClockTime(ev.at)}</span>
-                      </div>
+                )}
+                {!readOnly && !isFinished && !isAssignedToOther && isClaimedByOther && (
+                  <div class="banner banner-warn">
+                    Currently claimed by <span class="mono">{selectedTask.lease_owner}</span>.
+                  </div>
+                )}
+                {!isFinished && !selectedTask.ready && (
+                  <div class="banner banner-warn">
+                    Waiting on unfinished dependencies:{" "}
+                    {selectedTask.depends_on.map((dep, idx) => (
+                      <span key={dep}>
+                        {idx > 0 ? ", " : ""}
+                        <Link href={conceptHref(dep)} class="mono">
+                          {dep}
+                        </Link>
+                      </span>
                     ))}
                   </div>
                 )}
 
-                {!readOnly && (
-                  <form
-                    class="row"
-                    style={{ marginTop: "8px", flexWrap: "nowrap" }}
-                    onSubmit={handleComment}
-                  >
-                    <input
-                      id="task-comment-input"
-                      class="input"
-                      placeholder="Add a comment..."
-                      aria-label="Add a comment"
-                      value={commentText}
-                      disabled={busy}
-                      onInput={(e) => setCommentText(e.currentTarget.value)}
-                    />
-                    <button type="submit" class="btn" disabled={busy || commentText.trim() === ""}>
-                      Comment
-                    </button>
+                {/* Decision card */}
+                {!readOnly && !isFinished && (
+                  <form class="decision-card" onSubmit={handleAnswerSubmit}>
+                    <div class="decision-heading">Your decision</div>
+
+                    <div class="decision-options">
+                      {decisionOptions.map((opt) => {
+                        const active = selectedOption === opt;
+                        return (
+                          <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
+                            <input
+                              type="radio"
+                              name="task-decision"
+                              class="decision-radio-native"
+                              value={opt}
+                              checked={active}
+                              disabled={busy}
+                              onChange={() => setSelectedOption(opt)}
+                            />
+                            <span class="decision-radio" aria-hidden="true" />
+                            <span>{opt}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    <div class="field" style={{ marginBottom: 0 }}>
+                      <label for="task-answer-input">Note for the agent</label>
+                      <textarea
+                        id="task-answer-input"
+                        class="textarea"
+                        style={{ minHeight: "64px" }}
+                        placeholder="Add context or instructions for the agent..."
+                        value={noteText}
+                        disabled={
+                          busy ||
+                          !canCompleteOrCancel ||
+                          selectedTask.state === "blocked" ||
+                          !selectedTask.ready
+                        }
+                        onInput={(e) => setNoteText(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                            e.preventDefault();
+                            void submitAnswer();
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <div class="decision-footer">
+                      <div class="decision-actions">
+                        <button
+                          type="submit"
+                          class="btn btn-primary"
+                          disabled={busy || !canSubmitDecision}
+                        >
+                          Send answer
+                        </button>
+                        <button
+                          type="button"
+                          class="btn"
+                          disabled={busy}
+                          onClick={() => setShowReassign((v) => !v)}
+                        >
+                          Reassign
+                        </button>
+                        {selectedTask.state === "open" && canClaim && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            disabled={busy}
+                            onClick={handleClaim}
+                          >
+                            Claim
+                          </button>
+                        )}
+                        {isClaimedByMe && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            disabled={busy}
+                            onClick={handleRelease}
+                          >
+                            Release claim
+                          </button>
+                        )}
+                        {canCompleteOrCancel && (
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            style={{ color: "var(--danger)" }}
+                            disabled={busy}
+                            onClick={handleCancel}
+                          >
+                            Cancel task
+                          </button>
+                        )}
+                      </div>
+                      <span class="decision-hint">
+                        {selectedTask.blocks && (
+                          <>
+                            <span class="decision-hint-text">
+                              Unblocks {shortTaskId(selectedTask.blocks)}
+                            </span>
+                            <span class="decision-hint-sep" aria-hidden="true">
+                              ·
+                            </span>
+                          </>
+                        )}
+                        <span class="kbd-group" title="Shortcut: ⌘ + Enter">
+                          <kbd class="kbd-chip">⌘</kbd>
+                          <kbd class="kbd-chip">Enter</kbd>
+                        </span>
+                      </span>
+                    </div>
+
+                    {showReassign && (
+                      <div
+                        class="row"
+                        style={{
+                          borderTop: "1px solid var(--border)",
+                          paddingTop: "12px",
+                          flexWrap: "nowrap",
+                        }}
+                      >
+                        <input
+                          id="task-reassign-input"
+                          class="input mono"
+                          list="loredesk-actors-list"
+                          placeholder="human:patryk or agent:sales"
+                          value={reassignTo}
+                          disabled={busy}
+                          onInput={(e) => setReassignTo(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
+                            }
+                          }}
+                        />
+                        <datalist id="loredesk-actors-list">
+                          {actors.map((a) => (
+                            <option key={a.id} value={a.id} />
+                          ))}
+                        </datalist>
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          disabled={busy || reassignTo.trim() === ""}
+                          onClick={(e) =>
+                            void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
+                          }
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    )}
                   </form>
                 )}
+
+                {/* Activity & Comment */}
+                <div class="activity-section">
+                  <div class="section-micro-label">Activity</div>
+                  {eventsError ? (
+                    <div class="banner banner-error" role="alert" data-testid="task-events-error">
+                      Could not load activity. {eventsError}
+                    </div>
+                  ) : events.length === 0 ? (
+                    <div class="muted" style={{ fontSize: "12.5px" }}>
+                      No recorded activity yet.
+                    </div>
+                  ) : (
+                    <div class="activity-list">
+                      {events.map((ev) => (
+                        <div key={ev.seq} class="activity-row">
+                          <span class="activity-left">
+                            <span
+                              class={`activity-dot${ev.kind === "task.created" || ev.kind === "task.done" ? " activity-dot-accent" : ""}`}
+                            />
+                            <span>
+                              <span
+                                class="mono"
+                                style={{
+                                  color: ev.actor?.startsWith("agent:")
+                                    ? "var(--accent-text)"
+                                    : "var(--text)",
+                                }}
+                              >
+                                {ev.actor ?? "system"}
+                              </span>{" "}
+                              {describeEvent(ev)}
+                            </span>
+                          </span>
+                          <span class="activity-time">{formatClockTime(ev.at)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!readOnly && (
+                    <form
+                      class="row"
+                      style={{ marginTop: "8px", flexWrap: "nowrap" }}
+                      onSubmit={handleComment}
+                    >
+                      <input
+                        id="task-comment-input"
+                        class="input"
+                        placeholder="Add a comment..."
+                        aria-label="Add a comment"
+                        value={commentText}
+                        disabled={busy}
+                        onInput={(e) => setCommentText(e.currentTarget.value)}
+                      />
+                      <button
+                        type="submit"
+                        class="btn"
+                        disabled={busy || commentText.trim() === ""}
+                      >
+                        Comment
+                      </button>
+                    </form>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Flat inline Undo / Confirmation Toast (0 box-shadow, 0 gradient) */}
+      {activeToastMessage && (
+        <div
+          class={`inbox-undo-toast${pendingUndo?.tone === "muted" ? " tone-muted" : ""}`}
+          role="status"
+          aria-live="polite"
+          data-testid="inbox-toast"
+        >
+          <div class="inbox-toast-left">
+            <span class="inbox-toast-icon" aria-hidden="true">
+              <IconCheck size={16} />
+            </span>
+            <span class="inbox-toast-text">{activeToastMessage}</span>
+          </div>
+          {pendingUndo && (
+            <button
+              type="button"
+              class="inbox-toast-undo-btn"
+              data-testid="inbox-undo-btn"
+              onClick={handleUndo}
+            >
+              Undo
+            </button>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

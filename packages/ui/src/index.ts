@@ -24,6 +24,25 @@ export {
   type SigmaNodeAttributes,
 } from "./lib/graph-layout.js";
 export {
+  type AgentPulseItem,
+  buildQuickReplyChips,
+  DEFAULT_QUICK_REPLY_CHIPS,
+  deriveAgentPulse,
+  extractTaskOptions,
+  filterInboxTasks,
+  findTaskById,
+  formatResolvedBanner,
+  formatWaitDuration,
+  getApprovalActionLabels,
+  type InboxFilter,
+  type InboxTaskKind,
+  isApprovalTask,
+  matchesTaskId,
+  sortInboxTasks,
+  type WaitDurationInfo,
+  type WaitUrgency,
+} from "./lib/mobile-inbox.js";
+export {
   copyTextToClipboard,
   IMPORT_COMMAND_VARIANTS,
   type ImportCommandVariant,
@@ -76,6 +95,7 @@ export {
 } from "./lib/project-planning.js";
 export {
   conceptHref,
+  inboxHref,
   parseRoute,
   projectHref,
   type Route,
