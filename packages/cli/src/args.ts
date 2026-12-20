@@ -89,6 +89,22 @@ export interface ParsedCli {
     eventDays: number | undefined;
     archiveDir: string | undefined;
     archiveFile: string | undefined;
+    actor: string | undefined;
+    desk: string | undefined;
+    provider: string | undefined;
+    model: string | undefined;
+    baseUrl: string | undefined;
+    apiKey: string | undefined;
+    focus: string | undefined;
+    maxItems: number | undefined;
+    maxCost: number | undefined;
+    maxTokens: number | undefined;
+    timeoutMs: number | undefined;
+    maxResponseBytes: number | undefined;
+    rules: string | undefined;
+    interval: string | undefined;
+    watch: boolean;
+    once: boolean;
   };
 }
 
@@ -260,6 +276,35 @@ function parseCommaTagsFlag(raw: string | undefined): string[] | undefined {
   return tags;
 }
 
+function parseOptionalSleeperIntFlag(
+  flagName: string,
+  raw: string | undefined,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} value: '${raw}' (expected positive integer >= 1)`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Invalid ${flagName} value: '${raw}' (expected positive integer >= 1)`);
+  }
+  return value;
+}
+
+function parseOptionalSleeperNumberFlag(
+  flagName: string,
+  raw: string | undefined,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const value = Number(trimmed);
+  if (trimmed === "" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`Invalid ${flagName} value: '${raw}' (expected non-negative number)`);
+  }
+  return value;
+}
+
 function parseAuthFlag(raw: string | undefined): "local" | "token" | "public-read" | undefined {
   if (raw === undefined) return undefined;
   const normalized = raw.trim().toLowerCase();
@@ -306,6 +351,20 @@ const STRING_OPTION_NAMES = new Set([
   "archive-dir",
   "archive-file",
   "client",
+  "actor",
+  "desk",
+  "provider",
+  "model",
+  "base-url",
+  "api-key",
+  "focus",
+  "max-items",
+  "max-cost",
+  "max-tokens",
+  "timeout-ms",
+  "max-response-bytes",
+  "rules",
+  "interval",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -403,6 +462,22 @@ function parseRawArgs(argv: readonly string[]) {
         "event-days": { type: "string" },
         "archive-dir": { type: "string" },
         "archive-file": { type: "string" },
+        actor: { type: "string" },
+        desk: { type: "string" },
+        provider: { type: "string" },
+        model: { type: "string" },
+        "base-url": { type: "string" },
+        "api-key": { type: "string" },
+        focus: { type: "string" },
+        "max-items": { type: "string" },
+        "max-cost": { type: "string" },
+        "max-tokens": { type: "string" },
+        "timeout-ms": { type: "string" },
+        "max-response-bytes": { type: "string" },
+        rules: { type: "string" },
+        interval: { type: "string" },
+        watch: { type: "boolean", default: false },
+        once: { type: "boolean", default: false },
       },
     });
   } catch (error) {
@@ -545,6 +620,25 @@ export function parseCliArgs(
       eventDays: parseStrictPositiveIntFlag("--event-days", values["event-days"]),
       archiveDir: values["archive-dir"],
       archiveFile: values["archive-file"],
+      actor: values.actor,
+      desk: values.desk,
+      provider: values.provider,
+      model: values.model,
+      baseUrl: values["base-url"],
+      apiKey: values["api-key"],
+      focus: values.focus,
+      maxItems: parseOptionalSleeperIntFlag("--max-items", values["max-items"]),
+      maxCost: parseOptionalSleeperNumberFlag("--max-cost", values["max-cost"]),
+      maxTokens: parseOptionalSleeperIntFlag("--max-tokens", values["max-tokens"]),
+      timeoutMs: parseOptionalSleeperIntFlag("--timeout-ms", values["timeout-ms"]),
+      maxResponseBytes: parseOptionalSleeperIntFlag(
+        "--max-response-bytes",
+        values["max-response-bytes"],
+      ),
+      rules: values.rules,
+      interval: values.interval,
+      watch: values.watch,
+      once: values.once,
     },
   };
 }

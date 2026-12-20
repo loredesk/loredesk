@@ -23,6 +23,7 @@ import {
   LoredeskError,
   openDesk,
   parseActorId,
+  parseSleepDuration,
   type RetentionStatus,
   type RetentionSummary,
   readDeskIdFromFile,
@@ -43,6 +44,19 @@ import {
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
+import {
+  collectSleeperSecrets,
+  createHttpDeskAdapter,
+  createLocalDeskAdapter,
+  createSleeperHttpClient,
+  formatSleeperRunReport,
+  redactSleeperSecrets,
+  resolveProviderConfig,
+  runSleepCycle,
+  SleeperConfigError,
+  SleeperProviderError,
+  startSleeperLoop,
+} from "loredesk-sleeper";
 import { type CliConfig, type ParsedCli, parseCliArgs } from "./args.js";
 import {
   buildLocalConnectOutput,
@@ -164,6 +178,7 @@ export function formatHelp(): string {
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
     "  loredesk tag <name>           Tag the current state",
     "  loredesk sleep --status       Show recent sleeps, running sleep, triggers, and next due",
+    "  loredesk sleep run            Run loredesk-sleeper consolidation (--provider, --model, --focus, --dry-run, --json)",
     "  loredesk retention [status]   Show history retention & events archive config and last run",
     "  loredesk retention enable     Enable retention (--version-days, --event-days, --archive-dir)",
     "  loredesk retention disable    Disable history retention",
@@ -2466,13 +2481,141 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       }
 
       case "sleep": {
-        if (config.url !== undefined) {
+        const subcommand = positionals[0];
+        if (subcommand === "run") {
+          if (positionals.length > 1 || flags.status) {
+            throw new Error(
+              "Usage: loredesk sleep run [--db <path> | --url/--desk <url>] [--actor/--as <actor>] [--token <token>] [--provider <name>] [--model <id>] [--base-url <url>] [--api-key <key>] [--focus <passes>] [--max-items <n>] [--max-cost <usd>] [--max-tokens <n>] [--timeout-ms <ms>] [--max-response-bytes <n>] [--rules <path>] [--sleep-reads-scratch] [--dry-run] [--once | --watch | --interval <dur>] [--json]",
+            );
+          }
+
+          const remoteUrl = flags.desk ?? config.url;
+          const sleeperSecrets = collectSleeperSecrets(
+            {
+              apiKey: flags.apiKey,
+              token: config.token,
+              baseUrl: flags.baseUrl,
+              deskUrl: remoteUrl,
+            },
+            env,
+          );
+
+          const providerOptions = {
+            provider: flags.provider,
+            model: flags.model,
+            baseUrl: flags.baseUrl,
+            apiKey: flags.apiKey,
+            timeoutMs: flags.timeoutMs,
+            maxResponseBytes: flags.maxResponseBytes,
+          };
+
+          // Validate provider configuration BEFORE touching the desk or opening a sleep.
+          resolveProviderConfig(providerOptions, env);
+
+          const intervalMs =
+            flags.interval !== undefined ? parseSleepDuration(flags.interval) : undefined;
+          const rulesText =
+            flags.rules !== undefined ? await readFile(flags.rules, "utf8") : undefined;
+
+          const sleeperActor =
+            flags.actor ??
+            config.actor ??
+            env.LOREDESK_ACTOR ??
+            env.LOREDESK_AS ??
+            "agent:loredesk-sleeper";
+
+          const executeWithAdapter = async (
+            adapter: ReturnType<typeof createLocalDeskAdapter>,
+          ): Promise<number> => {
+            const cycleOptions = {
+              adapter,
+              providerOptions,
+              env,
+              ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+              focus: flags.focus,
+              maxItems: flags.maxItems,
+              maxCostUsd: flags.maxCost,
+              maxTokens: flags.maxTokens,
+              maxOps: config.sleep.maxOps,
+              dryRun: flags.dryRun,
+              rulesText,
+              signal: io.signal,
+              extraSecrets: sleeperSecrets,
+            };
+
+            const isLoopMode = !flags.once && (flags.watch || intervalMs !== undefined);
+            if (isLoopMode) {
+              const handle = startSleeperLoop({
+                ...cycleOptions,
+                watch: flags.watch,
+                intervalMs,
+                onResult: (result) => {
+                  if (flags.json) {
+                    io.stdout(`${JSON.stringify(result)}\n`);
+                  } else {
+                    io.stdout(formatSleeperRunReport(result));
+                  }
+                },
+                onError: (err) => {
+                  io.stderr(`error: ${redactSleeperSecrets(err.message, sleeperSecrets)}\n`);
+                },
+              });
+              await handle.done;
+              return 0;
+            }
+
+            const result = await runSleepCycle(cycleOptions);
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            } else {
+              io.stdout(formatSleeperRunReport(result));
+            }
+            return 0;
+          };
+
+          if (remoteUrl !== undefined) {
+            const client = createSleeperHttpClient({
+              baseUrl: remoteUrl,
+              token: config.token,
+              actor: config.token === undefined ? sleeperActor : undefined,
+              fetch: io.fetch,
+              secrets: sleeperSecrets,
+            });
+            return await executeWithAdapter(createHttpDeskAdapter(client));
+          }
+
+          assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+          const embeddingProvider = createEmbeddingProviderFromEnv(env);
+          const desk = await openDesk({
+            path: config.dbPath,
+            agentWrites: config.agentWrites,
+            sleep: config.sleep,
+            ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
+          });
+          try {
+            const hasSleeperRole = await desk.actors.hasRole(sleeperActor, "sleeper");
+            if (!hasSleeperRole) {
+              throw new LoredeskError(
+                "NOT_SLEEPER",
+                `Actor '${sleeperActor}' does not have the 'sleeper' role. Grant it with:\n  loredesk actor add ${sleeperActor} --role sleeper\nor:\n  loredesk actor role grant ${sleeperActor} sleeper`,
+                { actor: sleeperActor },
+              );
+            }
+            return await executeWithAdapter(createLocalDeskAdapter(desk, sleeperActor));
+          } finally {
+            await desk.close();
+          }
+        }
+
+        if (config.url !== undefined || flags.desk !== undefined) {
           throw new Error(
             "Sleep status can only be inspected on the desk host with --db; --url is not supported",
           );
         }
         if (!flags.status || positionals.length > 0) {
-          throw new Error("Usage: loredesk sleep --status [--db <path>] [--json]");
+          throw new Error(
+            "Usage: loredesk sleep --status [--db <path>] [--json] | loredesk sleep run [options]",
+          );
         }
         await runWithDesk(config, async (desk) => {
           const status = await desk.sleep.getStatus();
@@ -2664,11 +2807,47 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       parsedCommand === "doctor" ||
       argv.includes("status") ||
       argv.includes("doctor");
-    const sanitize = (msg: string) =>
-      isDiagnostics
+    const isSleep = parsedCommand === "sleep" || argv.includes("sleep");
+    const sleeperSecrets = isSleep
+      ? collectSleeperSecrets(
+          {
+            token: parsedConfig?.token,
+            url: parsedConfig?.url,
+          },
+          env,
+        )
+      : [];
+    // Also grab raw --api-key / --base-url / --token / --desk values from argv in case parsing failed mid-way.
+    if (isSleep) {
+      for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i] ?? "";
+        for (const flag of ["--api-key", "--base-url", "--token", "--desk", "--url"]) {
+          if (arg === flag && argv[i + 1]) {
+            sleeperSecrets.push(
+              ...collectSleeperSecrets({ apiKey: argv[i + 1], baseUrl: argv[i + 1] }),
+            );
+          } else if (arg.startsWith(`${flag}=`)) {
+            const val = arg.slice(flag.length + 1);
+            sleeperSecrets.push(...collectSleeperSecrets({ apiKey: val, baseUrl: val }));
+          }
+        }
+      }
+    }
+    const sanitize = (msg: string) => {
+      let out = isDiagnostics
         ? redactDiagnosticSecrets(msg, collectDiagnosticSecrets(parsedConfig, env))
         : msg;
-    if (isLoredeskError(error) || error instanceof LoredeskClientError) {
+      if (isSleep) {
+        out = redactSleeperSecrets(out, sleeperSecrets);
+      }
+      return out;
+    };
+    if (
+      isLoredeskError(error) ||
+      error instanceof LoredeskClientError ||
+      error instanceof SleeperConfigError ||
+      error instanceof SleeperProviderError
+    ) {
       io.stderr(`error [${error.code}]: ${sanitize(error.message)}\n`);
     } else if (error instanceof Error) {
       io.stderr(`error: ${sanitize(error.message)}\n`);

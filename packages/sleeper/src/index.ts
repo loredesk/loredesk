@@ -1,2 +1,69 @@
-/** Placeholder for loredesk-sleeper; replaced by later milestones. */
 export const packageName = "loredesk-sleeper";
+
+export {
+  formatSleeperRunReport,
+  runSleeperCli,
+  type SleeperCliIo,
+  sleeperHelpText,
+} from "./cli.js";
+export {
+  deterministicProposalId,
+  type PassExecutionContext,
+  type PassExecutionResult,
+  parseStrictJsonObject,
+  runSleeperPass,
+  SLEEPER_PASSES,
+  type SleeperPassName,
+  type SleeperPassStats,
+} from "./passes.js";
+export {
+  type CreateLlmProviderOptions,
+  createLlmProvider,
+  DEFAULT_BASE_URLS,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  DEFAULT_MODELS,
+  DEFAULT_PROVIDER_TIMEOUT_MS,
+  estimateUsageCostUsd,
+  type LlmCompletionRequest,
+  type LlmCompletionResponse,
+  type LlmProvider,
+  type LlmUsage,
+  MAX_MAX_RESPONSE_BYTES,
+  MAX_PROVIDER_TIMEOUT_MS,
+  MIN_MAX_RESPONSE_BYTES,
+  MIN_PROVIDER_TIMEOUT_MS,
+  type ResolvedProviderConfig,
+  type ResolveProviderOptions,
+  resolveProviderConfig,
+  SLEEPER_PROVIDERS,
+  SleeperConfigError,
+  type SleeperConfigErrorCode,
+  SleeperProviderError,
+  type SleeperProviderErrorCode,
+  type SleeperProviderKind,
+  validateProviderBaseUrl,
+} from "./provider.js";
+export {
+  collectSleeperSecrets,
+  redactSleeperSecrets,
+  redactSleeperValue,
+  type SleeperSecretConfig,
+} from "./redact.js";
+export {
+  createHttpDeskAdapter,
+  createLocalDeskAdapter,
+  createSafeDeskFetch,
+  createSleeperHttpClient,
+  DEFAULT_APPLY_BATCH_SIZE,
+  DEFAULT_MAX_COST_USD,
+  DEFAULT_MAX_ITEMS,
+  parseFocusPasses,
+  type RunSleepCycleOptions,
+  runSleepCycle,
+  type SleeperDeskAdapter,
+  type SleeperLoopHandle,
+  type SleeperLoopOptions,
+  type SleeperRunResult,
+  type SleeperTotals,
+  startSleeperLoop,
+} from "./runner.js";

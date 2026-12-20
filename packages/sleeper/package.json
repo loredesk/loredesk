@@ -1,7 +1,7 @@
 {
   "name": "loredesk-sleeper",
   "version": "0.3.0",
-  "description": "Reference sleeper agent for Loredesk (empty placeholder)",
+  "description": "Reference sleeper agent for Loredesk: dedupe, contradiction detection, scratchpad promotion & stale flagging",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -9,6 +9,13 @@
   },
   "exports": {
     ".": "./src/index.ts"
+  },
+  "bin": {
+    "loredesk-sleeper": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@loredesk/client": "workspace:*",
+    "@loredesk/core": "workspace:*"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"

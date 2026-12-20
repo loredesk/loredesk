@@ -91,6 +91,24 @@ export interface SleepPromoteOp {
   why: string;
 }
 
+export const SLEEP_PROPOSAL_KINDS = ["dedupe", "contradiction", "stale"] as const;
+
+export type SleepProposalKind = (typeof SLEEP_PROPOSAL_KINDS)[number];
+
+export interface SleepProposeOp {
+  op: "propose";
+  id: string;
+  proposal_kind: SleepProposalKind;
+  targets: string[];
+  title: string;
+  body: string;
+  proposed_body?: string;
+  proposed_tags?: string[];
+  merge_from?: string;
+  merge_into?: string;
+  why: string;
+}
+
 export type SleepOp =
   | SleepRewriteOp
   | SleepMergeOp
@@ -99,7 +117,8 @@ export type SleepOp =
   | SleepArchiveOp
   | SleepRetagOp
   | SleepDescribeSectionOp
-  | SleepPromoteOp;
+  | SleepPromoteOp
+  | SleepProposeOp;
 
 export const SLEEP_OP_REJECTION_CODES = [
   "OP_LIMIT",
@@ -143,6 +162,8 @@ export interface StageValidationOptions {
   now?: string;
   /** Concept ids already targeted by staged `promote` ops in this sleep cycle. */
   stagedPromoteIds?: ReadonlySet<string>;
+  /** Concept ids already targeted by staged `propose` ops in this sleep cycle. */
+  stagedProposeIds?: ReadonlySet<string>;
   /** Canonical scratch note keys already targeted by staged `promote` ops in this sleep cycle. */
   stagedPromoteNotes?: ReadonlySet<string>;
   /**
@@ -864,6 +885,195 @@ export async function validateSleepOpForStaging(
       };
     }
 
+    case "propose": {
+      if (!isValidConceptId(op.id) || !op.id.startsWith("sleep/proposals/")) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Proposal id '${String(op.id)}' must be a valid concept id starting with 'sleep/proposals/'`,
+        };
+      }
+      if (
+        typeof op.proposal_kind !== "string" ||
+        !(SLEEP_PROPOSAL_KINDS as readonly string[]).includes(op.proposal_kind)
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Invalid proposal_kind '${String(op.proposal_kind)}' (expected ${SLEEP_PROPOSAL_KINDS.join(", ")})`,
+        };
+      }
+      if (!isNonEmptyString(op.title)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose requires a non-empty 'title'",
+        };
+      }
+      if (!isNonEmptyString(op.body)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose requires a non-empty 'body'",
+        };
+      }
+      if (!isNonEmptyString(op.why)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose requires a non-empty 'why'",
+        };
+      }
+      if (!Array.isArray(op.targets) || op.targets.length === 0) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose requires a non-empty 'targets' array",
+        };
+      }
+      const uniqueTargets = new Set<string>();
+      for (const target of op.targets) {
+        if (typeof target !== "string" || !isValidConceptId(target)) {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: `Invalid target concept id '${String(target)}'`,
+          };
+        }
+        if (uniqueTargets.has(target)) {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: `Duplicate target concept id '${target}' in propose op`,
+          };
+        }
+        uniqueTargets.add(target);
+      }
+      const minTargets = op.proposal_kind === "stale" ? 1 : 2;
+      if (op.targets.length < minTargets) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `propose with kind '${op.proposal_kind}' requires at least ${minTargets} distinct target(s)`,
+        };
+      }
+      if (op.proposed_body !== undefined && typeof op.proposed_body !== "string") {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose 'proposed_body' must be a string",
+        };
+      }
+      if (op.proposed_tags !== undefined && !isStringArray(op.proposed_tags)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose 'proposed_tags' must be strings",
+        };
+      }
+      if (op.merge_from !== undefined) {
+        if (!isNonEmptyString(op.merge_from) || !uniqueTargets.has(op.merge_from)) {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: "propose 'merge_from' must be a non-empty target id present in 'targets'",
+          };
+        }
+      }
+      if (op.merge_into !== undefined) {
+        if (!isNonEmptyString(op.merge_into) || !uniqueTargets.has(op.merge_into)) {
+          return {
+            ok: false,
+            code: "INVALID_INPUT",
+            message: "propose 'merge_into' must be a non-empty target id present in 'targets'",
+          };
+        }
+      }
+      if (
+        op.merge_from !== undefined &&
+        op.merge_into !== undefined &&
+        op.merge_from === op.merge_into
+      ) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: "propose 'merge_from' and 'merge_into' must be distinct",
+        };
+      }
+
+      if (acl !== null) {
+        const proposalAccess = acl.accessFor(op.id);
+        if (!canReadSectionPath(acl, op.id) || proposalAccess === "none") {
+          return { ok: false, code: "NOT_FOUND", message: `Concept '${op.id}' does not exist` };
+        }
+        if (!canWriteSectionPath(acl, op.id) || proposalAccess === "read") {
+          return { ok: false, code: "FORBIDDEN", message: `Write access denied for '${op.id}'` };
+        }
+        for (const target of op.targets) {
+          if (
+            !canReadSectionPath(acl, target) ||
+            (await effectiveLiveConceptAccess(tx, acl, target)) === "none"
+          ) {
+            return {
+              ok: false,
+              code: "NOT_FOUND",
+              message: `Target concept '${target}' does not exist`,
+            };
+          }
+        }
+      }
+
+      for (const target of op.targets) {
+        const targetRow = await loadConceptMeta(tx, target);
+        if (!targetRow || targetRow.status === "archived") {
+          return {
+            ok: false,
+            code: "NOT_FOUND",
+            message: `Target concept '${target}' does not exist or is archived`,
+          };
+        }
+      }
+
+      const existingProposal = await loadConceptMeta(tx, op.id);
+      if (existingProposal) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Proposal concept '${op.id}' already exists`,
+        };
+      }
+      if (options.stagedProposeIds?.has(op.id)) {
+        return {
+          ok: false,
+          code: "INVALID_INPUT",
+          message: `Proposal concept '${op.id}' is already staged in this sleep`,
+        };
+      }
+
+      const cleanOp: SleepProposeOp = {
+        op: "propose",
+        id: op.id,
+        proposal_kind: op.proposal_kind,
+        targets: [...op.targets],
+        title: op.title.trim(),
+        body: op.body,
+        why: op.why.trim(),
+      };
+      if (op.proposed_body !== undefined) cleanOp.proposed_body = op.proposed_body;
+      if (op.proposed_tags !== undefined) cleanOp.proposed_tags = [...op.proposed_tags];
+      if (op.merge_from !== undefined) cleanOp.merge_from = op.merge_from;
+      if (op.merge_into !== undefined) cleanOp.merge_into = op.merge_into;
+
+      return {
+        ok: true,
+        staged: {
+          op: cleanOp,
+          expected_versions: {},
+          drafted: false,
+        },
+      };
+    }
+
     default: {
       const unknownOp = op as { op?: unknown };
       return {
@@ -1141,6 +1351,10 @@ export function formatOpJournalLine(staged: StagedSleepOp): string {
       return `- **describe_section** \`${op.path}/\`${why}`;
     case "promote":
       return `- **promote** \`${op.id}\` *(draft from \`${formatPromoteSource(staged.promote)}\`)*${why}`;
+    case "propose": {
+      const targetList = op.targets.map((t) => `\`${t}\``).join(", ");
+      return `- **propose** (${op.proposal_kind}) \`${op.id}\` on [${targetList}] *(draft proposal)*${why}`;
+    }
   }
 }
 
@@ -1149,6 +1363,7 @@ export interface DreamJournalInput {
   applied: readonly StagedSleepOp[];
   drafted: readonly StagedSleepOp[];
   promoted?: readonly StagedSleepOp[];
+  proposals?: readonly StagedSleepOp[];
   conflicts: readonly { op_index: number; id: string; staged: StagedSleepOp }[];
 }
 
@@ -1168,6 +1383,16 @@ export function renderDreamJournalBody(input: DreamJournalInput): string {
   } else {
     for (const item of input.applied) {
       lines.push(formatOpJournalLine(item));
+    }
+  }
+
+  if (input.proposals && input.proposals.length > 0) {
+    lines.push("", "## Proposals for human review", "");
+    for (const item of input.proposals) {
+      if (item.op.op !== "propose") continue;
+      const targetList = item.op.targets.map((t) => `\`${t}\``).join(", ");
+      const why = item.op.why ? ` — ${item.op.why}` : "";
+      lines.push(`- [${item.op.proposal_kind}] \`${item.op.id}\` (${targetList})${why}`);
     }
   }
 

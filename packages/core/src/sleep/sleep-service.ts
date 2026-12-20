@@ -353,6 +353,18 @@ async function sleepOpConflictUnderAcl(
       }
       return undefined;
     }
+    case "propose": {
+      if (!canWriteSectionPath(acl, op.id) || acl.accessFor(op.id) !== "write") return op.id;
+      for (const target of op.targets) {
+        if (
+          !canReadSectionPath(acl, target) ||
+          (await effectiveLiveConceptAccess(tx, acl, target)) === "none"
+        ) {
+          return target;
+        }
+      }
+      return undefined;
+    }
   }
 }
 
@@ -648,12 +660,15 @@ export class SleepService {
         const sleepReadsScratch = sleepRow.reads_scratch === 1;
         const draftOnly = parseStoredDraftOnly(sleepRow.packet, this.#agentWrites);
         const stagedPromoteIds = new Set<string>();
+        const stagedProposeIds = new Set<string>();
         const stagedPromoteNotes = new Set<string>();
         for (const item of existingStaged) {
           if (item.op.op === "promote") {
             stagedPromoteIds.add(item.op.id);
             const meta = item.promote ?? decodeScratchRef(item.op.scratch_ref);
             if (meta) stagedPromoteNotes.add(scratchNoteKey(meta));
+          } else if (item.op.op === "propose") {
+            stagedProposeIds.add(item.op.id);
           }
         }
         const livePromotedNotes =
@@ -688,6 +703,7 @@ export class SleepService {
             readsScratch: sleepReadsScratch,
             now: scope.now,
             stagedPromoteIds,
+            stagedProposeIds,
             stagedPromoteNotes,
             ...(livePromotedNotes !== undefined ? { livePromotedNotes } : {}),
             ...(writeAcl !== null ? { acl: writeAcl } : {}),
@@ -712,6 +728,8 @@ export class SleepService {
             if (staged.promote) {
               stagedPromoteNotes.add(scratchNoteKey(staged.promote));
             }
+          } else if (staged.op.op === "propose") {
+            stagedProposeIds.add(staged.op.id);
           }
           if (staged.drafted) {
             drafted.push(i);
@@ -845,6 +863,7 @@ export class SleepService {
         const applied: StagedSleepOp[] = [];
         const draftedApplied: StagedSleepOp[] = [];
         const promotedApplied: StagedSleepOp[] = [];
+        const proposalsApplied: StagedSleepOp[] = [];
         // Tracks scratch notes with live promotions (from prior sleeps and earlier ops in this sleep)
         // so re-promoting an already-live note is skipped as a conflict at commit time.
         const livePromotedNotes =
@@ -1139,6 +1158,42 @@ export class SleepService {
               promotedApplied.push(staged);
               break;
             }
+
+            case "propose": {
+              const existingConcept = await tx.get<{ id: string }>(
+                "SELECT id FROM concepts WHERE id = ?",
+                [op.id],
+              );
+              if (existingConcept) {
+                recordConflict(i, op.id, staged);
+                continue;
+              }
+              await scope.put(op.id, {
+                type: "SleepProposal",
+                title: op.title,
+                tags: ["sleep", "proposal", op.proposal_kind],
+                status: "draft",
+                body: op.body,
+                extra: {
+                  proposal: {
+                    kind: op.proposal_kind,
+                    status: "pending",
+                    sleep_id: sleepId,
+                    targets: [...op.targets],
+                    why: op.why,
+                    ...(op.merge_from !== undefined ? { merge_from: op.merge_from } : {}),
+                    ...(op.merge_into !== undefined ? { merge_into: op.merge_into } : {}),
+                    ...(op.proposed_body !== undefined ? { proposed_body: op.proposed_body } : {}),
+                    ...(op.proposed_tags !== undefined
+                      ? { proposed_tags: [...op.proposed_tags] }
+                      : {}),
+                  },
+                },
+              });
+              applied.push(staged);
+              proposalsApplied.push(staged);
+              break;
+            }
           }
           await this.#onOpApplied?.(i, op);
         }
@@ -1151,6 +1206,7 @@ export class SleepService {
           applied,
           drafted: draftedApplied,
           promoted: promotedApplied,
+          proposals: proposalsApplied,
           conflicts: journalConflicts,
         });
         await scope.put(report.id, {
