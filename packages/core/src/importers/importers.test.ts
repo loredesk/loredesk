@@ -56,7 +56,16 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
     const welcome = byId.get("welcome");
     expect(welcome?.title).toBe("Welcome to Acme Vault");
     expect(welcome?.tags).toEqual(["handbook", "overview", "onboarding", "team/core"]);
-    expect(welcome?.extra).toEqual({ custom_priority: "high" });
+    expect(welcome?.extra).toEqual({
+      custom_priority: "high",
+      provenance: {
+        source: "obsidian",
+        source_key: "obsidian:Welcome.md",
+        source_path: "Welcome.md",
+        imported_at: expect.any(String),
+        source_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      },
+    });
     expect(welcome?.links).toEqual(["architecture", "guides/api-guide", "projects/roadmap"]);
     expect(welcome?.body).toContain("[attachment: diagram.png]");
     expect(welcome?.body).toContain("[[NotALink]] and #not-a-tag");
@@ -68,6 +77,13 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
     expect(arch?.extra).toEqual({
       aliases: ["SysDesign", "Core Architecture"],
       owner: "platform-team",
+      provenance: {
+        source: "obsidian",
+        source_key: "obsidian:Architecture.md",
+        source_path: "Architecture.md",
+        imported_at: expect.any(String),
+        source_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      },
     });
     expect(arch?.links).toEqual(["welcome"]);
 
@@ -170,7 +186,18 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
     const auth = byId.get("sprint-board/harden-auth-flow");
     expect(auth?.title).toBe("Harden Auth Flow");
     expect(auth?.tags).toEqual(["security", "auth"]);
-    expect(auth?.extra).toEqual({ notion: { Status: "In Progress", Owner: "Alex" } });
+    expect(auth?.extra).toEqual({
+      notion: { Status: "In Progress", Owner: "Alex" },
+      provenance: {
+        source: "notion",
+        source_key:
+          "notion:Sprint Board 22222222222222222222222222222222/Harden Auth Flow 33333333333333333333333333333333.md",
+        source_path:
+          "Sprint Board 22222222222222222222222222222222/Harden Auth Flow 33333333333333333333333333333333.md",
+        imported_at: expect.any(String),
+        source_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+      },
+    });
     expect(auth?.links).toEqual(["engineering-handbook"]);
 
     const board = byId.get("sprint-board");

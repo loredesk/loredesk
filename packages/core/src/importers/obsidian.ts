@@ -19,6 +19,7 @@ import {
   stripUnsafeMarkdownLinks,
   transformOutsideCode,
 } from "./common.js";
+import { buildProvenance, sha256Prefixed } from "./provenance.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
 const ATTACHMENT_REASON = "attachment (binary files are not imported)";
@@ -238,6 +239,7 @@ export function convertObsidian(
   options: ConvertOptions = {},
 ): ConverterResult {
   const defaultType = (options.defaultType ?? DEFAULT_CONCEPT_TYPE).trim() || DEFAULT_CONCEPT_TYPE;
+  const importedAt = options.importedAt ?? new Date().toISOString();
   const skipped: SkippedSourceItem[] = [];
   const warnings: ImportWarning[] = [];
 
@@ -279,6 +281,13 @@ export function convertObsidian(
     const dir = segments.slice(0, -1).join("/");
     const text = decodeUtf8(file.bytes);
     const parsed = parseObsidianNoteFrontmatter(text, basename, defaultType, file.path, warnings);
+    parsed.doc.extra.provenance = buildProvenance({
+      source: "obsidian",
+      sourceKey: `obsidian:${file.path}`,
+      sourcePath: file.path,
+      importedAt,
+      sourceHash: sha256Prefixed(file.bytes),
+    });
     notes.push({
       sourcePath: file.path,
       relWithoutExt,

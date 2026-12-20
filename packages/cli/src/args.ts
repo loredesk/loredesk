@@ -5,6 +5,8 @@ import {
   type ConceptStatus,
   DEFAULT_SLEEP_MAX_OPS,
   DEFAULT_SLEEP_PROTECT,
+  type GitHubIssueStateFilter,
+  IMPORT_FROM_FORMATS,
   type ImportFromFormat,
   isImportFromFormat,
   LoredeskError,
@@ -62,9 +64,13 @@ export interface ParsedCli {
     print: boolean;
     rule: boolean;
     explicitDb: string | undefined;
+    explicitToken: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
     from: ImportFromFormat | undefined;
+    prefix: string | undefined;
+    state: GitHubIssueStateFilter | undefined;
+    githubToken: string | undefined;
     onExisting: string | undefined;
     log: string | undefined;
     name: string | undefined;
@@ -187,7 +193,16 @@ function parseImportFromFlag(raw: string | undefined): ImportFromFormat | undefi
   if (raw === undefined) return undefined;
   const normalized = raw.trim().toLowerCase();
   if (isImportFromFormat(normalized)) return normalized;
-  throw new Error(`Invalid --from value: '${raw}' (expected okf, obsidian, notion, or confluence)`);
+  throw new Error(`Invalid --from value: '${raw}' (expected ${IMPORT_FROM_FORMATS.join(", ")})`);
+}
+
+function parseGitHubStateFlag(raw: string | undefined): GitHubIssueStateFilter | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "open" || normalized === "closed" || normalized === "all") {
+    return normalized;
+  }
+  throw new Error(`Invalid --state value: '${raw}' (expected 'open', 'closed', or 'all')`);
 }
 
 function parseSearchLimitFlag(raw: string | undefined): number | undefined {
@@ -272,6 +287,9 @@ const STRING_OPTION_NAMES = new Set([
   "as-of",
   "default-type",
   "from",
+  "prefix",
+  "state",
+  "github-token",
   "on-existing",
   "log",
   "name",
@@ -364,6 +382,9 @@ function parseRawArgs(argv: readonly string[]) {
         "as-of": { type: "string" },
         "default-type": { type: "string" },
         from: { type: "string" },
+        prefix: { type: "string" },
+        state: { type: "string" },
+        "github-token": { type: "string" },
         "on-existing": { type: "string" },
         log: { type: "string" },
         name: { type: "string" },
@@ -496,9 +517,13 @@ export function parseCliArgs(
       print: values.print,
       rule: values.rule,
       explicitDb,
+      explicitToken: values.token,
       asOf: values["as-of"],
       defaultType: values["default-type"],
       from: parseImportFromFlag(values.from),
+      prefix: values.prefix,
+      state: parseGitHubStateFlag(values.state),
+      githubToken: values["github-token"],
       onExisting: values["on-existing"],
       log: values.log,
       name: values.name,

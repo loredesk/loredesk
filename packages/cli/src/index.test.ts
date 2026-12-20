@@ -1728,7 +1728,7 @@ describe("loredesk CLI", () => {
     const badFrom = await captureCli(["import", obsidianFixture, "--from", "roam", "--db", dbPath]);
     expect(badFrom.code).toBe(1);
     expect(badFrom.stderr).toContain("Invalid --from value");
-    expect(badFrom.stderr).toContain("obsidian, notion, or confluence");
+    expect(badFrom.stderr).toContain("obsidian, notion, confluence");
 
     // --from obsidian --json returns ImportResult + skipped_sources array.
     const obsJson = await captureCli([

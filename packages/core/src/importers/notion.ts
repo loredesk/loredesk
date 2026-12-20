@@ -18,6 +18,7 @@ import {
   transformOutsideCode,
 } from "./common.js";
 import { MAX_CSV_CELLS, parseCsvBounded, sanitizeCsvTableCell } from "./csv.js";
+import { buildProvenance, sha256Prefixed } from "./provenance.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
 const ATTACHMENT_REASON = "attachment (binary files are not imported)";
@@ -198,6 +199,7 @@ export function convertNotion(
   options: ConvertOptions = {},
 ): ConverterResult {
   const defaultType = (options.defaultType ?? DEFAULT_CONCEPT_TYPE).trim() || DEFAULT_CONCEPT_TYPE;
+  const importedAt = options.importedAt ?? new Date().toISOString();
   const skipped: SkippedSourceItem[] = [];
   const warnings: ImportWarning[] = [];
 
@@ -418,7 +420,15 @@ export function convertNotion(
       });
     });
 
-    const extra: Record<string, unknown> = {};
+    const extra: Record<string, unknown> = {
+      provenance: buildProvenance({
+        source: "notion",
+        sourceKey: `notion:${entry.origPath}`,
+        sourcePath: entry.origPath,
+        importedAt,
+        sourceHash: sha256Prefixed(entry.bytes),
+      }),
+    };
     if (Object.keys(parsed.notionProps).length > 0) {
       extra.notion = parsed.notionProps;
     }
@@ -499,7 +509,15 @@ export function convertNotion(
       type: defaultType,
       title,
       tags: [],
-      extra: {},
+      extra: {
+        provenance: buildProvenance({
+          source: "notion",
+          sourceKey: `notion:${entry.origPath}`,
+          sourcePath: entry.origPath,
+          importedAt,
+          sourceHash: sha256Prefixed(entry.bytes),
+        }),
+      },
       body,
     };
     files.push({ path: `${conceptId}.md`, content: serializeConceptFile(doc) });

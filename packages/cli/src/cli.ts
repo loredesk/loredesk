@@ -128,7 +128,7 @@ export function formatHelp(): string {
     "  loredesk connect              Auto-detect and configure local AI clients (--client, --status, --dry-run, --rule, --url)",
     "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
-    "  loredesk import <path>        Import an OKF bundle, or --from obsidian|notion|confluence (folder or .zip)",
+    "  loredesk import [<path>]      Import OKF, --from markdown|agents-md|obsidian|notion|confluence|github (--prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
@@ -192,8 +192,11 @@ export function formatHelp(): string {
     "  --tags <t1,t2,...>            Comma-separated tags for `write`",
     "  --status <status>             Concept status for `write` (draft | published | archived); boolean switch on `sleep` and `connect`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
-    "  --from <source>               Import source format: okf (default) | obsidian | notion | confluence",
-    "  --dry-run                     Preview `connect` or `retention run` without writing files or modifying DB",
+    "  --from <source>               Import source format: okf (default) | markdown | agents-md | obsidian | notion | confluence | github",
+    "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
+    "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
+    "  --github-token <token>        GitHub token for `--from github` (or set GITHUB_TOKEN; never uses LOREDESK_TOKEN)",
+    "  --dry-run                     Preview `import`, `connect`, or `retention run` without writing files or modifying DB",
     "  --apply                       Execute `retention run` (requires retention to be enabled)",
     "  --version-days <n>            Revision squash cutoff in days (1-36500, default 30)",
     "  --event-days <n>              Events archive cutoff in days (1-36500, default 90)",
@@ -1622,62 +1625,100 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       }
 
       case "import": {
-        const sourcePath = positionals[0];
-        if (!sourcePath) {
-          throw new Error("Usage: loredesk import <path> [--from okf|obsidian|notion|confluence]");
-        }
         const from = flags.from ?? "okf";
+        const sourcePath = positionals[0] ?? (from === "agents-md" ? "." : undefined);
+        if (!sourcePath) {
+          throw new Error(
+            "Usage: loredesk import <path> [--from okf|markdown|agents-md|obsidian|notion|confluence|github] [--prefix <path>] [--state open|closed|all] [--dry-run]",
+          );
+        }
         const onExisting = parseOnExisting(flags.onExisting);
-        await runWithDesk(config, async (desk) => {
-          if (from === "okf") {
-            const result = await importBundle(desk.changes, defaultActor, {
-              dir: sourcePath,
-              onExisting,
-              ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
-              ...(flags.log !== undefined ? { log: flags.log } : {}),
-            });
-            if (flags.json) {
-              io.stdout(`${JSON.stringify(result, null, 2)}\n`);
-              return;
-            }
-            const changeText = result.change ? ` (${result.change})` : "";
-            const sectionText = result.sections_updated
-              ? `, ${result.sections_updated} section(s) updated`
-              : "";
-            io.stdout(
-              `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
-            );
-            for (const w of result.warnings) {
-              io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
-            }
-            return;
-          }
-
-          const result = await importFrom(desk.changes, defaultActor, {
-            source: from,
-            path: sourcePath,
-            onExisting,
-            ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
-            ...(flags.log !== undefined ? { log: flags.log } : {}),
-          });
+        const env = io.env ?? process.env;
+        const formatImportOutput = (
+          result: ImportResult & { skipped_sources?: { path: string; reason: string }[] },
+        ): void => {
           if (flags.json) {
             io.stdout(`${JSON.stringify(result, null, 2)}\n`);
             return;
           }
-          const changeText = result.change ? ` (${result.change})` : "";
           const sectionText = result.sections_updated
             ? `, ${result.sections_updated} section(s) updated`
             : "";
-          io.stdout(
-            `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
-          );
-          for (const item of result.skipped_sources) {
+          if (flags.dryRun) {
+            const skipCount = result.skipped.length + (result.skipped_sources?.length ?? 0);
+            io.stdout(
+              `Would import ${result.concepts.length} concept(s) (${result.created} create, ${result.updated} update, ${result.unchanged} unchanged, ${skipCount} skip${sectionText}) (dry run — no changes written).\n`,
+            );
+            if (result.samples) {
+              if (result.samples.create.length > 0) {
+                io.stdout(`  create: ${result.samples.create.join(", ")}\n`);
+              }
+              if (result.samples.update.length > 0) {
+                io.stdout(`  update: ${result.samples.update.join(", ")}\n`);
+              }
+              if (result.samples.skip.length > 0) {
+                io.stdout(`  skip: ${result.samples.skip.join(", ")}\n`);
+              }
+            }
+          } else {
+            const changeText = result.change ? ` (${result.change})` : "";
+            io.stdout(
+              `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
+            );
+          }
+          for (const item of result.skipped_sources ?? []) {
             io.stderr(`skipped ${item.path}: ${item.reason}\n`);
           }
           for (const w of result.warnings) {
             io.stderr(`warning [${w.code}] ${w.path}: ${w.message}\n`);
           }
-        });
+        };
+
+        await runWithDesk(
+          config,
+          async (desk) => {
+            if (from === "okf") {
+              const result = await importBundle(desk.changes, defaultActor, {
+                dir: sourcePath,
+                onExisting,
+                ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
+                ...(flags.log !== undefined ? { log: flags.log } : {}),
+                ...(flags.prefix !== undefined ? { prefix: flags.prefix } : {}),
+                ...(flags.dryRun ? { dryRun: true } : {}),
+              });
+              formatImportOutput(result);
+              return;
+            }
+
+            // SECURITY: never forward config.token / LOREDESK_TOKEN to GitHub.
+            const githubToken =
+              from === "github"
+                ? (flags.githubToken ?? flags.explicitToken ?? env.GITHUB_TOKEN)
+                : undefined;
+            const githubOptions =
+              from === "github"
+                ? {
+                    ...(flags.state !== undefined ? { state: flags.state } : {}),
+                    ...(githubToken !== undefined && githubToken.trim() !== ""
+                      ? { token: githubToken.trim() }
+                      : {}),
+                  }
+                : undefined;
+
+            const result = await importFrom(desk.changes, defaultActor, {
+              source: from,
+              path: sourcePath,
+              onExisting,
+              ...(flags.defaultType !== undefined ? { defaultType: flags.defaultType } : {}),
+              ...(flags.log !== undefined ? { log: flags.log } : {}),
+              ...(flags.prefix !== undefined ? { prefix: flags.prefix } : {}),
+              ...(flags.dryRun ? { dryRun: true } : {}),
+              ...(githubOptions !== undefined ? { github: githubOptions } : {}),
+            });
+            formatImportOutput(result);
+          },
+          env,
+        );
         return 0;
       }
 
