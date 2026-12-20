@@ -1079,7 +1079,8 @@ describe("REST API contract tests", () => {
     const healthRes = await tokenApp.request("/api/v1/health");
     expect(healthRes.status).toBe(200);
     const healthBody = (await healthRes.json()) as Record<string, unknown>;
-    expect(healthBody).toEqual({ ok: true, desk_id: await desk.getDeskId(), auth: "token" });
+    expect(healthBody).toMatchObject({ ok: true, desk_id: await desk.getDeskId(), auth: "token" });
+    expect(typeof healthBody.version).toBe("string");
     expect("db" in healthBody).toBe(false);
     expect((await tokenApp.request("/")).status).toBe(200);
     expect((await tokenApp.request("/assets/app.js")).status).toBe(200);

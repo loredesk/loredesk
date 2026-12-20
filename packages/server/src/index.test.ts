@@ -20,6 +20,7 @@ import {
   isLoopbackHost,
   isLoopbackOrigin,
   isUnspecifiedHost,
+  MCP_SERVER_VERSION,
   parseHostHeaderHostname,
   probeServerInfo,
   resolveAuthMode,
@@ -47,21 +48,36 @@ describe("@loredesk/server", () => {
       });
       expect(localRes.status).toBe(200);
       const localBody = (await localRes.json()) as Record<string, unknown>;
-      expect(localBody).toEqual({ ok: true, desk_id: deskId, auth: "local" });
+      expect(localBody).toEqual({
+        ok: true,
+        desk_id: deskId,
+        auth: "local",
+        version: MCP_SERVER_VERSION,
+      });
       expect("db" in localBody).toBe(false);
 
       const tokenApp = createApp({ desk, dbPath: secretPath, authMode: "token" });
       const tokenRes = await tokenApp.request("/api/v1/health");
       expect(tokenRes.status).toBe(200);
       const tokenBody = (await tokenRes.json()) as Record<string, unknown>;
-      expect(tokenBody).toEqual({ ok: true, desk_id: deskId, auth: "token" });
+      expect(tokenBody).toEqual({
+        ok: true,
+        desk_id: deskId,
+        auth: "token",
+        version: MCP_SERVER_VERSION,
+      });
       expect("db" in tokenBody).toBe(false);
 
       const publicApp = createApp({ desk, dbPath: secretPath, authMode: "public-read" });
       const pubAnonRes = await publicApp.request("/api/v1/health");
       expect(pubAnonRes.status).toBe(200);
       const pubAnonBody = (await pubAnonRes.json()) as Record<string, unknown>;
-      expect(pubAnonBody).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
+      expect(pubAnonBody).toEqual({
+        ok: true,
+        desk_id: deskId,
+        auth: "public-read",
+        version: MCP_SERVER_VERSION,
+      });
       expect("db" in pubAnonBody).toBe(false);
 
       const pubAuthedRes = await publicApp.request("/api/v1/health", {
@@ -69,7 +85,12 @@ describe("@loredesk/server", () => {
       });
       expect(pubAuthedRes.status).toBe(200);
       const pubAuthedBody = (await pubAuthedRes.json()) as Record<string, unknown>;
-      expect(pubAuthedBody).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
+      expect(pubAuthedBody).toEqual({
+        ok: true,
+        desk_id: deskId,
+        auth: "public-read",
+        version: MCP_SERVER_VERSION,
+      });
       expect("db" in pubAuthedBody).toBe(false);
     } finally {
       await desk.close();

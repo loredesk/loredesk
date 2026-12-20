@@ -275,7 +275,9 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
       ok: true,
       desk_id: anonHealth.desk_id,
       auth: "public-read",
+      version: anonHealth.version,
     });
+    expect(typeof authedHealth.version).toBe("string");
     expect("db" in authedHealth).toBe(false);
 
     // Anonymous read -> 200

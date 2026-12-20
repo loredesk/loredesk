@@ -51,6 +51,13 @@ import {
   TagOutputSchema,
 } from "./rest.js";
 import {
+  InstallMethodSchema,
+  SystemUpdateInfoSchema,
+  SystemUpgradeInputSchema,
+  SystemUpgradeResponseSchema,
+  UpdateStatusSchema,
+} from "./system-update.js";
+import {
   InboxOutputSchema,
   OrientOutputSchema,
   ProjectCreateInputSchema,
@@ -92,6 +99,7 @@ const HealthOutputSchema = z.object({
   ok: z.literal(true),
   desk_id: z.string(),
   auth: z.enum(["local", "token", "public-read"]),
+  version: z.string(),
 });
 
 const AdminCreateActorOutputSchema = z.object({
@@ -369,6 +377,11 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   WebhookReplyInput: WebhookReplyInputSchema,
   WebhookReplyOutput: WebhookReplyOutputSchema,
   ImportResult: ImportResultSchema,
+  InstallMethod: InstallMethodSchema,
+  UpdateStatus: UpdateStatusSchema,
+  SystemUpdateInfo: SystemUpdateInfoSchema,
+  SystemUpgradeInput: SystemUpgradeInputSchema,
+  SystemUpgradeResponse: SystemUpgradeResponseSchema,
 };
 
 /**
@@ -412,6 +425,47 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           security: [],
           responses: {
             "200": jsonResponse("Server health and auth mode", "HealthOutput"),
+          },
+        },
+      },
+      "/api/system/update": {
+        get: {
+          operationId: "getSystemUpdate",
+          summary: "Check current and latest Loredesk version and self-upgrade eligibility",
+          tags: ["System"],
+          parameters: [
+            queryParam(
+              "refresh",
+              { type: "string" },
+              "Bypass the 6-hour registry cache when set to '1' or 'true'",
+            ),
+            queryParam(
+              "check",
+              { type: "string" },
+              "Alias for refresh: bypass the 6-hour registry cache when set to '1' or 'true'",
+            ),
+          ],
+          responses: {
+            "200": jsonResponse("System update status and metadata", "SystemUpdateInfo"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Self-upgrade disabled or caller not permitted"),
+          },
+        },
+      },
+      "/api/system/upgrade": {
+        post: {
+          operationId: "triggerSystemUpgrade",
+          summary: "Install a newer Loredesk version locally and restart the server",
+          tags: ["System"],
+          requestBody: jsonRequestBody("SystemUpgradeInput", false),
+          responses: {
+            "202": jsonResponse("Upgrade accepted and running", "SystemUpgradeResponse"),
+            "400": errorResponseDoc(
+              "Invalid semver target, unsupported install method, or already up to date",
+            ),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Self-upgrade disabled or caller not permitted"),
+            "409": errorResponseDoc("An upgrade is already in progress"),
           },
         },
       },

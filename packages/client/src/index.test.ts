@@ -27,11 +27,12 @@ describe("@loredesk/client", () => {
     const patryk = sales.as("human:patryk");
 
     const localHealth = await sales.health();
-    expect(localHealth).toEqual({
+    expect(localHealth).toMatchObject({
       ok: true,
       desk_id: await server.desk.getDeskId(),
       auth: "local",
     });
+    expect(typeof localHealth.version).toBe("string");
     expect("db" in localHealth).toBe(false);
 
     // Write + update (If-Match) + conflict
@@ -166,11 +167,12 @@ describe("@loredesk/client", () => {
     expect(server.authMode).toBe("token");
     const anon = createClient({ baseUrl: server.url, actor: "agent:spoof" });
     const tokenHealth = await anon.health();
-    expect(tokenHealth).toEqual({
+    expect(tokenHealth).toMatchObject({
       ok: true,
       desk_id: await server.desk.getDeskId(),
       auth: "token",
     });
+    expect(typeof tokenHealth.version).toBe("string");
     expect("db" in tokenHealth).toBe(false);
     await expect(anon.orient()).rejects.toMatchObject({
       name: "LoredeskClientError",

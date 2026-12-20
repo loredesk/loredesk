@@ -1600,11 +1600,13 @@ The same operations over HTTP for your own runtime or scripts.
 
 - **Auth:** `Authorization: Bearer <actor token>` is always honoured, required for all data routes in `token` mode (non-loopback binds or `--require-token` / `LOREDESK_REQUIRE_TOKEN=1`), and required for writes, `inbox`, `export`, `acl`, and `webhooks` in `public-read` mode (`--public-read` / `LOREDESK_PUBLIC_READ=1`). In `public-read` mode, anonymous `GET`/`HEAD` reads on allow-listed endpoints succeed with drafts/scratch/actor metadata redacted, while anonymous writes, `GET /api/v1/inbox`, `GET /api/v1/acl`, `GET /api/v1/webhooks`, and `GET /api/v1/export` return HTTP `403` (`PUBLIC_READ_ONLY`), and anonymous traffic over `--public-rate-limit` returns HTTP `429` (`RATE_LIMITED`) with `Retry-After`. In default loopback `local` mode, `X-Loredesk-Actor` (or default `human:local`) is accepted when no `Authorization` header is sent, subject to local-mode HTTP guards (present loopback `Host`, no rejected reverse-proxy headers, loopback or absent `Origin` and no `Sec-Fetch-Site: cross-site` on unsafe methods — violations return HTTP `403` `FORBIDDEN`; these guards are not a network boundary, so always use `--require-token` / `LOREDESK_REQUIRE_TOKEN=1` behind a reverse proxy or tunnel). Missing, malformed, or invalid tokens return HTTP `401` (`UNAUTHORIZED`).
 - **Content-Type:** REST writes (`POST`, `PUT`, `PATCH`, `DELETE`) carrying a request body must use `Content-Type: application/json` (or `+json`), except `POST /api/v1/import` which requires a binary archive media type (`application/gzip`, `application/x-gzip`, or `application/octet-stream`); other media types return HTTP `415` (`INVALID_INPUT`).
-- **Public health endpoint:** `GET /api/v1/health` requires no token and returns `{ ok: true, desk_id, auth: "local" | "token" | "public-read" }` in all modes (both anonymous and authenticated; never exposes a filesystem `db` path).
+- **Public health endpoint:** `GET /api/v1/health` (and alias `GET /api/health`) requires no token and returns `{ ok: true, desk_id, auth: "local" | "token" | "public-read", version }` in all modes (both anonymous and authenticated; never exposes a filesystem `db` path).
 
 | Method | Path | Maps to |
 |---|---|---|
-| `GET` | `/api/v1/health` | health & auth mode discovery (public) |
+| `GET` | `/api/v1/health` | health, version, and auth mode discovery (public; alias `GET /api/health`) |
+| `GET` | `/api/system/update?refresh=1` | local version & self-upgrade status (6h cache; `?refresh=1`/`?check=1` bypasses; `403 FORBIDDEN` unless `allowSelfUpgrade: true` on a non-`public-read` server for an unrestricted `human:*` actor; `Cache-Control: no-store`) |
+| `POST` | `/api/system/upgrade` | trigger local self-upgrade (`{ target_version? }`, strict semver validation, `execFile` without shell, `202 Accepted` + graceful restart; `400 INVALID_INPUT` for invalid semver / manual install method / up-to-date, `403 FORBIDDEN` when disabled or non-admin, `409 CONFLICT` when already upgrading; `Cache-Control: no-store`) |
 | `GET` | `/api/v1/openapi.json` | OpenAPI `3.1.0` schema generated from shared Zod contracts (auth-mode consistent: `401` in `token` mode without token, `200` in `local` and `public-read` modes; never exposes desk data) |
 | `GET` | `/api/v1/orient` | `orient` |
 | `GET` | `/api/v1/search?q=` | `search` |
@@ -1784,6 +1786,8 @@ loredesk connect              # auto-detect & configure Claude Code, Cursor, Cod
 loredesk connect <actor>      # print local stdio snippets (or --print [<actor>]; add --url <base> [--rotate], --role sleeper)
 loredesk status               # quick desk status: DB, server, counts, onboarding state, AI clients, next steps
 loredesk doctor               # diagnose Node, DB, server, MCP handshake, port, and AI clients (exit 0/1)
+loredesk version [--check]    # print version or check npm registry for updates (--check, --json)
+loredesk upgrade [<version>]  # upgrade global npm/pnpm install via execFile (or print manual command for npx/docker/source; --yes, --json)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
 loredesk clone <source>       # clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory
@@ -1899,6 +1903,14 @@ CLI flags always override `LOREDESK_*` environment variables:
 - **JSON output (`--json`):** `{ ok, exit_code, version, mode, summary: { pass, warn, fail }, checks: [{ id, name, status, detail, hint? }] }`.
 - **Exit codes:** `0` when `summary.fail === 0` (warnings alone still exit `0`), `1` when `summary.fail > 0`.
 - **Secret redaction:** applies the same strict recursive redaction as `loredesk status` across stdout, stderr, fix hints, and `--json`.
+
+### Version checks & self-upgrade (`loredesk version --check`, `loredesk upgrade`, `/settings`)
+
+Local self-hosted Loredesk instances can check for new releases on npm (`https://registry.npmjs.org/loredesk/latest`, 6h in-memory cache, 3s timeout, graceful offline fallback) and upgrade in place for global npm/pnpm installs (`npm-global`, `pnpm-global`) while offering copyable manual commands for `npx`, `docker`, and `source` runs (`managed` disables update UI completely).
+
+- **Security & gating:** `allowSelfUpgrade` defaults to `false` in `createApp(...)` and is enabled by default only in local Node server mode (`authMode === "local"`). `GET /api/system/update` and `POST /api/system/upgrade` always set `Cache-Control: no-store`, are protected by local-mode CSRF and JSON `Content-Type` middleware, and return `403 FORBIDDEN` when disabled, in `public-read` mode, for anonymous callers, for `agent:*` actors, for `human:*` actors with restrictive ACL rules, or when an OAuth token lacks the required scope (`mcp:write` for `POST /api/system/upgrade`). Target and registry versions are validated strictly against `/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/`, and package managers run strictly via `node:child_process` `execFile` without `shell: true`.
+- **CLI parity:** `loredesk version [--check] [--json]` prints the installed version or queries npm for updates; `loredesk upgrade [<version>] [--to <version> | --target <version> | --version <version>] [--yes] [--json]` runs the same `execFile` upgrade path for `npm-global`/`pnpm-global` or prints `recommended_command` and exits `0` for `npx`/`docker`/`source`/`managed`. During `loredesk serve`, a successful Web UI self-upgrade closes the server gracefully and spawns a detached replacement process preserving CLI flags (`--db`, `--port`, etc.).
+- **Web UI (`/settings`):** in writable `local` mode only, the UI checks `GET /api/system/update` once in the background (hiding all update chrome on `403`/`404` or `install_method: "managed"`), shows a dismissible `.sidebar-update-pill` (`localStorage["loredesk.dismissedUpdateVersion"]`) and a Settings gear button in `.sidebar-actor-row`, and renders the flat **Version & Updates** card at `/settings` with inline confirmation (no modals), active agent claim awareness, 3-step install/restart/reconnect progress polling `/api/v1/health`, post-reload `Updated to vX.Y.Z` banner (`sessionStorage["loredesk.justUpgraded"]`), manual upgrade command blocks, and `EACCES`/offline error recovery.
 
 ### History retention & events archive (`loredesk retention`)
 

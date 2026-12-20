@@ -868,4 +868,31 @@ export interface HealthOutput {
   ok: boolean;
   desk_id?: string;
   auth: "local" | "token" | "public-read";
+  version?: string;
+}
+
+export type InstallMethod = "npm-global" | "pnpm-global" | "npx" | "docker" | "source" | "managed";
+
+export type UpdateStatus =
+  "idle" | "checking" | "upgrading" | "restarting" | "succeeded" | "failed";
+
+export interface SystemUpdateInfo {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string | null;
+  install_method: InstallMethod;
+  can_self_upgrade: boolean;
+  recommended_command: string | null;
+  status: UpdateStatus;
+  error: string | null;
+  checked_at: string | null;
+}
+
+export interface SystemUpgradeResponse {
+  ok: true;
+  status: "upgrading" | "restarting";
+  from_version: string;
+  target_version: string;
+  install_method: InstallMethod;
 }

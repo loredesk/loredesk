@@ -102,6 +102,7 @@ export {
   projectHref,
   type Route,
   resolveMarkdownConceptLink,
+  settingsHref,
   sleepHref,
   tasksHref,
 } from "./lib/router.js";
