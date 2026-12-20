@@ -24,6 +24,7 @@ import {
   parseHtml,
   sanitizeHtmlTextForMarkdown,
 } from "./html.js";
+import { buildProvenance, sha256Prefixed } from "./provenance.js";
 import type { ConverterResult, ConvertOptions, SkippedSourceItem, SourceFile } from "./types.js";
 
 const ATTACHMENT_REASON = "attachment (binary files are not imported)";
@@ -39,6 +40,7 @@ interface BreadcrumbItem {
 interface ParsedConfluencePage {
   origPath: string;
   relPath: string;
+  bytes: Uint8Array;
   isIndex: boolean;
   doc: HtmlElementNode;
   spaceLabel?: string;
@@ -289,6 +291,7 @@ export function convertConfluence(
   options: ConvertOptions = {},
 ): ConverterResult {
   const defaultType = (options.defaultType ?? DEFAULT_CONCEPT_TYPE).trim() || DEFAULT_CONCEPT_TYPE;
+  const importedAt = options.importedAt ?? new Date().toISOString();
   const skipped: SkippedSourceItem[] = [];
   const warnings: ImportWarning[] = [];
 
@@ -324,6 +327,7 @@ export function convertConfluence(
     const parsedPage: ParsedConfluencePage = {
       origPath: entry.origPath,
       relPath: entry.relPath,
+      bytes: entry.bytes,
       isIndex,
       doc,
       title,
@@ -524,7 +528,15 @@ export function convertConfluence(
       type: defaultType,
       title: page.title,
       tags: page.tags,
-      extra: {},
+      extra: {
+        provenance: buildProvenance({
+          source: "confluence",
+          sourceKey: `confluence:${page.origPath}`,
+          sourcePath: page.origPath,
+          importedAt,
+          sourceHash: sha256Prefixed(page.bytes),
+        }),
+      },
       body,
     };
     files.push({ path: `${conceptId}.md`, content: serializeConceptFile(conceptDoc) });

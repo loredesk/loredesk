@@ -39,6 +39,10 @@ export interface ImportFilesOptions {
   onExisting?: ImportExistingStrategy;
   /** Change message recorded on the import change row. */
   log?: string;
+  /** Optional path prefix prepended to every imported concept id and section path. */
+  prefix?: string;
+  /** When true, computes the full import plan read-only without writing any DB rows. */
+  dryRun?: boolean;
 }
 
 export interface ImportBundleOptions extends ImportFilesOptions {
@@ -63,6 +67,10 @@ export interface ImportResult {
   skipped: string[];
   /** Non-fatal issues collected during import, including broken links. */
   warnings: ImportWarning[];
+  /** True when executed with `dryRun: true` (omitted on real imports). */
+  dry_run?: boolean;
+  /** Sample paths/ids for create, update, and skip buckets (omitted when not dryRun). */
+  samples?: { create: string[]; update: string[]; skip: string[] };
 }
 
 export interface RenderBundleOptions {

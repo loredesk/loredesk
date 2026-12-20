@@ -2,12 +2,18 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import type { ChangeService } from "../concepts/change-service.js";
+import {
+  type ChangeService,
+  type ConceptRow,
+  type CurrentConcept,
+  loadState,
+} from "../concepts/change-service.js";
 import { sameState } from "../concepts/revisions.js";
 import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { isConceptStatus, parseConceptFile } from "../frontmatter.js";
-import { isValidConceptId, parseActorId, RESERVED_SEGMENTS } from "../ids.js";
+import { isValidConceptId, parseActorId, RESERVED_SEGMENTS, validateConceptId } from "../ids.js";
+import { extractLinks } from "../links.js";
 import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskState } from "../tasks/types.js";
@@ -22,11 +28,84 @@ import {
 } from "./types.js";
 
 const BROKEN_LINK_CHUNK = 400;
+const DRY_RUN_SAMPLE_LIMIT = 10;
 
 interface ParsedEntry {
   id: string;
   path: string;
   state: ConceptState;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractProvenanceSourceKey(extra: Record<string, unknown>): string | undefined {
+  const prov = extra.provenance;
+  if (!isPlainRecord(prov)) return undefined;
+  return typeof prov.source_key === "string" && prov.source_key !== ""
+    ? prov.source_key
+    : undefined;
+}
+
+function normalizeProvenanceForCompare(
+  existingProv: Record<string, unknown>,
+  incomingProv: Record<string, unknown>,
+): Record<string, unknown> {
+  // Align key order to existingProv when key sets match so JSON comparison in sameState is exact.
+  const existingKeys = Object.keys(existingProv);
+  const incomingKeys = Object.keys(incomingProv);
+  if (
+    existingKeys.length === incomingKeys.length &&
+    existingKeys.every((k) => Object.hasOwn(incomingProv, k))
+  ) {
+    const out: Record<string, unknown> = {};
+    for (const k of existingKeys) {
+      out[k] = k === "imported_at" ? existingProv.imported_at : incomingProv[k];
+    }
+    return out;
+  }
+  return { ...incomingProv, imported_at: existingProv.imported_at };
+}
+
+/**
+ * Compares an existing concept state against an incoming imported state, ignoring
+ * `extra.provenance.imported_at` so re-importing identical content never creates a
+ * new revision or change row.
+ */
+function isUnchangedImportState(existing: ConceptState, incoming: ConceptState): boolean {
+  if (sameState(existing, incoming)) return true;
+  const existingProv = existing.extra.provenance;
+  const incomingProv = incoming.extra.provenance;
+  if (
+    isPlainRecord(existingProv) &&
+    isPlainRecord(incomingProv) &&
+    typeof existingProv.imported_at === "string" &&
+    typeof incomingProv.imported_at === "string" &&
+    existingProv.imported_at !== incomingProv.imported_at
+  ) {
+    const normalizedIncoming: ConceptState = {
+      ...incoming,
+      extra: {
+        ...incoming.extra,
+        provenance: normalizeProvenanceForCompare(existingProv, incomingProv),
+      },
+    };
+    return sameState(existing, normalizedIncoming);
+  }
+  return false;
+}
+
+function normalizeImportPrefix(rawPrefix: string | undefined): string | undefined {
+  if (rawPrefix === undefined) return undefined;
+  const stripped = rawPrefix.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+  if (stripped === "") {
+    throw new LoredeskError("INVALID_ID", "Import prefix must not be empty", {
+      prefix: rawPrefix,
+    });
+  }
+  validateConceptId(stripped);
+  return stripped;
 }
 
 /** Normalises a relative path to POSIX separators and strips leading `./` or `/`. */
@@ -299,6 +378,161 @@ function orderTaskEntries(
   return ordered;
 }
 
+async function loadExistingImportState(db: Storage): Promise<{
+  existingConcepts: Set<string>;
+  existingIdBySourceKey: Map<string, string>;
+  existingProjects: Set<string>;
+  existingTasks: Set<string>;
+}> {
+  const conceptRows = await db.all<{ id: string; extra: string }>(
+    "SELECT id, extra FROM concepts ORDER BY id ASC",
+  );
+  const existingConcepts = new Set<string>();
+  const existingIdBySourceKey = new Map<string, string>();
+
+  for (const row of conceptRows) {
+    existingConcepts.add(row.id);
+    try {
+      const parsedExtra = JSON.parse(row.extra) as unknown;
+      if (isPlainRecord(parsedExtra)) {
+        const sourceKey = extractProvenanceSourceKey(parsedExtra);
+        if (sourceKey !== undefined && !existingIdBySourceKey.has(sourceKey)) {
+          existingIdBySourceKey.set(sourceKey, row.id);
+        }
+      }
+    } catch {
+      // Ignore malformed extra JSON on existing rows.
+    }
+  }
+
+  const existingProjects = new Set(
+    (await db.all<{ concept_id: string }>("SELECT concept_id FROM projects")).map(
+      (r) => r.concept_id,
+    ),
+  );
+  const existingTasks = new Set(
+    (await db.all<{ concept_id: string }>("SELECT concept_id FROM tasks")).map((r) => r.concept_id),
+  );
+
+  return { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks };
+}
+
+function applySourceKeyMatching(
+  entries: ParsedEntry[],
+  existingIdBySourceKey: ReadonlyMap<string, string>,
+): void {
+  if (existingIdBySourceKey.size === 0) return;
+
+  const exactMatchingIds = new Set<string>();
+  for (const entry of entries) {
+    const sourceKey = extractProvenanceSourceKey(entry.state.extra);
+    if (sourceKey === undefined || existingIdBySourceKey.get(sourceKey) === entry.id) {
+      exactMatchingIds.add(entry.id);
+    }
+  }
+
+  const claimedIds = new Set<string>();
+  const idRemap = new Map<string, string>();
+
+  for (const entry of entries) {
+    const sourceKey = extractProvenanceSourceKey(entry.state.extra);
+    const matchedId = sourceKey !== undefined ? existingIdBySourceKey.get(sourceKey) : undefined;
+    if (
+      matchedId !== undefined &&
+      !claimedIds.has(matchedId) &&
+      (matchedId === entry.id || !exactMatchingIds.has(matchedId))
+    ) {
+      if (matchedId !== entry.id) {
+        idRemap.set(entry.id, matchedId);
+        entry.id = matchedId;
+      }
+      claimedIds.add(matchedId);
+    } else {
+      claimedIds.add(entry.id);
+    }
+  }
+
+  if (idRemap.size > 0) {
+    for (const entry of entries) {
+      const task = entry.state.task;
+      if (!task) continue;
+      if (task.parent !== undefined) {
+        const mapped = idRemap.get(task.parent);
+        if (mapped !== undefined) task.parent = mapped;
+      }
+      if (task.blocks !== undefined) {
+        const mapped = idRemap.get(task.blocks);
+        if (mapped !== undefined) task.blocks = mapped;
+      }
+      if (task.project !== undefined) {
+        const mapped = idRemap.get(task.project);
+        if (mapped !== undefined) task.project = mapped;
+      }
+      if (task.depends_on.length > 0) {
+        task.depends_on = [...new Set(task.depends_on.map((d) => idRemap.get(d) ?? d))].sort();
+      }
+    }
+  }
+}
+
+async function prepareOrderedEntries(
+  parsed: ParsedEntry[],
+  existingConcepts: ReadonlySet<string>,
+  existingIdBySourceKey: ReadonlyMap<string, string>,
+  existingProjects: ReadonlySet<string>,
+  existingTasks: ReadonlySet<string>,
+  onExisting: "update" | "skip" | "error",
+  loadConcept: (id: string) => Promise<CurrentConcept | undefined>,
+  skipped: string[],
+  warnings: ImportWarning[],
+): Promise<ParsedEntry[]> {
+  applySourceKeyMatching(parsed, existingIdBySourceKey);
+
+  const activeEntries: ParsedEntry[] = [];
+  for (const entry of parsed) {
+    if (existingConcepts.has(entry.id)) {
+      if (onExisting === "error") {
+        const current = await loadConcept(entry.id);
+        throw new LoredeskError("VERSION_CONFLICT", `${entry.id} already exists`, {
+          id: entry.id,
+          current_version: current?.row.version ?? 1,
+        });
+      }
+      if (onExisting === "skip") {
+        skipped.push(entry.path);
+        warnings.push({
+          code: "SKIPPED_EXISTING",
+          path: entry.path,
+          message: `Skipped '${entry.id}' because it already exists`,
+        });
+        continue;
+      }
+    }
+    activeEntries.push(entry);
+  }
+
+  const nonTasks = activeEntries.filter((entry) => entry.state.task === undefined);
+  const taskEntries = activeEntries.filter((entry) => entry.state.task !== undefined);
+
+  const allProjects = new Set<string>(existingProjects);
+  for (const entry of nonTasks) {
+    if (entry.state.project !== undefined) allProjects.add(entry.id);
+  }
+  for (const entry of taskEntries) {
+    const projectId = entry.state.task?.project;
+    if (projectId !== undefined && !allProjects.has(projectId)) {
+      warnings.push({
+        code: "INVALID_NAMESPACE",
+        path: entry.path,
+        message: `task.project '${projectId}' does not exist, ignored`,
+      });
+      if (entry.state.task) delete entry.state.task.project;
+    }
+  }
+
+  return [...nonTasks, ...orderTaskEntries(taskEntries, existingTasks, warnings)];
+}
+
 async function collectBrokenLinks(
   tx: Storage,
   importedIds: readonly string[],
@@ -329,10 +563,34 @@ async function collectBrokenLinks(
   }
 }
 
+function collectBrokenLinksReadOnly(
+  orderedEntries: readonly ParsedEntry[],
+  knownIds: ReadonlySet<string>,
+  warnings: ImportWarning[],
+): void {
+  const sorted = [...orderedEntries].sort((a, b) => a.id.localeCompare(b.id));
+  for (const entry of sorted) {
+    const seenTargets = new Set<string>();
+    for (const link of extractLinks(entry.state.body, entry.id)) {
+      if (seenTargets.has(link.dst)) continue;
+      seenTargets.add(link.dst);
+      if (!knownIds.has(link.dst)) {
+        warnings.push({
+          code: "BROKEN_LINK",
+          path: entry.path,
+          target: link.dst,
+          message: `Broken link from ${entry.id} to ${link.dst}`,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Imports an in-memory collection of Markdown files into the desk as a single `import`
- * change. Skips `index.md` and `log.md`, preserves unknown frontmatter keys, and reports
- * warnings (including broken links) without failing on malformed OKF files.
+ * change. Skips `index.md` and `log.md`, preserves unknown frontmatter keys, supports
+ * optional `--prefix`, provenance `source_key` idempotency, read-only `dryRun`, and
+ * reports warnings (including broken links) without failing on malformed OKF files.
  */
 export async function importFiles(
   changes: ChangeService,
@@ -350,11 +608,13 @@ export async function importFiles(
     throw new LoredeskError("INVALID_ID", `Invalid defaultStatus '${String(defaultStatus)}'`);
   }
   const onExisting = options.onExisting ?? "update";
+  const prefix = normalizeImportPrefix(options.prefix);
 
   const warnings: ImportWarning[] = [];
   const skipped: string[] = [];
   const parsed: ParsedEntry[] = [];
   const seenIds = new Set<string>();
+  const unprefixedBatchIds = new Set<string>();
   const rootSectionDescriptions = new Map<string, string>();
   const nestedSectionDescriptions = new Map<string, string>();
 
@@ -363,35 +623,46 @@ export async function importFiles(
   );
 
   for (const file of sortedFiles) {
-    const relPath = normalizeRelPath(file.path);
-    if (relPath === "" || isHiddenPath(relPath) || !relPath.toLowerCase().endsWith(".md")) {
-      skipped.push(relPath);
+    const rawRelPath = normalizeRelPath(file.path);
+    if (
+      rawRelPath === "" ||
+      isHiddenPath(rawRelPath) ||
+      !rawRelPath.toLowerCase().endsWith(".md")
+    ) {
+      skipped.push(prefix ? `${prefix}/${rawRelPath}` : rawRelPath);
       continue;
     }
-    if (isReservedMarkdownPath(relPath)) {
-      const lower = relPath.toLowerCase();
+    if (isReservedMarkdownPath(rawRelPath)) {
+      const lower = rawRelPath.toLowerCase();
       let consumed = false;
       if (lower === "index.md") {
         const extracted = extractDescriptionsFromRootIndex(file.content);
         if (extracted.size > 0) {
           consumed = true;
           for (const [folder, desc] of extracted) {
-            rootSectionDescriptions.set(folder, desc);
+            const targetFolder = prefix ? `${prefix}/${folder}` : folder;
+            if (isValidConceptId(targetFolder)) {
+              rootSectionDescriptions.set(targetFolder, desc);
+            }
           }
         }
       } else if (lower.endsWith("/index.md")) {
-        const folder = relPath.slice(0, -"/index.md".length);
-        if (isValidConceptId(folder)) {
+        const rawFolder = rawRelPath.slice(0, -"/index.md".length);
+        const targetFolder = prefix ? `${prefix}/${rawFolder}` : rawFolder;
+        if (isValidConceptId(targetFolder)) {
           const desc = extractDescriptionFromFolderIndex(file.content);
           if (desc !== undefined) {
             consumed = true;
-            nestedSectionDescriptions.set(folder, desc);
+            nestedSectionDescriptions.set(targetFolder, desc);
           }
         }
       }
-      if (!consumed) skipped.push(relPath);
+      if (!consumed) skipped.push(prefix ? `${prefix}/${rawRelPath}` : rawRelPath);
       continue;
     }
+
+    const relPath = prefix ? `${prefix}/${rawRelPath}` : rawRelPath;
+    const unprefixedId = rawRelPath.slice(0, -3);
     const id = relPath.slice(0, -3);
     // ASSUMPTION: files whose relative path is not a valid OKF concept id (e.g. uppercase
     // or spaces) are skipped with an INVALID_ID warning rather than silently renamed.
@@ -414,6 +685,7 @@ export async function importFiles(
       continue;
     }
     seenIds.add(id);
+    unprefixedBatchIds.add(unprefixedId);
 
     const result = parseConceptFile(file.content);
     for (const msg of result.warnings) {
@@ -461,11 +733,126 @@ export async function importFiles(
     parsed.push({ id, path: relPath, state });
   }
 
+  // Prefix in-batch task references (parent, blocks, depends_on, project) when matching an unprefixed in-batch id.
+  if (prefix !== undefined) {
+    for (const entry of parsed) {
+      const task = entry.state.task;
+      if (!task) continue;
+      for (const field of ["parent", "blocks", "project"] as const) {
+        const ref = task[field];
+        if (ref !== undefined && unprefixedBatchIds.has(ref)) {
+          const prefixedRef = `${prefix}/${ref}`;
+          if (isValidConceptId(prefixedRef)) {
+            task[field] = prefixedRef;
+          }
+        }
+      }
+      if (task.depends_on.length > 0) {
+        task.depends_on = [
+          ...new Set(
+            task.depends_on.map((dep) => {
+              if (!unprefixedBatchIds.has(dep)) return dep;
+              const prefixedDep = `${prefix}/${dep}`;
+              return isValidConceptId(prefixedDep) ? prefixedDep : dep;
+            }),
+          ),
+        ].sort();
+      }
+    }
+  }
+
   const sectionDescriptions = new Map<string, string>(nestedSectionDescriptions);
   // Root index.md is the canonical exported form, so its section descriptions take precedence.
   for (const [folder, desc] of rootSectionDescriptions) {
     sectionDescriptions.set(folder, desc);
   }
+
+  if (options.dryRun === true) {
+    return changes.readOnly(async (db) => {
+      const loadReadOnly = async (id: string): Promise<CurrentConcept | undefined> => {
+        const row = await db.get<ConceptRow>("SELECT * FROM concepts WHERE id = ?", [id]);
+        return row ? { row, state: await loadState(db, row) } : undefined;
+      };
+
+      const { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks } =
+        await loadExistingImportState(db);
+
+      const orderedEntries = await prepareOrderedEntries(
+        parsed,
+        existingConcepts,
+        existingIdBySourceKey,
+        existingProjects,
+        existingTasks,
+        onExisting,
+        loadReadOnly,
+        skipped,
+        warnings,
+      );
+
+      const importedIds: string[] = [];
+      const createIds: string[] = [];
+      const updateIds: string[] = [];
+      let created = 0;
+      let updated = 0;
+      let unchanged = 0;
+
+      for (const entry of orderedEntries) {
+        const current = await loadReadOnly(entry.id);
+        if (current) {
+          if (isUnchangedImportState(current.state, entry.state)) {
+            unchanged++;
+          } else {
+            updated++;
+            updateIds.push(entry.id);
+          }
+        } else {
+          created++;
+          createIds.push(entry.id);
+        }
+        importedIds.push(entry.id);
+      }
+
+      let sectionsUpdated = 0;
+      if (sectionDescriptions.size > 0) {
+        const existingSectionRows = await db.all<{ path: string; description: string }>(
+          "SELECT path, description FROM sections",
+        );
+        const existingSections = new Map(existingSectionRows.map((r) => [r.path, r.description]));
+        for (const [folder, desc] of sectionDescriptions) {
+          const prev = existingSections.get(folder);
+          if (onExisting === "skip" && prev !== undefined) continue;
+          const cleanDesc = desc.trim();
+          if (cleanDesc === "") {
+            if (prev !== undefined) sectionsUpdated++;
+          } else if (prev !== cleanDesc) {
+            sectionsUpdated++;
+          }
+        }
+      }
+
+      const knownIds = new Set<string>([...existingConcepts, ...importedIds]);
+      collectBrokenLinksReadOnly(orderedEntries, knownIds, warnings);
+
+      const sortedSkipped = skipped.sort();
+      const out: ImportResult = {
+        concepts: importedIds.sort(),
+        created,
+        updated,
+        unchanged,
+        skipped: sortedSkipped,
+        warnings,
+        dry_run: true,
+        samples: {
+          create: createIds.sort().slice(0, DRY_RUN_SAMPLE_LIMIT),
+          update: updateIds.sort().slice(0, DRY_RUN_SAMPLE_LIMIT),
+          skip: sortedSkipped.slice(0, DRY_RUN_SAMPLE_LIMIT),
+        },
+      };
+      if (sectionsUpdated > 0) out.sections_updated = sectionsUpdated;
+      return out;
+    });
+  }
+
   const logMessage =
     options.log ??
     (parsed.length === 0 && sectionDescriptions.size > 0
@@ -473,63 +860,20 @@ export async function importFiles(
       : `import ${parsed.length} concept(s)`);
 
   return changes.transact(actor, "import", logMessage, async (scope) => {
-    const existingConcepts = new Set(
-      (await scope.tx.all<{ id: string }>("SELECT id FROM concepts")).map((r) => r.id),
+    const { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks } =
+      await loadExistingImportState(scope.tx);
+
+    const orderedEntries = await prepareOrderedEntries(
+      parsed,
+      existingConcepts,
+      existingIdBySourceKey,
+      existingProjects,
+      existingTasks,
+      onExisting,
+      scope.load,
+      skipped,
+      warnings,
     );
-    const existingProjects = new Set(
-      (await scope.tx.all<{ concept_id: string }>("SELECT concept_id FROM projects")).map(
-        (r) => r.concept_id,
-      ),
-    );
-    const existingTasks = new Set(
-      (await scope.tx.all<{ concept_id: string }>("SELECT concept_id FROM tasks")).map(
-        (r) => r.concept_id,
-      ),
-    );
-
-    const activeEntries: ParsedEntry[] = [];
-    for (const entry of parsed) {
-      if (existingConcepts.has(entry.id)) {
-        if (onExisting === "error") {
-          const current = await scope.load(entry.id);
-          throw new LoredeskError("VERSION_CONFLICT", `${entry.id} already exists`, {
-            id: entry.id,
-            current_version: current?.row.version ?? 1,
-          });
-        }
-        if (onExisting === "skip") {
-          skipped.push(entry.path);
-          warnings.push({
-            code: "SKIPPED_EXISTING",
-            path: entry.path,
-            message: `Skipped '${entry.id}' because it already exists`,
-          });
-          continue;
-        }
-      }
-      activeEntries.push(entry);
-    }
-
-    const nonTasks = activeEntries.filter((entry) => entry.state.task === undefined);
-    const taskEntries = activeEntries.filter((entry) => entry.state.task !== undefined);
-
-    const allProjects = new Set<string>(existingProjects);
-    for (const entry of nonTasks) {
-      if (entry.state.project !== undefined) allProjects.add(entry.id);
-    }
-    for (const entry of taskEntries) {
-      const projectId = entry.state.task?.project;
-      if (projectId !== undefined && !allProjects.has(projectId)) {
-        warnings.push({
-          code: "INVALID_NAMESPACE",
-          path: entry.path,
-          message: `task.project '${projectId}' does not exist, ignored`,
-        });
-        if (entry.state.task) delete entry.state.task.project;
-      }
-    }
-
-    const orderedEntries = [...nonTasks, ...orderTaskEntries(taskEntries, existingTasks, warnings)];
 
     const importedIds: string[] = [];
     const pathById = new Map<string, string>();
@@ -540,7 +884,7 @@ export async function importFiles(
     for (const entry of orderedEntries) {
       const current = await scope.load(entry.id);
       if (current) {
-        if (sameState(current.state, entry.state)) {
+        if (isUnchangedImportState(current.state, entry.state)) {
           unchanged++;
           importedIds.push(entry.id);
           pathById.set(entry.id, entry.path);
