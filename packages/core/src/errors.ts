@@ -27,11 +27,13 @@ export const ERROR_CODES = [
   "SCRATCH_NOT_ENABLED",
   "PAYLOAD_TOO_LARGE",
   "INVALID_KIND",
+  "INVALID_SCHEDULE",
   "CYCLE_DETECTED",
   "NOT_READY",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
+export type LoredeskErrorCode = ErrorCode;
 
 export class LoredeskError extends Error {
   readonly code: ErrorCode;

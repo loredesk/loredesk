@@ -2,6 +2,7 @@ import { type ConceptStatus, isConceptStatus } from "../frontmatter.js";
 import { isValidConceptId, parseActorId } from "../ids.js";
 import { validateKinds } from "../tasks/project-service.js";
 import { parseRrule } from "../tasks/rrule.js";
+import { extractCalendarDate, isIsoCalendarDate } from "../tasks/schedule.js";
 import {
   DEFAULT_KINDS,
   PROJECT_STATES,
@@ -179,11 +180,35 @@ export function parseTaskNamespace(
     if (typeof value === "string" && isValidConceptId(value)) task[key] = value;
     else warn(warnings, path, `Invalid task.${key} '${String(value)}', ignored`);
   }
-  for (const key of ["due", "remind_at", "recur", "result"] as const) {
+  for (const key of ["start_date", "due", "due_date", "remind_at", "recur", "result"] as const) {
     const value = raw[key];
     if (value === undefined) continue;
     if (typeof value === "string") task[key] = value;
     else warn(warnings, path, `Invalid task.${key}, expected string, ignored`);
+  }
+  if (task.start_date !== undefined && !isIsoCalendarDate(task.start_date)) {
+    warn(
+      warnings,
+      path,
+      `Invalid task.start_date '${task.start_date}' (expected YYYY-MM-DD), stored verbatim`,
+    );
+  }
+  if (task.due_date !== undefined) {
+    if (!isIsoCalendarDate(task.due_date)) {
+      warn(
+        warnings,
+        path,
+        `Invalid task.due_date '${task.due_date}' (expected YYYY-MM-DD), stored verbatim`,
+      );
+    }
+    if (task.due === undefined) {
+      task.due = task.due_date;
+    }
+  } else if (task.due !== undefined) {
+    const derivedDueDate = extractCalendarDate(task.due);
+    if (derivedDueDate !== undefined) {
+      task.due_date = derivedDueDate;
+    }
   }
   if (task.recur !== undefined) {
     try {

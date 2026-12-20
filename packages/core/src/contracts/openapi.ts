@@ -28,6 +28,7 @@ import {
   ListEventsOutputSchema,
   ListProjectsOutputSchema,
   ListTasksOutputSchema,
+  ProjectRoadmapOutputSchema,
   RestSleepPatchBodySchema,
   RestSleepProposalApproveBodySchema,
   RestSleepProposalBulkApproveBodySchema,
@@ -293,6 +294,7 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   ListProjectsOutput: ListProjectsOutputSchema,
   ProjectCreateInput: ProjectCreateInputSchema,
   ProjectCreateOutput: ProjectCreateOutputSchema,
+  ProjectRoadmapOutput: ProjectRoadmapOutputSchema,
   ListTasksOutput: ListTasksOutputSchema,
   TaskCreateInput: TaskCreateInputSchema,
   TaskCreateOutput: TaskCreateOutputSchema,
@@ -586,6 +588,68 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           },
         },
       },
+      "/api/v1/projects/{id}/roadmap": {
+        get: {
+          operationId: "getProjectRoadmap",
+          summary: "Get project planning roadmap",
+          tags: ["Projects"],
+          parameters: [
+            pathParam("id", "Project concept id (`projects/<slug>` or `<slug>`)"),
+            queryParam(
+              "status",
+              {
+                type: "string",
+                enum: [
+                  "ready",
+                  "in_progress",
+                  "blocked_human",
+                  "waiting",
+                  "done",
+                  "open",
+                  "claimed",
+                  "blocked",
+                  "cancelled",
+                ],
+              },
+              "Filter by planning or raw task status",
+            ),
+            queryParam(
+              "assignee",
+              { type: "string" },
+              "Filter by exact assignee actor id or prefix (`human:` / `agent:`)",
+            ),
+            queryParam(
+              "priority",
+              { type: "integer", minimum: 0, maximum: 3 },
+              "Filter by priority (0 urgent .. 3 low)",
+            ),
+            queryParam("tag", { type: "string" }, "Filter by exact tag"),
+            queryParam(
+              "q",
+              { type: "string" },
+              "Case-insensitive text match across id, title, assignee, tags",
+            ),
+            queryParam("overdue", { type: "boolean" }, "Filter by overdue state"),
+            queryParam("has_due_date", { type: "boolean" }, "Filter by presence of due_date"),
+            queryParam(
+              "due_before",
+              { type: "string", format: "date" },
+              "Filter tasks with due_date on or before YYYY-MM-DD",
+            ),
+            queryParam(
+              "due_after",
+              { type: "string", format: "date" },
+              "Filter tasks with due_date on or after YYYY-MM-DD",
+            ),
+          ],
+          responses: {
+            "200": jsonResponse("Project planning roadmap", "ProjectRoadmapOutput"),
+            "400": errorResponseDoc("Invalid query parameter or INVALID_SCHEDULE"),
+            "401": errorResponseDoc("Unauthorized"),
+            "404": errorResponseDoc("Project not found"),
+          },
+        },
+      },
       "/api/v1/tasks": {
         get: {
           operationId: "listTasks",
@@ -593,11 +657,56 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           tags: ["Tasks"],
           parameters: [
             queryParam("project", { type: "string" }, "Filter by project concept id"),
-            queryParam("assignee", { type: "string" }, "Filter by assignee actor id"),
+            queryParam(
+              "assignee",
+              { type: "string" },
+              "Filter by exact assignee actor id or prefix (`human:` / `agent:`)",
+            ),
             queryParam(
               "state",
               { type: "string", enum: ["open", "claimed", "blocked", "done", "cancelled"] },
               "Filter by task state",
+            ),
+            queryParam(
+              "status",
+              {
+                type: "string",
+                enum: [
+                  "ready",
+                  "in_progress",
+                  "blocked_human",
+                  "waiting",
+                  "done",
+                  "open",
+                  "claimed",
+                  "blocked",
+                  "cancelled",
+                ],
+              },
+              "Filter by planning or raw task status",
+            ),
+            queryParam(
+              "priority",
+              { type: "integer", minimum: 0, maximum: 3 },
+              "Filter by priority (0 urgent .. 3 low)",
+            ),
+            queryParam("tag", { type: "string" }, "Filter by exact tag"),
+            queryParam(
+              "q",
+              { type: "string" },
+              "Case-insensitive text match across id, title, assignee, tags",
+            ),
+            queryParam("overdue", { type: "boolean" }, "Filter by overdue state"),
+            queryParam("has_due_date", { type: "boolean" }, "Filter by presence of due_date"),
+            queryParam(
+              "due_before",
+              { type: "string", format: "date" },
+              "Filter tasks with due_date on or before YYYY-MM-DD",
+            ),
+            queryParam(
+              "due_after",
+              { type: "string", format: "date" },
+              "Filter tasks with due_date on or after YYYY-MM-DD",
             ),
             queryParam("kind", { type: "string" }, "Filter by task kind"),
             queryParam("parent", { type: "string" }, "Filter by parent task id"),
@@ -606,7 +715,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           ],
           responses: {
             "200": jsonResponse("Task list", "ListTasksOutput"),
-            "400": errorResponseDoc("Invalid query parameter"),
+            "400": errorResponseDoc("Invalid query parameter or INVALID_SCHEDULE"),
             "401": errorResponseDoc("Unauthorized"),
           },
         },
@@ -617,7 +726,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           requestBody: jsonRequestBody("TaskCreateInput"),
           responses: {
             "201": jsonResponse("Task created", "TaskCreateOutput"),
-            "400": errorResponseDoc("Invalid input"),
+            "400": errorResponseDoc("Invalid input or INVALID_SCHEDULE"),
             "401": errorResponseDoc("Unauthorized"),
             "403": errorResponseDoc("Forbidden or public-read-only"),
           },
@@ -641,13 +750,13 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
       "/api/v1/tasks/{id}": {
         patch: {
           operationId: "updateTask",
-          summary: "Update task state, assignment, comment, or metadata",
+          summary: "Update task state, assignment, schedule, comment, or metadata",
           tags: ["Tasks"],
           parameters: [pathParam("id", "Task concept id (`tasks/t-xxxxxx` or `t-xxxxxx`)")],
           requestBody: jsonRequestBody("RestTaskUpdateBody"),
           responses: {
             "200": jsonResponse("Updated task result", "TaskUpdateOutput"),
-            "400": errorResponseDoc("Invalid input"),
+            "400": errorResponseDoc("Invalid input or INVALID_SCHEDULE"),
             "401": errorResponseDoc("Unauthorized"),
             "403": errorResponseDoc("Forbidden or not assigned"),
             "404": errorResponseDoc("Task not found"),

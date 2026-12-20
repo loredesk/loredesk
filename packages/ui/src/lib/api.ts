@@ -17,6 +17,7 @@ import type {
   HistoryEntry,
   OrientOutput,
   ProjectCreateInput,
+  ProjectRoadmapOutput,
   ProjectSummary,
   RevertOutput,
   SearchOutput,
@@ -31,6 +32,7 @@ import type {
   TaskCreateInput,
   TaskListItem,
   TaskStateName,
+  TaskStatusFilter,
   TaskUpdateInput,
   TaskUpdateOutput,
   WriteConceptInput,
@@ -119,6 +121,18 @@ export interface SubscribeEventsOptions {
   onError?: (err: unknown) => void;
 }
 
+export interface ProjectRoadmapParams {
+  status?: TaskStatusFilter;
+  assignee?: string;
+  priority?: number;
+  tag?: string;
+  q?: string;
+  overdue?: boolean;
+  has_due_date?: boolean;
+  due_before?: string;
+  due_after?: string;
+}
+
 export interface ApiClient {
   readonly actor: string;
   health(): Promise<HealthOutput>;
@@ -152,10 +166,22 @@ export interface ApiClient {
   createTag(name: string): Promise<TagOutput>;
   listProjects(): Promise<{ projects: ProjectSummary[] }>;
   createProject(input: ProjectCreateInput): Promise<{ id: string; version: number }>;
+  getProjectRoadmap(
+    projectId: string,
+    params?: ProjectRoadmapParams,
+  ): Promise<ProjectRoadmapOutput>;
   listTasks(params?: {
     project?: string;
     assignee?: string;
     state?: TaskStateName;
+    status?: TaskStatusFilter;
+    priority?: number;
+    tag?: string;
+    q?: string;
+    overdue?: boolean;
+    has_due_date?: boolean;
+    due_before?: string;
+    due_after?: string;
     kind?: string;
     limit?: number;
   }): Promise<{ tasks: TaskListItem[] }>;
@@ -515,11 +541,37 @@ export function createApiClient(
     createProject: (input) =>
       request<{ id: string; version: number }>("POST", "/api/v1/projects", { body: input }),
 
+    getProjectRoadmap: (projectId, params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set("status", params.status);
+      if (params.assignee) qs.set("assignee", params.assignee);
+      if (params.priority !== undefined) qs.set("priority", String(params.priority));
+      if (params.tag) qs.set("tag", params.tag);
+      if (params.q) qs.set("q", params.q);
+      if (params.overdue !== undefined) qs.set("overdue", String(params.overdue));
+      if (params.has_due_date !== undefined) qs.set("has_due_date", String(params.has_due_date));
+      if (params.due_before) qs.set("due_before", params.due_before);
+      if (params.due_after) qs.set("due_after", params.due_after);
+      const q = qs.toString();
+      return request<ProjectRoadmapOutput>(
+        "GET",
+        `/api/v1/projects/${encodeConceptPath(projectId)}/roadmap${q ? `?${q}` : ""}`,
+      );
+    },
+
     listTasks: (params = {}) => {
       const qs = new URLSearchParams();
       if (params.project) qs.set("project", params.project);
       if (params.assignee) qs.set("assignee", params.assignee);
       if (params.state) qs.set("state", params.state);
+      if (params.status) qs.set("status", params.status);
+      if (params.priority !== undefined) qs.set("priority", String(params.priority));
+      if (params.tag) qs.set("tag", params.tag);
+      if (params.q) qs.set("q", params.q);
+      if (params.overdue !== undefined) qs.set("overdue", String(params.overdue));
+      if (params.has_due_date !== undefined) qs.set("has_due_date", String(params.has_due_date));
+      if (params.due_before) qs.set("due_before", params.due_before);
+      if (params.due_after) qs.set("due_after", params.due_after);
       if (params.kind) qs.set("kind", params.kind);
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
       const q = qs.toString();

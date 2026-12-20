@@ -48,6 +48,7 @@ import type {
   ListConceptsQuery,
   ListEventsQuery,
   ListTasksQuery,
+  ProjectRoadmapInput,
   ProjectSummary,
   ProjectTaskCounts,
   TaskListItem,
@@ -116,7 +117,20 @@ import {
   type OrientResult,
   RECENT_CHANGES,
 } from "./tasks/inbox-service.js";
+import {
+  buildProjectRoadmap,
+  collectDescendantScheduleDates,
+  computeDerivedSchedule,
+  extractCalendarDate,
+  isTaskBlockedOnHuman,
+  matchesTaskFilter,
+  type ProjectRoadmapOutput,
+  type RoadmapTaskInput,
+  todayCalendarDate,
+  validateTaskFilterDates,
+} from "./tasks/schedule.js";
 import { isFinished } from "./tasks/state.js";
+import { loadDeskTimezone } from "./tasks/timezone.js";
 import type {
   ProjectStateName,
   TaskFields,
@@ -738,7 +752,10 @@ interface PublicTaskRecord {
   parent?: string;
   blocks?: string;
   priority: number;
+  start_date?: string;
   due?: string;
+  due_date?: string;
+  tags: string[];
   result?: string;
   effectiveState: TaskStateName;
   leaseOwner?: string;
@@ -794,8 +811,8 @@ async function loadPublicTaskIndex(
   const hiddenCurrent = hiddenCurrentDraftIds ?? (await loadHiddenCurrentDraftIds(db, fbList));
 
   const [nonDraftRows, nonDraftDepRows] = await Promise.all([
-    db.all<TaskRow & { title: string | null; body: string; updated_at: string }>(
-      `SELECT t.*, c.title, c.body, c.updated_at
+    db.all<TaskRow & { title: string | null; body: string; tags: string; updated_at: string }>(
+      `SELECT t.*, c.title, c.body, c.tags, c.updated_at
        FROM tasks t
        JOIN concepts c ON c.id = t.concept_id
        WHERE c.status <> 'draft'`,
@@ -883,6 +900,7 @@ async function loadPublicTaskIndex(
       kind: row.kind,
       created_by: row.created_by,
       priority: row.priority,
+      tags: (JSON.parse(row.tags) as string[]).map((tag) => ctx.redactText(tag)),
       effectiveState,
       depends_on: rawDepsByTask.get(row.concept_id) ?? [],
       ready: true,
@@ -892,7 +910,12 @@ async function loadPublicTaskIndex(
     if (row.project_id !== null && !isHiddenDraft(row.project_id)) record.project = row.project_id;
     if (row.parent_id !== null && !isHiddenDraft(row.parent_id)) record.parent = row.parent_id;
     if (row.blocks !== null && !isHiddenDraft(row.blocks)) record.blocks = row.blocks;
-    if (row.due_at !== null) record.due = row.due_at;
+    if (row.start_date !== null) record.start_date = row.start_date;
+    if (row.due_at !== null) {
+      record.due = row.due_at;
+      const dueDate = extractCalendarDate(row.due_at);
+      if (dueDate !== undefined) record.due_date = dueDate;
+    }
     if (live && row.lease_owner !== null) record.leaseOwner = row.lease_owner;
     if (live && row.lease_until !== null) record.leaseUntil = row.lease_until;
     if (row.result !== null) record.result = ctx.redactText(row.result);
@@ -925,6 +948,7 @@ async function loadPublicTaskIndex(
       kind: task.kind,
       created_by: task.created_by,
       priority: task.priority,
+      tags: fb.state.tags.map((tag) => ctx.redactText(tag)),
       effectiveState,
       depends_on: uniqueInOrder(task.depends_on).sort(),
       ready: true,
@@ -934,7 +958,10 @@ async function loadPublicTaskIndex(
     if (task.project !== undefined && !isHiddenDraft(task.project)) record.project = task.project;
     if (task.parent !== undefined && !isHiddenDraft(task.parent)) record.parent = task.parent;
     if (task.blocks !== undefined && !isHiddenDraft(task.blocks)) record.blocks = task.blocks;
+    if (task.start_date !== undefined) record.start_date = task.start_date;
     if (task.due !== undefined) record.due = task.due;
+    const fbDueDate = task.due_date ?? extractCalendarDate(task.due);
+    if (fbDueDate !== undefined) record.due_date = fbDueDate;
     if (leaseOwner !== undefined) record.leaseOwner = leaseOwner;
     if (leaseUntil !== undefined) record.leaseUntil = leaseUntil;
     if (task.result !== undefined) record.result = ctx.redactText(task.result);
@@ -1003,7 +1030,14 @@ async function currentPublicTaskFields(
   if (task.blocks !== undefined && !taskIndex.isHiddenDraft(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
+  if (task.due_date !== undefined) {
+    fields.due_date = task.due_date;
+  } else if (task.due !== undefined) {
+    const dueDate = extractCalendarDate(task.due);
+    if (dueDate !== undefined) fields.due_date = dueDate;
+  }
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
   if (task.result !== undefined) fields.result = ctx.redactText(task.result);
@@ -1062,7 +1096,14 @@ function historicalPublicTaskFields(
   if (task.blocks !== undefined && byId.has(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
+  if (task.due_date !== undefined) {
+    fields.due_date = task.due_date;
+  } else if (task.due !== undefined) {
+    const dueDate = extractCalendarDate(task.due);
+    if (dueDate !== undefined) fields.due_date = dueDate;
+  }
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
   if (task.result !== undefined) fields.result = ctx.redactText(task.result);
@@ -2211,9 +2252,13 @@ export class PublicReadService {
   }
 
   async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+    validateTaskFilterDates(query);
     return this.#changes.readOnly(async (db, now) => {
       const acl = await loadAnonymousAcl(db);
-      const ctx = await loadRedactionContext(db, acl);
+      const [ctx, timeZone] = await Promise.all([
+        loadRedactionContext(db, acl),
+        loadDeskTimezone(db),
+      ]);
       const taskIndex = await loadPublicTaskIndex(db, now, ctx);
       if (
         (query.project !== undefined && taskIndex.isHiddenDraft(query.project)) ||
@@ -2223,15 +2268,70 @@ export class PublicReadService {
         return [];
       }
 
+      const today = todayCalendarDate(now, timeZone);
+      const visibleById = new Map(taskIndex.tasks.map((t) => [t.id, t]));
+      const childrenByParent = new Map<string, PublicTaskRecord[]>();
+      const activeBlockersByTarget = new Map<string, { assignee?: string }[]>();
+      for (const t of taskIndex.tasks) {
+        if (t.parent !== undefined && visibleById.has(t.parent)) {
+          let kids = childrenByParent.get(t.parent);
+          if (!kids) {
+            kids = [];
+            childrenByParent.set(t.parent, kids);
+          }
+          kids.push(t);
+        }
+        if (t.blocks !== undefined && !isFinished(t.effectiveState)) {
+          let blockers = activeBlockersByTarget.get(t.blocks);
+          if (!blockers) {
+            blockers = [];
+            activeBlockersByTarget.set(t.blocks, blockers);
+          }
+          blockers.push(t.assignee !== undefined ? { assignee: t.assignee } : {});
+        }
+      }
+
+      const scheduleById = new Map<string, ReturnType<typeof computeDerivedSchedule>>();
       const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
       const filtered = taskIndex.tasks.filter((task) => {
         if (query.project !== undefined && task.project !== query.project) return false;
-        if (query.assignee !== undefined && task.assignee !== query.assignee) return false;
         if (query.kind !== undefined && task.kind !== query.kind) return false;
         if (query.parent !== undefined && task.parent !== query.parent) return false;
         if (query.blocks !== undefined && task.blocks !== query.blocks) return false;
         if (query.state !== undefined && task.effectiveState !== query.state) return false;
-        return true;
+
+        const descendantDates = collectDescendantScheduleDates(task.id, childrenByParent);
+        const schedule = computeDerivedSchedule({
+          ...(task.start_date !== undefined ? { start_date: task.start_date } : {}),
+          ...(task.due_date !== undefined ? { due_date: task.due_date } : {}),
+          state: task.effectiveState,
+          today,
+          descendantDates,
+        });
+        scheduleById.set(task.id, schedule);
+
+        const blockedOnHuman = isTaskBlockedOnHuman(
+          {
+            state: task.effectiveState,
+            ...(task.assignee !== undefined ? { assignee: task.assignee } : {}),
+          },
+          activeBlockersByTarget.get(task.id),
+        );
+        return matchesTaskFilter(
+          {
+            id: task.id,
+            ...(task.title !== undefined ? { title: task.title } : {}),
+            state: task.effectiveState,
+            ready: task.ready,
+            ...(task.assignee !== undefined ? { assignee: task.assignee } : {}),
+            priority: task.priority,
+            tags: task.tags,
+            ...(task.due_date !== undefined ? { due_date: task.due_date } : {}),
+            schedule,
+            blocked_on_human: blockedOnHuman,
+          },
+          query,
+        );
       });
 
       filtered.sort((a, b) => {
@@ -2247,6 +2347,7 @@ export class PublicReadService {
       });
 
       return filtered.slice(0, limit).map((task) => {
+        const schedule = scheduleById.get(task.id);
         const item: TaskListItem = {
           id: task.id,
           body: task.body,
@@ -2255,6 +2356,8 @@ export class PublicReadService {
           created_by: task.created_by,
           depends_on: task.depends_on,
           priority: task.priority,
+          tags: task.tags,
+          ...(schedule !== undefined ? { schedule } : {}),
           ready: task.ready,
           updated_at: task.updated_at,
         };
@@ -2263,7 +2366,9 @@ export class PublicReadService {
         if (task.project !== undefined) item.project = task.project;
         if (task.parent !== undefined) item.parent = task.parent;
         if (task.blocks !== undefined) item.blocks = task.blocks;
+        if (task.start_date !== undefined) item.start_date = task.start_date;
         if (task.due !== undefined) item.due = task.due;
+        if (task.due_date !== undefined) item.due_date = task.due_date;
         if (task.leaseOwner !== undefined) item.lease_owner = task.leaseOwner;
         if (task.leaseUntil !== undefined) item.lease_until = task.leaseUntil;
         if (task.result !== undefined) item.result = task.result;
@@ -2273,6 +2378,116 @@ export class PublicReadService {
           if (rollup) item.children = rollup;
         }
         return item;
+      });
+    });
+  }
+
+  async projectRoadmap(input: ProjectRoadmapInput): Promise<ProjectRoadmapOutput> {
+    validateTaskFilterDates(input);
+    return this.#changes.readOnly(async (db, now) => {
+      const acl = await loadAnonymousAcl(db);
+      if (acl && !acl.canRead(input.project)) {
+        throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
+          id: input.project,
+        });
+      }
+      const [ctx, fallbacks, timeZone, liveProject] = await Promise.all([
+        loadRedactionContext(db, acl),
+        fallbackPublicConcepts(db),
+        loadDeskTimezone(db),
+        db.get<{ concept_id: string; title: string | null }>(
+          `SELECT p.concept_id, c.title
+           FROM projects p
+           JOIN concepts c ON c.id = p.concept_id
+           WHERE p.concept_id = ? AND c.status <> 'draft'`,
+          [input.project],
+        ),
+      ]);
+
+      let projectTitle: string | undefined;
+      if (liveProject) {
+        projectTitle =
+          liveProject.title !== null ? ctx.redactText(liveProject.title) : liveProject.concept_id;
+      } else {
+        const fbProject = fallbacks.find(
+          (fb) =>
+            fb.id === input.project &&
+            fb.state.project !== undefined &&
+            (!acl || canReadConceptState(acl, fb.id, fb.state)),
+        );
+        if (!fbProject) {
+          throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
+            id: input.project,
+          });
+        }
+        projectTitle =
+          fbProject.state.title !== undefined
+            ? ctx.redactText(fbProject.state.title)
+            : fbProject.id;
+      }
+
+      const taskIndex = await loadPublicTaskIndex(db, now, ctx, fallbacks);
+      const today = todayCalendarDate(now, timeZone);
+
+      const activeBlockersByTarget = new Map<string, { assignee?: string }[]>();
+      for (const t of taskIndex.tasks) {
+        if (t.blocks !== undefined && !isFinished(t.effectiveState)) {
+          let blockers = activeBlockersByTarget.get(t.blocks);
+          if (!blockers) {
+            blockers = [];
+            activeBlockersByTarget.set(t.blocks, blockers);
+          }
+          blockers.push(t.assignee !== undefined ? { assignee: t.assignee } : {});
+        }
+      }
+
+      const sortedProjectTasks = taskIndex.tasks
+        .filter((t) => t.project === input.project)
+        .sort((a, b) => {
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          const aNoDue = a.due === undefined ? 1 : 0;
+          const bNoDue = b.due === undefined ? 1 : 0;
+          if (aNoDue !== bNoDue) return aNoDue - bNoDue;
+          if (a.due !== undefined && b.due !== undefined && a.due !== b.due) {
+            return a.due.localeCompare(b.due);
+          }
+          if (a.updated_at !== b.updated_at) return b.updated_at.localeCompare(a.updated_at);
+          return a.id.localeCompare(b.id);
+        });
+
+      const roadmapTasks: RoadmapTaskInput[] = sortedProjectTasks.map((t) => {
+        const blockedOnHuman = isTaskBlockedOnHuman(
+          {
+            state: t.effectiveState,
+            ...(t.assignee !== undefined ? { assignee: t.assignee } : {}),
+          },
+          activeBlockersByTarget.get(t.id),
+        );
+        const node: RoadmapTaskInput = {
+          id: t.id,
+          kind: t.kind,
+          state: t.effectiveState,
+          ready: t.ready,
+          priority: t.priority,
+          tags: t.tags,
+          blocked_on_human: blockedOnHuman,
+        };
+        if (t.title !== undefined) node.title = t.title;
+        if (t.assignee !== undefined) node.assignee = t.assignee;
+        if (t.leaseOwner !== undefined) node.lease_owner = t.leaseOwner;
+        if (t.leaseUntil !== undefined) node.lease_until = t.leaseUntil;
+        if (t.parent !== undefined) node.parent = t.parent;
+        if (t.start_date !== undefined) node.start_date = t.start_date;
+        if (t.due_date !== undefined) node.due_date = t.due_date;
+        return node;
+      });
+
+      return buildProjectRoadmap({
+        projectId: input.project,
+        projectTitle,
+        today,
+        tasks: roadmapTasks,
+        filters: input,
       });
     });
   }

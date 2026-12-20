@@ -229,8 +229,72 @@
     }
   },
   {
+    "name": "project_roadmap",
+    "description": "Return a project planning roadmap with epic schedules (explicit or derived), progress, blockers, overdue summary, and unscheduled tasks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "description": "Project concept id (projects/<slug>)"
+        },
+        "status": {
+          "description": "Filter by planning or raw status: ready, in_progress, blocked_human, waiting, done, open, claimed, blocked, or cancelled",
+          "type": "string",
+          "enum": [
+            "ready",
+            "in_progress",
+            "blocked_human",
+            "waiting",
+            "done",
+            "open",
+            "claimed",
+            "blocked",
+            "cancelled"
+          ]
+        },
+        "assignee": {
+          "description": "Filter by exact assignee actor id or prefix ('human:' or 'agent:')",
+          "type": "string"
+        },
+        "priority": {
+          "description": "Filter by priority: 0 urgent, 1 high, 2 normal, 3 low",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "tag": {
+          "description": "Filter by exact concept tag",
+          "type": "string"
+        },
+        "q": {
+          "description": "Case-insensitive text match across id, title, assignee, tags",
+          "type": "string"
+        },
+        "overdue": {
+          "description": "Filter by whether due_date is overdue relative to today",
+          "type": "boolean"
+        },
+        "has_due_date": {
+          "description": "Filter by whether the task has a due_date",
+          "type": "boolean"
+        },
+        "due_before": {
+          "description": "Filter tasks with due_date on or before YYYY-MM-DD",
+          "type": "string"
+        },
+        "due_after": {
+          "description": "Filter tasks with due_date on or after YYYY-MM-DD",
+          "type": "string"
+        }
+      },
+      "required": ["project"],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "task_list",
-    "description": "List tasks with optional project, assignee, state, kind, parent, and blocks filters (finalises expired leases).",
+    "description": "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -239,13 +303,58 @@
           "type": "string"
         },
         "assignee": {
-          "description": "Filter by assignee actor id ('agent:*' or 'human:*')",
+          "description": "Filter by exact assignee actor id ('agent:*' or 'human:*') or prefix ('human:' or 'agent:')",
           "type": "string"
         },
         "state": {
           "description": "Filter by task state: open, claimed, blocked, done, or cancelled",
           "type": "string",
           "enum": ["open", "claimed", "blocked", "done", "cancelled"]
+        },
+        "status": {
+          "description": "Filter by planning or raw status: ready, in_progress, blocked_human, waiting, done, open, claimed, blocked, or cancelled",
+          "type": "string",
+          "enum": [
+            "ready",
+            "in_progress",
+            "blocked_human",
+            "waiting",
+            "done",
+            "open",
+            "claimed",
+            "blocked",
+            "cancelled"
+          ]
+        },
+        "priority": {
+          "description": "Filter by priority: 0 urgent, 1 high, 2 normal, 3 low",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "tag": {
+          "description": "Filter by exact concept tag",
+          "type": "string"
+        },
+        "q": {
+          "description": "Case-insensitive text match across id, title, assignee, tags",
+          "type": "string"
+        },
+        "overdue": {
+          "description": "Filter by whether due_date is overdue relative to today",
+          "type": "boolean"
+        },
+        "has_due_date": {
+          "description": "Filter by whether the task has a due_date",
+          "type": "boolean"
+        },
+        "due_before": {
+          "description": "Filter tasks with due_date on or before YYYY-MM-DD",
+          "type": "string"
+        },
+        "due_after": {
+          "description": "Filter tasks with due_date on or after YYYY-MM-DD",
+          "type": "string"
         },
         "kind": {
           "description": "Filter by task kind",
@@ -271,7 +380,7 @@
   },
   {
     "name": "task_create",
-    "description": "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), dependencies (depends_on), and blocking (blocks).",
+    "description": "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -340,8 +449,16 @@
           "minimum": 0,
           "maximum": 3
         },
+        "start_date": {
+          "description": "Optional schedule start date (ISO calendar date YYYY-MM-DD)",
+          "type": "string"
+        },
         "due": {
           "description": "Due date (ISO 8601 date or timestamp)",
+          "type": "string"
+        },
+        "due_date": {
+          "description": "Optional schedule due date (ISO calendar date YYYY-MM-DD; synced with due)",
           "type": "string"
         },
         "tags": {
@@ -394,7 +511,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur (due cannot be changed via task_update).",
+    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -466,6 +583,34 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 7200
+        },
+        "start_date": {
+          "description": "Schedule start date (ISO calendar date YYYY-MM-DD), or null to clear",
+          "type": ["string", "null"]
+        },
+        "due_date": {
+          "description": "Schedule due date (ISO calendar date YYYY-MM-DD), or null to clear",
+          "type": ["string", "null"]
+        },
+        "priority": {
+          "description": "Priority: 0 urgent, 1 high, 2 normal, 3 low",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "tags_add": {
+          "description": "Concept tags to add to the task",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags_remove": {
+          "description": "Concept tags to remove from the task",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "remind_at": {
           "description": "New reminder time (ISO 8601 date YYYY-MM-DD as 00:00 UTC or timestamp), or null to clear",
