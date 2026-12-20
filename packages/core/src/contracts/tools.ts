@@ -9,6 +9,7 @@ import {
   SLEEP_REVIEW_PROPOSAL_KINDS,
 } from "../sleep/review.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
+import { MAX_STALE_AFTER_HOURS, MIN_STALE_AFTER_HOURS } from "../tasks/coordination-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
 import { AclRuleSchema } from "./acl.js";
@@ -520,6 +521,141 @@ export const TaskUpdateOutputSchema = z.object({
   id: z.string(),
   state: TaskStateNameSchema,
   unblocked_parent: z.string().optional(),
+});
+
+// --- 11b. agent_coordination ---
+
+export const AgentCoordinationInputSchema = z.object({
+  stale_after_hours: z
+    .number()
+    .finite()
+    .optional()
+    .describe(
+      `Inactivity threshold in hours to mark claimed tasks stale (default 2, clamped ${MIN_STALE_AFTER_HOURS}..${MAX_STALE_AFTER_HOURS})`,
+    ),
+  project: z
+    .string()
+    .optional()
+    .describe("Optional project slug or concept id ('om-data-plane' or 'projects/om-data-plane')"),
+});
+
+export const ClaimedTaskSnapshotSchema = z.object({
+  id: z.string(),
+  short_id: z.string(),
+  title: z.string(),
+  project: z.string().optional(),
+  state: z.enum(["claimed", "blocked"]),
+  priority: z.number().int().min(0).max(3),
+  lease_owner: z.string(),
+  lease_until: z.string().nullable(),
+  claimed_at: z.string(),
+  last_activity_at: z.string(),
+  inactivity_seconds: z.number().int().nonnegative(),
+  is_stale: z.boolean(),
+  stale_reason: z.enum(["inactivity", "lease_expired"]).optional(),
+  version: z.number().int().min(1),
+});
+
+export const AgentCoordinationItemSchema = z.object({
+  actor_id: z.string(),
+  display_name: z.string(),
+  status: z.enum(["working", "blocked", "stale", "idle"]),
+  last_activity_at: z.string().nullable(),
+  last_event_kind: z.string().nullable(),
+  last_event_summary: z.string().nullable(),
+  claimed_tasks: z.array(ClaimedTaskSnapshotSchema),
+  waiting_on_count: z.number().int().nonnegative(),
+});
+
+export const WaitingChainNodeSchema = z.object({
+  id: z.string(),
+  short_id: z.string(),
+  title: z.string(),
+  project: z.string().optional(),
+  state: z.enum(["open", "claimed", "blocked"]),
+  owner: z.string().nullable(),
+  owner_kind: z.enum(["human", "agent", "unassigned"]),
+  relation: z.enum(["root_blocker", "blocks", "depends_on"]),
+  blocked_by: z.array(z.string()),
+  waiting_since: z.string().nullable(),
+  priority: z.number().int().min(0).max(3),
+});
+
+export const WaitingChainSchema = z.object({
+  chain_id: z.string(),
+  root_blocker_id: z.string(),
+  root_owner: z.string().nullable(),
+  root_owner_kind: z.enum(["human", "agent", "unassigned"]),
+  total_blocked_tasks: z.number().int().nonnegative(),
+  oldest_wait_seconds: z.number().int().nonnegative(),
+  has_cycle: z.boolean(),
+  nodes: z.array(WaitingChainNodeSchema),
+});
+
+export const AgentCoordinationSummarySchema = z.object({
+  active_agents: z.number().int().nonnegative(),
+  total_agents: z.number().int().nonnegative(),
+  claimed_tasks: z.number().int().nonnegative(),
+  waiting_chains: z.number().int().nonnegative(),
+  stale_claims: z.number().int().nonnegative(),
+});
+
+export const AgentCoordinationOutputSchema = z.object({
+  generated_at: z.string(),
+  stale_after_hours: z.number(),
+  summary: AgentCoordinationSummarySchema,
+  agents: z.array(AgentCoordinationItemSchema),
+  stale_claims: z.array(ClaimedTaskSnapshotSchema),
+  waiting_chains: z.array(WaitingChainSchema),
+});
+
+// --- 11c. task_handoff ---
+
+export const TaskHandoffActionSchema = z.enum(["reassign", "release"]);
+
+export const TaskHandoffInputSchema = z.object({
+  id: z.string().describe("Task concept id (e.g. 'tasks/t-xxxxxx')"),
+  action: TaskHandoffActionSchema.describe(
+    "Atomic handoff operation: 'reassign' to transfer lease to another actor or 'release' to return to open queue",
+  ),
+  to_actor: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      "Target actor id (required for 'reassign'; pass null on 'release' to also clear assignee)",
+    ),
+  expected_lease_owner: z
+    .string()
+    .nullable()
+    .optional()
+    .describe("Optimistic concurrency guard: expected current lease_owner (or null if unleased)"),
+  expected_version: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe("Optimistic concurrency guard: expected current concept version"),
+  note: z.string().optional().describe("Optional handoff context appended as a task comment"),
+  lease_seconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_LEASE_SECONDS)
+    .optional()
+    .describe("Lease duration in seconds for reassigned agent (default 900, max 7200)"),
+});
+
+export const TaskHandoffOutputSchema = z.object({
+  id: z.string(),
+  action: TaskHandoffActionSchema,
+  state: TaskStateNameSchema,
+  previous_lease_owner: z.string().nullable(),
+  lease_owner: z.string().nullable(),
+  lease_until: z.string().nullable(),
+  assignee: z.string().nullable(),
+  version: z.number().int().min(1),
+  updated_at: z.string(),
 });
 
 /**
@@ -1173,6 +1309,8 @@ export const TOOL_NAMES = [
   "task_create",
   "task_claim",
   "task_update",
+  "agent_coordination",
+  "task_handoff",
   "inbox",
   "scratch",
   "history",
@@ -1203,6 +1341,7 @@ export const PUBLIC_READ_TOOLS = [
   "project_list",
   "project_roadmap",
   "task_list",
+  "agent_coordination",
   "changes",
   "events",
   "actors",
@@ -1314,6 +1453,20 @@ export const TOOL_CONTRACTS = {
       "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
+  },
+  agent_coordination: {
+    name: "agent_coordination",
+    description:
+      "Return the multi-agent coordination snapshot: active/blocked/stale/idle agents, claimed tasks with inactivity and lease status, stale claims, and cycle-safe waiting_on dependency chains.",
+    input: AgentCoordinationInputSchema,
+    output: AgentCoordinationOutputSchema,
+  },
+  task_handoff: {
+    name: "task_handoff",
+    description:
+      "Atomically reassign a task lease to another actor or release it back to the open queue in a single transaction with optimistic concurrency guards (expected_lease_owner, expected_version) and zero double-claim window.",
+    input: TaskHandoffInputSchema,
+    output: TaskHandoffOutputSchema,
   },
   inbox: {
     name: "inbox",

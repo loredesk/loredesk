@@ -18,7 +18,13 @@ export type Route =
       mode?: GraphMode;
     }
   | { page: "history" }
-  | { page: "sleep" };
+  | { page: "sleep" }
+  | {
+      page: "agents";
+      view?: "overview" | "chains";
+      agent?: string;
+      staleHours?: number;
+    };
 
 function decodeSegments(raw: string): string {
   return raw
@@ -104,6 +110,23 @@ export function parseRoute(pathname: string, search: string): Route {
     return { page: "sleep" };
   }
 
+  if (clean === "/agents") {
+    const rawView = params.get("view")?.trim();
+    const view = rawView === "chains" || rawView === "overview" ? rawView : undefined;
+    const agent = params.get("agent")?.trim() || undefined;
+    const rawStale = params.get("stale_hours")?.trim();
+    const parsedStale = rawStale ? Number(rawStale) : Number.NaN;
+    const staleHours =
+      Number.isFinite(parsedStale) && parsedStale >= 0.5 && parsedStale <= 168
+        ? parsedStale
+        : undefined;
+    const out: Route = { page: "agents" };
+    if (view !== undefined) out.view = view;
+    if (agent !== undefined) out.agent = agent;
+    if (staleHours !== undefined) out.staleHours = staleHours;
+    return out;
+  }
+
   if (clean.startsWith("/concepts/")) {
     const id = decodeSegments(clean.slice("/concepts/".length));
     if (id !== "") {
@@ -141,6 +164,21 @@ export function inboxHref(selectedTaskId?: string): string {
 
 export function sleepHref(): string {
   return "/sleep";
+}
+
+export function agentsHref(opts?: {
+  view?: "overview" | "chains";
+  agent?: string;
+  staleHours?: number;
+}): string {
+  const qs = new URLSearchParams();
+  if (opts?.view && opts.view !== "overview") qs.set("view", opts.view);
+  if (opts?.agent) qs.set("agent", opts.agent);
+  if (opts?.staleHours !== undefined && opts.staleHours !== 2) {
+    qs.set("stale_hours", String(opts.staleHours));
+  }
+  const q = qs.toString();
+  return q ? `/agents?${q}` : "/agents";
 }
 
 export function graphHref(opts?: {

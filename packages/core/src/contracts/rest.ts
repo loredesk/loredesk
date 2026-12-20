@@ -17,10 +17,15 @@ import { ConceptStatusSchema } from "./common.js";
 import {
   ActorSummarySchema,
   ActorsOutputSchema,
+  AgentCoordinationInputSchema,
+  AgentCoordinationItemSchema,
+  AgentCoordinationOutputSchema,
+  AgentCoordinationSummarySchema,
   ChangeKindSchema,
   ChangeSummarySchema,
   ChangesInputSchema,
   ChangesOutputSchema,
+  ClaimedTaskSnapshotSchema,
   ConceptHistoryOutputSchema,
   ConceptListInputSchema,
   ConceptListItemSchema,
@@ -49,10 +54,15 @@ import {
   SleepReviewKindFilterSchema,
   TagInputSchema,
   TagOutputSchema,
+  TaskHandoffActionSchema,
+  TaskHandoffInputSchema,
+  TaskHandoffOutputSchema,
   TaskListInputSchema,
   TaskListItemSchema,
   TaskListOutputSchema,
   TaskUpdateInputSchema,
+  WaitingChainNodeSchema,
+  WaitingChainSchema,
   WriteInputSchema,
 } from "./tools.js";
 
@@ -61,6 +71,12 @@ export const RestWriteBodySchema = WriteInputSchema.omit({ id: true });
 
 /** PATCH /api/v1/tasks/{id} request body (id comes from URL path). */
 export const RestTaskUpdateBodySchema = TaskUpdateInputSchema.omit({ id: true });
+
+/** POST /api/v1/tasks/{id}/handoff request body (id comes from URL path). */
+export const RestTaskHandoffBodySchema = TaskHandoffInputSchema.omit({ id: true });
+
+/** GET /api/v1/agents/coordination query parameters. */
+export const RestAgentCoordinationQuerySchema = AgentCoordinationInputSchema;
 
 /** GET /api/v1/projects/{id}/roadmap query params (project id comes from URL path). */
 export const RestProjectRoadmapQuerySchema = ProjectRoadmapInputSchema.omit({ project: true });
@@ -148,8 +164,13 @@ export const SleepRunOutputSchema = z.object({
 // Re-export shared MCP/REST schemas under their REST-oriented names (one schema per contract).
 export {
   ActorSummarySchema,
+  AgentCoordinationInputSchema,
+  AgentCoordinationItemSchema,
+  AgentCoordinationOutputSchema,
+  AgentCoordinationSummarySchema,
   ChangeKindSchema,
   ChangeSummarySchema,
+  ClaimedTaskSnapshotSchema,
   ConceptHistoryOutputSchema,
   ConceptListItemSchema,
   DiffOutputSchema,
@@ -170,7 +191,12 @@ export {
   SleepRevertOutputSchema,
   TagInputSchema,
   TagOutputSchema,
+  TaskHandoffActionSchema,
+  TaskHandoffInputSchema,
+  TaskHandoffOutputSchema,
   TaskListItemSchema,
+  WaitingChainNodeSchema,
+  WaitingChainSchema,
 };
 
 export const ListChangesQuerySchema = ChangesInputSchema;
@@ -511,6 +537,10 @@ export type GraphHeatOutput = z.infer<typeof GraphHeatOutputSchema>;
 
 export type RestWriteBody = z.infer<typeof RestWriteBodySchema>;
 export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;
+export type RestTaskHandoffBody = z.infer<typeof RestTaskHandoffBodySchema>;
+export type RestAgentCoordinationQuery = z.infer<typeof RestAgentCoordinationQuerySchema>;
+export type AgentCoordinationOutput = z.infer<typeof AgentCoordinationOutputSchema>;
+export type TaskHandoffOutput = z.infer<typeof TaskHandoffOutputSchema>;
 export type RestProjectRoadmapQuery = z.infer<typeof RestProjectRoadmapQuerySchema>;
 export type ProjectRoadmapInput = z.infer<typeof ProjectRoadmapInputSchema>;
 export type ProjectRoadmapOutputContract = z.infer<typeof ProjectRoadmapOutputSchema>;

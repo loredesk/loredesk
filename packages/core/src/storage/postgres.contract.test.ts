@@ -3,6 +3,7 @@ import { Pool } from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
+import { isLoredeskError } from "../errors.js";
 import {
   type EmbeddingProvider,
   getConceptEmbedding,
@@ -469,6 +470,102 @@ if (!POSTGRES_URL) {
         ).toBeUndefined();
         expect(await getConceptEmbedding(storage, "company/pricing")).toBeNull();
         expect(await getConceptEmbedding(storage, "ops/deploy")).not.toBeNull();
+      });
+
+      it("serializes concurrent multi-connection taskHandoff and taskClaim races via FOR UPDATE with zero double-claims", async () => {
+        const schema = await createIsolatedSchemaName();
+        const storageA = openPostgresStorage({ connectionString, schema, max: 4 });
+        const storageB = openPostgresStorage({ connectionString, schema, max: 4 });
+        opened.push(storageA, storageB);
+
+        const clock = createFakeClock("2026-12-20T09:00:00.000Z");
+        await migrate(storageA, getBundledPostgresMigrations(), () => clock.now());
+
+        const deskA = createDesk({ storage: storageA, clock });
+        const deskB = createDesk({ storage: storageB, clock });
+
+        await deskA.actors.addActor("human:patryk", { name: "Patryk" });
+        await deskA.actors.addActor("agent:researcher", { name: "researcher" });
+        await deskA.actors.addActor("agent:kowal", { name: "kowal" });
+        await deskA.actors.addActor("agent:probierz", { name: "probierz" });
+
+        // 1. Seed a task claimed by researcher and race TWO separate PG connections doing taskHandoff
+        const t1 = await deskA.tasks.taskCreate("human:patryk", {
+          title: "PG17 concurrent handoff test",
+          body: "Verify FOR UPDATE row lock",
+        });
+        const c1 = await deskA.tasks.taskClaim("agent:researcher", { id: t1.id });
+
+        const [resA, resB] = await Promise.allSettled([
+          deskA.tasks.taskHandoff("human:patryk", {
+            id: t1.id,
+            action: "reassign",
+            to_actor: "agent:kowal",
+            expected_lease_owner: "agent:researcher",
+            expected_version: c1.task.version,
+            note: "Handoff from connection A",
+          }),
+          deskB.tasks.taskHandoff("human:patryk", {
+            id: t1.id,
+            action: "reassign",
+            to_actor: "agent:probierz",
+            expected_lease_owner: "agent:researcher",
+            expected_version: c1.task.version,
+            note: "Handoff from connection B",
+          }),
+        ]);
+
+        const fulfilled = [resA, resB].filter((r) => r.status === "fulfilled");
+        const rejected = [resA, resB].filter((r) => r.status === "rejected");
+        expect(fulfilled).toHaveLength(1);
+        expect(rejected).toHaveLength(1);
+        const loserErr = (rejected[0] as PromiseRejectedResult).reason;
+        expect(isLoredeskError(loserErr) && loserErr.code === "HANDOFF_CONFLICT").toBe(true);
+
+        // 2. Race taskHandoff (connection A) vs taskClaim (connection B) on a fresh open task
+        const t2 = await deskA.tasks.taskCreate("human:patryk", {
+          title: "PG17 handoff vs claim race",
+          body: "Never two active claims",
+        });
+        const [hRes, clRes] = await Promise.allSettled([
+          deskA.tasks.taskHandoff("human:patryk", {
+            id: t2.id,
+            action: "reassign",
+            to_actor: "agent:kowal",
+            expected_lease_owner: null,
+          }),
+          deskB.tasks.taskClaim("agent:probierz", { id: t2.id }),
+        ]);
+
+        const wins = [hRes, clRes].filter((r) => r.status === "fulfilled");
+        const losses = [hRes, clRes].filter((r) => r.status === "rejected");
+        expect(wins).toHaveLength(1);
+        expect(losses).toHaveLength(1);
+        const raceErr = (losses[0] as PromiseRejectedResult).reason;
+        expect(
+          isLoredeskError(raceErr) &&
+            (raceErr.code === "HANDOFF_CONFLICT" ||
+              raceErr.code === "LEASE_HELD" ||
+              raceErr.code === "NOT_ASSIGNED_TO_YOU"),
+        ).toBe(true);
+
+        // 3. Coordination snapshot on PG 17 returns exact counts and waiting chains
+        const tWaiting = await deskA.tasks.taskCreate("human:patryk", {
+          title: "Downstream task",
+          body: "Waiting for review",
+          assignee: "agent:kowal",
+        });
+        await deskA.tasks.taskCreate("agent:kowal", {
+          title: "Human review gate",
+          body: "Review PG17 race result",
+          assignee: "human:patryk",
+          blocks: tWaiting.id,
+        });
+
+        const snap = await deskB.coordination.getAgentCoordination({ stale_after_hours: 2 });
+        expect(snap.summary.claimed_tasks).toBe(2);
+        expect(snap.summary.waiting_chains).toBe(1);
+        expect(snap.waiting_chains[0]?.root_owner).toBe("human:patryk");
       });
     });
   });

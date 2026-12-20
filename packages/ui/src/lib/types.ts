@@ -734,6 +734,100 @@ export interface TaskUpdateOutput {
   unblocked_parent?: string;
 }
 
+export type AgentCoordinationStatus = "working" | "blocked" | "stale" | "idle";
+export type StaleReason = "inactivity" | "lease_expired";
+export type OwnerKind = "human" | "agent" | "unassigned";
+export type WaitingChainRelation = "root_blocker" | "blocks" | "depends_on";
+
+export interface ClaimedTaskSnapshot {
+  id: string;
+  short_id: string;
+  title: string;
+  project?: string;
+  state: "claimed" | "blocked";
+  priority: number;
+  lease_owner: string;
+  lease_until: string | null;
+  claimed_at: string;
+  last_activity_at: string;
+  inactivity_seconds: number;
+  is_stale: boolean;
+  stale_reason?: StaleReason;
+  version: number;
+}
+
+export interface AgentCoordinationItem {
+  actor_id: string;
+  display_name: string;
+  status: AgentCoordinationStatus;
+  last_activity_at: string | null;
+  last_event_kind: string | null;
+  last_event_summary: string | null;
+  claimed_tasks: ClaimedTaskSnapshot[];
+  waiting_on_count: number;
+}
+
+export interface WaitingChainNode {
+  id: string;
+  short_id: string;
+  title: string;
+  project?: string;
+  state: "open" | "claimed" | "blocked";
+  owner: string | null;
+  owner_kind: OwnerKind;
+  relation: WaitingChainRelation;
+  blocked_by: string[];
+  waiting_since: string | null;
+  priority: number;
+}
+
+export interface WaitingChain {
+  chain_id: string;
+  root_blocker_id: string;
+  root_owner: string | null;
+  root_owner_kind: OwnerKind;
+  total_blocked_tasks: number;
+  oldest_wait_seconds: number;
+  has_cycle: boolean;
+  nodes: WaitingChainNode[];
+}
+
+export interface AgentCoordinationResponse {
+  generated_at: string;
+  stale_after_hours: number;
+  summary: {
+    active_agents: number;
+    total_agents: number;
+    claimed_tasks: number;
+    waiting_chains: number;
+    stale_claims: number;
+  };
+  agents: AgentCoordinationItem[];
+  stale_claims: ClaimedTaskSnapshot[];
+  waiting_chains: WaitingChain[];
+}
+
+export interface TaskHandoffInput {
+  action: "reassign" | "release";
+  to_actor?: string | null;
+  expected_lease_owner?: string | null;
+  expected_version?: number;
+  note?: string;
+  lease_seconds?: number;
+}
+
+export interface TaskHandoffOutput {
+  id: string;
+  action: "reassign" | "release";
+  state: TaskStateName;
+  previous_lease_owner: string | null;
+  lease_owner: string | null;
+  lease_until: string | null;
+  assignee: string | null;
+  version: number;
+  updated_at: string;
+}
+
 export interface TaskClaimOutput {
   task: Concept & { task: TaskFields };
   context: Concept[];

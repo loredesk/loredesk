@@ -174,3 +174,27 @@ export interface TaskUpdateResult {
   state: TaskStateName;
   unblocked_parent?: string;
 }
+
+export type TaskHandoffAction = "reassign" | "release";
+
+export interface TaskHandoffInput {
+  id: string;
+  action: TaskHandoffAction;
+  to_actor?: string | null;
+  expected_lease_owner?: string | null;
+  expected_version?: number;
+  note?: string;
+  lease_seconds?: number;
+}
+
+export interface TaskHandoffResult {
+  id: string;
+  action: TaskHandoffAction;
+  state: TaskStateName;
+  previous_lease_owner: string | null;
+  lease_owner: string | null;
+  lease_until: string | null;
+  assignee: string | null;
+  version: number;
+  updated_at: string;
+}

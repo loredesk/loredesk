@@ -30,8 +30,14 @@ import {
   isValidActorId,
   stripActorPrefix,
 } from "./lib/format.js";
-import { navigateTo, parseRoute, type Route } from "./lib/router.js";
-import type { ActorSummary, OrientOutput, TaskListItem } from "./lib/types.js";
+import { agentsHref, navigateTo, parseRoute, type Route } from "./lib/router.js";
+import type {
+  ActorSummary,
+  AgentCoordinationResponse,
+  OrientOutput,
+  TaskListItem,
+} from "./lib/types.js";
+import { AgentsPage } from "./pages/AgentsPage.js";
 import { ConceptPage } from "./pages/ConceptPage.js";
 import { ExploreGraphPage } from "./pages/ExploreGraphPage.js";
 import { HistoryPage } from "./pages/HistoryPage.js";
@@ -125,8 +131,9 @@ function resolveInitialTheme(): ThemeMode {
 }
 
 interface AgentStatusInfo {
-  actor: ActorSummary;
-  status: "blocked" | "working" | "idle";
+  actorId: string;
+  displayName: string;
+  status: "stale" | "blocked" | "working" | "idle";
   label: string;
 }
 
@@ -134,7 +141,16 @@ function deriveAgentStatuses(
   actors: ActorSummary[],
   tasks: TaskListItem[],
   currentActor: string,
+  coordination: AgentCoordinationResponse | null,
 ): AgentStatusInfo[] {
+  if (coordination !== null) {
+    return coordination.agents.map((ag) => ({
+      actorId: ag.actor_id,
+      displayName: ag.display_name || stripActorPrefix(ag.actor_id),
+      status: ag.status,
+      label: ag.status === "stale" ? "stale" : ag.status === "blocked" ? "waiting" : ag.status,
+    }));
+  }
   const agents = actors.filter((a) => a.kind === "agent" || a.id.startsWith("agent:"));
   return agents.map((agent) => {
     const blockedOnYou =
@@ -146,15 +162,30 @@ function deriveAgentStatuses(
           (t.state === "open" || t.state === "claimed" || t.state === "blocked"),
       );
     if (blockedOnYou) {
-      return { actor: agent, status: "blocked", label: "blocked on you" };
+      return {
+        actorId: agent.id,
+        displayName: stripActorPrefix(agent.id),
+        status: "blocked",
+        label: "blocked on you",
+      };
     }
     const working = tasks.some(
       (t) => t.state === "claimed" && (t.lease_owner === agent.id || t.assignee === agent.id),
     );
     if (working) {
-      return { actor: agent, status: "working", label: "working" };
+      return {
+        actorId: agent.id,
+        displayName: stripActorPrefix(agent.id),
+        status: "working",
+        label: "working",
+      };
     }
-    return { actor: agent, status: "idle", label: "idle" };
+    return {
+      actorId: agent.id,
+      displayName: stripActorPrefix(agent.id),
+      status: "idle",
+      label: "idle",
+    };
   });
 }
 
@@ -194,6 +225,8 @@ function DeskShell({
 
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
+  const [coordinationSnapshot, setCoordinationSnapshot] =
+    useState<AgentCoordinationResponse | null>(null);
   const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
   const [pendingSleepCount, setPendingSleepCount] = useState<number>(0);
   const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
@@ -339,6 +372,10 @@ function DeskShell({
       .listTasks({ limit: 200 })
       .then((res) => setShellTasks(res.tasks))
       .catch(() => {});
+    api
+      .getAgentCoordination()
+      .then((res) => setCoordinationSnapshot(res))
+      .catch(() => {});
   }, [api]);
 
   const lastOnboardingAgentsRef = useRef<number | null | undefined>(undefined);
@@ -424,6 +461,9 @@ function DeskShell({
         } else if (e.key === "e") {
           e.preventDefault();
           navigateTo("/graph");
+        } else if (e.key === "a") {
+          e.preventDefault();
+          navigateTo("/agents");
         }
       }
     };
@@ -453,9 +493,10 @@ function DeskShell({
   };
 
   const agentStatuses = useMemo(
-    () => deriveAgentStatuses(actors, shellTasks, actor),
-    [actors, shellTasks, actor],
+    () => deriveAgentStatuses(actors, shellTasks, actor, coordinationSnapshot),
+    [actors, shellTasks, actor, coordinationSnapshot],
   );
+  const staleClaimsCount = coordinationSnapshot?.summary.stale_claims ?? 0;
 
   const currentActorRecord = actors.find((a) => a.id === actor);
   const currentDisplayName = actorDisplayName(actor, currentActorRecord?.name);
@@ -585,19 +626,40 @@ function DeskShell({
             </Link>
           </nav>
 
-          {agentStatuses.length > 0 && (
+          {(agentStatuses.length > 0 || route.page === "agents") && (
             <div class="sidebar-section">
-              <div class="sidebar-section-title">Agents</div>
+              <Link
+                href="/agents"
+                class={`sidebar-section-header${route.page === "agents" ? " active" : ""}`}
+                data-testid="sidebar-agents-link"
+                onClick={dismissMobileNavOnNavigate}
+              >
+                <span>Agents</span>
+                {staleClaimsCount > 0 && (
+                  <span class="nav-badge nav-badge-warn" data-testid="sidebar-stale-badge">
+                    {staleClaimsCount}
+                  </span>
+                )}
+              </Link>
               <div class="sidebar-agents-list">
-                {agentStatuses.map(({ actor: ag, status, label }) => (
-                  <div key={ag.id} class="sidebar-agent-row" title={`${ag.id} — ${label}`}>
-                    <span class="sidebar-agent-left">
-                      <span class={`agent-dot agent-dot-${status}`} />
-                      <span class="sidebar-agent-name">{stripActorPrefix(ag.id)}</span>
-                    </span>
-                    <span class="sidebar-agent-status">{label}</span>
-                  </div>
-                ))}
+                {agentStatuses.map(({ actorId, displayName, status, label }) => {
+                  const isActiveAgent = route.page === "agents" && route.agent === actorId;
+                  return (
+                    <Link
+                      key={actorId}
+                      href={agentsHref({ agent: actorId })}
+                      class={`sidebar-agent-row${isActiveAgent ? " active" : ""}`}
+                      title={`${actorId} — ${label}`}
+                      onClick={dismissMobileNavOnNavigate}
+                    >
+                      <span class="sidebar-agent-left">
+                        <span class={`agent-dot agent-dot-${status}`} />
+                        <span class="sidebar-agent-name">{displayName}</span>
+                      </span>
+                      <span class="sidebar-agent-status">{label}</span>
+                    </Link>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -826,6 +888,18 @@ function DeskShell({
               onProposalsChanged={refreshShell}
             />
           )}
+          {route.page === "agents" && (
+            <AgentsPage
+              api={api}
+              {...(route.view !== undefined ? { initialView: route.view } : {})}
+              {...(route.agent !== undefined ? { initialAgent: route.agent } : {})}
+              {...(route.staleHours !== undefined ? { initialStaleHours: route.staleHours } : {})}
+              readOnly={readOnly}
+              isDark={isDark}
+              onToggleTheme={onToggleTheme}
+              onCoordinationChanged={setCoordinationSnapshot}
+            />
+          )}
         </main>
 
         {showShortcuts && (
@@ -855,6 +929,8 @@ function DeskShell({
                 <dd>Go to Projects</dd>
                 <dt class="mono">g e</dt>
                 <dd>Go to Graph</dd>
+                <dt class="mono">g a</dt>
+                <dd>Go to Agents</dd>
                 {!readOnly && (
                   <>
                     <dt class="mono">e</dt>

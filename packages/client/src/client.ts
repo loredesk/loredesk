@@ -1,4 +1,6 @@
 import {
+  type AgentCoordinationOutput,
+  AgentCoordinationOutputSchema,
   type ApproveProposalResult,
   type ApproveSafeProposalsResult,
   type Concept,
@@ -42,6 +44,7 @@ import {
   type RestSleepProposalRejectBody,
   type RestSleepProposalRevertBody,
   type RestSleepRunBody,
+  type RestTaskHandoffBody,
   type RevertInput,
   type RevertOutput,
   RevertOutputSchema,
@@ -75,6 +78,8 @@ import {
   TaskClaimOutputSchema,
   TaskCreateOutputSchema,
   type TaskDerivedSchedule,
+  type TaskHandoffOutput,
+  TaskHandoffOutputSchema,
   type TaskStatusFilter,
   TaskUpdateOutputSchema,
   type ToolInput,
@@ -96,6 +101,7 @@ import {
 } from "@loredesk/core";
 
 export type {
+  AgentCoordinationOutput,
   ApproveProposalResult,
   ApproveSafeProposalsResult,
   OrientSleepBrief,
@@ -109,6 +115,7 @@ export type {
   RestSleepProposalRejectBody,
   RestSleepProposalRevertBody,
   RestSleepRunBody,
+  RestTaskHandoffBody,
   RevertProposalResult,
   RoadmapItem,
   SkippedProposal,
@@ -122,6 +129,7 @@ export type {
   SleepReviewProposalKind,
   SleepRunOutput,
   TaskDerivedSchedule,
+  TaskHandoffOutput,
   TaskStatusFilter,
 };
 
@@ -254,6 +262,33 @@ export class LoredeskClient {
     return this.#json("PATCH", `/api/v1/tasks/${encodeConceptPath(id)}`, TaskUpdateOutputSchema, {
       body,
     });
+  }
+
+  getAgentCoordination(
+    query: { stale_after_hours?: number; project?: string } = {},
+  ): Promise<AgentCoordinationOutput> {
+    const params = new URLSearchParams();
+    if (query.stale_after_hours !== undefined) {
+      params.set("stale_after_hours", String(query.stale_after_hours));
+    }
+    if (query.project !== undefined) {
+      params.set("project", query.project);
+    }
+    const qs = params.toString();
+    return this.#json(
+      "GET",
+      `/api/v1/agents/coordination${qs ? `?${qs}` : ""}`,
+      AgentCoordinationOutputSchema,
+    );
+  }
+
+  handoffTask(id: string, input: RestTaskHandoffBody): Promise<TaskHandoffOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/tasks/${encodeConceptPath(id)}/handoff`,
+      TaskHandoffOutputSchema,
+      { body: input },
+    );
   }
 
   inbox(input: ToolInput<"inbox"> = {}): Promise<ToolOutput<"inbox">> {
