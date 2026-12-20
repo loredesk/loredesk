@@ -27,10 +27,12 @@ export type IpClassification =
 export interface WebhookUrlCheckOptions {
   /**
    * Opt-in (via LOREDESK_WEBHOOK_ALLOW_PRIVATE=1) to permit loopback and private targets
-   * (127/8, ::1, localhost, 10/8, 172.16/12, 192.168/16, fc00::/7, 100.64/10).
+   * (127/8, ::1, localhost, *.local, 10/8, 172.16/12, 192.168/16, fc00::/7, 100.64/10).
    * Link-local/metadata, unspecified, multicast, and reserved addresses remain blocked.
    */
   allowPrivate?: boolean;
+  /** When true and `allowPrivate` is false, reject non-HTTPS (`http:`) webhook URLs. */
+  requireHttps?: boolean;
   /** Injectable DNS resolver for SSRF checks (defaults to `node:dns/promises` `lookup`). */
   lookup?: WebhookDnsLookup;
 }
@@ -275,14 +277,23 @@ function normalizeBareHostname(hostname: string): string {
 }
 
 function isLocalhostHostname(bareHost: string): boolean {
-  return bareHost === "localhost" || bareHost.endsWith(".localhost");
+  return (
+    bareHost === "localhost" ||
+    bareHost.endsWith(".localhost") ||
+    bareHost === "local" ||
+    bareHost.endsWith(".local")
+  );
 }
 
 /**
  * Synchronous URL & literal-IP validation for webhook targets (no DNS lookup).
  * Throws `LoredeskError("INVALID_INPUT", ...)` on invalid or disallowed URLs.
  */
-export function validateWebhookUrlSyntax(rawUrl: string, allowPrivate = false): URL {
+export function validateWebhookUrlSyntax(
+  rawUrl: string,
+  allowPrivate = false,
+  requireHttps = false,
+): URL {
   if (typeof rawUrl !== "string" || rawUrl.length === 0 || /\s/.test(rawUrl)) {
     throw new LoredeskError(
       "INVALID_INPUT",
@@ -301,6 +312,10 @@ export function validateWebhookUrlSyntax(rawUrl: string, allowPrivate = false): 
     throw new LoredeskError("INVALID_INPUT", "Webhook URL must use http or https protocol");
   }
 
+  if (requireHttps && !allowPrivate && parsed.protocol !== "https:") {
+    throw new LoredeskError("INVALID_INPUT", "Webhook URL must use https protocol");
+  }
+
   if (parsed.username !== "" || parsed.password !== "" || hasAuthorityCredentialsMarker(rawUrl)) {
     throw new LoredeskError("INVALID_INPUT", "Webhook URL must not contain embedded credentials");
   }
@@ -313,7 +328,7 @@ export function validateWebhookUrlSyntax(rawUrl: string, allowPrivate = false): 
   if (isLocalhostHostname(bareHost) && !allowPrivate) {
     throw new LoredeskError(
       "INVALID_INPUT",
-      "Webhook URL targeting localhost is blocked (set LOREDESK_WEBHOOK_ALLOW_PRIVATE=1 to permit local targets)",
+      "Webhook URL targeting localhost or .local is blocked (set LOREDESK_WEBHOOK_ALLOW_PRIVATE=1 to permit local targets)",
     );
   }
 
@@ -341,8 +356,9 @@ export async function assertSafeWebhookUrl(
   options: WebhookUrlCheckOptions = {},
 ): Promise<SafeWebhookUrlResult> {
   const allowPrivate = options.allowPrivate ?? false;
+  const requireHttps = options.requireHttps ?? false;
   const lookup = options.lookup ?? defaultWebhookDnsLookup;
-  const parsed = validateWebhookUrlSyntax(rawUrl, allowPrivate);
+  const parsed = validateWebhookUrlSyntax(rawUrl, allowPrivate, requireHttps);
   const bareHost = normalizeBareHostname(parsed.hostname);
 
   const ipFamily = isIP(bareHost);

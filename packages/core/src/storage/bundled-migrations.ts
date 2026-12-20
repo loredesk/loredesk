@@ -18,6 +18,7 @@ import pgSql016DeskId from "./migrations/postgres/016_desk_id.sql";
 import pgSql017RetentionIndexes from "./migrations/postgres/017_retention_indexes.sql";
 import pgSql018OAuth from "./migrations/postgres/018_oauth.sql";
 import pgSql019ConceptVectors from "./migrations/postgres/019_concept_vectors.sql";
+import pgSql020WebhookChannels from "./migrations/postgres/020_webhook_channels.sql";
 import sql001Init from "./migrations/sqlite/001_init.sql";
 import sql002RevisionStorage from "./migrations/sqlite/002_revision_storage.sql";
 import sql003SearchTrigram from "./migrations/sqlite/003_search_trigram.sql";
@@ -37,6 +38,7 @@ import sql016DeskId from "./migrations/sqlite/016_desk_id.sql";
 import sql017RetentionIndexes from "./migrations/sqlite/017_retention_indexes.sql";
 import sql018OAuth from "./migrations/sqlite/018_oauth.sql";
 import sql019ConceptVectors from "./migrations/sqlite/019_concept_vectors.sql";
+import sql020WebhookChannels from "./migrations/sqlite/020_webhook_channels.sql";
 
 export interface BundledSqlMigration {
   readonly id: string;
@@ -68,6 +70,7 @@ export const BUNDLED_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "017_retention_indexes", sql: sql017RetentionIndexes },
   { id: "018_oauth", sql: sql018OAuth },
   { id: "019_concept_vectors", sql: sql019ConceptVectors },
+  { id: "020_webhook_channels", sql: sql020WebhookChannels },
 ];
 
 /**
@@ -94,4 +97,5 @@ export const BUNDLED_POSTGRES_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "017_retention_indexes", sql: pgSql017RetentionIndexes },
   { id: "018_oauth", sql: pgSql018OAuth },
   { id: "019_concept_vectors", sql: pgSql019ConceptVectors },
+  { id: "020_webhook_channels", sql: pgSql020WebhookChannels },
 ];

@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { redactSecrets } from "@loredesk/core";
+import { extractWebhookUrlSecrets, redactSecrets } from "@loredesk/core";
 import {
   type AuthMode,
   discoveryFilePath,
@@ -172,6 +172,21 @@ export function collectDiagnosticSecrets(
   add(env?.LOREDESK_TOKEN);
   add(env?.LOREDESK_ADMIN_TOKEN);
   add(env?.GITHUB_TOKEN);
+  add(env?.LOREDESK_NOTIFY_SECRET);
+  add(env?.LOREDESK_NOTIFY_SLACK_URL);
+  add(env?.LOREDESK_NOTIFY_DISCORD_URL);
+  add(env?.LOREDESK_NOTIFY_WEBHOOK_URL);
+
+  for (const notifyUrl of [
+    env?.LOREDESK_NOTIFY_SLACK_URL,
+    env?.LOREDESK_NOTIFY_DISCORD_URL,
+    env?.LOREDESK_NOTIFY_WEBHOOK_URL,
+  ]) {
+    if (notifyUrl === undefined || notifyUrl.trim() === "") continue;
+    for (const token of extractWebhookUrlSecrets(notifyUrl.trim())) {
+      secrets.add(token);
+    }
+  }
 
   for (const rawUrl of [config?.url, env?.LOREDESK_URL]) {
     if (rawUrl === undefined || rawUrl.trim() === "") continue;

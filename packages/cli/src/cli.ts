@@ -10,6 +10,7 @@ import {
   createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
   DEFAULT_MAX_ARCHIVE_BYTES,
+  detectWebhookChannel,
   exportBundle,
   extractTarGz,
   hashActorToken,
@@ -33,6 +34,9 @@ import {
   validateAclAccess,
   validateConceptId,
   validateDeskTimezone,
+  type WebhookChannel,
+  type WebhookFilterMode,
+  type WebhookKind,
   type WriteInput,
 } from "@loredesk/core";
 import {
@@ -40,6 +44,7 @@ import {
   DEFAULT_LOCAL_ACTOR,
   isLoopbackHost,
   isUnspecifiedHost,
+  parseWebhookAllowPrivateEnv,
   probeServerInfo,
   type SleepRunner,
   startNodeServer,
@@ -184,6 +189,11 @@ export function formatHelp(): string {
     "  loredesk retention enable     Enable retention (--version-days, --event-days, --archive-dir)",
     "  loredesk retention disable    Disable history retention",
     "  loredesk retention run        Run retention (--dry-run default | --apply, --archive-dir, --archive-file)",
+    "  loredesk webhooks list        List registered webhooks (secrets and Slack/Discord URL tokens redacted)",
+    "  loredesk webhooks add <url>   Register a webhook (--channel generic|slack|discord, --filter all|blocking_human, --kinds k1,k2, --secret <secret>)",
+    "  loredesk webhooks enable <id> Re-enable a disabled webhook",
+    "  loredesk webhooks remove <id> Remove a webhook registration",
+    "  loredesk webhooks deliveries <id>  Show recent delivery queue entries (--limit N)",
     "",
     "Options (or LOREDESK_* env vars):",
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
@@ -230,6 +240,10 @@ export function formatHelp(): string {
     "  --event-days <n>              Events archive cutoff in days (1-36500, default 90)",
     "  --archive-dir <dir>           Directory for archived events JSONL files",
     "  --archive-file <path>         Explicit JSONL output path for `retention run`",
+    "  --channel <type>              Webhook channel for `webhooks add`: generic | slack | discord (auto-detected if omitted)",
+    "  --filter <mode>               Webhook filter mode for `webhooks add`: all | blocking_human",
+    "  --kinds <k1,k2,...>           Comma-separated event kinds for `webhooks add`",
+    "  --secret <secret>             Signing secret / Discord Ed25519 public key for `webhooks add`",
     "  --json                        Output machine-readable JSON",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
@@ -238,6 +252,10 @@ export function formatHelp(): string {
     "  LOREDESK_ADMIN_TOKEN              Idempotently bootstrap a human:* admin Bearer token at server start (>= 16 chars; stored hashed, never logged)",
     "  LOREDESK_BOOTSTRAP_ACTOR          Admin actor id for LOREDESK_ADMIN_TOKEN bootstrap (default human:admin)",
     "  LOREDESK_WEBHOOK_ALLOW_PRIVATE=1  Permit loopback/private webhook targets (default off; link-local/metadata stay blocked)",
+    "  LOREDESK_NOTIFY_SLACK_URL         Auto-register a blocking_human Slack incoming webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_DISCORD_URL       Auto-register a blocking_human Discord webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_WEBHOOK_URL       Auto-register a blocking_human generic webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_SECRET            Optional shared signing secret for LOREDESK_NOTIFY_* auto-registered webhooks (never logged)",
     "",
   ].join("\n");
 }
@@ -929,9 +947,11 @@ async function runWithDesk(
 ): Promise<void> {
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const embeddingProvider = createEmbeddingProviderFromEnv(env);
+  const allowPrivate = parseWebhookAllowPrivateEnv(env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
   const desk = await openDesk({
     path: config.dbPath,
     agentWrites: config.agentWrites,
+    webhooks: { allowPrivate },
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
   });
   try {
@@ -2797,6 +2817,223 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         }
         throw new Error(
           "Usage: loredesk retention [status | enable | disable | run] [--db <path>] [--json]",
+        );
+      }
+
+      case "webhooks": {
+        const action = positionals[0];
+        const actor = config.actor ?? DEFAULT_LOCAL_ACTOR;
+        const makeRemoteClient = () => {
+          if (config.url === undefined) return undefined;
+          const baseUrl = normalizeBaseUrl(config.url);
+          return createClient({
+            baseUrl,
+            ...(config.token !== undefined ? { token: config.token } : { actor }),
+            ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+          });
+        };
+
+        if (action === "list") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk webhooks list [--db <path> | --url <url>] [--json]");
+          }
+          const remote = makeRemoteClient();
+          const renderList = (
+            webhooks: readonly {
+              id: string;
+              url: string;
+              kinds: readonly string[];
+              channel: WebhookChannel;
+              filter_mode: WebhookFilterMode;
+              disabled: boolean;
+            }[],
+          ) => {
+            if (flags.json) {
+              io.stdout(`${JSON.stringify({ webhooks }, null, 2)}\n`);
+              return;
+            }
+            if (webhooks.length === 0) {
+              io.stdout("No webhooks registered.\n");
+              return;
+            }
+            for (const wh of webhooks) {
+              const statusLabel = wh.disabled ? "disabled" : "enabled";
+              io.stdout(
+                `${wh.id}\t${wh.channel}\t${wh.filter_mode}\t${statusLabel}\t${wh.url}\t${wh.kinds.join(",")}\n`,
+              );
+            }
+          };
+          if (remote !== undefined) {
+            const res = await remote.listWebhooks();
+            renderList(res.webhooks);
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderList(await desk.webhooks.list(actor));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "add") {
+          const rawUrl = positionals[1];
+          if (rawUrl === undefined || rawUrl === "" || positionals.length > 2) {
+            throw new Error(
+              "Usage: loredesk webhooks add <url> [--channel generic|slack|discord] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] [--json]",
+            );
+          }
+          const channel: WebhookChannel = flags.channel ?? detectWebhookChannel(rawUrl);
+          const filterMode: WebhookFilterMode =
+            flags.filter ??
+            (channel === "slack" || channel === "discord" ? "blocking_human" : "all");
+          const input = {
+            url: rawUrl,
+            channel,
+            filter_mode: filterMode,
+            ...(flags.kinds !== undefined && flags.kinds.length > 0
+              ? { kinds: flags.kinds as WebhookKind[] }
+              : {}),
+            ...(flags.secret !== undefined ? { secret: flags.secret } : {}),
+          };
+
+          const renderCreated = (created: {
+            id: string;
+            url: string;
+            channel: WebhookChannel;
+            filter_mode: WebhookFilterMode;
+            kinds: readonly string[];
+            created_at: string;
+            secret: string;
+          }) => {
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(created, null, 2)}\n`);
+              return;
+            }
+            io.stdout(
+              `Registered webhook ${created.id} (${created.channel}, filter=${created.filter_mode}) -> ${created.url}\n`,
+            );
+            io.stdout(`Kinds:  ${created.kinds.join(", ")}\n`);
+            io.stdout(`Secret: ${created.secret} (save now; will not be shown again)\n`);
+          };
+
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderCreated(await remote.createWebhook(input));
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderCreated(await desk.webhooks.register(actor, input));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "enable") {
+          const id = positionals[1];
+          if (id === undefined || id === "" || positionals.length > 2) {
+            throw new Error("Usage: loredesk webhooks enable <id> [--json]");
+          }
+          const renderEnabled = (summary: { id: string; url: string; disabled: boolean }) => {
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(summary, null, 2)}\n`);
+              return;
+            }
+            io.stdout(`Enabled webhook ${summary.id} (${summary.url})\n`);
+          };
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderEnabled(await remote.enableWebhook(id));
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderEnabled(await desk.webhooks.enable(actor, id));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "remove") {
+          const id = positionals[1];
+          if (id === undefined || id === "" || positionals.length > 2) {
+            throw new Error("Usage: loredesk webhooks remove <id> [--json]");
+          }
+          const renderRemoved = (result: { id: string; deleted: true }) => {
+            if (flags.json) {
+              io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+              return;
+            }
+            io.stdout(`Removed webhook ${result.id}\n`);
+          };
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderRemoved(await remote.deleteWebhook(id));
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderRemoved(await desk.webhooks.remove(actor, id));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "deliveries") {
+          const id = positionals[1];
+          if (id === undefined || id === "" || positionals.length > 2) {
+            throw new Error("Usage: loredesk webhooks deliveries <id> [--limit <n>] [--json]");
+          }
+          const limit = flags.limit ?? 50;
+          const renderDeliveries = (
+            deliveries: readonly {
+              id: string;
+              event_seq: number;
+              status: string;
+              attempts: number;
+              last_error?: string | undefined;
+            }[],
+          ) => {
+            if (flags.json) {
+              io.stdout(`${JSON.stringify({ deliveries }, null, 2)}\n`);
+              return;
+            }
+            if (deliveries.length === 0) {
+              io.stdout(`No deliveries for webhook ${id}.\n`);
+              return;
+            }
+            for (const d of deliveries) {
+              const err = d.last_error ? `\t${d.last_error}` : "";
+              io.stdout(`${d.id}\tseq=${d.event_seq}\t${d.status}\tattempts=${d.attempts}${err}\n`);
+            }
+          };
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            const res = await remote.listWebhookDeliveries(id, { limit });
+            renderDeliveries(res.deliveries);
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderDeliveries(await desk.webhooks.listDeliveriesForActor(actor, id, limit));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        throw new Error(
+          "Usage: loredesk webhooks list | add <url> [--channel generic|slack|discord] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] | enable <id> | remove <id> | deliveries <id> [--limit N]",
         );
       }
 

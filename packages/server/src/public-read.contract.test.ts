@@ -308,6 +308,8 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/sleep/run", {}],
       ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
       ["GET", "/api/v1/webhooks"],
+      ["GET", "/api/v1/webhooks/wh_missing/deliveries"],
+      ["POST", "/api/v1/webhooks/wh_missing/test", {}],
       ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
       ["DELETE", "/api/v1/webhooks/wh_missing"],
       ["GET", "/api/v1/acl"],
@@ -1293,6 +1295,7 @@ describe("public-read auth mode contract tests", () => {
       "inbox",
       "export",
       "webhooks",
+      "webhooks/deliveries",
       "acl",
       "public-pages/index",
       "public-pages/concept",
@@ -1553,6 +1556,11 @@ describe("public-read auth mode contract tests", () => {
       { route: "export", path: "/api/v1/export", expectedStatus: 403 },
       { route: "export", path: "/api/v1/export?include_drafts=true", expectedStatus: 403 },
       { route: "webhooks", path: "/api/v1/webhooks", expectedStatus: 403 },
+      {
+        route: "webhooks/deliveries",
+        path: "/api/v1/webhooks/wh_missing/deliveries",
+        expectedStatus: 403,
+      },
       { route: "acl", path: "/api/v1/acl", expectedStatus: 403 },
       // public pages, og-image, sitemap, robots
       { route: "public-pages/index", path: "/p", expectedStatus: 200 },

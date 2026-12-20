@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, sign as cryptoSign, generateKeyPairSync } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
@@ -11,8 +11,17 @@ import {
   assertSafeWebhookUrl,
   classifyIpAddress,
   DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES,
+  detectWebhookChannel,
+  extractWebhookUrlSecrets,
+  formatWebhookDeliveryBody,
+  formatWebhookTestBody,
   isBlockedWebhookIp,
+  redactWebhookSecret,
+  redactWebhookUrl,
+  signSlackWebhookPayload,
   signWebhookPayload,
+  verifyDiscordInteractionSignature,
+  verifySlackWebhookSignature,
   verifyWebhookSignature,
   type WebhookDnsLookup,
 } from "./index.js";
@@ -754,5 +763,429 @@ describe("WebhookService core behavior & migration 014", () => {
       next_attempt_at: expectedNextAttemptAt,
       last_error: "HTTP 503",
     });
+  });
+});
+
+describe("webhook channels, redaction, signatures, SSRF, and blocking_human filter", () => {
+  const CHANNEL_LOOKUP: WebhookDnsLookup = async (hostname) => {
+    if (
+      hostname === "hooks.slack.com" ||
+      hostname === "hooks.slack-gov.com" ||
+      hostname === "discord.com" ||
+      hostname === "discordapp.com" ||
+      hostname === "canary.discord.com" ||
+      hostname === "hooks.example.com"
+    ) {
+      return [{ address: "93.184.216.34", family: 4 }];
+    }
+    if (hostname === "rebind-private.example.com") {
+      return [{ address: "10.0.0.5", family: 4 }];
+    }
+    if (hostname === "rebind-meta.example.com") {
+      return [{ address: "169.254.169.254", family: 4 }];
+    }
+    throw new Error(`ENOTFOUND ${hostname}`);
+  };
+
+  it("detects channels and redacts Slack, Discord, query secrets, and fragments while keeping clean generic URLs unchanged", () => {
+    expect(detectWebhookChannel("https://hooks.slack.com/services/T123/B456/secretToken99")).toBe(
+      "slack",
+    );
+    expect(
+      detectWebhookChannel("https://hooks.slack-gov.com/services/T123/B456/secretToken99"),
+    ).toBe("slack");
+    expect(
+      detectWebhookChannel("https://discord.com/api/webhooks/123456789/superSecretDiscordToken"),
+    ).toBe("discord");
+    expect(
+      detectWebhookChannel(
+        "https://canary.discord.com/api/v10/webhooks/123456789/superSecretDiscordToken",
+      ),
+    ).toBe("discord");
+    expect(
+      detectWebhookChannel("https://discordapp.com/api/webhooks/123456789/superSecretDiscordToken"),
+    ).toBe("discord");
+    expect(detectWebhookChannel("https://hooks.example.com/events")).toBe("generic");
+
+    // Clean generic URL preserved byte-for-byte
+    expect(redactWebhookUrl("https://hooks.example.com/events")).toBe(
+      "https://hooks.example.com/events",
+    );
+    expect(redactWebhookUrl("https://hooks.example.com/events?env=prod#frag")).toBe(
+      "https://hooks.example.com/events?env=prod",
+    );
+
+    // Sensitive query params redacted & fragment stripped
+    expect(
+      redactWebhookUrl(
+        "https://hooks.example.com/events?env=prod&token=tok_abc123&api_key=key_xyz&sig=s1#frag",
+      ),
+    ).toBe(
+      "https://hooks.example.com/events?env=prod&token=[REDACTED]&api_key=[REDACTED]&sig=[REDACTED]",
+    );
+
+    // Slack masking (standard /services/... and custom path)
+    expect(
+      redactWebhookUrl("https://hooks.slack.com/services/T11111/B22222/secretSlackToken999"),
+    ).toBe("https://hooks.slack.com/services/[REDACTED]");
+    expect(redactWebhookUrl("https://relay.example.com/custom-slack-path", "slack")).toBe(
+      "https://relay.example.com/[REDACTED]",
+    );
+
+    // Discord masking (/api/webhooks/<id>/... and /api/v10/webhooks/<id>/... and custom path)
+    expect(
+      redactWebhookUrl("https://discord.com/api/webhooks/987654321/discordSecretTokenXYZ"),
+    ).toBe("https://discord.com/api/webhooks/987654321/[REDACTED]");
+    expect(
+      redactWebhookUrl("https://discord.com/api/v10/webhooks/987654321/discordSecretTokenXYZ"),
+    ).toBe("https://discord.com/api/webhooks/987654321/[REDACTED]");
+    expect(redactWebhookUrl("https://relay.example.com/custom-discord", "discord")).toBe(
+      "https://relay.example.com/[REDACTED]",
+    );
+
+    // extractWebhookUrlSecrets + redactWebhookSecret scrub both signing secret and URL secrets
+    const slackUrl =
+      "https://hooks.slack.com/services/T99999/B88888/slackSecretToken12345?token=qtok_999";
+    const extracted = extractWebhookUrlSecrets(slackUrl);
+    expect(extracted).toContain("slackSecretToken12345");
+    expect(extracted).toContain("qtok_999");
+    const scrubbed = redactWebhookSecret(
+      `POST ${slackUrl} failed with secret whsec_mysecret_123456 and token slackSecretToken12345`,
+      "whsec_mysecret_123456",
+      slackUrl,
+    );
+    expect(scrubbed).not.toContain("whsec_mysecret_123456");
+    expect(scrubbed).not.toContain("slackSecretToken12345");
+    expect(scrubbed).not.toContain("qtok_999");
+    expect(scrubbed).toContain("[REDACTED]");
+  });
+
+  it("enforces SSRF checks for *.local, private/loopback/metadata/IPv4-mapped IPv6/DNS-to-private, and HTTPS on Slack/Discord", async () => {
+    const blockedUrls = [
+      "https://mybox.local/hook",
+      "https://local/hook",
+      "https://127.0.0.1/hook",
+      "https://10.0.0.1/hook",
+      "https://169.254.169.254/latest/meta-data",
+      "https://[::ffff:127.0.0.1]/hook",
+      "https://[::ffff:169.254.169.254]/hook",
+      "https://rebind-private.example.com/hook",
+      "https://rebind-meta.example.com/hook",
+    ];
+    for (const url of blockedUrls) {
+      await expect(
+        assertSafeWebhookUrl(url, { allowPrivate: false, lookup: CHANNEL_LOOKUP }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+    }
+
+    // requireHttps rejects http: when !allowPrivate, permits when allowPrivate=true
+    await expect(
+      assertSafeWebhookUrl("http://hooks.slack.com/services/T1/B2/secret", {
+        allowPrivate: false,
+        requireHttps: true,
+        lookup: CHANNEL_LOOKUP,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    const allowedLocal = await assertSafeWebhookUrl("http://127.0.0.1:8080/slack", {
+      allowPrivate: true,
+      requireHttps: true,
+      lookup: CHANNEL_LOOKUP,
+    });
+    expect(allowedLocal.addresses).toEqual([{ address: "127.0.0.1", family: 4 }]);
+  });
+
+  it("verifies Slack v0= HMAC and Discord Ed25519 signatures with 300s replay window", () => {
+    const nowSeconds = 1_765_879_500;
+    const rawBody = JSON.stringify({ task_id: "tasks/t-abc123", reply: "Approved" });
+
+    // Slack v0=
+    const slackSecret = "slack_signing_secret_0123456789";
+    const slackSig = signSlackWebhookPayload(slackSecret, nowSeconds, rawBody);
+    expect(slackSig).toMatch(/^v0=[0-9a-f]{64}$/);
+    expect(
+      verifySlackWebhookSignature(slackSecret, String(nowSeconds), rawBody, slackSig, {
+        nowSeconds,
+      }),
+    ).toBe(true);
+    expect(
+      verifySlackWebhookSignature(slackSecret, String(nowSeconds), `${rawBody} `, slackSig, {
+        nowSeconds,
+      }),
+    ).toBe(false);
+    expect(
+      verifySlackWebhookSignature(slackSecret, String(nowSeconds - 301), rawBody, slackSig, {
+        nowSeconds,
+      }),
+    ).toBe(false);
+    expect(
+      verifySlackWebhookSignature(
+        slackSecret,
+        String(nowSeconds - 301),
+        rawBody,
+        signSlackWebhookPayload(slackSecret, nowSeconds - 301, rawBody),
+        { nowSeconds },
+      ),
+    ).toBe(false);
+    expect(
+      verifySlackWebhookSignature(
+        slackSecret,
+        String(nowSeconds + 301),
+        rawBody,
+        signSlackWebhookPayload(slackSecret, nowSeconds + 301, rawBody),
+        { nowSeconds },
+      ),
+    ).toBe(false);
+
+    // Discord Ed25519
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const spkiDer = publicKey.export({ format: "der", type: "spki" });
+    const rawPubKeyHex = spkiDer.subarray(spkiDer.length - 32).toString("hex");
+    expect(rawPubKeyHex).toHaveLength(64);
+
+    const tsStr = String(nowSeconds);
+    const sigHex = cryptoSign(null, Buffer.from(`${tsStr}${rawBody}`, "utf8"), privateKey).toString(
+      "hex",
+    );
+    expect(
+      verifyDiscordInteractionSignature(rawPubKeyHex, tsStr, rawBody, sigHex, { nowSeconds }),
+    ).toBe(true);
+    expect(
+      verifyDiscordInteractionSignature(rawPubKeyHex, tsStr, `${rawBody}!`, sigHex, { nowSeconds }),
+    ).toBe(false);
+
+    const staleTs = String(nowSeconds - 301);
+    const staleSigHex = cryptoSign(
+      null,
+      Buffer.from(`${staleTs}${rawBody}`, "utf8"),
+      privateKey,
+    ).toString("hex");
+    expect(
+      verifyDiscordInteractionSignature(rawPubKeyHex, staleTs, rawBody, staleSigHex, {
+        nowSeconds,
+      }),
+    ).toBe(false);
+    expect(
+      verifyDiscordInteractionSignature("not-hex", tsStr, rawBody, sigHex, { nowSeconds }),
+    ).toBe(false);
+  });
+
+  it("formats generic, Slack, and Discord delivery and test payloads cleanly", () => {
+    const event = {
+      seq: 42,
+      at: "2026-12-18T12:00:00.000Z",
+      kind: "task.created",
+      actor: "agent:sales",
+      concept_id: "tasks/t-abc123",
+      payload: { title: "Approve 15% discount & <!channel>", assignee: "human:owner" },
+    };
+    const longBody = "A".repeat(500);
+    const task = {
+      id: "tasks/t-abc123",
+      title: "Approve 15% discount & <!channel>",
+      assignee: "human:owner",
+      blocks: "tasks/t-parent1",
+      blocked_title: "Prepare ACME Quote",
+      created_by: "agent:sales",
+      project_id: "projects/sales",
+      body_excerpt: longBody,
+      state: "open",
+    };
+
+    // Generic filter_mode=all preserves exact legacy envelope (no task field)
+    const genericAll = JSON.parse(
+      formatWebhookDeliveryBody("generic", event, { filterMode: "all", task }),
+    ) as Record<string, unknown>;
+    expect(Object.keys(genericAll).sort()).toEqual([
+      "actor",
+      "at",
+      "concept_id",
+      "kind",
+      "payload",
+      "seq",
+    ]);
+
+    // Generic filter_mode=blocking_human includes task metadata
+    const genericBlocking = JSON.parse(
+      formatWebhookDeliveryBody("generic", event, { filterMode: "blocking_human", task }),
+    ) as { task?: { id: string; blocks: string } };
+    expect(genericBlocking.task?.id).toBe("tasks/t-abc123");
+    expect(genericBlocking.task?.blocks).toBe("tasks/t-parent1");
+
+    // Slack escapes mrkdwn, includes blocks, truncates body excerpt <= 400 chars
+    const slackPayload = JSON.parse(
+      formatWebhookDeliveryBody("slack", event, { filterMode: "blocking_human", task }),
+    ) as { text: string; blocks: { type: string; text?: { text: string } }[] };
+    expect(slackPayload.text).toContain("tasks/t-abc123");
+    expect(slackPayload.text).toContain("&amp;");
+    expect(slackPayload.text).not.toContain("<!channel>");
+    expect(slackPayload.blocks.length).toBeGreaterThanOrEqual(3);
+    const bodyBlock = slackPayload.blocks.find((b) => b.text?.text.startsWith("AAA"));
+    expect(bodyBlock?.text?.text.length).toBeLessThanOrEqual(400);
+
+    // Discord has content + embeds with title, description, color, fields, timestamp
+    const discordPayload = JSON.parse(
+      formatWebhookDeliveryBody("discord", event, { filterMode: "blocking_human", task }),
+    ) as {
+      content: string;
+      embeds: {
+        title: string;
+        description: string;
+        color: number;
+        fields: { name: string; value: string }[];
+        timestamp: string;
+      }[];
+    };
+    expect(discordPayload.content).toContain("tasks/t-abc123");
+    expect(discordPayload.embeds).toHaveLength(1);
+    expect(discordPayload.embeds[0]?.title).toContain("Approve 15% discount");
+    expect(discordPayload.embeds[0]?.timestamp).toBe(event.at);
+    expect(discordPayload.embeds[0]?.fields.some((f) => f.name === "Blocks")).toBe(true);
+
+    // Test payloads
+    expect(JSON.parse(formatWebhookTestBody("generic", "wh_1", event.at))).toMatchObject({
+      type: "webhook.test",
+      webhook_id: "wh_1",
+    });
+    expect(JSON.parse(formatWebhookTestBody("slack", "wh_1", event.at))).toHaveProperty("blocks");
+    expect(JSON.parse(formatWebhookTestBody("discord", "wh_1", event.at))).toHaveProperty("embeds");
+  });
+
+  it("filters blocking_human webhooks on create and reassignment without duplicate notifications on create", async () => {
+    const clock = createFakeClock("2026-12-18T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { withToken: true });
+    await desk.actors.addActor("agent:builder", { withToken: true });
+
+    // Slack webhook with blocking_human filter defaults kinds to [task.created, task.assigned]
+    const wh = await desk.webhooks.register("human:owner", {
+      url: "https://hooks.slack.com/services/T001/B002/superSecretToken999",
+      channel: "slack",
+      filter_mode: "blocking_human",
+    });
+    expect(wh.channel).toBe("slack");
+    expect(wh.filter_mode).toBe("blocking_human");
+    expect(wh.kinds).toEqual(["task.created", "task.assigned"]);
+    expect(wh.url).toBe("https://hooks.slack.com/services/[REDACTED]");
+
+    // Reject plain HTTP on Slack/Discord when allowPrivate is false
+    await expect(
+      desk.webhooks.register("human:owner", {
+        url: "http://hooks.slack.com/services/T001/B002/superSecretToken999",
+        channel: "slack",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    // Parent task owned by agent
+    const parent = await desk.tasks.taskCreate("agent:builder", {
+      title: "Ship release",
+      body: "Blocked on approval.",
+      assignee: "agent:builder",
+    });
+
+    // 1. Non-blocking human task -> NOT enqueued
+    await desk.tasks.taskCreate("agent:builder", {
+      title: "Read weekly notes",
+      body: "Non-blocking.",
+      assignee: "human:owner",
+    });
+
+    // 2. Blocking task assigned to agent -> NOT enqueued
+    const agentBlocker = await desk.tasks.taskCreate("agent:builder", {
+      title: "Check CI bot",
+      body: "Agent blocker.",
+      assignee: "agent:builder",
+      blocks: parent.id,
+    });
+
+    // 3. Blocking task created directly with human assignee -> enqueued ONCE (not duplicated by creation task.assigned!)
+    const humanBlocker = await desk.tasks.taskCreate("agent:builder", {
+      title: "Approve production deploy",
+      body: "Need human sign-off for prod.",
+      assignee: "human:owner",
+      blocks: parent.id,
+    });
+
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(1);
+    const claimed1 = await desk.webhooks.claimDueDeliveries();
+    expect(claimed1).toHaveLength(1);
+    expect(claimed1[0]?.event.kind).toBe("task.created");
+    expect(claimed1[0]?.event.concept_id).toBe(humanBlocker.id);
+    expect(claimed1[0]?.taskContext).toMatchObject({
+      id: humanBlocker.id,
+      title: "Approve production deploy",
+      assignee: "human:owner",
+      blocks: parent.id,
+      blocked_title: "Ship release",
+      body_excerpt: "Need human sign-off for prod.",
+    });
+    const firstClaimed = claimed1[0];
+    if (!firstClaimed) throw new Error("Expected first claimed delivery");
+    await desk.webhooks.recordDeliverySuccess(firstClaimed.deliveryId, wh.id);
+
+    // 4. Reassigning an existing blocking task from agent to human -> enqueues task.assigned ONCE
+    await desk.tasks.taskUpdate("agent:builder", {
+      id: agentBlocker.id,
+      reassign: "human:owner",
+    });
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(1);
+    const claimed2 = await desk.webhooks.claimDueDeliveries();
+    expect(claimed2).toHaveLength(1);
+    expect(claimed2[0]?.event.kind).toBe("task.assigned");
+    expect(claimed2[0]?.event.concept_id).toBe(agentBlocker.id);
+    expect(claimed2[0]?.taskContext?.blocks).toBe(parent.id);
+  });
+
+  it("omits body_excerpt and hidden blocked_title in taskContext when creator has ACL restrictions", async () => {
+    const clock = createFakeClock("2026-12-18T11:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:restricted", { withToken: true });
+    await desk.actors.addActor("agent:builder", { withToken: true });
+    await desk.projects.projectCreate("human:restricted", {
+      slug: "secret",
+      title: "Secret Project",
+      goal: "Hidden",
+    });
+    await desk.acl.set("human:restricted", "projects/secret", "none");
+
+    await desk.webhooks.register("human:restricted", {
+      url: "https://hooks.slack.com/services/T1/B2/secretToken1234",
+      channel: "slack",
+      filter_mode: "blocking_human",
+    });
+
+    const hiddenParent = await desk.tasks.taskCreate("agent:builder", {
+      title: "Top Secret Launch",
+      body: "Hidden parent",
+      project: "projects/secret",
+      assignee: "agent:builder",
+    });
+    await desk.tasks.taskCreate("agent:builder", {
+      title: "Public ask",
+      body: "Sensitive body text that must be omitted under ACL restrictions",
+      assignee: "human:restricted",
+      blocks: hiddenParent.id,
+    });
+
+    expect(await desk.webhooks.enqueueNewEvents()).toBe(1);
+    const claimed = await desk.webhooks.claimDueDeliveries();
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.taskContext?.blocks).toBeNull();
+    expect(claimed[0]?.taskContext?.blocked_title).toBeUndefined();
+    expect(claimed[0]?.taskContext?.body_excerpt).toBeUndefined();
   });
 });

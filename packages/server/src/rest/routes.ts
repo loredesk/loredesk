@@ -6,6 +6,8 @@ import {
   assertNoDueInTaskUpdate,
   type ConceptStatus,
   type Desk,
+  DISCORD_SIGNATURE_HEADER,
+  DISCORD_TIMESTAMP_HEADER,
   decodeAclRuleId,
   type EventItem,
   encodeAclRuleId,
@@ -48,6 +50,8 @@ import {
   renderBundle,
   ScratchInputSchema,
   SearchInputSchema,
+  SLACK_SIGNATURE_HEADER,
+  SLACK_TIMESTAMP_HEADER,
   SleepBeginInputSchema,
   type SleepOp,
   SleepRunOutputSchema,
@@ -56,8 +60,16 @@ import {
   TaskClaimInputSchema,
   TaskCreateInputSchema,
   type ToolName,
+  verifyDiscordInteractionSignature,
+  verifySlackWebhookSignature,
+  verifyWebhookSignature,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
   WebhookCreateInputSchema,
   WebhookPatchInputSchema,
+  WebhookReplyInputSchema,
+  WebhookReplyOutputSchema,
+  WebhookTestOutputSchema,
 } from "@loredesk/core";
 import type { Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -69,6 +81,8 @@ import {
   resolveHttpPrincipal,
   resolvePrincipalAcl,
 } from "../actor.js";
+import { isJsonContentType } from "../security.js";
+import { WebhookDispatcher, type WebhookTestSender } from "../webhooks/dispatcher.js";
 import {
   collectServerSleepSecrets,
   redactSleepSecrets,
@@ -84,10 +98,13 @@ export interface RegisterRestOptions {
   version?: string;
   resolveBearerToken?: ResolveBearerToken;
   sleepRunner?: SleepRunner;
+  webhookTestSender?: WebhookTestSender;
   env?: Record<string, string | undefined>;
 }
 
 const MAX_IMPORT_ARCHIVE_BYTES = 10 * 1024 * 1024;
+const MAX_WEBHOOK_REPLY_BODY_BYTES = 64 * 1024;
+const WEBHOOK_REPLY_PATH_RE = /^\/api\/v1\/webhooks\/[^/]+\/reply$/;
 const IMPORT_EXISTING_STRATEGIES = new Set<ImportExistingStrategy>(["skip", "update", "error"]);
 const SSE_KEEPALIVE_MS = 15_000;
 const SSE_TYPE_FILTER_RE = /^(?:\*|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\.\*)?)$/;
@@ -124,14 +141,18 @@ function matchesEventTypeFilters(kind: string, filters: readonly string[]): bool
   return false;
 }
 
-async function readBoundedImportBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+async function readBoundedBodyBytes(
+  request: Request,
+  maxBytes: number,
+  label: string,
+): Promise<Uint8Array> {
   const rawContentLength = request.headers.get("content-length");
   if (rawContentLength !== null && /^\d+$/.test(rawContentLength.trim())) {
     const declaredBytes = Number(rawContentLength.trim());
     if (declaredBytes > maxBytes) {
       throw new LoredeskError(
         "PAYLOAD_TOO_LARGE",
-        `Import archive exceeds maximum size of ${maxBytes} bytes (10 MiB)`,
+        `${label} exceeds maximum size of ${maxBytes} bytes`,
         { max_bytes: maxBytes, content_length: declaredBytes },
       );
     }
@@ -159,7 +180,7 @@ async function readBoundedImportBody(request: Request, maxBytes: number): Promis
         }
         throw new LoredeskError(
           "PAYLOAD_TOO_LARGE",
-          `Import archive exceeds maximum size of ${maxBytes} bytes (10 MiB)`,
+          `${label} exceeds maximum size of ${maxBytes} bytes`,
           { max_bytes: maxBytes },
         );
       }
@@ -178,6 +199,10 @@ async function readBoundedImportBody(request: Request, maxBytes: number): Promis
     offset += chunk.byteLength;
   }
   return out;
+}
+
+function readBoundedImportBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+  return readBoundedBodyBytes(request, maxBytes, "Import archive");
 }
 
 function errorResponse(c: Context, error: unknown): Response {
@@ -287,6 +312,9 @@ function setNoStore(c: Context): void {
 }
 
 function isAdminRestRoute(method: string, path: string): boolean {
+  if (path === "/api/v1/webhooks" || path.startsWith("/api/v1/webhooks/")) {
+    return true;
+  }
   if (
     method === "POST" &&
     (path === "/api/v1/actors" ||
@@ -316,6 +344,13 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
   const sleepRunner = options.sleepRunner;
+  const webhookTestSender: WebhookTestSender =
+    options.webhookTestSender ??
+    ((target) =>
+      new WebhookDispatcher({
+        webhooks: desk.webhooks,
+        clock: desk.clock,
+      }).sendTest(target));
   const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
   const isSleeperConfigured = (): boolean =>
     sleepRunner !== undefined ? sleepRunner.isConfigured() : isSleeperConfiguredFromEnv(routeEnv);
@@ -346,6 +381,23 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
     return principal.actor;
   };
+  const requireUnrestrictedHumanAdmin = async (c: Context): Promise<string> => {
+    const principal = await actorPrincipalOf(c);
+    if (parseActorId(principal.actor).kind !== "human") {
+      throw new LoredeskError("FORBIDDEN", "Only human actors may manage webhooks", {
+        actor: principal.actor,
+      });
+    }
+    const acl = await resolvePrincipalAcl(principal, desk);
+    if (hasReadRestrictions(acl) || hasWriteRestrictions(acl)) {
+      throw new LoredeskError(
+        "FORBIDDEN",
+        "Managing webhooks requires unrestricted full-desk ACL access.",
+        { actor: principal.actor },
+      );
+    }
+    return principal.actor;
+  };
 
   app.use("/api/v1/*", async (c, next) => {
     if (isAdminRestRoute(c.req.method.toUpperCase(), c.req.path)) {
@@ -356,7 +408,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
 
   if (authMode === "public-read" || options.resolveBearerToken !== undefined) {
     app.use("/api/v1/*", async (c, next) => {
-      if (c.req.path === "/api/v1/health") {
+      if (
+        c.req.path === "/api/v1/health" ||
+        (c.req.method.toUpperCase() === "POST" && WEBHOOK_REPLY_PATH_RE.test(c.req.path))
+      ) {
         await next();
         return;
       }
@@ -1603,11 +1658,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/webhooks (humans only; signing secret returned once)
+  // POST /api/v1/webhooks (unrestricted human admins only; signing secret returned once)
   app.post("/api/v1/webhooks", async (c) => {
+    setNoStore(c);
     try {
-      const actor = await actorOf(c);
-      desk.webhooks.assertCanManage(actor);
+      const actor = await requireUnrestrictedHumanAdmin(c);
       const input = WebhookCreateInputSchema.parse(await parseJsonBody(c.req.raw));
       const result = await desk.webhooks.register(actor, stripUndefined(input));
       return c.json(result, 201);
@@ -1616,10 +1671,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/webhooks (humans only; never returns secrets; denied anonymously)
+  // GET /api/v1/webhooks (unrestricted human admins only; never returns secrets; denied anonymously)
   app.get("/api/v1/webhooks", async (c) => {
+    setNoStore(c);
     try {
-      const actor = await actorOf(c);
+      const actor = await requireUnrestrictedHumanAdmin(c);
       const webhooks = await desk.webhooks.list(actor);
       return c.json({ webhooks });
     } catch (error) {
@@ -1627,11 +1683,283 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // PATCH /api/v1/webhooks/{id} (humans only; re-enable webhook)
-  app.patch("/api/v1/webhooks/:id", async (c) => {
+  // GET /api/v1/webhooks/{id}/deliveries?limit=1..200 (unrestricted human admins only)
+  app.get("/api/v1/webhooks/:id/deliveries", async (c) => {
+    setNoStore(c);
     try {
-      const actor = await actorOf(c);
-      desk.webhooks.assertCanManage(actor);
+      const actor = await requireUnrestrictedHumanAdmin(c);
+      const id = c.req.param("id");
+      const url = new URL(c.req.url);
+      const rawLimit = url.searchParams.get("limit");
+      let limit = 50;
+      if (rawLimit !== null && rawLimit !== "") {
+        if (!/^\d+$/.test(rawLimit.trim())) {
+          throw new LoredeskError("INVALID_INPUT", "limit must be an integer between 1 and 200");
+        }
+        const parsed = Number.parseInt(rawLimit.trim(), 10);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 200) {
+          throw new LoredeskError("INVALID_INPUT", "limit must be an integer between 1 and 200");
+        }
+        limit = parsed;
+      }
+      const deliveries = await desk.webhooks.listDeliveriesForActor(actor, id, limit);
+      return c.json({ deliveries });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/webhooks/{id}/test (unrestricted human admins only)
+  app.post("/api/v1/webhooks/:id/test", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireUnrestrictedHumanAdmin(c);
+      const id = c.req.param("id");
+      const target = await desk.webhooks.getForTest(actor, id);
+      const outcome = await webhookTestSender({
+        id: target.id,
+        url: target.url,
+        secret: target.secret,
+        channel: target.channel,
+      });
+      return c.json(WebhookTestOutputSchema.parse(outcome), 200);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/webhooks/{id}/reply (authenticated strictly via cryptographic signature)
+  app.post("/api/v1/webhooks/:id/reply", async (c) => {
+    setNoStore(c);
+    try {
+      const id = c.req.param("id");
+      const rawBytes = await readBoundedBodyBytes(
+        c.req.raw,
+        MAX_WEBHOOK_REPLY_BODY_BYTES,
+        "Webhook reply body",
+      );
+      const rawBody = Buffer.from(rawBytes).toString("utf8");
+
+      const wh = await desk.webhooks.getForReply(id);
+      const nowSeconds = Math.floor(Date.parse(desk.clock.now()) / 1000);
+
+      let verified = false;
+      if (wh !== null) {
+        // Bind signature verifier strictly to the webhook's registered channel to
+        // prevent algorithm confusion (e.g., forging HMAC using a Discord Ed25519 public key).
+        if (wh.channel === "discord") {
+          const discordSig = c.req.raw.headers.get(DISCORD_SIGNATURE_HEADER);
+          const discordTs = c.req.raw.headers.get(DISCORD_TIMESTAMP_HEADER);
+          if (discordSig !== null && discordTs !== null) {
+            verified = verifyDiscordInteractionSignature(
+              wh.secret,
+              discordTs,
+              rawBody,
+              discordSig,
+              { nowSeconds },
+            );
+          }
+        } else if (wh.channel === "slack") {
+          const slackSig = c.req.raw.headers.get(SLACK_SIGNATURE_HEADER);
+          const slackTs = c.req.raw.headers.get(SLACK_TIMESTAMP_HEADER);
+          if (slackSig !== null && slackTs !== null) {
+            verified = verifySlackWebhookSignature(wh.secret, slackTs, rawBody, slackSig, {
+              nowSeconds,
+            });
+          }
+        } else {
+          const loredeskSig = c.req.raw.headers.get(WEBHOOK_SIGNATURE_HEADER);
+          const loredeskTs = c.req.raw.headers.get(WEBHOOK_TIMESTAMP_HEADER);
+          if (loredeskSig !== null && loredeskTs !== null) {
+            verified = verifyWebhookSignature(wh.secret, loredeskTs, rawBody, loredeskSig, {
+              nowSeconds,
+            });
+          }
+        }
+      }
+
+      if (wh === null || !verified) {
+        throw new LoredeskError("UNAUTHORIZED", "Invalid webhook signature");
+      }
+      if (wh.disabled) {
+        throw new LoredeskError("FORBIDDEN", "Webhook is disabled");
+      }
+
+      const rawContentType = c.req.raw.headers.get("content-type");
+      const mediaType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+
+      let rawReplyObj: unknown;
+      if (mediaType === "application/x-www-form-urlencoded") {
+        const params = new URLSearchParams(rawBody);
+        const rawPayload = params.get("payload");
+        if (rawPayload !== null) {
+          try {
+            rawReplyObj = JSON.parse(rawPayload) as unknown;
+          } catch {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "Form-encoded 'payload' parameter must be valid JSON",
+            );
+          }
+          if (
+            rawReplyObj !== null &&
+            typeof rawReplyObj === "object" &&
+            !Array.isArray(rawReplyObj) &&
+            typeof (rawReplyObj as Record<string, unknown>).text === "string" &&
+            (rawReplyObj as Record<string, unknown>).task_id === undefined
+          ) {
+            const textMatch = /^(\S+)\s+([\s\S]+)$/.exec(
+              ((rawReplyObj as Record<string, unknown>).text as string).trim(),
+            );
+            if (!textMatch) {
+              throw new LoredeskError(
+                "INVALID_INPUT",
+                "Expected reply text in format '<task_id> <reply>'",
+              );
+            }
+            rawReplyObj = {
+              ...(rawReplyObj as Record<string, unknown>),
+              task_id: textMatch[1],
+              reply: textMatch[2]?.trim() ?? "",
+            };
+          }
+        } else if (params.has("task_id") && params.has("reply")) {
+          const obj: Record<string, unknown> = {
+            task_id: params.get("task_id") ?? "",
+            reply: params.get("reply") ?? "",
+          };
+          const formActor = params.get("actor");
+          const formAction = params.get("action");
+          if (formActor !== null && formActor.trim() !== "") obj.actor = formActor.trim();
+          if (formAction !== null && formAction.trim() !== "") obj.action = formAction.trim();
+          rawReplyObj = obj;
+        } else {
+          const text = params.get("text")?.trim() ?? "";
+          const match = /^(\S+)\s+([\s\S]+)$/.exec(text);
+          if (!match) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "Expected Slack command text in format '<task_id> <reply>'",
+            );
+          }
+          const obj: Record<string, unknown> = {
+            task_id: match[1],
+            reply: match[2]?.trim() ?? "",
+          };
+          const formActor = params.get("actor");
+          const formAction = params.get("action");
+          if (formActor !== null && formActor.trim() !== "") obj.actor = formActor.trim();
+          if (formAction !== null && formAction.trim() !== "") obj.action = formAction.trim();
+          rawReplyObj = obj;
+        }
+      } else if (mediaType === "" || isJsonContentType(rawContentType)) {
+        try {
+          rawReplyObj = JSON.parse(rawBody) as unknown;
+        } catch {
+          throw new LoredeskError("INVALID_INPUT", "Request body must be valid JSON");
+        }
+        if (
+          rawReplyObj !== null &&
+          typeof rawReplyObj === "object" &&
+          !Array.isArray(rawReplyObj) &&
+          (rawReplyObj as Record<string, unknown>).type === 1
+        ) {
+          return c.json({ type: 1 }, 200);
+        }
+      } else {
+        return c.json(
+          {
+            error: {
+              code: "INVALID_INPUT",
+              message:
+                "Unsupported Media Type: webhook reply requires application/json or application/x-www-form-urlencoded",
+            },
+          },
+          415,
+        );
+      }
+
+      const input = WebhookReplyInputSchema.parse(rawReplyObj);
+      const requestedActor = input.actor ?? wh.created_by;
+      let parsedActor: ReturnType<typeof parseActorId>;
+      try {
+        parsedActor = parseActorId(requestedActor);
+      } catch {
+        throw new LoredeskError("FORBIDDEN", "Reply actor must be a valid human actor", {
+          actor: requestedActor,
+        });
+      }
+      if (parsedActor.kind !== "human") {
+        throw new LoredeskError("FORBIDDEN", "Only human actors may reply via webhooks", {
+          actor: parsedActor.id,
+        });
+      }
+      if (parsedActor.id !== wh.created_by) {
+        const existingActor = await desk.actors.getActor(parsedActor.id);
+        if (!existingActor) {
+          throw new LoredeskError("FORBIDDEN", "Reply actor does not exist on this desk", {
+            actor: parsedActor.id,
+          });
+        }
+      }
+
+      const acl = await desk.acl.viewFor(parsedActor.id);
+      const action = input.action ?? "done";
+
+      if (action === "comment") {
+        const updated = await desk.tasks.taskUpdate(
+          parsedActor.id,
+          { id: input.task_id, comment: input.reply },
+          { acl },
+        );
+        return c.json(
+          WebhookReplyOutputSchema.parse({
+            ok: true,
+            task_id: updated.id,
+            state: updated.state,
+            actor: parsedActor.id,
+          }),
+          200,
+        );
+      }
+
+      const readRes = await desk.changes.read({ ids: [input.task_id] }, { acl });
+      const current = readRes.concepts[0];
+      if (!current?.task) {
+        throw new LoredeskError("NOT_FOUND", `Task '${input.task_id}' not found`, {
+          id: input.task_id,
+        });
+      }
+      if (current.task.state === "open") {
+        await desk.tasks.taskClaim(parsedActor.id, { id: input.task_id }, { acl });
+      }
+      const updated = await desk.tasks.taskUpdate(
+        parsedActor.id,
+        { id: input.task_id, state: "done", result: input.reply },
+        { acl },
+      );
+      return c.json(
+        WebhookReplyOutputSchema.parse({
+          ok: true,
+          task_id: updated.id,
+          state: updated.state,
+          actor: parsedActor.id,
+          ...(updated.unblocked_parent !== undefined
+            ? { unblocked_parent: updated.unblocked_parent }
+            : {}),
+        }),
+        200,
+      );
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PATCH /api/v1/webhooks/{id} (unrestricted human admins only; re-enable webhook)
+  app.patch("/api/v1/webhooks/:id", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireUnrestrictedHumanAdmin(c);
       WebhookPatchInputSchema.parse(await parseJsonBody(c.req.raw));
       const id = c.req.param("id");
       const summary = await desk.webhooks.enable(actor, id);
@@ -1641,10 +1969,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // DELETE /api/v1/webhooks/{id} (humans only)
+  // DELETE /api/v1/webhooks/{id} (unrestricted human admins only)
   app.delete("/api/v1/webhooks/:id", async (c) => {
+    setNoStore(c);
     try {
-      const actor = await actorOf(c);
+      const actor = await requireUnrestrictedHumanAdmin(c);
       const id = c.req.param("id");
       const result = await desk.webhooks.remove(actor, id);
       return c.json(result);

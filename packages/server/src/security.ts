@@ -35,6 +35,7 @@ export const PROXY_HEADERS = [
 
 const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const JSON_SUFFIX_RE = /^[a-z0-9!#$&^_.-]+\/[a-z0-9!#$&^_.-]+\+json$/;
+const WEBHOOK_REPLY_PATH_RE = /^\/api\/v1\/webhooks\/[^/]+\/reply$/;
 const IMPORT_MEDIA_TYPES = new Set([
   "application/gzip",
   "application/x-gzip",
@@ -206,6 +207,13 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
           415,
         );
       }
+      await next();
+      return;
+    }
+    if (method === "POST" && WEBHOOK_REPLY_PATH_RE.test(c.req.path)) {
+      // POST /api/v1/webhooks/:id/reply enforces its own 64 KiB streaming cap, verifies
+      // cryptographic signatures first (401 before parsing), and supports both JSON and
+      // application/x-www-form-urlencoded (Slack slash commands).
       await next();
       return;
     }

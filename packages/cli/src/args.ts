@@ -19,6 +19,10 @@ import {
   validateSleepAfter,
   validateSleepMaxOps,
   validateSleepProtect,
+  WEBHOOK_CHANNELS,
+  WEBHOOK_FILTER_MODES,
+  type WebhookChannel,
+  type WebhookFilterMode,
 } from "@loredesk/core";
 import { DEFAULT_PUBLIC_RATE_LIMIT, normalizePublicUrl } from "@loredesk/server";
 
@@ -105,6 +109,10 @@ export interface ParsedCli {
     interval: string | undefined;
     watch: boolean;
     once: boolean;
+    channel: WebhookChannel | undefined;
+    filter: WebhookFilterMode | undefined;
+    kinds: string[] | undefined;
+    secret: string | undefined;
   };
 }
 
@@ -251,6 +259,51 @@ function parseEmbedLimitFlag(raw: string | undefined): number | undefined {
   return value;
 }
 
+function parseWebhookDeliveriesLimitFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --limit value: '${raw}' (expected integer between 1 and 200)`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 200) {
+    throw new Error(`Invalid --limit value: '${raw}' (expected integer between 1 and 200)`);
+  }
+  return value;
+}
+
+function parseWebhookChannelFlag(raw: string | undefined): WebhookChannel | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if ((WEBHOOK_CHANNELS as readonly string[]).includes(normalized)) {
+    return normalized as WebhookChannel;
+  }
+  throw new Error(`Invalid --channel value: '${raw}' (expected ${WEBHOOK_CHANNELS.join(", ")})`);
+}
+
+function parseWebhookFilterFlag(raw: string | undefined): WebhookFilterMode | undefined {
+  if (raw === undefined) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if ((WEBHOOK_FILTER_MODES as readonly string[]).includes(normalized)) {
+    return normalized as WebhookFilterMode;
+  }
+  throw new Error(`Invalid --filter value: '${raw}' (expected ${WEBHOOK_FILTER_MODES.join(", ")})`);
+}
+
+function parseCommaListFlag(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed !== "" && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      items.push(trimmed);
+    }
+  }
+  return items;
+}
+
 function parseConceptStatusFlag(raw: string | undefined): ConceptStatus | undefined {
   if (raw === undefined) return undefined;
   const normalized = raw.trim();
@@ -365,6 +418,10 @@ const STRING_OPTION_NAMES = new Set([
   "max-response-bytes",
   "rules",
   "interval",
+  "channel",
+  "filter",
+  "kinds",
+  "secret",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -478,6 +535,10 @@ function parseRawArgs(argv: readonly string[]) {
         interval: { type: "string" },
         watch: { type: "boolean", default: false },
         once: { type: "boolean", default: false },
+        channel: { type: "string" },
+        filter: { type: "string" },
+        kinds: { type: "string" },
+        secret: { type: "string" },
       },
     });
   } catch (error) {
@@ -607,7 +668,9 @@ export function parseCliArgs(
       limit:
         command === "embed"
           ? parseEmbedLimitFlag(values.limit)
-          : parseSearchLimitFlag(values.limit),
+          : command === "webhooks"
+            ? parseWebhookDeliveriesLimitFlag(values.limit)
+            : parseSearchLimitFlag(values.limit),
       type: values.type,
       title: values.title,
       body: values.body,
@@ -639,6 +702,10 @@ export function parseCliArgs(
       interval: values.interval,
       watch: values.watch,
       once: values.once,
+      channel: parseWebhookChannelFlag(values.channel),
+      filter: parseWebhookFilterFlag(values.filter),
+      kinds: parseCommaListFlag(values.kinds),
+      secret: values.secret,
     },
   };
 }

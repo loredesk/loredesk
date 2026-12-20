@@ -67,12 +67,19 @@ import {
   WriteOutputSchema,
 } from "./tools.js";
 import {
+  WebhookChannelSchema,
   WebhookCreateInputSchema,
   WebhookCreateOutputSchema,
   WebhookDeleteOutputSchema,
+  WebhookDeliveryListOutputSchema,
+  WebhookDeliverySchema,
+  WebhookFilterModeSchema,
   WebhookListOutputSchema,
   WebhookPatchInputSchema,
+  WebhookReplyInputSchema,
+  WebhookReplyOutputSchema,
   WebhookSummarySchema,
+  WebhookTestOutputSchema,
 } from "./webhooks.js";
 
 const DEFAULT_OPENAPI_VERSION = "0.3.0";
@@ -340,12 +347,19 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   SleepRevertOutput: SleepRevertOutputSchema,
   RestSleepRunBody: RestSleepRunBodySchema,
   SleepRunOutput: SleepRunOutputSchema,
+  WebhookChannel: WebhookChannelSchema,
+  WebhookFilterMode: WebhookFilterModeSchema,
   WebhookCreateInput: WebhookCreateInputSchema,
   WebhookCreateOutput: WebhookCreateOutputSchema,
   WebhookSummary: WebhookSummarySchema,
   WebhookListOutput: WebhookListOutputSchema,
   WebhookPatchInput: WebhookPatchInputSchema,
   WebhookDeleteOutput: WebhookDeleteOutputSchema,
+  WebhookDelivery: WebhookDeliverySchema,
+  WebhookDeliveryListOutput: WebhookDeliveryListOutputSchema,
+  WebhookTestOutput: WebhookTestOutputSchema,
+  WebhookReplyInput: WebhookReplyInputSchema,
+  WebhookReplyOutput: WebhookReplyOutputSchema,
   ImportResult: ImportResultSchema,
 };
 
@@ -1214,6 +1228,81 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             "401": errorResponseDoc("Unauthorized"),
             "403": errorResponseDoc("Forbidden or public-read-only"),
             "404": errorResponseDoc("Webhook not found"),
+          },
+        },
+      },
+      "/api/v1/webhooks/{id}/deliveries": {
+        get: {
+          operationId: "listWebhookDeliveries",
+          summary: "List recent delivery attempts for a webhook (unrestricted human admin only)",
+          tags: ["Webhooks"],
+          parameters: [
+            pathParam("id", "Webhook id"),
+            queryParam(
+              "limit",
+              { type: "integer", minimum: 1, maximum: 200 },
+              "Maximum deliveries to return (default 50)",
+            ),
+          ],
+          responses: {
+            "200": jsonResponse("Webhook delivery queue entries", "WebhookDeliveryListOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Webhook not found"),
+          },
+        },
+      },
+      "/api/v1/webhooks/{id}/test": {
+        post: {
+          operationId: "testWebhook",
+          summary: "Send a signed test delivery to a webhook (unrestricted human admin only)",
+          tags: ["Webhooks"],
+          parameters: [pathParam("id", "Webhook id")],
+          responses: {
+            "200": jsonResponse("Test delivery result", "WebhookTestOutput"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Webhook not found"),
+          },
+        },
+      },
+      "/api/v1/webhooks/{id}/reply": {
+        post: {
+          operationId: "replyWebhook",
+          summary:
+            "Cryptographically signed inbound reply callback to complete or comment on a task (Loredesk HMAC, Slack v0=, or Discord Ed25519)",
+          tags: ["Webhooks"],
+          security: [],
+          parameters: [pathParam("id", "Webhook id")],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/WebhookReplyInput" },
+              },
+              "application/x-www-form-urlencoded": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    text: { type: "string" },
+                    payload: { type: "string" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": jsonResponse(
+              "Reply applied to task (or Discord PING ack)",
+              "WebhookReplyOutput",
+            ),
+            "400": errorResponseDoc("Invalid reply payload"),
+            "401": errorResponseDoc("Invalid or missing cryptographic webhook signature"),
+            "403": errorResponseDoc("Webhook disabled or actor forbidden"),
+            "404": errorResponseDoc("Task not found"),
+            "413": errorResponseDoc("Reply body exceeds 64 KiB limit"),
+            "415": errorResponseDoc("Unsupported Content-Type"),
           },
         },
       },

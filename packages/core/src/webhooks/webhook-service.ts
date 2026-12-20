@@ -7,12 +7,28 @@ import {
 } from "../acl/index.js";
 import type { Clock } from "../clock.js";
 import { EVENT_KINDS } from "../contracts/common.js";
-import { WEBHOOK_SECRET_MAX_LENGTH, WEBHOOK_SECRET_MIN_LENGTH } from "../contracts/webhooks.js";
+import {
+  WEBHOOK_CHANNELS,
+  WEBHOOK_FILTER_MODES,
+  WEBHOOK_SECRET_MAX_LENGTH,
+  WEBHOOK_SECRET_MIN_LENGTH,
+  type WebhookChannel,
+  type WebhookFilterMode,
+} from "../contracts/webhooks.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, parseActorId, type RandomBytes } from "../ids.js";
 import type { Storage } from "../storage/types.js";
-import { generateWebhookDeliveryId, generateWebhookId, generateWebhookSecret } from "./signing.js";
+import type { WebhookTaskContext } from "./formatters.js";
+import {
+  generateWebhookDeliveryId,
+  generateWebhookId,
+  generateWebhookSecret,
+  redactWebhookSecret,
+  redactWebhookUrl,
+} from "./signing.js";
 import { assertSafeWebhookUrl, defaultWebhookDnsLookup, type WebhookDnsLookup } from "./ssrf.js";
+
+export { redactWebhookSecret };
 
 /** Exponential backoff delays between retry attempts (5s, 30s, 2m, 10m, 1h, 2h, 4h). */
 export const DEFAULT_WEBHOOK_BACKOFF_MS: readonly number[] = [
@@ -29,7 +45,11 @@ export const DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES = 3;
 export const DEFAULT_WEBHOOK_CLAIM_LEASE_MS = 60_000;
 
 const MAX_ERROR_LENGTH = 500;
+const MAX_TASK_BODY_EXCERPT = 400;
 const VALID_KINDS = new Set<string>(["*", ...EVENT_KINDS]);
+const VALID_CHANNELS = new Set<string>(WEBHOOK_CHANNELS);
+const VALID_FILTER_MODES = new Set<string>(WEBHOOK_FILTER_MODES);
+const DEFAULT_BLOCKING_HUMAN_KINDS: readonly string[] = ["task.created", "task.assigned"];
 
 export interface WebhookServiceOptions {
   storage: Storage;
@@ -51,12 +71,16 @@ export interface WebhookCreateInput {
   url: string;
   kinds?: readonly string[];
   secret?: string;
+  channel?: WebhookChannel;
+  filter_mode?: WebhookFilterMode;
 }
 
 export interface WebhookCreateResult {
   id: string;
   url: string;
   kinds: string[];
+  channel: WebhookChannel;
+  filter_mode: WebhookFilterMode;
   created_at: string;
   secret: string;
 }
@@ -65,6 +89,9 @@ export interface WebhookSummary {
   id: string;
   url: string;
   kinds: string[];
+  channel: WebhookChannel;
+  filter_mode: WebhookFilterMode;
+  has_secret: true;
   created_by: string;
   created_at: string;
   disabled: boolean;
@@ -77,6 +104,23 @@ export interface WebhookSummary {
 export interface WebhookDeleteResult {
   id: string;
   deleted: true;
+}
+
+export interface WebhookReplyTarget {
+  id: string;
+  secret: string;
+  channel: WebhookChannel;
+  filter_mode: WebhookFilterMode;
+  created_by: string;
+  disabled: boolean;
+}
+
+export interface WebhookTestTarget {
+  id: string;
+  url: string;
+  secret: string;
+  channel: WebhookChannel;
+  disabled: boolean;
 }
 
 export interface WebhookEventPayload {
@@ -93,9 +137,12 @@ export interface ClaimedWebhookDelivery {
   webhookId: string;
   url: string;
   secret: string;
+  channel: WebhookChannel;
+  filterMode: WebhookFilterMode;
   eventSeq: number;
   attempts: number;
   event: WebhookEventPayload;
+  taskContext: WebhookTaskContext | null;
 }
 
 export type WebhookDeliveryStatus = "pending" | "delivering" | "delivered" | "failed";
@@ -122,7 +169,10 @@ export interface RecordFailureResult {
 interface WebhookListRow {
   id: string;
   url: string;
+  secret: string;
   kinds: string;
+  channel: string;
+  filter_mode: string;
   created_by: string;
   created_at: string;
   disabled: number;
@@ -141,6 +191,41 @@ interface EventRow {
   payload: string;
 }
 
+interface EventEnqueueRow {
+  seq: number;
+  kind: string;
+  concept_id: string | null;
+  payload: string;
+}
+
+function normalizeChannel(raw: string | undefined): WebhookChannel {
+  if (raw === undefined) return "generic";
+  if (VALID_CHANNELS.has(raw)) return raw as WebhookChannel;
+  throw new LoredeskError("INVALID_INPUT", `Unknown webhook channel: '${String(raw)}'`, {
+    channel: raw,
+  });
+}
+
+function normalizeFilterMode(raw: string | undefined): WebhookFilterMode {
+  if (raw === undefined) return "all";
+  if (VALID_FILTER_MODES.has(raw)) return raw as WebhookFilterMode;
+  throw new LoredeskError("INVALID_INPUT", `Unknown webhook filter_mode: '${String(raw)}'`, {
+    filter_mode: raw,
+  });
+}
+
+function parseStoredChannel(raw: string | null | undefined): WebhookChannel {
+  return raw !== null && raw !== undefined && VALID_CHANNELS.has(raw)
+    ? (raw as WebhookChannel)
+    : "generic";
+}
+
+function parseStoredFilterMode(raw: string | null | undefined): WebhookFilterMode {
+  return raw !== null && raw !== undefined && VALID_FILTER_MODES.has(raw)
+    ? (raw as WebhookFilterMode)
+    : "all";
+}
+
 function assertHumanActor(actor: string): { id: string; slug: string } {
   const ref = parseActorId(actor);
   if (ref.kind !== "human") {
@@ -151,8 +236,13 @@ function assertHumanActor(actor: string): { id: string; slug: string } {
   return { id: ref.id, slug: ref.slug };
 }
 
-function validateAndNormalizeKinds(rawKinds: readonly string[] | undefined): string[] {
-  if (rawKinds === undefined) return ["*"];
+function validateAndNormalizeKinds(
+  rawKinds: readonly string[] | undefined,
+  filterMode: WebhookFilterMode,
+): string[] {
+  if (rawKinds === undefined) {
+    return filterMode === "blocking_human" ? [...DEFAULT_BLOCKING_HUMAN_KINDS] : ["*"];
+  }
   if (!Array.isArray(rawKinds) || rawKinds.length === 0) {
     throw new LoredeskError("INVALID_INPUT", "Webhook kinds must be a non-empty list");
   }
@@ -200,20 +290,9 @@ export function webhookMatchesKind(kinds: readonly string[], eventKind: string):
   return kinds.includes("*") || kinds.includes(eventKind);
 }
 
-/** Redacts any occurrence of a webhook signing secret from an error/status string. */
-export function redactWebhookSecret(message: string, secret: string | undefined): string {
-  if (!secret || secret.length === 0) return message;
-  let result = message.split(secret).join("[REDACTED]");
-  const compactSecret = secret.replace(/\s+/g, " ").trim();
-  if (compactSecret !== "" && compactSecret !== secret) {
-    result = result.split(compactSecret).join("[REDACTED]");
-  }
-  return result;
-}
-
-function sanitizeErrorMessage(message: string, secret?: string): string {
-  const redacted = redactWebhookSecret(message, secret);
-  const compact = redactWebhookSecret(redacted.replace(/\s+/g, " ").trim(), secret);
+function sanitizeErrorMessage(message: string, secret?: string, rawUrl?: string): string {
+  const redacted = redactWebhookSecret(message, secret, rawUrl);
+  const compact = redactWebhookSecret(redacted.replace(/\s+/g, " ").trim(), secret, rawUrl);
   if (compact === "") return "Delivery failed";
   return compact.length > MAX_ERROR_LENGTH
     ? `${compact.slice(0, MAX_ERROR_LENGTH - 3)}...`
@@ -221,19 +300,141 @@ function sanitizeErrorMessage(message: string, secret?: string): string {
 }
 
 function rowToWebhookSummary(row: WebhookListRow): WebhookSummary {
+  const channel = parseStoredChannel(row.channel);
+  const filterMode = parseStoredFilterMode(row.filter_mode);
   const summary: WebhookSummary = {
     id: row.id,
-    url: row.url,
+    url: redactWebhookUrl(row.url, channel),
     kinds: parseKindsJson(row.kinds),
+    channel,
+    filter_mode: filterMode,
+    has_secret: true,
     created_by: row.created_by,
     created_at: row.created_at,
     disabled: row.disabled === 1,
     consecutive_failures: row.consecutive_failures,
   };
   if (row.disabled_at !== null) summary.disabled_at = row.disabled_at;
-  if (row.disabled_reason !== null) summary.disabled_reason = row.disabled_reason;
-  if (row.last_error !== null) summary.last_error = row.last_error;
+  if (row.disabled_reason !== null) {
+    summary.disabled_reason = redactWebhookSecret(row.disabled_reason, row.secret, row.url);
+  }
+  if (row.last_error !== null) {
+    summary.last_error = redactWebhookSecret(row.last_error, row.secret, row.url);
+  }
   return summary;
+}
+
+async function eventMatchesBlockingHuman(
+  tx: Storage,
+  ev: EventEnqueueRow,
+  blockingTaskCache: Map<string, boolean>,
+): Promise<boolean> {
+  if (ev.concept_id === null) return false;
+  if (ev.kind !== "task.created" && ev.kind !== "task.assigned") return false;
+
+  const payload = parseEventPayload(ev.payload);
+  if (ev.kind === "task.assigned" && !Object.hasOwn(payload, "previous")) {
+    // Creation-time task.assigned fires alongside task.created without a "previous" key;
+    // skip it so blocking tasks created with a human assignee only notify once.
+    return false;
+  }
+
+  const assignee = payload.assignee;
+  if (typeof assignee !== "string" || !assignee.startsWith("human:")) {
+    return false;
+  }
+
+  const cached = blockingTaskCache.get(ev.concept_id);
+  if (cached !== undefined) return cached;
+
+  const row = await tx.get<{ blocks: string | null }>(
+    "SELECT blocks FROM tasks WHERE concept_id = ?",
+    [ev.concept_id],
+  );
+  const isBlocking = row !== undefined && row.blocks !== null && row.blocks !== "";
+  blockingTaskCache.set(ev.concept_id, isBlocking);
+  return isBlocking;
+}
+
+function makeBodyExcerpt(body: string): string | undefined {
+  const trimmed = body.trim();
+  if (trimmed === "") return undefined;
+  return trimmed.length > MAX_TASK_BODY_EXCERPT
+    ? `${trimmed.slice(0, MAX_TASK_BODY_EXCERPT - 3)}...`
+    : trimmed;
+}
+
+async function loadTaskContextForDelivery(
+  tx: Storage,
+  conceptId: string,
+  creatorAcl: EventAclContext | null,
+): Promise<WebhookTaskContext | null> {
+  const row = await tx.get<{
+    id: string;
+    title: string | null;
+    body: string;
+    assignee: string | null;
+    blocks: string | null;
+    created_by: string | null;
+    project_id: string | null;
+    state: string;
+  }>(
+    `SELECT t.concept_id AS id, c.title, c.body, t.assignee, t.blocks,
+            t.created_by, t.project_id, t.state
+     FROM tasks t
+     JOIN concepts c ON c.id = t.concept_id
+     WHERE t.concept_id = ?`,
+    [conceptId],
+  );
+  if (!row) return null;
+
+  let blocks: string | null = row.blocks;
+  let blockedTitle: string | undefined;
+  if (blocks !== null) {
+    const canReadBlocked = creatorAcl === null || (await creatorAcl.canReadConcept(blocks));
+    if (canReadBlocked) {
+      const blockedRow = await tx.get<{ title: string | null }>(
+        "SELECT title FROM concepts WHERE id = ?",
+        [blocks],
+      );
+      if (blockedRow?.title !== null && blockedRow?.title !== undefined) {
+        blockedTitle = blockedRow.title;
+      }
+    } else {
+      blocks = null;
+    }
+  }
+
+  let projectId: string | null = row.project_id;
+  if (projectId !== null && creatorAcl !== null) {
+    const canReadProject = await creatorAcl.canReadConcept(projectId);
+    if (!canReadProject) {
+      projectId = null;
+    }
+  }
+
+  const context: WebhookTaskContext = {
+    id: row.id,
+    title: row.title ?? row.id,
+    assignee: row.assignee,
+    blocks,
+    created_by: row.created_by,
+    project_id: projectId,
+    state: row.state,
+  };
+  if (blockedTitle !== undefined) {
+    context.blocked_title = blockedTitle;
+  }
+  // Never include raw body text when the webhook creator has read-restrictive ACL rules,
+  // so no cross-ACL leak can ever occur via task body references or snippets.
+  if (creatorAcl === null) {
+    const excerpt = makeBodyExcerpt(row.body);
+    if (excerpt !== undefined) {
+      context.body_excerpt = excerpt;
+    }
+  }
+
+  return context;
 }
 
 /**
@@ -261,6 +462,7 @@ export class WebhookService {
   readonly #backoffMs: readonly number[];
   readonly #maxAttempts: number;
   readonly #maxConsecutiveFailures: number;
+  #hasChannelColsCache: boolean | undefined;
 
   constructor(options: WebhookServiceOptions) {
     this.#storage = options.storage;
@@ -297,6 +499,22 @@ export class WebhookService {
     assertHumanActor(actor);
   }
 
+  async #hasChannelColumns(tx: Storage): Promise<boolean> {
+    if (this.#hasChannelColsCache === true) return true;
+    try {
+      const row = await tx.get<{ id: string }>(
+        "SELECT id FROM schema_migrations WHERE id = '020_webhook_channels' LIMIT 1",
+      );
+      if (row !== undefined) {
+        this.#hasChannelColsCache = true;
+        return true;
+      }
+    } catch {
+      // schema_migrations may not exist in synthetic pre-migration tests.
+    }
+    return false;
+  }
+
   /**
    * Registers a new outbound webhook (humans only).
    * Returns the signing secret ONCE; subsequent `list()` calls never include secrets.
@@ -304,7 +522,9 @@ export class WebhookService {
    */
   async register(actor: string, input: WebhookCreateInput): Promise<WebhookCreateResult> {
     const human = assertHumanActor(actor);
-    const kinds = validateAndNormalizeKinds(input.kinds);
+    const channel = normalizeChannel(input.channel);
+    const filterMode = normalizeFilterMode(input.filter_mode);
+    const kinds = validateAndNormalizeKinds(input.kinds, filterMode);
 
     if (input.secret !== undefined) {
       if (
@@ -322,6 +542,7 @@ export class WebhookService {
 
     const { url } = await assertSafeWebhookUrl(input.url, {
       allowPrivate: this.#allowPrivate,
+      requireHttps: channel === "slack" || channel === "discord",
       lookup: this.#lookup,
     });
     const normalizedUrl = url.href;
@@ -347,35 +568,141 @@ export class WebhookService {
       );
       const startSeq = maxRow?.max_seq ?? 0;
 
-      await tx.run(
-        `INSERT INTO webhooks
-           (id, url, secret, kinds, created_by, created_at, disabled, consecutive_failures, last_delivered_seq)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-        [id, normalizedUrl, secret, JSON.stringify(kinds), human.id, now, startSeq],
-      );
+      if (await this.#hasChannelColumns(tx)) {
+        await tx.run(
+          `INSERT INTO webhooks
+             (id, url, secret, kinds, channel, filter_mode, created_by, created_at, disabled, consecutive_failures, last_delivered_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+          [
+            id,
+            normalizedUrl,
+            secret,
+            JSON.stringify(kinds),
+            channel,
+            filterMode,
+            human.id,
+            now,
+            startSeq,
+          ],
+        );
+      } else {
+        await tx.run(
+          `INSERT INTO webhooks
+             (id, url, secret, kinds, created_by, created_at, disabled, consecutive_failures, last_delivered_seq)
+           VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+          [id, normalizedUrl, secret, JSON.stringify(kinds), human.id, now, startSeq],
+        );
+      }
     });
 
     return {
       id,
-      url: normalizedUrl,
+      url: redactWebhookUrl(normalizedUrl, channel),
       kinds,
+      channel,
+      filter_mode: filterMode,
       created_at: now,
       secret,
     };
   }
 
   /**
-   * Lists registered webhooks (humans only). Never includes signing secrets.
+   * Lists registered webhooks (humans only). Never includes signing secrets or unredacted
+   * Slack/Discord webhook tokens.
    */
   async list(actor: string): Promise<WebhookSummary[]> {
     assertHumanActor(actor);
+    const hasChannelCols = await this.#hasChannelColumns(this.#storage);
     const rows = await this.#storage.all<WebhookListRow>(
-      `SELECT id, url, kinds, created_by, created_at, disabled, disabled_at,
-              disabled_reason, consecutive_failures, last_error
-       FROM webhooks
-       ORDER BY created_at ASC, id ASC`,
+      hasChannelCols
+        ? `SELECT id, url, secret, kinds, channel, filter_mode, created_by, created_at, disabled,
+                  disabled_at, disabled_reason, consecutive_failures, last_error
+           FROM webhooks
+           ORDER BY created_at ASC, id ASC`
+        : `SELECT id, url, secret, kinds, 'generic' AS channel, 'all' AS filter_mode, created_by,
+                  created_at, disabled, disabled_at, disabled_reason, consecutive_failures, last_error
+           FROM webhooks
+           ORDER BY created_at ASC, id ASC`,
     );
     return rows.map(rowToWebhookSummary);
+  }
+
+  /** Returns true if a webhook is already registered for the exact normalized URL. */
+  async hasWebhookForUrl(rawUrl: string): Promise<boolean> {
+    let normalized: string;
+    try {
+      normalized = new URL(rawUrl).href;
+    } catch {
+      return false;
+    }
+    const row = await this.#storage.get<{ id: string }>(
+      "SELECT id FROM webhooks WHERE url = ? LIMIT 1",
+      [normalized],
+    );
+    return row !== undefined;
+  }
+
+  /** Looks up webhook metadata needed for cryptographically verified inbound replies. */
+  async getForReply(id: string): Promise<WebhookReplyTarget | null> {
+    if (typeof id !== "string" || id.trim() === "") return null;
+    const hasChannelCols = await this.#hasChannelColumns(this.#storage);
+    const row = await this.#storage.get<{
+      id: string;
+      secret: string;
+      channel: string;
+      filter_mode: string;
+      created_by: string;
+      disabled: number;
+    }>(
+      hasChannelCols
+        ? `SELECT id, secret, channel, filter_mode, created_by, disabled
+           FROM webhooks
+           WHERE id = ?`
+        : `SELECT id, secret, 'generic' AS channel, 'all' AS filter_mode, created_by, disabled
+           FROM webhooks
+           WHERE id = ?`,
+      [id],
+    );
+    if (!row) return null;
+    return {
+      id: row.id,
+      secret: row.secret,
+      channel: parseStoredChannel(row.channel),
+      filter_mode: parseStoredFilterMode(row.filter_mode),
+      created_by: row.created_by,
+      disabled: row.disabled === 1,
+    };
+  }
+
+  /** Looks up webhook delivery target for `POST /api/v1/webhooks/:id/test` (humans only). */
+  async getForTest(actor: string, id: string): Promise<WebhookTestTarget> {
+    assertHumanActor(actor);
+    if (typeof id !== "string" || id.trim() === "") {
+      throw new LoredeskError("NOT_FOUND", "Webhook not found");
+    }
+    const hasChannelCols = await this.#hasChannelColumns(this.#storage);
+    const row = await this.#storage.get<{
+      id: string;
+      url: string;
+      secret: string;
+      channel: string;
+      disabled: number;
+    }>(
+      hasChannelCols
+        ? "SELECT id, url, secret, channel, disabled FROM webhooks WHERE id = ?"
+        : "SELECT id, url, secret, 'generic' AS channel, disabled FROM webhooks WHERE id = ?",
+      [id],
+    );
+    if (!row) {
+      throw new LoredeskError("NOT_FOUND", `Webhook '${id}' not found`, { id });
+    }
+    return {
+      id: row.id,
+      url: row.url,
+      secret: row.secret,
+      channel: parseStoredChannel(row.channel),
+      disabled: row.disabled === 1,
+    };
   }
 
   /**
@@ -397,11 +724,18 @@ export class WebhookService {
     const now = this.#clock.now();
 
     return this.#storage.transaction(async (tx) => {
+      const hasChannelCols = await this.#hasChannelColumns(tx);
       const existing = await tx.get<WebhookListRow & { last_delivered_seq: number }>(
-        `SELECT id, url, kinds, created_by, created_at, disabled, disabled_at,
-                disabled_reason, consecutive_failures, last_error, last_delivered_seq
-         FROM webhooks
-         WHERE id = ?`,
+        hasChannelCols
+          ? `SELECT id, url, secret, kinds, channel, filter_mode, created_by, created_at, disabled,
+                    disabled_at, disabled_reason, consecutive_failures, last_error, last_delivered_seq
+             FROM webhooks
+             WHERE id = ?`
+          : `SELECT id, url, secret, kinds, 'generic' AS channel, 'all' AS filter_mode, created_by,
+                    created_at, disabled, disabled_at, disabled_reason, consecutive_failures,
+                    last_error, last_delivered_seq
+             FROM webhooks
+             WHERE id = ?`,
         [id],
       );
       if (!existing) {
@@ -428,17 +762,25 @@ export class WebhookService {
 
       // Catch up any matching events emitted while the webhook was disabled (or not yet scanned).
       const kinds = parseKindsJson(existing.kinds);
+      const filterMode = parseStoredFilterMode(existing.filter_mode);
+      const blockingTaskCache = new Map<string, boolean>();
       let cursor = existing.last_delivered_seq;
       const chunkSize = 500;
       while (true) {
-        const events = await tx.all<{ seq: number; kind: string }>(
-          "SELECT seq, kind FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        const events = await tx.all<EventEnqueueRow>(
+          "SELECT seq, kind, concept_id, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
           [cursor, chunkSize],
         );
         if (events.length === 0) break;
         for (const ev of events) {
           if (ev.seq > cursor) cursor = ev.seq;
           if (!webhookMatchesKind(kinds, ev.kind)) continue;
+          if (
+            filterMode === "blocking_human" &&
+            !(await eventMatchesBlockingHuman(tx, ev, blockingTaskCache))
+          ) {
+            continue;
+          }
           // ACL filtering runs at send/claim time (claimDueDeliveries) per D8 so creator ACL
           // changes apply immediately to queued and retried deliveries.
           const deliveryId = generateWebhookDeliveryId(this.#random);
@@ -461,10 +803,15 @@ export class WebhookService {
       }
 
       const updated = await tx.get<WebhookListRow>(
-        `SELECT id, url, kinds, created_by, created_at, disabled, disabled_at,
-                disabled_reason, consecutive_failures, last_error
-         FROM webhooks
-         WHERE id = ?`,
+        hasChannelCols
+          ? `SELECT id, url, secret, kinds, channel, filter_mode, created_by, created_at, disabled,
+                    disabled_at, disabled_reason, consecutive_failures, last_error
+             FROM webhooks
+             WHERE id = ?`
+          : `SELECT id, url, secret, kinds, 'generic' AS channel, 'all' AS filter_mode, created_by,
+                    created_at, disabled, disabled_at, disabled_reason, consecutive_failures, last_error
+             FROM webhooks
+             WHERE id = ?`,
         [id],
       );
       if (!updated) {
@@ -503,8 +850,16 @@ export class WebhookService {
     const now = this.#clock.now();
 
     return this.#storage.transaction(async (tx) => {
-      const webhooks = await tx.all<{ id: string; kinds: string; last_delivered_seq: number }>(
-        "SELECT id, kinds, last_delivered_seq FROM webhooks WHERE disabled = 0 ORDER BY id ASC",
+      const hasChannelCols = await this.#hasChannelColumns(tx);
+      const webhooks = await tx.all<{
+        id: string;
+        kinds: string;
+        filter_mode: string;
+        last_delivered_seq: number;
+      }>(
+        hasChannelCols
+          ? "SELECT id, kinds, filter_mode, last_delivered_seq FROM webhooks WHERE disabled = 0 ORDER BY id ASC"
+          : "SELECT id, kinds, 'all' AS filter_mode, last_delivered_seq FROM webhooks WHERE disabled = 0 ORDER BY id ASC",
       );
       const firstWebhook = webhooks[0];
       if (!firstWebhook) return 0;
@@ -514,21 +869,29 @@ export class WebhookService {
         if (wh.last_delivered_seq < minCursor) minCursor = wh.last_delivered_seq;
       }
 
-      const events = await tx.all<{ seq: number; kind: string }>(
-        "SELECT seq, kind FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+      const events = await tx.all<EventEnqueueRow>(
+        "SELECT seq, kind, concept_id, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
         [minCursor, limit],
       );
       if (events.length === 0) return 0;
 
+      const blockingTaskCache = new Map<string, boolean>();
       let enqueued = 0;
       for (const wh of webhooks) {
         const kinds = parseKindsJson(wh.kinds);
+        const filterMode = parseStoredFilterMode(wh.filter_mode);
         let newCursor = wh.last_delivered_seq;
 
         for (const ev of events) {
           if (ev.seq <= wh.last_delivered_seq) continue;
           if (ev.seq > newCursor) newCursor = ev.seq;
           if (!webhookMatchesKind(kinds, ev.kind)) continue;
+          if (
+            filterMode === "blocking_human" &&
+            !(await eventMatchesBlockingHuman(tx, ev, blockingTaskCache))
+          ) {
+            continue;
+          }
 
           // ACL filtering runs at send/claim time (claimDueDeliveries) per D8 so creator ACL
           // changes apply immediately to queued and retried deliveries.
@@ -578,12 +941,19 @@ export class WebhookService {
     const staleBefore = new Date(Date.parse(now) - claimLeaseMs).toISOString();
 
     return this.#storage.transaction(async (tx) => {
+      const hasChannelCols = await this.#hasChannelColumns(tx);
       const webhooks = await tx.all<{
         id: string;
         url: string;
         secret: string;
+        channel: string;
+        filter_mode: string;
         created_by: string;
-      }>("SELECT id, url, secret, created_by FROM webhooks WHERE disabled = 0 ORDER BY id ASC");
+      }>(
+        hasChannelCols
+          ? "SELECT id, url, secret, channel, filter_mode, created_by FROM webhooks WHERE disabled = 0 ORDER BY id ASC"
+          : "SELECT id, url, secret, 'generic' AS channel, 'all' AS filter_mode, created_by FROM webhooks WHERE disabled = 0 ORDER BY id ASC",
+      );
       let orderedWebhooks = webhooks;
       if (startAfterWebhookId !== undefined) {
         const startIndex = webhooks.findIndex((wh) => wh.id > startAfterWebhookId);
@@ -691,11 +1061,23 @@ export class WebhookService {
             effectivePayload = sanitized;
           }
 
+          const channel = parseStoredChannel(wh.channel);
+          const filterMode = parseStoredFilterMode(wh.filter_mode);
+          const shouldLoadTaskContext =
+            eventRow.concept_id !== null &&
+            eventRow.kind.startsWith("task.") &&
+            (channel === "slack" || channel === "discord" || filterMode === "blocking_human");
+          const taskContext = shouldLoadTaskContext
+            ? await loadTaskContextForDelivery(tx, eventRow.concept_id as string, creatorAcl)
+            : null;
+
           claimed.push({
             deliveryId: head.id,
             webhookId: wh.id,
             url: wh.url,
             secret: wh.secret,
+            channel,
+            filterMode,
             eventSeq: head.event_seq,
             attempts: head.attempts,
             event: {
@@ -706,6 +1088,7 @@ export class WebhookService {
               concept_id: eventRow.concept_id,
               payload: effectivePayload,
             },
+            taskContext,
           });
           break;
         }
@@ -764,11 +1147,11 @@ export class WebhookService {
         return { status: "failed", attempts: 0, webhookDisabled: false };
       }
 
-      const wh = await tx.get<{ secret: string; consecutive_failures: number }>(
-        "SELECT secret, consecutive_failures FROM webhooks WHERE id = ?",
+      const wh = await tx.get<{ secret: string; url: string; consecutive_failures: number }>(
+        "SELECT secret, url, consecutive_failures FROM webhooks WHERE id = ?",
         [webhookId],
       );
-      const sanitized = sanitizeErrorMessage(errorMessage, wh?.secret);
+      const sanitized = sanitizeErrorMessage(errorMessage, wh?.secret, wh?.url);
 
       const nextAttempts = row.attempts + 1;
       if (nextAttempts < this.#maxAttempts) {
@@ -808,6 +1191,7 @@ export class WebhookService {
         const reason = sanitizeErrorMessage(
           `Disabled after ${nextConsecutive} consecutive failed deliveries: ${sanitized}`,
           wh.secret,
+          wh.url,
         );
         await tx.run(
           `UPDATE webhooks
@@ -832,9 +1216,13 @@ export class WebhookService {
     });
   }
 
-  /** Lists delivery queue rows for a webhook (diagnostic / test helper). */
+  /** Lists delivery queue rows for a webhook (always redacts secrets and URL tokens). */
   async listDeliveries(webhookId: string, limit = 100): Promise<WebhookDeliveryRecord[]> {
     const capped = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const wh = await this.#storage.get<{ secret: string; url: string }>(
+      "SELECT secret, url FROM webhooks WHERE id = ?",
+      [webhookId],
+    );
     const rows = await this.#storage.all<{
       id: string;
       webhook_id: string;
@@ -865,8 +1253,30 @@ export class WebhookService {
         created_at: row.created_at,
         updated_at: row.updated_at,
       };
-      if (row.last_error !== null) item.last_error = row.last_error;
+      if (row.last_error !== null) {
+        item.last_error = redactWebhookSecret(row.last_error, wh?.secret, wh?.url);
+      }
       return item;
     });
+  }
+
+  /** Lists delivery queue rows for a webhook after enforcing human management auth and existence. */
+  async listDeliveriesForActor(
+    actor: string,
+    webhookId: string,
+    limit = 50,
+  ): Promise<WebhookDeliveryRecord[]> {
+    assertHumanActor(actor);
+    if (typeof webhookId !== "string" || webhookId.trim() === "") {
+      throw new LoredeskError("NOT_FOUND", "Webhook not found");
+    }
+    const existing = await this.#storage.get<{ id: string }>(
+      "SELECT id FROM webhooks WHERE id = ?",
+      [webhookId],
+    );
+    if (!existing) {
+      throw new LoredeskError("NOT_FOUND", `Webhook '${webhookId}' not found`, { id: webhookId });
+    }
+    return this.listDeliveries(webhookId, limit);
   }
 }
