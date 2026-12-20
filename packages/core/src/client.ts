@@ -12,6 +12,7 @@ import type {
 import type { OpenApiDocument } from "./contracts/openapi.js";
 import type {
   ActorSummary,
+  AgentCoordinationOutput,
   ConceptHistoryOutput,
   DiffOutput,
   EventItem,
@@ -23,9 +24,12 @@ import type {
   ListProjectsOutput,
   ListTasksOutput,
   ListTasksQuery,
+  RestAgentCoordinationQuery,
   RestProjectRoadmapQuery,
+  RestTaskHandoffBody,
   RestTaskUpdateBody,
   RestWriteBody,
+  TaskHandoffOutput,
 } from "./contracts/rest.js";
 import type { ConceptStatus } from "./frontmatter.js";
 import type { ImportExistingStrategy, ImportResult } from "./okf/types.js";
@@ -178,6 +182,10 @@ export interface LoredeskClient {
       body: RestTaskUpdateBody,
       options?: ClientTaskUpdateOptions,
     ): Promise<TaskUpdateResult>;
+    handoff(id: string, body: RestTaskHandoffBody): Promise<TaskHandoffOutput>;
+  };
+  agents: {
+    coordination(query?: RestAgentCoordinationQuery): Promise<AgentCoordinationOutput>;
   };
   inbox(query?: InboxInput): Promise<InboxResult>;
   actors: {
@@ -572,6 +580,21 @@ export function createLoredeskClient(options: LoredeskClientOptions): LoredeskCl
           body,
           headers: extraHeaders,
         });
+      },
+
+      handoff: (id, body) =>
+        requestJson<TaskHandoffOutput>("POST", `/api/v1/tasks/${encodeConceptPath(id)}/handoff`, {
+          body,
+        }),
+    },
+
+    agents: {
+      coordination: (query = {}) => {
+        const qs = buildQueryString({
+          stale_after_hours: query.stale_after_hours,
+          project: query.project,
+        });
+        return requestJson<AgentCoordinationOutput>("GET", `/api/v1/agents/coordination${qs}`);
       },
     },
 

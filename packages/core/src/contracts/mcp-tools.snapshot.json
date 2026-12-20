@@ -626,6 +626,68 @@
     }
   },
   {
+    "name": "agent_coordination",
+    "description": "Return the multi-agent coordination snapshot: active/blocked/stale/idle agents, claimed tasks with inactivity and lease status, stale claims, and cycle-safe waiting_on dependency chains.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "stale_after_hours": {
+          "description": "Inactivity threshold in hours to mark claimed tasks stale (default 2, clamped 0.5..168)",
+          "type": "number"
+        },
+        "project": {
+          "description": "Optional project slug or concept id ('om-data-plane' or 'projects/om-data-plane')",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "task_handoff",
+    "description": "Atomically reassign a task lease to another actor or release it back to the open queue in a single transaction with optimistic concurrency guards (expected_lease_owner, expected_version) and zero double-claim window.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Task concept id (e.g. 'tasks/t-xxxxxx')"
+        },
+        "action": {
+          "type": "string",
+          "enum": ["reassign", "release"],
+          "description": "Atomic handoff operation: 'reassign' to transfer lease to another actor or 'release' to return to open queue"
+        },
+        "to_actor": {
+          "description": "Target actor id (required for 'reassign'; pass null on 'release' to also clear assignee)",
+          "type": ["string", "null"]
+        },
+        "expected_lease_owner": {
+          "description": "Optimistic concurrency guard: expected current lease_owner (or null if unleased)",
+          "type": ["string", "null"]
+        },
+        "expected_version": {
+          "description": "Optimistic concurrency guard: expected current concept version",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "note": {
+          "description": "Optional handoff context appended as a task comment",
+          "type": "string"
+        },
+        "lease_seconds": {
+          "description": "Lease duration in seconds for reassigned agent (default 900, max 7200)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7200
+        }
+      },
+      "required": ["id", "action"],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "inbox",
     "description": "Read new events relevant to you (assigned tasks, created tasks, unblocked tasks, comments, expired leases) since a cursor.",
     "inputSchema": {

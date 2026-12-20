@@ -6,11 +6,20 @@ export interface LinkProps {
   class?: string;
   style?: CSSProperties;
   title?: string;
+  "data-testid"?: string;
   onClick?: (event: TargetedMouseEvent<HTMLAnchorElement>) => void;
   children?: ComponentChildren;
 }
 
-export function Link({ href, class: className, style, title, onClick, children }: LinkProps) {
+export function Link({
+  href,
+  class: className,
+  style,
+  title,
+  "data-testid": testId,
+  onClick,
+  children,
+}: LinkProps) {
   const handleClick = (event: TargetedMouseEvent<HTMLAnchorElement>) => {
     if (onClick) onClick(event);
     if (
@@ -30,7 +39,14 @@ export function Link({ href, class: className, style, title, onClick, children }
   };
 
   return (
-    <a href={href} class={className} style={style} title={title} onClick={handleClick}>
+    <a
+      href={href}
+      class={className}
+      style={style}
+      title={title}
+      data-testid={testId}
+      onClick={handleClick}
+    >
       {children}
     </a>
   );

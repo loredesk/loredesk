@@ -2,7 +2,16 @@ import { LoredeskError } from "../errors.js";
 import type { TaskStateName } from "./types.js";
 
 export type TaskAction =
-  "claim" | "release" | "expire" | "block" | "unblock" | "done" | "auto_complete" | "cancel";
+  | "claim"
+  | "release"
+  | "expire"
+  | "block"
+  | "unblock"
+  | "done"
+  | "auto_complete"
+  | "cancel"
+  | "handoff_reassign"
+  | "handoff_release";
 
 /**
  * The task state machine: the only place that decides which transitions exist.
@@ -11,7 +20,14 @@ export type TaskAction =
 export const TASK_TRANSITIONS: Readonly<
   Record<TaskStateName, Readonly<Partial<Record<TaskAction, TaskStateName>>>>
 > = {
-  open: { claim: "claimed", block: "blocked", auto_complete: "done", cancel: "cancelled" },
+  open: {
+    claim: "claimed",
+    block: "blocked",
+    auto_complete: "done",
+    cancel: "cancelled",
+    handoff_reassign: "claimed",
+    handoff_release: "open",
+  },
   claimed: {
     claim: "claimed",
     release: "open",
@@ -19,8 +35,16 @@ export const TASK_TRANSITIONS: Readonly<
     block: "blocked",
     done: "done",
     cancel: "cancelled",
+    handoff_reassign: "claimed",
+    handoff_release: "open",
   },
-  blocked: { block: "blocked", unblock: "open", cancel: "cancelled" },
+  blocked: {
+    block: "blocked",
+    unblock: "open",
+    cancel: "cancelled",
+    handoff_reassign: "claimed",
+    handoff_release: "open",
+  },
   done: {},
   cancelled: {},
 };

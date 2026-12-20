@@ -296,6 +296,7 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/tasks", { title: "T", body: "b" }],
       ["POST", "/api/v1/tasks/claim", {}],
       ["PATCH", `/api/v1/tasks/${taskId}`, { comment: "sneaky" }],
+      ["POST", `/api/v1/tasks/${taskId}/handoff`, { action: "release" }],
       ["POST", "/api/v1/scratch", { op: "list" }],
       ["POST", "/api/v1/changes/c-1/revert", {}],
       ["POST", "/api/v1/tags", { name: "v1" }],
@@ -489,6 +490,7 @@ describe("public-read auth mode contract tests", () => {
     // projects & tasks readable
     expect((await app.request("/api/v1/projects")).status).toBe(200);
     expect((await app.request("/api/v1/tasks")).status).toBe(200);
+    expect((await app.request("/api/v1/agents/coordination")).status).toBe(200);
 
     // 6. Authenticated Bearer token keeps full access (writes + drafts + full actors + inbox + scratch)
     const writeRes = await app.request("/api/v1/concepts/company/authed-note", {
@@ -661,6 +663,7 @@ describe("public-read auth mode contract tests", () => {
       ["task_create", { title: "X", body: "b" }],
       ["task_claim", {}],
       ["task_update", { id: taskId, comment: "hi" }],
+      ["task_handoff", { id: taskId, action: "release" }],
       ["inbox", {}],
       ["scratch", { op: "list" }],
       ["revert", { target: "c-1" }],
@@ -1285,6 +1288,7 @@ describe("public-read auth mode contract tests", () => {
       "projects/{id}/roadmap",
       "tasks",
       "tasks/{id}",
+      "agents/coordination",
       "changes",
       "events",
       "actors",
@@ -1514,6 +1518,12 @@ describe("public-read auth mode contract tests", () => {
       { route: "tasks", path: "/api/v1/tasks", expectedStatus: 200 },
       { route: "tasks", path: "/api/v1/tasks?assignee=human:owner", expectedStatus: 200 },
       { route: "tasks/{id}", path: `/api/v1/tasks/${draftRefTaskId}`, expectedStatus: 404 },
+      { route: "agents/coordination", path: "/api/v1/agents/coordination", expectedStatus: 200 },
+      {
+        route: "agents/coordination",
+        path: "/api/v1/agents/coordination?stale_after_hours=1&project=launch-ops",
+        expectedStatus: 200,
+      },
       // changes & events
       { route: "changes", path: "/api/v1/changes?limit=200", expectedStatus: 200 },
       { route: "changes", path: "/api/v1/changes?kind=write", expectedStatus: 200 },
@@ -1764,6 +1774,8 @@ describe("public-read auth mode contract tests", () => {
       { tool: "project_roadmap", args: { project: "projects/launch-ops" } },
       { tool: "task_list", args: {} },
       { tool: "task_list", args: { assignee: "human:owner" } },
+      { tool: "agent_coordination", args: {} },
+      { tool: "agent_coordination", args: { stale_after_hours: 1, project: "launch-ops" } },
       { tool: "changes", args: { limit: 200 } },
       { tool: "events", args: { limit: 200 } },
       { tool: "events", args: { concept_id: draftRefTaskId } },
@@ -2106,6 +2118,7 @@ describe("public-read auth mode contract tests", () => {
       "/api/v1/tasks",
       "/api/v1/tasks?state=open",
       "/api/v1/tasks?state=claimed",
+      "/api/v1/agents/coordination",
       "/api/v1/changes",
       "/api/v1/events",
       "/api/v1/actors",
@@ -2181,6 +2194,7 @@ describe("public-read auth mode contract tests", () => {
       ["project_list", {}],
       ["project_roadmap", { project: "projects/public-launch" }],
       ["task_list", {}],
+      ["agent_coordination", {}],
       ["history", { id: "company/pricing" }],
       ["diff", { id: "company/pricing", from: 1, to: 1 }],
       ["changes", {}],

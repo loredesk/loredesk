@@ -53,7 +53,7 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 23 tools from docs/spec.md in order", () => {
+  it("defines exactly the 25 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
@@ -67,6 +67,8 @@ describe("MCP tool contracts", () => {
       "task_create",
       "task_claim",
       "task_update",
+      "agent_coordination",
+      "task_handoff",
       "inbox",
       "scratch",
       "history",

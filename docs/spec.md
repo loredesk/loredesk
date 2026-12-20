@@ -170,8 +170,8 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 - **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
-  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
-  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/agents/coordination`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `agent_coordination`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - scratchpad content (`scratch` table);
     - inbox items and private task chatter (`GET /api/v1/inbox`, MCP `inbox`, `task.commented`, `lease.expired`, `task.due`, `task.remind`, `task.recurred`, `scratch.*`, `inbox.*`, `sleep.*`, and any non-allow-listed event kinds are excluded);
@@ -1136,6 +1136,58 @@ Transitioning to `done` requires the task to be `claimed` (`open` parents still 
 
 Errors: `INVALID_INPUT`, `INVALID_SCHEDULE`, `INVALID_TRANSITION`, `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
+### `agent_coordination`
+
+Return the multi-agent coordination snapshot: active/blocked/stale/idle agents, claimed tasks with inactivity duration and lease expiry detection, stale claims, and cycle-safe multi-hop `waiting_on` dependency chains covering both `blocks` and `depends_on` edges. Strictly enforces caller ACL visibility (and `public-read` redaction for anonymous callers).
+
+```ts
+// input
+{ stale_after_hours?: number /* default 2, clamped 0.5..168 */;
+  project?: string /* optional project slug or 'projects/<slug>' */ }
+// output
+{ generated_at: string; stale_after_hours: number;
+  summary: { active_agents: number; total_agents: number; claimed_tasks: number;
+             waiting_chains: number; stale_claims: number };
+  agents: { actor_id: string; display_name: string;
+            status: "working" | "blocked" | "stale" | "idle";
+            last_activity_at: string | null; last_event_kind: string | null;
+            last_event_summary: string | null;
+            claimed_tasks: ClaimedTaskSnapshot[]; waiting_on_count: number }[];
+  stale_claims: ClaimedTaskSnapshot[];
+  waiting_chains: { chain_id: string; root_blocker_id: string;
+                    root_owner: string | null;
+                    root_owner_kind: "human" | "agent" | "unassigned";
+                    total_blocked_tasks: number; oldest_wait_seconds: number;
+                    has_cycle: boolean; nodes: WaitingChainNode[] }[] }
+```
+
+A claimed task is marked `is_stale: true` when either `inactivity_seconds >= stale_after_hours * 3600` (`stale_reason: "inactivity"`) or `lease_until !== null && now > lease_until` (`stale_reason: "lease_expired"`). Agent status precedence is `stale > blocked > working > idle`.
+
+### `task_handoff`
+
+Atomically reassign a task lease to another actor or release it back to the open queue inside a single DB transaction (`BEGIN IMMEDIATE` on SQLite, `SELECT ... FOR UPDATE` on PostgreSQL) with optimistic concurrency guards and zero double-claim window. Unavailable to anonymous `public-read` callers (`PUBLIC_READ_ONLY`).
+
+```ts
+// input
+{ id: string;
+  action: "reassign" | "release";
+  to_actor?: string | null;             // required for 'reassign'; null on 'release' clears assignee
+  expected_lease_owner?: string | null; // optimistic concurrency guard
+  expected_version?: number;            // optional concept version guard
+  note?: string;                        // optional handoff context appended as task.commented
+  lease_seconds?: number }              // default 900, max 7200
+// output
+{ id: string; action: "reassign" | "release"; state: TaskStateName;
+  previous_lease_owner: string | null; lease_owner: string | null;
+  lease_until: string | null; assignee: string | null;
+  version: number; updated_at: string }
+```
+
+- `action: "reassign"` atomically sets `lease_owner = to_actor`, `assignee = to_actor`, `lease_until = now + lease_seconds`, `state = "claimed"`, increments concept version, appends optional `note` as `task.commented`, and emits `task.handed_off` (`{ title, from_actor, to_actor, by, note? }`).
+- `action: "release"` atomically clears `lease_owner = null`, `lease_until = null`, sets `state = "open"` (clearing `assignee` when `to_actor === null`), increments concept version, appends optional `note` as `task.commented`, and emits `task.released` (`{ title, previous_owner, by, reason? }`).
+
+Errors: `HANDOFF_CONFLICT` (`409`, with details `{ id, current_lease_owner, current_state, current_version, updated_at }` when `expected_lease_owner` or `expected_version` does not match), `INVALID_ARGUMENT` (`400`), `INVALID_TRANSITION` (`409`, e.g. `done` or `cancelled`), `FORBIDDEN` (`403`), `PUBLIC_READ_ONLY` (`403`), `NOT_FOUND` (`404`).
+
 ### `inbox`
 
 How a persistent agent wakes up and knows what changed since last time.
@@ -1459,7 +1511,7 @@ Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_
 
 ## Events
 
-`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted` · `sleep.proposal.approved` · `sleep.proposal.rejected` · `sleep.proposal.reverted`
+`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.handed_off` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted` · `sleep.proposal.approved` · `sleep.proposal.rejected` · `sleep.proposal.reverted`
 
 ### Webhooks
 
@@ -1566,6 +1618,8 @@ The same operations over HTTP for your own runtime or scripts.
 | `POST` | `/api/v1/tasks` | `task_create` (supports `start_date`, `due_date`, `due`) |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
 | `PATCH` | `/api/v1/tasks/{id}` | `task_update` (supports `start_date`, `due_date`, `priority`, `tags_add`, `tags_remove`) |
+| `POST` | `/api/v1/tasks/{id}/handoff` | `task_handoff` (atomic reassign or release with optimistic concurrency; `409 HANDOFF_CONFLICT` on stale owner/version) |
+| `GET` | `/api/v1/agents/coordination?stale_after_hours=&project=` | `agent_coordination` (active agents, claimed tasks, stale claims, cycle-safe `waiting_on` chains; ACL & `public-read` filtered) |
 | `GET` | `/api/v1/inbox?since=` | `inbox` |
 | `POST` | `/api/v1/scratch` | `scratch` |
 | `GET` | `/api/v1/concepts/{id}/history` | `history` (revisions of one concept) |
@@ -1608,7 +1662,12 @@ The same operations over HTTP for your own runtime or scripts.
 | `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; unrestricted `human:*` only) |
 | `DELETE` | `/api/v1/webhooks/{id}` | remove webhook registration (unrestricted `human:*` only) |
 
-MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless disabled via `--no-mcp` / `LOREDESK_NO_MCP=1`). The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/tasks/*`, `/inbox`, `/sleep`, `/projects`, `/projects/*`, `/graph`, `/history`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless disabled via `--no-mcp` / `LOREDESK_NO_MCP=1`). The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/tasks/*`, `/inbox`, `/agents`, `/sleep`, `/projects`, `/projects/*`, `/graph`, `/history`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+
+**Multi-agent coordination & `waiting_on` handoff Web UI (`/agents`):** accessible from the sidebar `Agents` section header (which displays an amber `.nav-badge-warn` stale count badge only when `stale_claims > 0`, with each sidebar agent row linking to `/agents?agent=<actor_id>`) and via keyboard shortcut `g a`. Supports `?view=overview|chains`, `?agent=<actor_id>`, and `?stale_hours=<n>`, built with flat hairline borders (zero `box-shadow`, zero gradients, Light + Dark themes, `1440px` desktop and `390px` mobile responsive with `>= 44px` touch targets and `16px` mobile inputs):
+- **Live SSE updates:** subscribes to `GET /api/v1/events/stream?types=task.claimed,task.released,task.handed_off,task.blocked,task.unblocked,task.done,task.assigned,task.commented,concept.written` with a 150ms debounce, preserving scroll position and open inline handoff panels while surfacing an inline `409 HANDOFF_CONFLICT` banner immediately if an open panel's task lease/version changes externally (with 15s polling fallback when offline).
+- **Overview & inline atomic handoff:** 4-card flat summary strip (`Active agents`, `Claimed tasks`, `Waiting chains`, `Stale claims`), conditional stale-claim callout strip with 1-click `Handoff` and `Release to queue`, agent status filter strip, agent cards with claimed task rows, zero-modal inline flat Handoff panel (`Transfer to`, optional note, `expected_lease_owner` + `expected_version` optimistic concurrency guards, inline `409 HANDOFF_CONFLICT` banner with `Refresh`), and flat Undo toast.
+- **`Waiting chains` view:** `Flow` (horizontal hairline-connected boxes on desktop `> 860px`, vertical stacked cards on mobile `<= 860px`) and `Compact list` modes with `All` / `Blocked on human` / `Agent / Stale` filters and direct `Open blocker ↗` navigation.
 
 **Fast Mobile Inbox (`/tasks`, `/inbox`):** optimized for `390×844` mobile and `1440×900` desktop with flat hairline borders (zero `box-shadow`, zero gradients, Light + Dark themes, `>= 44px` mobile touch targets, `16px` mobile inputs/textareas, zero horizontal overflow). Every unblock decision remains 100% doable through MCP, CLI, or signed webhook replies; the Web UI is an optional fast surface:
 - **Routes & deep-link hoisting:** `/tasks` and `/tasks?selected=<id>` are canonical, with mobile-friendly aliases `/inbox`, `/inbox?task=<id>`, `/inbox?selected=<id>`, and `/tasks/<id>` (matching either canonical `tasks/t-...` or short `t-...` IDs). Deep-linked tasks hoist to position 0 of `Needs you` (scrolling to `y = 0` with a `"From notification"` badge); already-resolved deep links open in `Done`/`All` with a calm inline status banner (`Already answered <time> ago by <actor> · "<result>"`).
@@ -1744,6 +1803,8 @@ loredesk timezone                           # show current desk timezone (defaul
 loredesk timezone set <IANA>                # set desk timezone for date-only/zoneless task times, e.g. Europe/Warsaw (desk host --db only)
 loredesk timezone unset                     # unset desk timezone, reverting to UTC (desk host --db only)
 loredesk tasks --mine         # quick look from the terminal
+loredesk agents status [--stale-hours <n>] [--project <slug>] [--json]  # multi-agent coordination snapshot & waiting_on chains
+loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--json]  # atomic task lease handoff
 loredesk history <id>         # revisions of a concept
 loredesk diff <id> <v1> <v2>  # what changed
 loredesk revert <c-id|id@v>   # undo a change or restore a concept version

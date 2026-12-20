@@ -1,5 +1,6 @@
 import type {
   ActorSummary,
+  AgentCoordinationResponse,
   ChangeSummary,
   Concept,
   ConceptListItem,
@@ -30,6 +31,8 @@ import type {
   TagOutput,
   TaskClaimOutput,
   TaskCreateInput,
+  TaskHandoffInput,
+  TaskHandoffOutput,
   TaskListItem,
   TaskStateName,
   TaskStatusFilter,
@@ -117,7 +120,9 @@ function encodeConceptPath(id: string): string {
 
 export interface SubscribeEventsOptions {
   types?: string[];
+  onOpen?: () => void;
   onEvent: () => void;
+  onClose?: () => void;
   onError?: (err: unknown) => void;
 }
 
@@ -188,6 +193,11 @@ export interface ApiClient {
   createTask(input: TaskCreateInput): Promise<{ id: string; state: "open"; ready: boolean }>;
   claimTask(input: { id?: string; project?: string; kind?: string }): Promise<TaskClaimOutput>;
   updateTask(id: string, input: TaskUpdateInput): Promise<TaskUpdateOutput>;
+  getAgentCoordination(params?: {
+    stale_after_hours?: number;
+    project?: string;
+  }): Promise<AgentCoordinationResponse>;
+  handoffTask(id: string, input: TaskHandoffInput): Promise<TaskHandoffOutput>;
   listEvents(params?: {
     concept_id?: string;
     kind?: string;
@@ -384,6 +394,7 @@ export function createApiClient(
             return;
           }
           if (!res.body) return;
+          if (!closed) options.onOpen?.();
 
           reader = res.body.getReader();
           const decoder = new TextDecoder("utf-8");
@@ -422,6 +433,7 @@ export function createApiClient(
             if (hasData) {
               options.onEvent();
             }
+            options.onClose?.();
           }
         } catch (err: unknown) {
           if (closed || controller.signal.aborted) return;
@@ -587,6 +599,24 @@ export function createApiClient(
 
     updateTask: (id, input) =>
       request<TaskUpdateOutput>("PATCH", `/api/v1/tasks/${encodeConceptPath(id)}`, { body: input }),
+
+    getAgentCoordination: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.stale_after_hours !== undefined) {
+        qs.set("stale_after_hours", String(params.stale_after_hours));
+      }
+      if (params.project) qs.set("project", params.project);
+      const q = qs.toString();
+      return request<AgentCoordinationResponse>(
+        "GET",
+        `/api/v1/agents/coordination${q ? `?${q}` : ""}`,
+      );
+    },
+
+    handoffTask: (id, input) =>
+      request<TaskHandoffOutput>("POST", `/api/v1/tasks/${encodeConceptPath(id)}/handoff`, {
+        body: input,
+      }),
 
     listEvents: (params = {}) => {
       const qs = new URLSearchParams();

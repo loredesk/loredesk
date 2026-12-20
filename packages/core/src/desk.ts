@@ -19,6 +19,7 @@ import { SleepService } from "./sleep/sleep-service.js";
 import { ensureDeskId } from "./storage/desk-id.js";
 import { openDatabase } from "./storage/open.js";
 import type { Storage } from "./storage/types.js";
+import { CoordinationService } from "./tasks/coordination-service.js";
 import { InboxService } from "./tasks/inbox-service.js";
 import { ProjectService } from "./tasks/project-service.js";
 import { TaskService } from "./tasks/task-service.js";
@@ -71,6 +72,7 @@ export interface Desk {
   readonly embeddings: VectorEmbeddingService;
   readonly projects: ProjectService;
   readonly tasks: TaskService;
+  readonly coordination: CoordinationService;
   readonly inbox: InboxService;
   readonly scratch: ScratchService;
   readonly sleep: SleepService;
@@ -126,6 +128,10 @@ export function createDesk(options: DeskOptions): Desk {
       ? { changes, storage: options.storage }
       : { changes, random: options.random, storage: options.storage },
   );
+  const coordination = new CoordinationService({
+    storage: options.storage,
+    clock,
+  });
   const inbox = new InboxService({
     storage: options.storage,
     clock,
@@ -197,6 +203,7 @@ export function createDesk(options: DeskOptions): Desk {
     embeddings,
     projects,
     tasks,
+    coordination,
     inbox,
     scratch,
     sleep,

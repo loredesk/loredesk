@@ -12,6 +12,7 @@ import { ConceptSchema } from "./common.js";
 import { ErrorEnvelopeSchema } from "./errors.js";
 import {
   ActorSummarySchema,
+  AgentCoordinationOutputSchema,
   ConceptHistoryOutputSchema,
   DiffOutputSchema,
   EventItemSchema,
@@ -35,6 +36,7 @@ import {
   RestSleepProposalRejectBodySchema,
   RestSleepProposalRevertBodySchema,
   RestSleepRunBodySchema,
+  RestTaskHandoffBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -64,6 +66,7 @@ import {
   TaskClaimOutputSchema,
   TaskCreateInputSchema,
   TaskCreateOutputSchema,
+  TaskHandoffOutputSchema,
   TaskUpdateOutputSchema,
   WriteOutputSchema,
 } from "./tools.js";
@@ -302,6 +305,9 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   TaskClaimOutput: TaskClaimOutputSchema,
   RestTaskUpdateBody: RestTaskUpdateBodySchema,
   TaskUpdateOutput: TaskUpdateOutputSchema,
+  AgentCoordinationOutput: AgentCoordinationOutputSchema,
+  RestTaskHandoffBody: RestTaskHandoffBodySchema,
+  TaskHandoffOutput: TaskHandoffOutputSchema,
   InboxOutput: InboxOutputSchema,
   ScratchInput: ScratchInputSchema,
   ScratchOutput: ScratchOutputSchema,
@@ -761,6 +767,47 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             "403": errorResponseDoc("Forbidden or not assigned"),
             "404": errorResponseDoc("Task not found"),
             "409": errorResponseDoc("Invalid transition, lease held, or cycle detected"),
+          },
+        },
+      },
+      "/api/v1/tasks/{id}/handoff": {
+        post: {
+          operationId: "handoffTask",
+          summary: "Atomically reassign or release a task lease with optimistic concurrency",
+          tags: ["Tasks", "Agents"],
+          parameters: [pathParam("id", "Task concept id (`tasks/t-xxxxxx` or `t-xxxxxx`)")],
+          requestBody: jsonRequestBody("RestTaskHandoffBody"),
+          responses: {
+            "200": jsonResponse("Handoff result", "TaskHandoffOutput"),
+            "400": errorResponseDoc("Invalid handoff input or target actor"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("Task not found"),
+            "409": errorResponseDoc("Handoff conflict (HANDOFF_CONFLICT) or invalid transition"),
+          },
+        },
+      },
+      "/api/v1/agents/coordination": {
+        get: {
+          operationId: "getAgentCoordination",
+          summary: "Get multi-agent coordination snapshot, stale claims, and waiting_on chains",
+          tags: ["Agents"],
+          parameters: [
+            queryParam(
+              "stale_after_hours",
+              { type: "number", minimum: 0.5, maximum: 168, default: 2 },
+              "Inactivity threshold in hours before a claim is flagged stale",
+            ),
+            queryParam(
+              "project",
+              { type: "string" },
+              "Optional project slug or concept id ('om-data-plane' or 'projects/om-data-plane')",
+            ),
+          ],
+          responses: {
+            "200": jsonResponse("Multi-agent coordination snapshot", "AgentCoordinationOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
+            "401": errorResponseDoc("Unauthorized"),
           },
         },
       },

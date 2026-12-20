@@ -112,6 +112,16 @@ import {
 } from "./storage/dialect.js";
 import type { SqlValue, Storage } from "./storage/types.js";
 import {
+  type AgentCoordinationInput,
+  type AgentCoordinationResponse,
+  buildAgentCoordinationSnapshot,
+  type CoordinationEventRecord,
+  type CoordinationTaskRecord,
+  clampStaleAfterHours,
+  extractCoordinationEventMaps,
+  normalizeProjectFilter,
+} from "./tasks/coordination-service.js";
+import {
   ORIENT_KEY_CONCEPTS_LIMIT,
   type OrientKeyConcept,
   type OrientResult,
@@ -172,6 +182,7 @@ const PUBLIC_EVENT_KINDS = [
   "task.assigned",
   "task.claimed",
   "task.released",
+  "task.handed_off",
   "task.blocked",
   "task.unblocked",
   "task.ready",
@@ -3280,6 +3291,180 @@ export class PublicReadService {
   }
 
   /**
+   * Read-only public multi-agent coordination snapshot: excludes draft/archived/ACL-hidden
+   * tasks and events, redacts titles/event payloads, and never mutates the database.
+   */
+  async getAgentCoordination(
+    input: AgentCoordinationInput = {},
+  ): Promise<AgentCoordinationResponse> {
+    const staleAfterHours = clampStaleAfterHours(input.stale_after_hours);
+    const projectFilter = normalizeProjectFilter(input.project);
+    const now = this.#clock.now();
+    const db = this.#storage;
+    const acl = await loadAnonymousAcl(db);
+    const ctx = await loadRedactionContext(db, acl);
+
+    const projectFilterHidden = projectFilter !== undefined && ctx.isHiddenTargetRef(projectFilter);
+
+    const [actorRows, fallbacks] = await Promise.all([
+      db.all<{ id: string; name: string }>(
+        "SELECT id, name FROM actors WHERE kind = 'agent' ORDER BY id ASC",
+      ),
+      projectFilterHidden ? Promise.resolve([]) : fallbackPublicConcepts(db),
+    ]);
+
+    const visibleTasks: CoordinationTaskRecord[] = [];
+    if (!projectFilterHidden) {
+      const hiddenCurrent = await loadHiddenCurrentDraftIds(db, fallbacks);
+      const [nonDraftRows, nonDraftDepRows] = await Promise.all([
+        db.all<
+          TaskRow & {
+            title: string | null;
+            version: number;
+            created_at: string;
+            updated_at: string;
+          }
+        >(
+          `SELECT t.*, c.title, c.version, c.created_at, c.updated_at
+           FROM tasks t
+           JOIN concepts c ON c.id = t.concept_id
+           WHERE c.status NOT IN ('draft', 'archived')`,
+        ),
+        db.all<{ task_id: string; depends_on: string }>(
+          `SELECT td.task_id, td.depends_on
+           FROM task_deps td
+           JOIN concepts c ON c.id = td.task_id
+           WHERE c.status NOT IN ('draft', 'archived')
+           ORDER BY td.depends_on`,
+        ),
+      ]);
+
+      const rawDepsByTask = new Map<string, string[]>();
+      for (const dep of nonDraftDepRows) {
+        let list = rawDepsByTask.get(dep.task_id);
+        if (!list) {
+          list = [];
+          rawDepsByTask.set(dep.task_id, list);
+        }
+        list.push(dep.depends_on);
+      }
+
+      const fallbackTasks = fallbacks.filter(
+        (fb): fb is HistoricalConcept & { state: ConceptState & { task: TaskState } } =>
+          fb.state.task !== undefined && fb.state.status !== "archived",
+      );
+
+      const hiddenAclTaskIds = new Set<string>();
+      if (acl !== null) {
+        for (const row of nonDraftRows) {
+          if (!canReadTask(acl, row.concept_id, row.project_id)) {
+            hiddenAclTaskIds.add(row.concept_id);
+          }
+        }
+        for (const fb of fallbackTasks) {
+          if (!canReadTask(acl, fb.id, fb.state.task.project)) {
+            hiddenAclTaskIds.add(fb.id);
+          }
+        }
+      }
+
+      const isHiddenTask = (id: string): boolean =>
+        ctx.isHiddenTargetRef(id) || hiddenCurrent.has(id) || hiddenAclTaskIds.has(id);
+
+      for (const row of nonDraftRows) {
+        if (hiddenAclTaskIds.has(row.concept_id)) continue;
+        if (projectFilter !== undefined && row.project_id !== projectFilter) continue;
+        const rec: CoordinationTaskRecord = {
+          id: row.concept_id,
+          title: row.title !== null ? ctx.redactText(row.title) : row.concept_id,
+          state: row.state,
+          priority: row.priority,
+          assignee: row.assignee,
+          created_by: row.created_by,
+          lease_owner: row.lease_owner,
+          lease_until: row.lease_until,
+          blocks: row.blocks !== null && !isHiddenTask(row.blocks) ? row.blocks : null,
+          depends_on: (rawDepsByTask.get(row.concept_id) ?? []).filter((d) => !isHiddenTask(d)),
+          version: row.version,
+          created_at: row.created_at,
+          updated_at: row.updated_at,
+        };
+        if (row.project_id !== null && !isHiddenTask(row.project_id)) {
+          rec.project = row.project_id;
+        }
+        visibleTasks.push(rec);
+      }
+
+      const visibleFallbacks = fallbackTasks.filter((fb) => !hiddenAclTaskIds.has(fb.id));
+      const claimedFallbackIds = visibleFallbacks
+        .filter((fb) => fb.state.task.state === "claimed")
+        .map((fb) => fb.id);
+      const fallbackLeaseById = new Map<
+        string,
+        Pick<TaskRow, "concept_id" | "state" | "lease_owner" | "lease_until">
+      >();
+      if (claimedFallbackIds.length > 0) {
+        const placeholders = claimedFallbackIds.map(() => "?").join(", ");
+        const leaseRows = await db.all<
+          Pick<TaskRow, "concept_id" | "state" | "lease_owner" | "lease_until">
+        >(
+          `SELECT concept_id, state, lease_owner, lease_until
+           FROM tasks
+           WHERE concept_id IN (${placeholders})`,
+          claimedFallbackIds,
+        );
+        for (const r of leaseRows) fallbackLeaseById.set(r.concept_id, r);
+      }
+
+      for (const fb of visibleFallbacks) {
+        const task = fb.state.task;
+        const proj =
+          task.project !== undefined && !isHiddenTask(task.project) ? task.project : undefined;
+        if (projectFilter !== undefined && proj !== projectFilter) continue;
+        const leaseRow = fallbackLeaseById.get(fb.id);
+        const rec: CoordinationTaskRecord = {
+          id: fb.id,
+          title: fb.state.title !== undefined ? ctx.redactText(fb.state.title) : fb.id,
+          state: task.state,
+          priority: task.priority,
+          assignee: task.assignee ?? null,
+          created_by: task.created_by,
+          lease_owner: task.state === "claimed" ? (leaseRow?.lease_owner ?? null) : null,
+          lease_until: task.state === "claimed" ? (leaseRow?.lease_until ?? null) : null,
+          blocks: task.blocks !== undefined && !isHiddenTask(task.blocks) ? task.blocks : null,
+          depends_on: task.depends_on.filter((d) => !isHiddenTask(d)),
+          version: fb.version,
+          created_at: fb.at,
+          updated_at: fb.at,
+        };
+        if (proj !== undefined) rec.project = proj;
+        visibleTasks.push(rec);
+      }
+    }
+
+    const publicEvents = await this.listEvents({ limit: 500 });
+    const titleByTaskId = new Map(visibleTasks.map((t) => [t.id, t.title]));
+    const coordinationEvents: CoordinationEventRecord[] = publicEvents.map((ev) => ({
+      seq: ev.seq,
+      at: ev.at,
+      actor: ev.actor ?? null,
+      kind: ev.kind,
+      concept_id: ev.concept_id ?? null,
+      payload: ev.payload,
+      title: ev.concept_id !== undefined ? (titleByTaskId.get(ev.concept_id) ?? null) : null,
+    }));
+
+    const eventMaps = extractCoordinationEventMaps(coordinationEvents);
+    return buildAgentCoordinationSnapshot({
+      now,
+      staleAfterHours,
+      actors: actorRows,
+      tasks: visibleTasks,
+      ...eventMaps,
+    });
+  }
+
+  /**
    * Renders a redacted OKF v0.1 bundle containing ONLY published knowledge concepts
    * visible to anonymous visitors (no drafts, archived concepts, tasks, projects,
    * ACL-hidden concepts, actor ids, or private event history). Uses published-fallback
@@ -3484,7 +3669,27 @@ async function sanitizePublicEventPayload(options: {
       return clean;
     }
 
-    case "task.released":
+    case "task.released": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (payload.previous_owner === null || typeof payload.previous_owner === "string") {
+        clean.previous_owner = payload.previous_owner;
+      }
+      if (typeof payload.by === "string") clean.by = payload.by;
+      return clean;
+    }
+
+    case "task.handed_off": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (payload.from_actor === null || typeof payload.from_actor === "string") {
+        clean.from_actor = payload.from_actor;
+      }
+      if (typeof payload.to_actor === "string") clean.to_actor = payload.to_actor;
+      if (typeof payload.by === "string") clean.by = payload.by;
+      return clean;
+    }
+
     case "task.cancelled": {
       const clean: Record<string, unknown> = {};
       if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);

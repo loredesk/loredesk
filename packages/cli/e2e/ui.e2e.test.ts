@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createClient } from "@loredesk/client";
 import { type Browser, chromium } from "playwright-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -1452,6 +1453,297 @@ describeUi("loredesk Web UI browser e2e", () => {
     await desktopPage.keyboard.press("Escape");
     await desktopPage.getByTestId("inbox-reply-composer").first().waitFor({ state: "detached" });
     expect(await desktopPage.getByTestId("inbox-reply-composer").count()).toBe(0);
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 90_000);
+
+  it("Multi-Agent Coordination & waiting_on Handoff View (/agents): Overview, Chains, inline Handoff, 409 conflict, live SSE, 1440px+390px, Light+Dark", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-agents-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "agents-coord.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    for (const [id, name] of [
+      ["agent:researcher", "researcher"],
+      ["agent:kowal", "kowal"],
+      ["agent:probierz", "probierz"],
+      ["agent:herold", "herold"],
+    ] as const) {
+      runNpx(packed.tarball, ["actor", "add", id, "--name", name, "--db", dbPath], {
+        cwd: workDir,
+        env: packed.npxEnv,
+      });
+    }
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const ownerClient = createClient({ baseUrl: server.url, actor: "human:owner" });
+    const researcherClient = createClient({ baseUrl: server.url, actor: "agent:researcher" });
+    const kowalClient = createClient({ baseUrl: server.url, actor: "agent:kowal" });
+
+    await ownerClient.projectCreate({
+      slug: "loredesk-v06",
+      title: "Loredesk v0.6",
+      goal: "Multi-agent coordination",
+    });
+
+    // Stale claim with live 2h lease + 3h inactivity (backdated in SQLite so orient/listTasks never sweep it)
+    const staleTask = await ownerClient.taskCreate({
+      title: "Audit SQLite WAL contention under parallel claims",
+      body: "Check WAL locks",
+      project: "projects/loredesk-v06",
+      priority: 1,
+    });
+    await researcherClient.taskClaim({ id: staleTask.id, lease_seconds: 7200 });
+    const threeHoursAgo = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    const sqlite = new DatabaseSync(dbPath);
+    try {
+      sqlite
+        .prepare("UPDATE events SET at = ? WHERE concept_id = ?")
+        .run(threeHoursAgo, staleTask.id);
+      sqlite
+        .prepare("UPDATE concepts SET updated_at = ? WHERE id = ?")
+        .run(threeHoursAgo, staleTask.id);
+    } finally {
+      sqlite.close();
+    }
+
+    // Active working task & multi-hop waiting chain (human -> blocks -> kowal -> depends_on -> probierz)
+    const activeTask = await ownerClient.taskCreate({
+      title: "Implement atomic handoff endpoint",
+      body: "POST /api/v1/tasks/:id/handoff",
+      project: "projects/loredesk-v06",
+      priority: 1,
+    });
+    await kowalClient.taskClaim({ id: activeTask.id, lease_seconds: 7200 });
+
+    const waitingMid = await ownerClient.taskCreate({
+      title: "Publish v0.6.0 public handoff schema",
+      body: "Blocked on Patryk approval",
+      project: "projects/loredesk-v06",
+      assignee: "agent:kowal",
+      priority: 1,
+    });
+    await kowalClient.taskCreate({
+      title: "Approve public API schema for task_handoff",
+      body: "Needs human signoff",
+      project: "projects/loredesk-v06",
+      assignee: "human:owner",
+      blocks: waitingMid.id,
+      priority: 1,
+    });
+    await ownerClient.taskCreate({
+      title: "Run Playwright verification suite",
+      body: "Depends on schema",
+      project: "projects/loredesk-v06",
+      assignee: "agent:probierz",
+      depends_on: [waitingMid.id],
+      priority: 2,
+    });
+
+    const assertAgentsVisualInvariants = async (
+      page: import("playwright-core").Page,
+      isMobile: boolean,
+    ) => {
+      const check = await page.evaluate((mobile) => {
+        const g = globalThis as unknown as {
+          document: {
+            documentElement: { scrollWidth: number };
+            querySelectorAll: (sel: string) => {
+              length: number;
+              [i: number]: {
+                tagName: string;
+                className: string;
+                getBoundingClientRect: () => { width: number; height: number };
+              };
+            };
+          };
+          window: { innerWidth: number };
+          getComputedStyle: (el: unknown) => {
+            boxShadow: string;
+            backgroundImage: string;
+            fontSize: string;
+            display: string;
+            visibility: string;
+          };
+        };
+        const overflow = g.document.documentElement.scrollWidth - g.window.innerWidth;
+        const shadows: string[] = [];
+        const gradients: string[] = [];
+        const smallTargets: string[] = [];
+        const smallInputs: string[] = [];
+
+        const nodes = g.document.querySelectorAll(".agents-page *, .agents-page");
+        for (let i = 0; i < nodes.length; i += 1) {
+          const el = nodes[i];
+          if (!el) continue;
+          const st = g.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden") continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width === 0 || rect.height === 0) continue;
+          if (st.boxShadow && st.boxShadow !== "none") {
+            shadows.push(`${el.tagName}.${el.className}: ${st.boxShadow}`);
+          }
+          if (st.backgroundImage?.includes("gradient")) {
+            gradients.push(`${el.tagName}.${el.className}: ${st.backgroundImage}`);
+          }
+          if (mobile) {
+            const tag = el.tagName.toUpperCase();
+            if (tag === "BUTTON" || tag === "SELECT" || tag === "A") {
+              if (rect.height < 43.5) {
+                smallTargets.push(`${tag}.${el.className} (${Math.round(rect.height)}px)`);
+              }
+            }
+            if (tag === "INPUT" || tag === "SELECT") {
+              const fs = Number.parseFloat(st.fontSize);
+              if (fs < 16) {
+                smallInputs.push(`${tag}.${el.className} (${fs}px)`);
+              }
+            }
+          }
+        }
+        return { overflow, shadows, gradients, smallTargets, smallInputs };
+      }, isMobile);
+
+      expect(check.overflow, `Horizontal overflow: ${check.overflow}px`).toBeLessThanOrEqual(0);
+      expect(check.shadows, `Forbidden box-shadow: ${check.shadows.join(", ")}`).toEqual([]);
+      expect(check.gradients, `Forbidden gradient: ${check.gradients.join(", ")}`).toEqual([]);
+      expect(
+        check.smallTargets,
+        `Mobile touch targets < 44px: ${check.smallTargets.join(", ")}`,
+      ).toEqual([]);
+      expect(check.smallInputs, `Mobile inputs < 16px: ${check.smallInputs.join(", ")}`).toEqual(
+        [],
+      );
+    };
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    // 1. Desktop 1440x900 Light & Dark + Sidebar + Overview + Waiting Chains + Inline Handoff + 409 Conflict + Live SSE
+    const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => desktopCtx.close());
+    const page = await desktopCtx.newPage();
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/?as=human:owner`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("sidebar-agents-link").waitFor({ state: "visible" });
+    await page.getByTestId("sidebar-stale-badge").waitFor({ state: "visible" });
+    expect(await page.getByTestId("sidebar-stale-badge").textContent()).toBe("1");
+
+    // Keyboard shortcut `g a` navigates to /agents
+    await page.keyboard.press("g");
+    await page.keyboard.press("a");
+    await page.getByTestId("agents-page").waitFor({ state: "visible" });
+    await page.getByTestId("agents-stale-banner").waitFor({ state: "visible" });
+    await page.getByTestId("agent-card-researcher").waitFor({ state: "visible" });
+
+    // Verify SSE pill connects live
+    await page.waitForFunction(() => {
+      const g = globalThis as unknown as {
+        document: {
+          querySelector: (s: string) => { getAttribute: (k: string) => string | null } | null;
+        };
+      };
+      const pill = g.document.querySelector('[data-testid="agents-sse-pill"]');
+      return pill?.getAttribute("data-state") === "connected";
+    });
+
+    // Check Light + Dark invariants at 1440px
+    await assertAgentsVisualInvariants(page, false);
+    await page.getByRole("button", { name: /Switch to dark theme/i }).click();
+    await page
+      .getByRole("button", { name: /Switch to light theme/i })
+      .waitFor({ state: "visible" });
+    await assertAgentsVisualInvariants(page, false);
+    await page.getByRole("button", { name: /Switch to light theme/i }).click();
+
+    // Switch to Waiting chains view (Flow + Compact list)
+    await page.getByTestId("agents-tab-chains").click();
+    await page.getByTestId("agents-view-chains").waitFor({ state: "visible" });
+    await page.getByTestId("agents-chains-list").waitFor({ state: "visible" });
+    await assertAgentsVisualInvariants(page, false);
+    await page.getByTestId("chains-layout-list").click();
+    await assertAgentsVisualInvariants(page, false);
+    await page.getByTestId("chains-layout-flow").click();
+
+    // Switch back to Overview and open Inline Handoff panel on stale task
+    await page.getByTestId("agents-tab-overview").click();
+    const staleShortId = staleTask.id.replace(/^tasks\//, "");
+    await page.getByTestId(`handoff-btn-${staleShortId}`).click();
+    await page.getByTestId("handoff-panel").waitFor({ state: "visible" });
+
+    // Simulate external lease handoff via REST while panel is open -> live SSE surfaces inline 409 conflict banner!
+    await ownerClient.handoffTask(staleTask.id, {
+      action: "reassign",
+      to_actor: "agent:probierz",
+      note: "External takeover",
+    });
+
+    // Inline conflict banner appears automatically without losing the panel
+    await page.getByTestId("handoff-conflict-banner").waitFor({ state: "visible" });
+    expect(await page.getByTestId("handoff-conflict-banner").textContent()).toContain(
+      "agent:probierz",
+    );
+
+    // Clicking Refresh clears the conflict banner and updates the panel to probierz's lease
+    await page.getByTestId("handoff-conflict-refresh").click();
+    await page.getByTestId("handoff-conflict-banner").waitFor({ state: "detached" });
+
+    // Now confirm handoff to agent:kowal with note -> updates live & shows flat Undo toast
+    await page.getByTestId("handoff-target-select").selectOption("agent:kowal");
+    await page.getByTestId("handoff-note-input").fill("Take over WAL audit");
+    await page.getByTestId("handoff-confirm-btn").click();
+    await page.getByTestId("handoff-panel").waitFor({ state: "detached" });
+    await page.getByTestId("agents-toast").waitFor({ state: "visible" });
+    expect(await page.getByTestId("agents-toast").textContent()).toContain("agent:kowal");
+
+    // 2. Mobile 390x844 Light & Dark — Overview, Inline Handoff, Waiting Chains
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    testCleanups.push(() => mobileCtx.close());
+    const mPage = await mobileCtx.newPage();
+    mPage.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    mPage.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await mPage.goto(`${server.url}/agents?as=human:owner`, { waitUntil: "domcontentloaded" });
+    await mPage.getByTestId("agents-page").waitFor({ state: "visible" });
+    await mPage.getByTestId("agents-list").waitFor({ state: "visible" });
+    await assertAgentsVisualInvariants(mPage, true);
+
+    // Open inline handoff panel on mobile and verify 16px inputs & >=44px touch targets
+    const activeShortId = activeTask.id.replace(/^tasks\//, "");
+    await mPage.getByTestId(`handoff-btn-${activeShortId}`).click();
+    await mPage.getByTestId("handoff-panel").waitFor({ state: "visible" });
+    await assertAgentsVisualInvariants(mPage, true);
+    await mPage.getByTestId("handoff-cancel-btn").click();
+
+    // Waiting chains vertical stack on mobile + Dark theme check
+    await mPage.getByTestId("agents-tab-chains").click();
+    await mPage.getByTestId("agents-chains-list").waitFor({ state: "visible" });
+    await assertAgentsVisualInvariants(mPage, true);
+
+    await mPage.getByRole("button", { name: /Switch to dark theme/i }).click();
+    await mPage.getByRole("button", { name: /Switch to light theme/i }).waitFor({
+      state: "visible",
+    });
+    await assertAgentsVisualInvariants(mPage, true);
 
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);

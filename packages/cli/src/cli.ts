@@ -6,6 +6,7 @@ import { dirname, resolve } from "node:path";
 import { createClient, LoredeskClientError } from "@loredesk/client";
 import {
   type ActorRole,
+  type AgentCoordinationOutput,
   ANONYMOUS_ACL_ACTOR,
   createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
@@ -25,11 +26,14 @@ import {
   openDesk,
   parseActorId,
   parseSleepDuration,
+  type RestTaskHandoffBody,
   type RetentionStatus,
   type RetentionSummary,
   readDeskIdFromFile,
   type SearchInput,
   type SleepStatus,
+  stripUndefined,
+  type TaskHandoffResult,
   type ToolOutput,
   validateAclAccess,
   validateConceptId,
@@ -179,6 +183,8 @@ export function formatHelp(): string {
     "  loredesk timezone set <IANA>               Set desk timezone (e.g. Europe/Warsaw)",
     "  loredesk timezone unset                    Unset desk timezone (revert to UTC)",
     "  loredesk tasks [--mine]       Show open and claimed tasks",
+    "  loredesk agents status        Show active agents, claimed tasks, stale claims, and waiting_on chains (--stale-hours, --project, --json)",
+    "  loredesk task handoff <id>    Atomically reassign or release a task lease (--to <actor> | --release, --note, --expect-owner, --expect-version, --json)",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
@@ -214,7 +220,7 @@ export function formatHelp(): string {
     "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
-    "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, or `write` (LOREDESK_URL)",
+    "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, `write`, `agents status`, or `task handoff` (LOREDESK_URL)",
     "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, gemini-cli; comma-separated)",
@@ -1956,6 +1962,154 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
             `Exported ${result.concepts} concept(s) (${result.files.length} files, ${result.events} events) to ${result.dir}${asOfText}.\n`,
           );
         });
+        return 0;
+      }
+
+      case "agents": {
+        const sub = positionals[0] ?? "status";
+        if (sub !== "status") {
+          throw new Error(
+            "Usage: loredesk agents status [--stale-hours <n>] [--project <slug>] [--db <path> | --url <url>] [--json]",
+          );
+        }
+        const projectFilter = parseOptionalNonEmptyFlag("--project", flags.project);
+        const query: { stale_after_hours?: number; project?: string } = {};
+        if (flags.staleHours !== undefined) query.stale_after_hours = flags.staleHours;
+        if (projectFilter !== undefined) query.project = projectFilter;
+
+        let snapshot: AgentCoordinationOutput;
+        if (config.url !== undefined) {
+          const client = createRemoteClient(config);
+          snapshot = await client.getAgentCoordination(query);
+        } else {
+          const actor = parseActorId(defaultActor).id;
+          let localSnapshot: AgentCoordinationOutput | undefined;
+          await runWithDesk(
+            config,
+            async (desk) => {
+              const acl = await desk.acl.viewFor(actor);
+              localSnapshot = await desk.coordination.getAgentCoordination(query, { acl });
+            },
+            io.env ?? process.env,
+          );
+          if (!localSnapshot) {
+            throw new Error("Failed to load agent coordination snapshot");
+          }
+          snapshot = localSnapshot;
+        }
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(snapshot, null, 2)}\n`);
+          return 0;
+        }
+
+        const s = snapshot.summary;
+        io.stdout(
+          `Agents: ${s.active_agents}/${s.total_agents} active | Claimed: ${s.claimed_tasks} | Waiting chains: ${s.waiting_chains} | Stale (>${snapshot.stale_after_hours}h): ${s.stale_claims}\n`,
+        );
+        if (snapshot.agents.length === 0) {
+          io.stdout("No registered agents.\n");
+        } else {
+          for (const ag of snapshot.agents) {
+            const claimsLabel =
+              ag.claimed_tasks.length > 0
+                ? ag.claimed_tasks
+                    .map((t) => `${t.short_id}${t.is_stale ? " [STALE]" : ""}`)
+                    .join(", ")
+                : "none";
+            io.stdout(
+              `  ${ag.actor_id}  [${ag.status}]  claims: ${claimsLabel}${ag.waiting_on_count > 0 ? `  waiting_on: ${ag.waiting_on_count}` : ""}\n`,
+            );
+          }
+        }
+        if (snapshot.waiting_chains.length > 0) {
+          io.stdout("Waiting chains:\n");
+          for (const chain of snapshot.waiting_chains) {
+            const path = chain.nodes.map((n) => n.short_id).join(" -> ");
+            io.stdout(
+              `  ${chain.chain_id} (${chain.root_owner ?? "unassigned"}): ${path}${chain.has_cycle ? " [CYCLE]" : ""}\n`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      case "task": {
+        const sub = positionals[0];
+        if (sub !== "handoff") {
+          throw new Error(
+            'Usage: loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--db <path> | --url <url>] [--json]',
+          );
+        }
+        const rawId = positionals[1];
+        if (!rawId || positionals.length > 2) {
+          throw new Error(
+            'Usage: loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--json]',
+          );
+        }
+        const hasTo = flags.to !== undefined && flags.to.trim() !== "";
+        if ((hasTo && flags.release) || (!hasTo && !flags.release)) {
+          throw new Error(
+            "Specify exactly one of --to <actor> or --release for `loredesk task handoff`",
+          );
+        }
+        const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
+        const body: RestTaskHandoffBody = flags.release
+          ? { action: "release", to_actor: null }
+          : { action: "reassign", to_actor: flags.to?.trim() ?? "" };
+        if (flags.note !== undefined && flags.note.trim() !== "") {
+          body.note = flags.note.trim();
+        }
+        if (flags.expectOwner !== undefined) {
+          const trimmed = flags.expectOwner.trim();
+          body.expected_lease_owner =
+            trimmed === "" || trimmed.toLowerCase() === "null" ? null : trimmed;
+        }
+        if (flags.expectVersion !== undefined) {
+          body.expected_version = flags.expectVersion;
+        }
+        if (flags.leaseSeconds !== undefined) {
+          body.lease_seconds = flags.leaseSeconds;
+        }
+
+        let result: TaskHandoffResult;
+        if (config.url !== undefined) {
+          const client = createRemoteClient(config);
+          result = await client.handoffTask(id, body);
+        } else {
+          const actor = parseActorId(defaultActor).id;
+          let localResult: TaskHandoffResult | undefined;
+          await runWithDesk(
+            config,
+            async (desk) => {
+              const acl = await desk.acl.viewFor(actor);
+              localResult = await desk.tasks.taskHandoff(
+                actor,
+                { id, ...stripUndefined(body) },
+                { acl },
+              );
+            },
+            io.env ?? process.env,
+          );
+          if (!localResult) {
+            throw new Error("Failed to execute task handoff");
+          }
+          result = localResult;
+        }
+
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          return 0;
+        }
+        if (result.action === "reassign") {
+          io.stdout(
+            `Handed off ${result.id} from ${result.previous_lease_owner ?? "unassigned"} to ${result.lease_owner} (v${result.version})\n`,
+          );
+        } else {
+          io.stdout(
+            `Released ${result.id} from ${result.previous_lease_owner ?? "unassigned"} back to open queue (v${result.version})\n`,
+          );
+        }
         return 0;
       }
 

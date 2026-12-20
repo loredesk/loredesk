@@ -1,4 +1,5 @@
 export {
+  type AgentCoordinationOutput,
   type ApproveProposalResult,
   type ApproveSafeProposalsResult,
   createClient,
@@ -17,6 +18,7 @@ export {
   type RestSleepProposalRejectBody,
   type RestSleepProposalRevertBody,
   type RestSleepRunBody,
+  type RestTaskHandoffBody,
   type RevertProposalResult,
   type RoadmapItem,
   type SkippedProposal,
@@ -30,5 +32,6 @@ export {
   type SleepReviewProposalKind,
   type SleepRunOutput,
   type TaskDerivedSchedule,
+  type TaskHandoffOutput,
   type TaskStatusFilter,
 } from "./client.js";

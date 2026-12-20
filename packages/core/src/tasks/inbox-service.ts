@@ -256,6 +256,8 @@ export function summarizeEvent(
       return `${who} claimed "${title}"`;
     case "task.released":
       return `${who} released "${title}"`;
+    case "task.handed_off":
+      return `${who} handed off "${title}" from ${String(payload.from_actor ?? "unassigned")} to ${String(payload.to_actor ?? "unknown")}`;
     case "task.blocked":
       return typeof payload.by === "string"
         ? `"${title}" is blocked, waiting for ${payload.by}`

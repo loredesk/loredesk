@@ -66,6 +66,8 @@ import {
   type TaskCreateInput,
   type TaskCreateResult,
   type TaskFields,
+  type TaskHandoffInput,
+  type TaskHandoffResult,
   type TaskRef,
   type TaskState,
   type TaskStateName,
@@ -416,6 +418,14 @@ export class TaskService {
         if (idAccess === "read") {
           throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
         }
+      }
+      if (scope.tx.dialect === "postgres") {
+        // Lock task and concept rows in deterministic order so concurrent taskClaim / taskHandoff serialize cleanly on PG.
+        await scope.tx.get<{ concept_id: string }>(
+          "SELECT concept_id FROM tasks WHERE concept_id = ? FOR UPDATE",
+          [id],
+        );
+        await scope.tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ? FOR UPDATE", [id]);
       }
       const loaded = await loadTask(scope, id);
       if (writeAcl !== null) {
@@ -874,6 +884,210 @@ export class TaskService {
       }
       return result;
     });
+  }
+
+  /**
+   * Atomically reassigns or releases a task lease inside a single transaction with
+   * strict concurrency serialization (SQLite BEGIN IMMEDIATE + PG SELECT ... FOR UPDATE)
+   * and optimistic concurrency guards (expected_lease_owner, expected_version).
+   */
+  async taskHandoff(
+    actor: string,
+    input: TaskHandoffInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskHandoffResult> {
+    const actorRef = parseActorId(actor);
+    if (input.action !== "reassign" && input.action !== "release") {
+      throw new LoredeskError(
+        "INVALID_ARGUMENT",
+        `Invalid handoff action '${String(input.action)}' (expected 'reassign' or 'release')`,
+        { field: "action" },
+      );
+    }
+
+    let toActor: string | undefined;
+    if (input.action === "reassign") {
+      if (typeof input.to_actor !== "string" || input.to_actor.trim() === "") {
+        throw new LoredeskError(
+          "INVALID_ARGUMENT",
+          "to_actor is required when action is 'reassign'",
+          { field: "to_actor" },
+        );
+      }
+      try {
+        toActor = parseActorId(input.to_actor).id;
+      } catch {
+        throw new LoredeskError(
+          "INVALID_ARGUMENT",
+          `Invalid to_actor '${input.to_actor}' (expected 'agent:<slug>' or 'human:<slug>')`,
+          { field: "to_actor", value: input.to_actor },
+        );
+      }
+    }
+
+    const note =
+      typeof input.note === "string" && input.note.trim() !== "" ? input.note.trim() : undefined;
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+
+    return this.#changes.transact(
+      actorRef.id,
+      "task",
+      input.action === "reassign"
+        ? `handoff task ${input.id} to ${toActor}`
+        : `release task ${input.id}`,
+      async (scope) => {
+        if (writeAcl !== null && writeAcl.accessFor(input.id) === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, { id: input.id });
+        }
+
+        if (scope.tx.dialect === "postgres") {
+          await scope.tx.get<{ concept_id: string }>(
+            "SELECT concept_id FROM tasks WHERE concept_id = ? FOR UPDATE",
+            [input.id],
+          );
+          await scope.tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ? FOR UPDATE", [
+            input.id,
+          ]);
+        }
+
+        const current = await scope.load(input.id);
+        const row = current?.state.task ? await loadTaskRow(scope.tx, input.id) : undefined;
+        if (!current?.state.task || !row) {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, { id: input.id });
+        }
+
+        if (writeAcl !== null) {
+          const access = effectiveTaskAccess(writeAcl, input.id, current.state.task.project);
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+
+        const currentLeaseOwner = row.lease_owner;
+        const currentState = row.state;
+        const currentVersion = current.row.version;
+        const updatedAt = current.row.updated_at;
+
+        if (
+          input.expected_lease_owner !== undefined &&
+          currentLeaseOwner !== input.expected_lease_owner
+        ) {
+          throw new LoredeskError(
+            "HANDOFF_CONFLICT",
+            `Task ${input.id} lease owner changed (expected ${String(input.expected_lease_owner)}, found ${String(currentLeaseOwner)})`,
+            {
+              id: input.id,
+              current_lease_owner: currentLeaseOwner,
+              current_state: currentState,
+              current_version: currentVersion,
+              updated_at: updatedAt,
+            },
+          );
+        }
+
+        if (input.expected_version !== undefined && currentVersion !== input.expected_version) {
+          throw new LoredeskError(
+            "HANDOFF_CONFLICT",
+            `Task ${input.id} version changed (expected ${input.expected_version}, found ${currentVersion})`,
+            {
+              id: input.id,
+              current_lease_owner: currentLeaseOwner,
+              current_state: currentState,
+              current_version: currentVersion,
+              updated_at: updatedAt,
+            },
+          );
+        }
+
+        const title = current.row.title;
+        const nextTask: TaskState = { ...current.state.task };
+
+        if (input.action === "reassign") {
+          const target = toActor as string;
+          const nextState = transition(currentState, "handoff_reassign");
+          if (target === currentLeaseOwner) {
+            throw new LoredeskError(
+              "INVALID_ARGUMENT",
+              `Task ${input.id} is already held by ${target}`,
+              { id: input.id, to_actor: target },
+            );
+          }
+          const seconds = clampLease(input.lease_seconds);
+          const lease = { owner: target, until: addSeconds(scope.now, seconds) };
+          nextTask.state = nextState;
+          nextTask.assignee = target;
+
+          const version = await scope.put(
+            input.id,
+            { ...current.state, task: nextTask },
+            { lease },
+          );
+          const eventPayload: Record<string, unknown> = {
+            title,
+            from_actor: currentLeaseOwner,
+            to_actor: target,
+            by: actorRef.id,
+          };
+          if (note !== undefined) eventPayload.note = note;
+          await scope.event("task.handed_off", input.id, eventPayload);
+          if (note !== undefined) {
+            await scope.event("task.commented", input.id, { title, comment: note });
+          }
+
+          return {
+            id: input.id,
+            action: "reassign",
+            state: nextState,
+            previous_lease_owner: currentLeaseOwner,
+            lease_owner: target,
+            lease_until: lease.until,
+            assignee: target,
+            version,
+            updated_at: scope.now,
+          };
+        }
+
+        const nextState = transition(currentState, "handoff_release");
+        nextTask.state = nextState;
+        if (input.to_actor === null) {
+          delete nextTask.assignee;
+        }
+        const version = await scope.put(
+          input.id,
+          { ...current.state, task: nextTask },
+          { lease: null },
+        );
+        const eventPayload: Record<string, unknown> = {
+          title,
+          previous_owner: currentLeaseOwner,
+          by: actorRef.id,
+        };
+        if (note !== undefined) eventPayload.reason = note;
+        await scope.event("task.released", input.id, eventPayload);
+        if (note !== undefined) {
+          await scope.event("task.commented", input.id, { title, comment: note });
+        }
+
+        return {
+          id: input.id,
+          action: "release",
+          state: nextState,
+          previous_lease_owner: currentLeaseOwner,
+          lease_owner: null,
+          lease_until: null,
+          assignee: nextTask.assignee ?? null,
+          version,
+          updated_at: scope.now,
+        };
+      },
+    );
   }
 
   /** Lists tasks with optional filters, finalising any expired leases first. */

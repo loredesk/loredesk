@@ -69,6 +69,10 @@ export async function callPublicReadTool(
       const tasks = await desk.publicRead.listTasks(stripUndefined(input));
       return { tasks };
     }
+    case "agent_coordination": {
+      const input = TOOL_CONTRACTS.agent_coordination.input.parse(args);
+      return desk.publicRead.getAgentCoordination(stripUndefined(input));
+    }
     case "history": {
       const input = TOOL_CONTRACTS.history.input.parse(args);
       const revisions = await desk.publicRead.history(input.id);
@@ -103,6 +107,7 @@ const READ_ONLY_MCP_TOOLS: ReadonlySet<ToolName> = new Set([
   "project_list",
   "project_roadmap",
   "task_list",
+  "agent_coordination",
   "inbox",
   "history",
   "diff",
@@ -264,6 +269,14 @@ export async function callTool(
         },
         { acl },
       );
+    }
+    case "agent_coordination": {
+      const input = TOOL_CONTRACTS.agent_coordination.input.parse(args);
+      return desk.coordination.getAgentCoordination(stripUndefined(input), { acl });
+    }
+    case "task_handoff": {
+      const input = TOOL_CONTRACTS.task_handoff.input.parse(args);
+      return desk.tasks.taskHandoff(actor, stripUndefined(input), { acl });
     }
     case "inbox": {
       const input = TOOL_CONTRACTS.inbox.input.parse(args);

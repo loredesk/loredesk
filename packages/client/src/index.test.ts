@@ -439,4 +439,60 @@ describe("@loredesk/client", () => {
     const runRes = await client.runSleep({});
     expect(runRes).toMatchObject({ status: "completed", proposals_created: 2 });
   });
+
+  it("supports getAgentCoordination and handoffTask with 409 HANDOFF_CONFLICT mapping", async () => {
+    const clock = createFakeClock("2026-12-20T09:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const owner = createClient({ baseUrl: server.url, actor: "human:owner" });
+    const a1 = owner.as("agent:alpha");
+    await server.desk.actors.addActor("agent:alpha", { name: "alpha" });
+    await server.desk.actors.addActor("agent:beta", { name: "beta" });
+
+    const created = await owner.taskCreate({
+      title: "Client handoff test",
+      body: "Body",
+    });
+    const claimed = await a1.taskClaim({ id: created.id });
+
+    const snap = await owner.getAgentCoordination({ stale_after_hours: 2 });
+    expect(snap.summary.claimed_tasks).toBe(1);
+    expect(snap.agents.find((a) => a.actor_id === "agent:alpha")?.claimed_tasks).toHaveLength(1);
+
+    await expect(
+      owner.handoffTask(created.id, {
+        action: "reassign",
+        to_actor: "agent:beta",
+        expected_lease_owner: "agent:wrong",
+      }),
+    ).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 409,
+      code: "HANDOFF_CONFLICT",
+    } satisfies Partial<LoredeskClientError>);
+
+    const handed = await owner.handoffTask(created.id, {
+      action: "reassign",
+      to_actor: "agent:beta",
+      expected_lease_owner: "agent:alpha",
+      expected_version: claimed.task.version,
+      note: "Transfer via client",
+    });
+    expect(handed.lease_owner).toBe("agent:beta");
+
+    const released = await owner.handoffTask(created.id, {
+      action: "release",
+      to_actor: null,
+      expected_lease_owner: "agent:beta",
+      expected_version: handed.version,
+    });
+    expect(released.state).toBe("open");
+    expect(released.lease_owner).toBeNull();
+  });
 });

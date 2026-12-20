@@ -37,6 +37,7 @@ import {
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
   parseActorId,
+  RestAgentCoordinationQuerySchema,
   RestProjectRoadmapQuerySchema,
   RestSleepBriefQuerySchema,
   RestSleepPatchBodySchema,
@@ -45,6 +46,7 @@ import {
   RestSleepProposalRejectBodySchema,
   RestSleepProposalRevertBodySchema,
   RestSleepRunBodySchema,
+  RestTaskHandoffBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -263,6 +265,15 @@ function parseIntParam(name: string, value: string | undefined): number | undefi
     throw new TypeError(`Query parameter '${name}' must be a safe integer`);
   }
   return num;
+}
+
+function parseNumberParam(name: string, value: string | undefined): number | undefined {
+  if (value === undefined || value.trim() === "") return undefined;
+  const parsed = Number(value.trim());
+  if (!Number.isFinite(parsed)) {
+    throw new TypeError(`Query parameter '${name}' must be a finite number`);
+  }
+  return parsed;
 }
 
 function parseIfMatch(header: string | undefined): number | undefined {
@@ -822,7 +833,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/tasks
+  // POST /api/v1/tasks (registered before wildcard /api/v1/tasks/*)
   app.post("/api/v1/tasks", async (c) => {
     try {
       const principal = await actorPrincipalOf(c);
@@ -838,6 +849,51 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         { acl },
       );
       return c.json(result, 201);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/tasks/{id}/handoff
+  app.post("/api/v1/tasks/*", async (c) => {
+    try {
+      const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
+      if (!rawTail.endsWith("/handoff") || rawTail.length <= "/handoff".length) {
+        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      }
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const id = normalizeTaskIdParam(rawTail.slice(0, -"/handoff".length));
+      const body = RestTaskHandoffBodySchema.parse(await parseJsonBody(c.req.raw));
+      const result = await desk.tasks.taskHandoff(
+        principal.actor,
+        { id, ...stripUndefined(body) },
+        { acl },
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/agents/coordination?stale_after_hours=&project=
+  app.get("/api/v1/agents/coordination", async (c) => {
+    try {
+      const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = RestAgentCoordinationQuerySchema.parse({
+        stale_after_hours: parseNumberParam(
+          "stale_after_hours",
+          url.searchParams.get("stale_after_hours") ?? undefined,
+        ),
+        project: nonEmptyParam(url.searchParams.get("project")),
+      });
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("agent_coordination");
+        return c.json(await desk.publicRead.getAgentCoordination(stripUndefined(query)));
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      return c.json(await desk.coordination.getAgentCoordination(stripUndefined(query), { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }

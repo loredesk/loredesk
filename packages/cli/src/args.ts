@@ -113,6 +113,14 @@ export interface ParsedCli {
     filter: WebhookFilterMode | undefined;
     kinds: string[] | undefined;
     secret: string | undefined;
+    staleHours: number | undefined;
+    project: string | undefined;
+    to: string | undefined;
+    release: boolean;
+    note: string | undefined;
+    expectOwner: string | undefined;
+    expectVersion: number | undefined;
+    leaseSeconds: number | undefined;
   };
 }
 
@@ -422,6 +430,13 @@ const STRING_OPTION_NAMES = new Set([
   "filter",
   "kinds",
   "secret",
+  "stale-hours",
+  "project",
+  "to",
+  "note",
+  "expect-owner",
+  "expect-version",
+  "lease-seconds",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -539,6 +554,14 @@ function parseRawArgs(argv: readonly string[]) {
         filter: { type: "string" },
         kinds: { type: "string" },
         secret: { type: "string" },
+        "stale-hours": { type: "string" },
+        project: { type: "string" },
+        to: { type: "string" },
+        release: { type: "boolean", default: false },
+        note: { type: "string" },
+        "expect-owner": { type: "string" },
+        "expect-version": { type: "string" },
+        "lease-seconds": { type: "string" },
       },
     });
   } catch (error) {
@@ -706,6 +729,14 @@ export function parseCliArgs(
       filter: parseWebhookFilterFlag(values.filter),
       kinds: parseCommaListFlag(values.kinds),
       secret: values.secret,
+      staleHours: parseOptionalSleeperNumberFlag("--stale-hours", values["stale-hours"]),
+      project: values.project,
+      to: values.to,
+      release: values.release,
+      note: values.note,
+      expectOwner: values["expect-owner"],
+      expectVersion: parseOptionalSleeperIntFlag("--expect-version", values["expect-version"]),
+      leaseSeconds: parseOptionalSleeperIntFlag("--lease-seconds", values["lease-seconds"]),
     },
   };
 }
