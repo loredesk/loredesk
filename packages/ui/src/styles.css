@@ -1382,6 +1382,12 @@ form .btn:not(.btn-sm) {
   transition: color var(--motion-fast);
 }
 
+.underline-tab:focus-visible {
+  border-radius: 6px;
+  outline: 1.5px solid var(--accent-border);
+  outline-offset: -2px;
+}
+
 .underline-tab:hover {
   color: var(--text);
 }
