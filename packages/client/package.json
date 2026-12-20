@@ -1,6 +1,6 @@
 {
   "name": "@loredesk/client",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "Typed REST client for Loredesk",
   "license": "MIT",
   "type": "module",

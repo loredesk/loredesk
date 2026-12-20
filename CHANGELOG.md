@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+### Highlights
+
+- **Zero-friction onboarding & diagnostics** (#151, #152, #153, #154): 1-command `loredesk connect` auto-setup for Claude Code, Cursor, Codex, and Gemini CLI; `loredesk import` for Markdown folders, `CLAUDE.md`/`AGENTS.md`, Obsidian provenance, and GitHub issues (with symlink protection, same-origin redirects, and idempotency); zero-blank-page first-run experience in `orient` (`getting_started`, ACL-aware) and Web UI with live SSE auto-refresh; and `loredesk doctor` / `loredesk status` diagnostics with secret/OAuth redaction and `--json`.
+- **Self-maintaining memory & real sleep** (#155, #156, #157): `loredesk-sleeper` engine and `loredesk sleep run` (zero external npm dependencies, secret redaction, atomic abort, and additive `sleep/proposals/*` drafts); salience, freshness, and confidence ranking in `search` and `orient.key_concepts` with explicit `stale` / `needs_confirmation` cues and full ACL isolation (SQLite + PostgreSQL 17); and the Morning Brief Web UI (`/sleep`) + `sleep_review` MCP/REST workflow with safe `approve_safe` (never overwriting `human-verified` or conflicting notes) and atomic `revert`.
+- **Webhook notifications & signed inbound replies** (#158): Slack, Discord, and generic webhook notifications with `blocking_human` filtering, hardened SSRF / IP-pinned DNS transport, strict per-channel cryptographic verification (Loredesk HMAC-SHA256, Slack `v0=` HMAC-SHA256, Discord Ed25519) on `POST /api/v1/webhooks/:id/reply`, and `loredesk webhooks` CLI commands.
+
 ## [0.3.0] - 2026-12-19
 
 ### Highlights
