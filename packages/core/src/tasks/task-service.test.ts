@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createAclView } from "../acl/index.js";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
 import { jsonExtractText } from "../storage/dialect.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
@@ -1808,5 +1809,320 @@ describe("dependencies and ready queue (T2.6)", () => {
       refs: [{ type: "branch", name: "feat/checkout-migration" }],
       result: "Approved",
     });
+  });
+});
+
+describe("task_update on_behalf_of", () => {
+  it("completes an open human task on behalf of the human, unblocks parent, readies dependents, clears blocked_on_human, and preserves caller audit author", async () => {
+    const parent = await tasks.taskCreate(AGENT, {
+      title: "Ship pricing change",
+      body: "Wait for approval",
+      assignee: AGENT,
+    });
+    await tasks.taskClaim(AGENT, { id: parent.id });
+
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Approve 12% discount",
+      body: "Customer asked for 12%",
+      assignee: HUMAN,
+      blocks: parent.id,
+    });
+    const dependent = await tasks.taskCreate(AGENT, {
+      title: "Send final quote",
+      body: "After approval",
+      assignee: OTHER,
+      depends_on: [humanTask.id],
+    });
+
+    expect((await task(parent.id)).state).toBe("blocked");
+    expect((await task(dependent.id)).ready).toBe(false);
+    const beforeBlocked = await tasks.listTasks({ status: "blocked_human" });
+    expect(beforeBlocked.map((t) => t.id).sort()).toEqual([humanTask.id, parent.id].sort());
+
+    const updated = await tasks.taskUpdate(AGENT, {
+      id: humanTask.id,
+      state: "done",
+      result: "Approved 12% by Patryk in chat",
+      comment: "Confirmed verbally",
+      on_behalf_of: HUMAN,
+    });
+
+    expect(updated).toEqual({
+      id: humanTask.id,
+      state: "done",
+      unblocked_parent: parent.id,
+    });
+    expect(await task(humanTask.id)).toMatchObject({
+      state: "done",
+      result: "Approved 12% by Patryk in chat",
+      assignee: HUMAN,
+    });
+    expect((await task(parent.id)).state).toBe("open");
+    expect((await task(dependent.id)).ready).toBe(true);
+
+    const afterBlocked = await tasks.listTasks({ status: "blocked_human" });
+    expect(afterBlocked).toEqual([]);
+
+    // Audit trail: change actor and event actor are the actual calling agent, while payloads carry on_behalf_of.
+    const latestChange = await desk.storage.get<{ actor: string | null }>(
+      "SELECT actor FROM changes ORDER BY id DESC LIMIT 1",
+    );
+    expect(latestChange?.actor).toBe(AGENT);
+
+    const rows = await desk.storage.all<{
+      kind: string;
+      concept_id: string;
+      actor: string | null;
+      payload: string;
+    }>(
+      "SELECT kind, concept_id, actor, payload FROM events WHERE kind IN ('task.done', 'task.unblocked', 'task.ready', 'task.commented') ORDER BY seq",
+    );
+    expect(rows.map((r) => [r.kind, r.concept_id, r.actor])).toEqual([
+      ["task.done", humanTask.id, AGENT],
+      ["task.commented", humanTask.id, AGENT],
+      ["task.unblocked", parent.id, AGENT],
+      ["task.ready", dependent.id, AGENT],
+    ]);
+    const donePayload = JSON.parse(rows[0]?.payload ?? "{}") as Record<string, unknown>;
+    expect(donePayload).toMatchObject({
+      result: "Approved 12% by Patryk in chat",
+      on_behalf_of: HUMAN,
+    });
+    const commentPayload = JSON.parse(rows[1]?.payload ?? "{}") as Record<string, unknown>;
+    expect(commentPayload).toMatchObject({
+      comment: "Confirmed verbally",
+      on_behalf_of: HUMAN,
+    });
+  });
+
+  it("completes a claimed human task leased by that human with on_behalf_of and clears its lease", async () => {
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Review legal terms",
+      body: "Check indemnity clause",
+      assignee: HUMAN,
+    });
+    await tasks.taskClaim(HUMAN, { id: humanTask.id });
+    expect((await task(humanTask.id)).lease_owner).toBe(HUMAN);
+
+    const updated = await tasks.taskUpdate(AGENT, {
+      id: humanTask.id,
+      state: "done",
+      result: "Signed off",
+      on_behalf_of: HUMAN,
+    });
+
+    expect(updated).toEqual({ id: humanTask.id, state: "done" });
+    const after = await task(humanTask.id);
+    expect(after.state).toBe("done");
+    expect(after.result).toBe("Signed off");
+    expect(after.lease_owner).toBeUndefined();
+    expect(after.lease_until).toBeUndefined();
+  });
+
+  it("cancels an open human task with on_behalf_of and unblocks dependent tasks", async () => {
+    const parent = await tasks.taskCreate(AGENT, {
+      title: "Publish campaign",
+      body: "Waiting on signoff",
+      assignee: AGENT,
+    });
+    await tasks.taskClaim(AGENT, { id: parent.id });
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Sign off banner",
+      body: "Check copy",
+      assignee: HUMAN,
+      blocks: parent.id,
+    });
+    const dependent = await tasks.taskCreate(AGENT, {
+      title: "Schedule emails",
+      body: "Depends on signoff",
+      assignee: OTHER,
+      depends_on: [humanTask.id],
+    });
+
+    const updated = await tasks.taskUpdate(AGENT, {
+      id: humanTask.id,
+      state: "cancelled",
+      on_behalf_of: HUMAN,
+    });
+
+    expect(updated).toEqual({
+      id: humanTask.id,
+      state: "cancelled",
+      unblocked_parent: parent.id,
+    });
+    expect((await task(humanTask.id)).state).toBe("cancelled");
+    expect((await task(parent.id)).state).toBe("open");
+    expect((await task(dependent.id)).ready).toBe(true);
+
+    const cancelEvent = await desk.storage.get<{ actor: string | null; payload: string }>(
+      "SELECT actor, payload FROM events WHERE kind = 'task.cancelled' AND concept_id = ?",
+      [humanTask.id],
+    );
+    expect(cancelEvent?.actor).toBe(AGENT);
+    expect(JSON.parse(cancelEvent?.payload ?? "{}")).toMatchObject({ on_behalf_of: HUMAN });
+  });
+
+  it("rejects invalid on_behalf_of, mismatched assignees, third-party leases, invalid transitions, and ACL violations", async () => {
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Human decision",
+      body: "Decide A or B",
+      assignee: HUMAN,
+    });
+    const otherHumanTask = await tasks.taskCreate(AGENT, {
+      title: "Other human decision",
+      body: "Assigned to Anna",
+      assignee: "human:anna",
+    });
+    const agentTask = await tasks.taskCreate(AGENT, {
+      title: "Agent task",
+      body: "Assigned to agent",
+      assignee: AGENT,
+    });
+    const unassignedTask = await tasks.taskCreate(AGENT, {
+      title: "Unassigned task",
+      body: "No assignee",
+    });
+
+    // Non-human or malformed on_behalf_of -> INVALID_INPUT
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: humanTask.id,
+          state: "done",
+          result: "ok",
+          on_behalf_of: OTHER,
+        }),
+      ),
+    ).toBe("INVALID_INPUT");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: humanTask.id,
+          state: "done",
+          result: "ok",
+          on_behalf_of: "not-an-actor",
+        }),
+      ),
+    ).toBe("INVALID_INPUT");
+
+    // Assigned to different human / agent / unassigned -> NOT_ASSIGNED_TO_YOU
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: otherHumanTask.id,
+          state: "done",
+          result: "ok",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: agentTask.id,
+          state: "done",
+          result: "ok",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: unassignedTask.id,
+          state: "done",
+          result: "ok",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+
+    // Missing or blank result -> INVALID_TRANSITION
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: humanTask.id,
+          state: "done",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("INVALID_TRANSITION");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: humanTask.id,
+          state: "done",
+          result: "   ",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("INVALID_TRANSITION");
+
+    // Blocked human task -> INVALID_TRANSITION
+    await tasks.taskCreate(AGENT, {
+      title: "Blocker for human task",
+      body: "Blocks the human task",
+      blocks: humanTask.id,
+    });
+    expect((await task(humanTask.id)).state).toBe("blocked");
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: humanTask.id,
+          state: "done",
+          result: "Trying to skip block",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("INVALID_TRANSITION");
+
+    // Lease held by a third actor -> LEASE_HELD
+    const leasedHumanTask = await tasks.taskCreate(OTHER, {
+      title: "Leased by third actor",
+      body: "Test lease conflict",
+      assignee: HUMAN,
+    });
+    await desk.storage.run(
+      "UPDATE tasks SET state = 'claimed', lease_owner = ?, lease_until = ? WHERE concept_id = ?",
+      [OTHER, "2026-12-16T00:00:00.000Z", leasedHumanTask.id],
+    );
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, {
+          id: leasedHumanTask.id,
+          state: "done",
+          result: "Should fail",
+          on_behalf_of: HUMAN,
+        }),
+      ),
+    ).toBe("LEASE_HELD");
+
+    // ACL write restriction on caller still returns FORBIDDEN / NOT_FOUND
+    const aclTask = await tasks.taskCreate(AGENT, {
+      title: "ACL protected human task",
+      body: "Must honor caller ACL",
+      assignee: HUMAN,
+    });
+    const readOnlyAcl = createAclView(AGENT, [{ actor: AGENT, prefix: "tasks/", access: "read" }]);
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(
+          AGENT,
+          { id: aclTask.id, state: "done", result: "Bypass attempt", on_behalf_of: HUMAN },
+          { acl: readOnlyAcl },
+        ),
+      ),
+    ).toBe("FORBIDDEN");
+
+    const hiddenAcl = createAclView(AGENT, [{ actor: AGENT, prefix: "tasks/", access: "none" }]);
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(
+          AGENT,
+          { id: aclTask.id, state: "done", result: "Hidden attempt", on_behalf_of: HUMAN },
+          { acl: hiddenAcl },
+        ),
+      ),
+    ).toBe("NOT_FOUND");
   });
 });

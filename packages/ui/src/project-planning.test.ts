@@ -241,6 +241,10 @@ describe("Projects planning helpers (Issue #150)", () => {
     expect(describeActiveFilters(f1)).toEqual(["Owner: Humans only", "Overdue only"]);
     expect(toRoadmapApiParams(f1)).toEqual({ assignee: "human:", overdue: true });
 
+    const fNeedsHuman = { ...EMPTY_PROJECT_FILTERS, status: "blocked_human" as const };
+    expect(describeActiveFilters(fNeedsHuman)).toEqual(["Status: Needs human"]);
+    expect(toRoadmapApiParams(fNeedsHuman)).toEqual({ status: "blocked_human" });
+
     expect(
       matchesProjectTaskFilter(overdueBlocked, f1, { today: TODAY, blockedOnHuman: true }),
     ).toBe(true);

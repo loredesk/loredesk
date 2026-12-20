@@ -8,6 +8,7 @@ export type TaskAction =
   | "block"
   | "unblock"
   | "done"
+  | "done_on_behalf"
   | "auto_complete"
   | "cancel"
   | "handoff_reassign"
@@ -23,6 +24,7 @@ export const TASK_TRANSITIONS: Readonly<
   open: {
     claim: "claimed",
     block: "blocked",
+    done_on_behalf: "done",
     auto_complete: "done",
     cancel: "cancelled",
     handoff_reassign: "claimed",
@@ -34,6 +36,7 @@ export const TASK_TRANSITIONS: Readonly<
     expire: "open",
     block: "blocked",
     done: "done",
+    done_on_behalf: "done",
     cancel: "cancelled",
     handoff_reassign: "claimed",
     handoff_release: "open",

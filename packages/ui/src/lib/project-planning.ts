@@ -378,7 +378,7 @@ export function countActiveProjectFilters(filters: ProjectFilterState): number {
 const STATUS_LABELS: Record<Exclude<ProjectStatusFilter, "">, string> = {
   ready: "Ready",
   in_progress: "In progress",
-  blocked_human: "Blocked on human",
+  blocked_human: "Needs human",
   waiting: "Waiting",
   done: "Done",
 };

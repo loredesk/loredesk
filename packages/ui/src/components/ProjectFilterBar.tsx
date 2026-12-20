@@ -75,7 +75,7 @@ export function ProjectFilterBar({
           <option value="">All statuses</option>
           <option value="ready">Ready</option>
           <option value="in_progress">In progress</option>
-          <option value="blocked_human">Blocked on human</option>
+          <option value="blocked_human">Needs human</option>
           <option value="waiting">Waiting</option>
           <option value="done">Done</option>
         </select>

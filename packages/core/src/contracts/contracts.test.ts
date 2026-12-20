@@ -281,6 +281,22 @@ describe("MCP tool contracts", () => {
       id: "tasks/t-abcdef",
       parent: null,
     });
+    expect(
+      TaskUpdateInputSchema.parse({
+        id: "tasks/t-abcdef",
+        state: "done",
+        result: "Approved via chat",
+        on_behalf_of: "human:patryk",
+      }),
+    ).toEqual({
+      id: "tasks/t-abcdef",
+      state: "done",
+      result: "Approved via chat",
+      on_behalf_of: "human:patryk",
+    });
+    expect(() => TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", on_behalf_of: 123 })).toThrow(
+      z.ZodError,
+    );
     expect(() => TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", state: "claimed" })).toThrow(
       z.ZodError,
     );
@@ -375,6 +391,17 @@ describe("MCP tool contracts", () => {
     expect(RestTaskUpdateBodySchema.parse({ state: "done", result: "OK" })).toEqual({
       state: "done",
       result: "OK",
+    });
+    expect(
+      RestTaskUpdateBodySchema.parse({
+        state: "done",
+        result: "Approved",
+        on_behalf_of: "human:patryk",
+      }),
+    ).toEqual({
+      state: "done",
+      result: "Approved",
+      on_behalf_of: "human:patryk",
     });
     expect(RevertInputSchema.parse({ log: "undo" })).toEqual({ log: "undo" });
     expect(() => assertNoDueInTaskUpdate({ state: "open" })).not.toThrow();

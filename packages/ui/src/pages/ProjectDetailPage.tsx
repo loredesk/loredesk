@@ -161,6 +161,38 @@ export function isTaskBlockedOnHuman(
   return task.state === "blocked" && (!blocker || Boolean(blocker.assignee?.startsWith("human:")));
 }
 
+export interface ProjectTaskBlockBadge {
+  prefix: string;
+  actor?: string;
+}
+
+export function describeProjectTaskBlockBadge(
+  task: Pick<TaskListItem, "state" | "assignee">,
+  blocker?: Pick<TaskListItem, "assignee">,
+  currentActor?: string,
+): ProjectTaskBlockBadge | null {
+  if (task.state === "done" || task.state === "cancelled") return null;
+
+  if (task.state === "blocked" || blocker !== undefined) {
+    if (blocker?.assignee) {
+      if (currentActor && blocker.assignee === currentActor) {
+        return { prefix: "Blocked on you" };
+      }
+      return { prefix: "Blocked on ", actor: blocker.assignee };
+    }
+    return { prefix: "Blocked" };
+  }
+
+  if (isOpenHumanTask(task)) {
+    if (currentActor && task.assignee === currentActor) {
+      return { prefix: "Needs you" };
+    }
+    return task.assignee ? { prefix: "Needs ", actor: task.assignee } : { prefix: "Needs human" };
+  }
+
+  return null;
+}
+
 function capitalize(str: string): string {
   return str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
 }
@@ -647,11 +679,9 @@ export function ProjectDetailPage({
 
   const renderLeafRow = (t: TaskListItem, indentClass: string) => {
     const blocker = blockerByTarget.get(t.id);
-    const humanAssignedOpen = isOpenHumanTask(t);
+    const blockBadge = describeProjectTaskBlockBadge(t, blocker, readOnly ? undefined : api.actor);
     const leaseLeft =
       t.state === "claimed" && t.lease_until ? formatLeaseRemaining(t.lease_until) : null;
-    const isBlocked = t.state === "blocked" || blocker !== undefined || humanAssignedOpen;
-    const blockedActor = blocker?.assignee ?? (humanAssignedOpen ? t.assignee : undefined);
 
     return (
       <div key={t.id} class={`tree-row ${indentClass}`} data-testid={`tree-task-${t.id}`}>
@@ -690,19 +720,20 @@ export function ProjectDetailPage({
             </span>
           )}
 
-          {isBlocked && (
+          {blockBadge && (
             <span class="badge badge-blocked">
-              {blockedActor ? (
+              {blockBadge.actor ? (
                 <>
-                  Blocked on <span class="mono">{blockedActor}</span>
+                  {blockBadge.prefix}
+                  <span class="mono">{blockBadge.actor}</span>
                 </>
               ) : (
-                "Blocked"
+                blockBadge.prefix
               )}
             </span>
           )}
 
-          {t.state === "open" && !isBlocked && t.ready && (
+          {t.state === "open" && !blockBadge && t.ready && (
             <>
               <span class="badge badge-ready">Ready</span>
               <span class="mono muted" style={{ fontSize: "11.5px" }}>
@@ -711,7 +742,7 @@ export function ProjectDetailPage({
             </>
           )}
 
-          {t.state === "open" && !isBlocked && !t.ready && (
+          {t.state === "open" && !blockBadge && !t.ready && (
             <span class="badge badge-neutral">waits on {Math.max(1, t.depends_on.length)}</span>
           )}
 
@@ -1255,7 +1286,7 @@ export function ProjectDetailPage({
                   </span>
                   <span class="tree-legend-item">
                     <IconBlockedDot size={13} />
-                    <span>Blocked on a human</span>
+                    <span>Needs human</span>
                   </span>
                 </div>
               </>
@@ -1277,7 +1308,7 @@ export function ProjectDetailPage({
                     <div class="stat-card-value">{stats.inProgress}</div>
                   </div>
                   <div class="stat-card">
-                    <div class="stat-card-label">Blocked on human</div>
+                    <div class="stat-card-label">Needs human</div>
                     <div class={`stat-card-value${stats.blockedOnHumans > 0 ? " is-amber" : ""}`}>
                       {stats.blockedOnHumans}
                     </div>

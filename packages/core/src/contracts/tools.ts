@@ -515,6 +515,12 @@ export const TaskUpdateInputSchema = z.object({
     .describe(
       "New RRULE recurrence (FREQ=DAILY|WEEKLY|MONTHLY|YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY; requires valid due or remind_at), or null to turn recurrence off",
     ),
+  on_behalf_of: z
+    .string()
+    .optional()
+    .describe(
+      "Human actor id ('human:<slug>') when acting on behalf of the assigned human (e.g. completing or cancelling an open or claimed human task)",
+    ),
 });
 
 export const TaskUpdateOutputSchema = z.object({
