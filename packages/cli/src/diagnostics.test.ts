@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { openDesk } from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
+import { collectDiagnosticSecrets } from "./diagnostics.js";
 import {
   type CliIo,
   createConnectEnvironment,
@@ -207,6 +208,285 @@ describe("diagnostics: loredesk status & loredesk doctor", () => {
               ).not.toContain(secret);
             }
           }
+        }
+      }
+    });
+
+    it("redacts access_token, refresh_token, id_token, and client_secret as whole query param names in http:// and postgres:// URLs", () => {
+      const httpUrl =
+        "http://127.0.0.1:4747/mcp?access_token=QACC_000&refresh_token=QREF_000&id_token=QID_000&client_secret=QCS_000&access_token_ttl=3600&client_secret_id=public123&safe=ok";
+      const pgUrl =
+        "postgres://dbuser:pgpass@db.internal:5432/lore?ACCESS_TOKEN=PGACC_000&Refresh_Token=PGREF_000&Id_Token=PGID_000&Client_Secret=PGCS_000&sslmode=require";
+
+      const collected = collectDiagnosticSecrets(
+        { url: httpUrl, token: undefined },
+        { LOREDESK_URL: pgUrl },
+      );
+      expect(collected).toEqual(
+        expect.arrayContaining([
+          "QACC_000",
+          "QREF_000",
+          "QID_000",
+          "QCS_000",
+          "PGACC_000",
+          "PGREF_000",
+          "PGID_000",
+          "PGCS_000",
+          "pgpass",
+        ]),
+      );
+
+      const redacted = redactDiagnosticSecrets(`${httpUrl}\n${pgUrl}`);
+      for (const secret of [
+        "QACC_000",
+        "QREF_000",
+        "QID_000",
+        "QCS_000",
+        "PGACC_000",
+        "PGREF_000",
+        "PGID_000",
+        "PGCS_000",
+        "pgpass",
+      ]) {
+        expect(redacted).not.toContain(secret);
+      }
+
+      // Whole parameter names must remain intact (not partially redacted like access_[REDACTED]).
+      expect(redacted).toContain(
+        "http://127.0.0.1:4747/mcp?access_token=[REDACTED]&refresh_token=[REDACTED]&id_token=[REDACTED]&client_secret=[REDACTED]&access_token_ttl=3600&client_secret_id=public123&safe=ok",
+      );
+      expect(redacted).toContain(
+        "postgres://dbuser:[REDACTED]@db.internal:5432/lore?ACCESS_TOKEN=[REDACTED]&Refresh_Token=[REDACTED]&Id_Token=[REDACTED]&Client_Secret=[REDACTED]&sslmode=require",
+      );
+
+      // Standalone secret values extracted via SENSITIVE_QUERY_NAMES are also redacted.
+      const standalone = redactDiagnosticSecrets(
+        "raw echo: QACC_000 QREF_000 QID_000 QCS_000",
+        collected,
+      );
+      expect(standalone).toBe("raw echo: [REDACTED] [REDACTED] [REDACTED] [REDACTED]");
+    });
+
+    it("redacts OAuth query params across runDeskStatus and runDeskDoctor (text, --json, details, hints, errors) for http:// and postgres:// URLs", async () => {
+      const { workDir, homeDir } = await makeIsolatedDirs();
+      const isolatedEnv: Record<string, string | undefined> = {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        PATH: "",
+      };
+
+      const httpUrl =
+        "http://127.0.0.1:4747?access_token=QACC_000&refresh_token=QREF_000&id_token=QID_000&client_secret=QCS_000";
+      const pgUrl =
+        "postgres://dbuser:pgpass@db.internal:5432/lore?access_token=QACC_000&refresh_token=QREF_000&id_token=QID_000&client_secret=QCS_000";
+      const errorPgUrl =
+        "postgres://erruser:errpass@db.internal:5432/lore?access_token=PGACC_000&refresh_token=PGREF_000&id_token=PGID_000&client_secret=PGCS_000&sslmode=require";
+
+      const forbiddenSecrets = [
+        "QACC_000",
+        "QREF_000",
+        "QID_000",
+        "QCS_000",
+        "PGACC_000",
+        "PGREF_000",
+        "PGID_000",
+        "PGCS_000",
+        "pgpass",
+        "errpass",
+      ];
+      const expectedMarkers = [
+        "access_token=[REDACTED]",
+        "refresh_token=[REDACTED]",
+        "id_token=[REDACTED]",
+        "client_secret=[REDACTED]",
+      ];
+
+      const leakyFetch: typeof globalThis.fetch = async (input) => {
+        const target = typeof input === "string" ? input : input.toString();
+        throw new Error(
+          `connect failed for ${target} (db ${errorPgUrl}) raw=QACC_000,QREF_000,QID_000,QCS_000`,
+        );
+      };
+
+      for (const rawUrl of [httpUrl, pgUrl]) {
+        const parsedStatus = parseCliArgs(["status", "--url", rawUrl], isolatedEnv);
+        const statusReport = await runDeskStatus({
+          config: parsedStatus.config,
+          env: isolatedEnv,
+          connectEnv: createConnectEnvironment({
+            env: isolatedEnv,
+            cwd: workDir,
+            findInPath: () => false,
+          }),
+          fetch: leakyFetch,
+        });
+        const statusJson = JSON.stringify(statusReport);
+        const statusText = formatDeskStatusText(statusReport);
+
+        expect(statusReport.server.error).toBeDefined();
+        expect(statusReport.next_steps.length).toBeGreaterThan(0);
+        for (const marker of expectedMarkers) {
+          expect(statusReport.server.url).toContain(marker);
+          expect(statusReport.server.error).toContain(marker);
+          expect(statusReport.clients.expected_target).toContain(marker);
+          expect(statusReport.next_steps.map((s) => s.command).join("\n")).toContain(marker);
+        }
+        for (const secret of forbiddenSecrets) {
+          expect(statusJson, `status JSON leaked '${secret}' for ${rawUrl}`).not.toContain(secret);
+          expect(statusText, `status text leaked '${secret}' for ${rawUrl}`).not.toContain(secret);
+        }
+
+        const parsedDoctor = parseCliArgs(["doctor", "--url", rawUrl], isolatedEnv);
+        const doctorReport = await runDeskDoctor({
+          config: parsedDoctor.config,
+          env: isolatedEnv,
+          connectEnv: createConnectEnvironment({
+            env: isolatedEnv,
+            cwd: workDir,
+            findInPath: () => false,
+          }),
+          fetch: leakyFetch,
+        });
+        const doctorJson = JSON.stringify(doctorReport);
+        const doctorText = formatDeskDoctorText(doctorReport);
+        const allDetails = doctorReport.checks.map((c) => c.detail).join("\n");
+        const allHints = doctorReport.checks
+          .map((c) => c.hint ?? "")
+          .filter(Boolean)
+          .join("\n");
+
+        expect(doctorReport.ok).toBe(false);
+        for (const marker of expectedMarkers) {
+          expect(allDetails).toContain(marker);
+          expect(allHints).toContain(marker);
+        }
+        for (const secret of forbiddenSecrets) {
+          expect(doctorJson, `doctor JSON leaked '${secret}' for ${rawUrl}`).not.toContain(secret);
+          expect(doctorText, `doctor text leaked '${secret}' for ${rawUrl}`).not.toContain(secret);
+          expect(allDetails, `doctor details leaked '${secret}' for ${rawUrl}`).not.toContain(
+            secret,
+          );
+          expect(allHints, `doctor hints leaked '${secret}' for ${rawUrl}`).not.toContain(secret);
+        }
+
+        for (const cmd of ["status", "doctor"] as const) {
+          for (const asJson of [false, true]) {
+            const t = createTestIo(homeDir, {}, leakyFetch);
+            await runCli([cmd, "--url", rawUrl, ...(asJson ? ["--json"] : [])], t.io);
+            const combined = `${t.stdout()}\n${t.stderr()}`;
+            for (const secret of forbiddenSecrets) {
+              expect(
+                combined,
+                `runCli ${cmd} (json=${String(asJson)}, url=${rawUrl}) leaked '${secret}'`,
+              ).not.toContain(secret);
+            }
+            for (const marker of expectedMarkers) {
+              expect(combined).toContain(marker);
+            }
+          }
+        }
+      }
+    });
+
+    it("redacts OAuth query params in MCP JSON-RPC error strings via injected fetch in runDeskDoctor", async () => {
+      const { workDir, homeDir } = await makeIsolatedDirs();
+      const isolatedEnv: Record<string, string | undefined> = {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        PATH: "",
+      };
+
+      const rawUrl =
+        "http://127.0.0.1:4747?access_token=QACC_000&refresh_token=QREF_000&id_token=QID_000&client_secret=QCS_000";
+      const mcpHttpUrl =
+        "http://127.0.0.1:4747/mcp?access_token=MCPACC_000&refresh_token=MCPREF_000&id_token=MCPID_000&client_secret=MCPCS_000";
+      const mcpPgUrl =
+        "postgres://svc:pgsecret@db.internal:5432/lore?access_token=PGACC_000&refresh_token=PGREF_000&id_token=PGID_000&client_secret=PGCS_000";
+
+      const forbiddenSecrets = [
+        "QACC_000",
+        "QREF_000",
+        "QID_000",
+        "QCS_000",
+        "MCPACC_000",
+        "MCPREF_000",
+        "MCPID_000",
+        "MCPCS_000",
+        "PGACC_000",
+        "PGREF_000",
+        "PGID_000",
+        "PGCS_000",
+        "pgsecret",
+      ];
+
+      const mockFetch: typeof globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/v1/health")) {
+          return Response.json({
+            ok: true,
+            desk_id: "desk_0123456789abcdef0123456789abcdef",
+            auth: "token",
+          });
+        }
+        if (url.endsWith("/mcp")) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            error: {
+              code: -32000,
+              message: `upstream failed for ${mcpHttpUrl} and ${mcpPgUrl} (echo QACC_000 QREF_000 QID_000 QCS_000)`,
+            },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const parsed = parseCliArgs(["doctor", "--url", rawUrl], isolatedEnv);
+      const report = await runDeskDoctor({
+        config: parsed.config,
+        env: isolatedEnv,
+        connectEnv: createConnectEnvironment({
+          env: isolatedEnv,
+          cwd: workDir,
+          findInPath: () => false,
+        }),
+        fetch: mockFetch,
+      });
+
+      expect(report.ok).toBe(false);
+      expect(report.checks.find((c) => c.id === "server")?.status).toBe("pass");
+      const mcpCheck = report.checks.find((c) => c.id === "mcp");
+      expect(mcpCheck?.status).toBe("fail");
+      expect(mcpCheck?.detail).toContain("JSON-RPC error:");
+      expect(mcpCheck?.detail).toContain(
+        "http://127.0.0.1:4747/mcp?access_token=[REDACTED]&refresh_token=[REDACTED]&id_token=[REDACTED]&client_secret=[REDACTED]",
+      );
+      expect(mcpCheck?.detail).toContain(
+        "postgres://svc:[REDACTED]@db.internal:5432/lore?access_token=[REDACTED]&refresh_token=[REDACTED]&id_token=[REDACTED]&client_secret=[REDACTED]",
+      );
+      expect(mcpCheck?.hint).toContain("access_token=[REDACTED]");
+      expect(mcpCheck?.hint).toContain("refresh_token=[REDACTED]");
+      expect(mcpCheck?.hint).toContain("id_token=[REDACTED]");
+      expect(mcpCheck?.hint).toContain("client_secret=[REDACTED]");
+
+      const reportJson = JSON.stringify(report);
+      const reportText = formatDeskDoctorText(report);
+      for (const secret of forbiddenSecrets) {
+        expect(reportJson, `doctor JSON leaked '${secret}'`).not.toContain(secret);
+        expect(reportText, `doctor text leaked '${secret}'`).not.toContain(secret);
+      }
+
+      for (const asJson of [false, true]) {
+        const t = createTestIo(homeDir, {}, mockFetch);
+        const code = await runCli(["doctor", "--url", rawUrl, ...(asJson ? ["--json"] : [])], t.io);
+        expect(code).toBe(1);
+        const combined = `${t.stdout()}\n${t.stderr()}`;
+        expect(combined).toContain("JSON-RPC error:");
+        for (const secret of forbiddenSecrets) {
+          expect(
+            combined,
+            `runCli doctor (json=${String(asJson)}) leaked '${secret}'`,
+          ).not.toContain(secret);
         }
       }
     });

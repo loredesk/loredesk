@@ -137,8 +137,19 @@ export interface DiagnosticsOptions {
 }
 
 const URL_USERINFO_RE = /(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/@?#"'`<>]+)@/g;
-const SENSITIVE_QUERY_PARAM_RE = /([?&])(token|password|secret|api_key|apikey)=([^&#\s"'`<>]*)/gi;
-const SENSITIVE_QUERY_NAMES = new Set(["token", "password", "secret", "api_key", "apikey"]);
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&])(access_token|refresh_token|id_token|client_secret|token|password|secret|api_key|apikey)=([^&#\s"'`<>]*)/gi;
+const SENSITIVE_QUERY_NAMES = new Set([
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "client_secret",
+  "token",
+  "password",
+  "secret",
+  "api_key",
+  "apikey",
+]);
 
 /**
  * Collects known secret values from CLI config and environment variables so exact matches
