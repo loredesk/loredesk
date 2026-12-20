@@ -6022,6 +6022,11 @@ button.date-chip:hover {
   border-bottom: none;
 }
 
+.rm-mobile-task-row > .tree-row-left,
+.rm-mobile-epic-head .tree-row-left {
+  flex: 0 0 auto;
+}
+
 .rm-mini-track {
   position: relative;
   height: 18px;
