@@ -780,6 +780,9 @@ function DeskShell({
               deskName={deskName}
               {...(route.selected !== undefined ? { selectedId: route.selected } : {})}
               readOnly={readOnly}
+              pendingSleepCount={pendingSleepCount}
+              isDark={isDark}
+              onToggleTheme={onToggleTheme}
               onTasksChanged={refreshShell}
             />
           )}

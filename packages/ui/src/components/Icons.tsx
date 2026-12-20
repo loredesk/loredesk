@@ -462,3 +462,22 @@ export function IconClose({ size = 16, class: cls }: IconProps) {
     </svg>
   );
 }
+
+export function IconCheck({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M3 8.5l3 3 7-7" />
+    </svg>
+  );
+}

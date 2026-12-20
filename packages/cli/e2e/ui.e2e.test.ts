@@ -183,23 +183,21 @@ describeUi("loredesk Web UI browser e2e", () => {
     // (b) Open My tasks as human:owner and verify the waiting human task appears
     await page.goto(`${server.url}/tasks?as=human:owner`, { waitUntil: "domcontentloaded" });
     await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
-    const waitingTaskButton = page.getByRole("button", { name: new RegExp(humanTaskTitle) });
-    await waitingTaskButton.waitFor({ state: "visible" });
-    await waitingTaskButton.click();
-
-    await page
+    const targetCard = page.getByTestId("inbox-card").filter({ hasText: humanTaskTitle }).first();
+    await targetCard.waitFor({ state: "visible" });
+    await targetCard
       .getByRole("heading", { level: 2, name: humanTaskTitle })
       .waitFor({ state: "visible" });
 
-    // (c) Submit the human decision and answer note through UI controls
+    // (c) Submit the human decision and answer note through the inline reply composer
     const answerNote = "Approved 15% for 2-year prepaid commitment.";
-    await page.getByText("Approve", { exact: true }).click();
-    await page.getByLabel("Note for the agent").fill(answerNote);
-    await page.getByRole("button", { name: "Send answer" }).click();
+    await targetCard.getByRole("button", { name: /^Answer/ }).click();
+    await targetCard.locator("textarea").fill(answerNote);
+    await targetCard.getByRole("button", { name: /^Send & unblock/ }).click();
 
-    const statusBanner = page.getByRole("status");
+    const statusBanner = page.getByTestId("inbox-toast");
     await statusBanner.waitFor({ state: "visible" });
-    expect(await statusBanner.textContent()).toContain("Answered");
+    expect(await statusBanner.textContent()).toContain("Answer sent");
     expect(await statusBanner.textContent()).toContain("unblocked");
 
     // Verify through the agent REST client: human task done + answer recorded,
@@ -869,4 +867,327 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 60_000);
+
+  it("delivers Fast Mobile Inbox (390x844) with 1-tap Approve+Undo, inline Answer, /inbox deep-link hoisting, and 1440x900 desktop rail", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-mobile-inbox-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "mobile-inbox.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const agentClient = createClient({ baseUrl: server.url, actor: "agent:kowal" });
+
+    // Create an agent task blocked on a P0 human approval task
+    const agentTask = await agentClient.taskCreate({
+      title: "Shopify OAuth sync",
+      body: "Sync orders once staging scopes are approved.",
+      project: "projects/acme-q1-deal",
+      assignee: "agent:kowal",
+    });
+
+    const approvalTitle = "Approve read_orders OAuth scopes for Shopify connector?";
+    const approvalTask = await agentClient.taskCreate({
+      title: approvalTitle,
+      body: "Connector PR needs read_orders on staging. See [Pricing Policy](../company/pricing-policy.md).",
+      project: "projects/acme-q1-deal",
+      assignee: "human:owner",
+      blocks: agentTask.id,
+      priority: 0,
+    });
+
+    // Create a lower-priority open question task to test deep-link hoisting
+    const questionTitle = "Retry threshold for flaky Discord webhook test in CI?";
+    const questionTask = await agentClient.taskCreate({
+      title: questionTitle,
+      body: "Should CI keep 0 retries or allow 1 retry with 500ms backoff?",
+      project: "projects/acme-q1-deal",
+      assignee: "human:owner",
+      priority: 3,
+    });
+
+    const beforeOrient = await agentClient.orient();
+    const cursorBefore = beforeOrient.inbox_cursor;
+
+    const assertVisualInvariants = async (
+      pg: import("playwright-core").Page,
+      checkMobileTargets: boolean,
+    ) => {
+      const report = await pg.evaluate((enforce44: boolean) => {
+        interface DomRectLike {
+          top: number;
+          right: number;
+          bottom: number;
+          left: number;
+          width: number;
+          height: number;
+        }
+        interface DomElLike {
+          tagName: string;
+          className: string;
+          textContent: string | null;
+          classList: { contains: (cls: string) => boolean };
+          getBoundingClientRect: () => DomRectLike;
+          closest: (sel: string) => DomElLike | null;
+        }
+        interface DomStyleLike {
+          display: string;
+          visibility: string;
+          opacity: string;
+          boxShadow: string;
+          backgroundImage: string;
+        }
+        const g = globalThis as unknown as {
+          innerWidth: number;
+          getComputedStyle: (el: DomElLike) => DomStyleLike;
+          document: {
+            documentElement: { scrollWidth: number };
+            querySelectorAll: (sel: string) => Iterable<DomElLike>;
+          };
+        };
+
+        const scrollWidth = g.document.documentElement.scrollWidth;
+        const innerWidth = g.innerWidth;
+        const shadows: string[] = [];
+        const gradients: string[] = [];
+        const smallTargets: { tag: string; text: string; width: number; height: number }[] = [];
+
+        const isVisible = (el: DomElLike): boolean => {
+          const style = g.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+
+        for (const el of g.document.querySelectorAll("*")) {
+          if (!isVisible(el)) continue;
+          const style = g.getComputedStyle(el);
+          if (style.boxShadow && style.boxShadow !== "none") {
+            shadows.push(`${el.tagName}.${el.className}: ${style.boxShadow}`);
+          }
+          if (style.backgroundImage && /gradient\(/i.test(style.backgroundImage)) {
+            gradients.push(`${el.tagName}.${el.className}: ${style.backgroundImage}`);
+          }
+        }
+
+        if (enforce44) {
+          for (const el of g.document.querySelectorAll("button, a, input, textarea, select")) {
+            if (!isVisible(el)) continue;
+            // Skip elements inside off-canvas closed sidebar drawer
+            const sidebar = el.closest(".sidebar");
+            if (sidebar && !sidebar.classList.contains("sidebar-open")) continue;
+            const r = el.getBoundingClientRect();
+            if (r.right <= 0 || r.left >= innerWidth) continue;
+            if (r.height < 43.5) {
+              smallTargets.push({
+                tag: el.tagName,
+                text: (el.textContent ?? "").trim().slice(0, 30),
+                width: Math.round(r.width),
+                height: Math.round(r.height),
+              });
+            }
+          }
+        }
+
+        return { scrollWidth, innerWidth, shadows, gradients, smallTargets };
+      }, checkMobileTargets);
+
+      expect(report.scrollWidth).toBeLessThanOrEqual(report.innerWidth);
+      expect(report.shadows).toEqual([]);
+      expect(report.gradients).toEqual([]);
+      if (checkMobileTargets) {
+        expect(report.smallTargets).toEqual([]);
+      }
+    };
+
+    // 1. Mobile 390x844
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    testCleanups.push(() => mobileCtx.close());
+    const page = await mobileCtx.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.goto(`${server.url}/tasks?as=human:owner`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
+
+    const firstCard = page.getByTestId("inbox-card").first();
+    await firstCard.waitFor({ state: "visible" });
+    expect(await firstCard.getAttribute("data-task-id")).toBe(approvalTask.id);
+
+    // Above-the-fold budget: Card 1 agent ID, wait badge, question, and Approve/Answer/Reject buttons all <= y=844
+    const approveBtn = firstCard.getByRole("button", { name: /^Approve/ });
+    const answerBtn = firstCard.getByRole("button", { name: /^Answer/ });
+    const rejectBtn = firstCard.getByRole("button", { name: /^Reject/ });
+    await approveBtn.waitFor({ state: "visible" });
+    await answerBtn.waitFor({ state: "visible" });
+    await rejectBtn.waitFor({ state: "visible" });
+
+    const aboveFoldBounds = await firstCard.evaluate((cardEl) => {
+      interface RectEl {
+        getBoundingClientRect: () => { top: number; bottom: number; height: number };
+        querySelectorAll: (sel: string) => Iterable<RectEl>;
+      }
+      const card = cardEl as unknown as RectEl;
+      const cardRect = card.getBoundingClientRect();
+      const actionRects = Array.from(card.querySelectorAll(".inbox-card-actions button")).map(
+        (b) => {
+          const r = b.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom, height: r.height };
+        },
+      );
+      return { cardTop: cardRect.top, cardBottom: cardRect.bottom, actionRects };
+    });
+    expect(aboveFoldBounds.cardTop).toBeGreaterThanOrEqual(0);
+    expect(aboveFoldBounds.cardBottom).toBeLessThanOrEqual(844);
+    expect(aboveFoldBounds.actionRects).toHaveLength(3);
+    for (const r of aboveFoldBounds.actionRects) {
+      expect(r.bottom).toBeLessThanOrEqual(844);
+      expect(r.height).toBeGreaterThanOrEqual(44);
+    }
+
+    // Light theme invariants at 390x844
+    await assertVisualInvariants(page, true);
+
+    // Toggle Dark theme and check invariants at 390x844
+    await page.getByRole("button", { name: /Switch to dark theme/i }).click();
+    await page
+      .getByRole("button", { name: /Switch to light theme/i })
+      .waitFor({ state: "visible" });
+    await page.waitForFunction(() => {
+      const g = globalThis as unknown as {
+        document: { documentElement: { dataset: { theme?: string } } };
+      };
+      return g.document.documentElement.dataset.theme === "dark";
+    });
+    await assertVisualInvariants(page, true);
+    await page.getByRole("button", { name: /Switch to light theme/i }).click();
+    await page.getByRole("button", { name: /Switch to dark theme/i }).waitFor({ state: "visible" });
+
+    // 2. 1-tap Approve + Undo restores the card cleanly without committing
+    await approveBtn.click();
+    const undoToast = page.getByTestId("inbox-toast");
+    await undoToast.waitFor({ state: "visible" });
+    expect(await undoToast.textContent()).toContain("agent:kowal");
+    await assertVisualInvariants(page, true);
+
+    // Card is optimistically hidden while Undo toast is active
+    expect(await page.getByTestId("inbox-card").filter({ hasText: approvalTitle }).count()).toBe(0);
+
+    await page.getByTestId("inbox-undo-btn").click();
+    await page
+      .getByTestId("inbox-card")
+      .filter({ hasText: approvalTitle })
+      .first()
+      .waitFor({ state: "visible" });
+
+    // Confirm task was NOT committed when undone
+    const stillOpen = await agentClient.readConcept(approvalTask.id);
+    expect(stillOpen.task?.state).toBe("open");
+
+    // 3. Inline Answer + quick-reply chip + 16px textarea + Send & unblock reaches agent inbox immediately
+    const restoredCard = page.getByTestId("inbox-card").filter({ hasText: approvalTitle }).first();
+    await restoredCard.getByRole("button", { name: /^Answer/ }).click();
+    const composer = restoredCard.getByTestId("inbox-reply-composer");
+    await composer.waitFor({ state: "visible" });
+
+    const taFontSize = await composer.locator("textarea").evaluate((el) => {
+      const g = globalThis as unknown as {
+        getComputedStyle: (node: unknown) => { fontSize: string };
+      };
+      return Number.parseFloat(g.getComputedStyle(el).fontSize);
+    });
+    expect(taFontSize).toBeGreaterThanOrEqual(16);
+    await assertVisualInvariants(page, true);
+
+    await composer.getByRole("button", { name: "Approved — proceed" }).click();
+    expect(await composer.locator("textarea").inputValue()).toBe("Approved — proceed");
+    await composer.getByRole("button", { name: /^Send & unblock/ }).click();
+
+    await page.getByTestId("inbox-toast").waitFor({ state: "visible" });
+    expect(await page.getByTestId("inbox-toast").textContent()).toContain("unblocked");
+
+    // Verify immediate commit & unblocked agent task in backend
+    const doneConcept = await agentClient.readConcept(approvalTask.id);
+    expect(doneConcept.task?.state).toBe("done");
+    expect(doneConcept.task?.result).toBe("Approved — proceed");
+
+    const agentTasksAfter = await agentClient.listTasks({ assignee: "agent:kowal" });
+    const unblockedParent = agentTasksAfter.tasks.find((t) => t.id === agentTask.id);
+    expect(unblockedParent?.state).toBe("open");
+    expect(unblockedParent?.ready).toBe(true);
+
+    const agentInbox = await agentClient.inbox({ since: cursorBefore });
+    expect(
+      agentInbox.events.some((ev) => ev.kind === "task.done" && ev.concept_id === approvalTask.id),
+    ).toBe(true);
+    expect(
+      agentInbox.events.some(
+        (ev) => ev.kind === "task.unblocked" && ev.concept_id === agentTask.id,
+      ),
+    ).toBe(true);
+
+    // 4. Deep-link /inbox?task=<shortId> hoists target question task to position 0
+    const shortQId = questionTask.id.replace(/^tasks\//, "");
+    await page.goto(`${server.url}/inbox?task=${encodeURIComponent(shortQId)}&as=human:owner`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
+    const hoistedCard = page.getByTestId("inbox-card").first();
+    await hoistedCard.waitFor({ state: "visible" });
+    expect(await hoistedCard.getAttribute("data-task-id")).toBe(questionTask.id);
+    await hoistedCard.getByTestId("from-notification-badge").waitFor({ state: "visible" });
+    expect((await hoistedCard.boundingBox())?.y ?? 999).toBeLessThan(260);
+    await assertVisualInvariants(page, true);
+
+    // 5. Desktop 1440x900 view with 2-column right context rail and keyboard shortcuts
+    const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => desktopCtx.close());
+    const desktopPage = await desktopCtx.newPage();
+    desktopPage.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    desktopPage.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await desktopPage.goto(`${server.url}/tasks?as=human:owner`, { waitUntil: "domcontentloaded" });
+    await desktopPage.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({
+      state: "visible",
+    });
+    await desktopPage.locator(".inbox-context-rail").waitFor({ state: "visible" });
+    await desktopPage.getByText("Selected context").waitFor({ state: "visible" });
+    await desktopPage.getByText("Keyboard shortcuts").waitFor({ state: "visible" });
+    await assertVisualInvariants(desktopPage, false);
+
+    // Keyboard shortcut 'r' opens inline composer, 'Escape' closes it
+    await desktopPage.keyboard.press("r");
+    await desktopPage.getByTestId("inbox-reply-composer").first().waitFor({ state: "visible" });
+    await desktopPage.keyboard.press("Escape");
+    await desktopPage.getByTestId("inbox-reply-composer").first().waitFor({ state: "detached" });
+    expect(await desktopPage.getByTestId("inbox-reply-composer").count()).toBe(0);
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 90_000);
 });

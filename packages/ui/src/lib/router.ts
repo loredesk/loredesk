@@ -45,8 +45,23 @@ export function parseRoute(pathname: string, search: string): Route {
   const clean = pathname.replace(/\/+$/, "") || "/";
 
   if (clean === "/tasks") {
-    const selected = params.get("selected") ?? undefined;
+    const selected = (params.get("selected") ?? params.get("task") ?? "").trim() || undefined;
     return selected ? { page: "tasks", selected } : { page: "tasks" };
+  }
+
+  if (clean.startsWith("/tasks/")) {
+    const id = decodeSegments(clean.slice("/tasks/".length)).trim();
+    return id !== "" ? { page: "tasks", selected: id } : { page: "tasks" };
+  }
+
+  if (clean === "/inbox") {
+    const selected = (params.get("task") ?? params.get("selected") ?? "").trim() || undefined;
+    return selected ? { page: "tasks", selected } : { page: "tasks" };
+  }
+
+  if (clean.startsWith("/inbox/")) {
+    const id = decodeSegments(clean.slice("/inbox/".length)).trim();
+    return id !== "" ? { page: "tasks", selected: id } : { page: "tasks" };
   }
 
   if (clean === "/projects") {
@@ -118,6 +133,10 @@ export function projectHref(projectId: string): string {
 
 export function tasksHref(selectedTaskId?: string): string {
   return selectedTaskId ? `/tasks?selected=${encodeURIComponent(selectedTaskId)}` : "/tasks";
+}
+
+export function inboxHref(selectedTaskId?: string): string {
+  return selectedTaskId ? `/inbox?task=${encodeURIComponent(selectedTaskId)}` : "/inbox";
 }
 
 export function sleepHref(): string {
