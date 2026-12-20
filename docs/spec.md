@@ -402,13 +402,15 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 - Op limits per sleep (`--sleep-max-ops`, default `200`, recorded on each `sleeps` row when the sleep begins); the sleep lease expires and auto-aborts (`sleep.aborted`, `SLEEP_NOT_RUNNING`) if the agent dies mid-way — both lazily on the next sleep call and actively on every scheduler tick.
 - Normal writes during sleep are allowed. If a staged op touches a concept that changed meanwhile, that op is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal), and the rest commits together in that same single change.
 
-**How weights are used.** Current-state search orders results by base Reciprocal Rank Fusion (`k = 60`) score descending and uses salience, recency, and usage **strictly as a tie-breaker** within equal-score groups (`|a - b| <= RANK_SCORE_TIE_EPSILON × max(|a|, |b|)` with `RANK_SCORE_TIE_EPSILON = 1e-12`), followed by deterministic `id` ascending. Reported hit `score` values stay equal to the base RRF score; scores are never multiplied across distinct lexical ranks. Guarantee: if `base(A) > base(B)` (beyond floating-point tolerance), `A` always precedes `B` regardless of salience, recency, or usage. The tie-breaker boost and ordering (`rankBoost`, `sortRanked`) are pure, engine-agnostic functions in `packages/core/src/search/ranking.ts` computed from `concept_stats` and `concepts.updated_at`:
-- **Salience factor:** `1 + SALIENCE_WEIGHT × (clamp01(salience) - 0.5) × 2` (`SALIENCE_WEIGHT = 0.08`, range `[0.92, 1.08]`, neutral `1.0` at default `salience = 0.5`).
-- **Recency factor:** exponential decay over age of `max(updated_at, last_read_at)` with half-life `RECENCY_HALF_LIFE_DAYS = 30`, mapped to `1 + RECENCY_WEIGHT × (decay - 0.5) × 2` (`RECENCY_WEIGHT = 0.05`, range `[0.95, 1.05]`, neutral `1.0` at 30 days or when timestamps are absent).
-- **Usage factor:** `1 + USAGE_WEIGHT × min(1, log1p(reads) / log1p(USAGE_SATURATION_READS))` (`USAGE_WEIGHT = 0.06`, `USAGE_SATURATION_READS = 50`, range `[1.00, 1.06]`, neutral `1.0` when `reads = 0`).
-- **Combined tie-breaker boost:** `clamp(salienceFactor × recencyFactor × usageFactor, RANK_BOOST_MIN, RANK_BOOST_MAX)` in the reachable range `[0.874, 1.15]` (`RANK_BOOST_MIN = 0.874 = 0.92 × 0.95 × 1`, `RANK_BOOST_MAX = 1.15` clamping raw max `1.08 × 1.05 × 1.06 = 1.20204`). Order differs from v0.1 only among results with equal base RRF scores (including when concepts have different ages at default salience and zero reads).
-- **Public-read draft fallbacks:** when a concept's live revision is a draft and anonymous `public-read` search falls back to its last published revision, current `concept_stats` are not read: fallback concepts use neutral salience (`0.5`), neutral usage (`reads = 0`, no `last_read_at`), and recency from the published revision's timestamp, so private draft reads and unversioned salience never shift public search order.
-- **`as_of` searches:** use neutral boost (`1.0`) because `concept_stats` are operational and not historically versioned, keeping historical `as_of` search ordering unchanged from v0.1.
+**How weights are used.** Current-state `search` and `orient` rank concepts with a pure, engine-agnostic blended ranking model in `packages/core/src/search/ranking.ts` (`evaluateConceptRanking`, `blendSearchScore`, `sortBlendedRanked`) combining hybrid RRF (`k = 60`) relevance with freshness, composite salience, confidence/verification state, and a staleness penalty. Weights are configurable via `DeskOptions.ranking` (or per-query `SearchOptions.rankingWeights`) with sane defaults (`DEFAULT_RANKING_WEIGHTS`: `relevance: 0.65`, `freshness: 0.12`, `salience: 0.11`, `confidence: 0.12`, `stalePenalty: 0.15`, `freshnessHalfLifeDays: 30`, `staleAfterDays: 30`):
+- **Verification (`verified_at`):** explicit `extra.verified === false` clears verification; valid `extra.verified_at` is used verbatim; `extra.verified === true` uses `updated_at`; otherwise a `published` concept authored by `human:*` without `unverified`, `needs-confirmation`, or `needs-review` tags (case-insensitive) resolves `verified_at = updated_at`.
+- **Freshness (`[0, 1]`):** exponential half-life decay (`0.5 ** (ageDays / freshnessHalfLifeDays)`) around `max(verified_at, updated_at)` (falling back to `last_read_at`, or `0.5` when timestamps are absent).
+- **Composite salience (`[0, 1]`):** `0.4 × baseSalience + 0.2 × linkSignal + 0.2 × usageSignal + 0.2 × typeSignal`, where `baseSalience = clamp01(concept_stats.salience, 0.5)`, `linkSignal = min(1, log1p(visibleLinks) / log1p(10))` counts visible inbound + outbound non-self links (ACL-filtered and draft-isolated), `usageSignal = min(1, log1p(reads) / log1p(50))`, and `typeSignal` weights `decision` (`1.0`) > `policy`/`architecture`/`adr`/`spec` (`0.7`) > other types (`0.4`).
+- **Confidence (`[0, 1]`):** honours explicit `extra.confidence` (number clamped to `[0, 1]`, or `"high"` = `0.95`, `"medium"` = `0.6`, `"low"` = `0.2`); otherwise `draft` = `0.25`, verified (`verified_at` set) = `1.0`, unverified published = `0.45`; capped at `0.35` when `extra.verified === false` or tagged `unverified`/`needs-confirmation`/`needs-review`.
+- **Explicit cues (`stale`, `needs_confirmation`, `verified_at`):** `stale` is `true` when `extra.stale === true`, tagged `stale`, or `age(max(verified_at, updated_at)) > staleAfterDays`. `needs_confirmation` is `true` when `extra.needs_confirmation === true`, `extra.verified === false`, tagged `unverified`/`needs-confirmation`/`needs-review`, `status === "draft"`, `confidence < 0.5`, or `stale`.
+- **Blended search score:** `multiplier = max(0.5, normRelevance + normSignal × 2 - (stale ? stalePenalty : 0))`, where `normRelevance = relevance / totalWeight` and `normSignal = (freshness × freshnessWeight + salience × salienceWeight + confidence × confidenceWeight) / totalWeight`. Current-state hits are ordered by `blendedScore = baseRRF × multiplier` descending (breaking floating-point ties within `RANK_SCORE_TIE_EPSILON = 1e-12` by `baseScore` descending then `id` ascending) and expose `stale`, `needs_confirmation`, and optional `verified_at`. Passing `applyRankingBoost: false` keeps neutral base RRF order and scores while still emitting cues.
+- **Public-read draft fallbacks:** when a concept's live revision is a draft and anonymous `public-read` search or `orient` falls back to its last published revision, current `concept_stats`, live `links`, and live draft `extra` are never read: fallback concepts are evaluated strictly from the published fallback revision's state (`type`, `status`, `author`, `tags`, `extra`, `updatedAt = fallback.at`) with neutral salience (`0.5`), `reads = 0`, `linkCount = 0`, and no `last_read_at`. Live published concepts in `public-read` mode also exclude links to/from draft concepts.
+- **`as_of` searches:** keep neutral base RRF ordering and scores and omit `stale`, `needs_confirmation`, and `verified_at` because operational stats and live links are not historically versioned.
 - **Link weights in expansion:** current-state `read(with_backlinks)` (including anonymous `public-read`, which continues to exclude drafts) orders `backlinks` by link weight descending (using `MAX(weight)` per source, default `0.5`; for published fallback revisions whose live version is a draft, reconstructing the pre-draft weight from `change_meta` — `before_weight` of the earliest `kind = 'link'` row at or after the source entered draft state if any exists — otherwise `link_meta`, live `links`, or default `0.5`) then source `id` ascending (`as_of` backlinks remain alphabetical). `task_claim` orders expanded `context` concepts (capped at 10) by outgoing link weight descending (default `0.5`) then body link order. Agents see better knowledge first, without anyone hand-curating it.
 
 **OKF stays clean.** Relationships are still plain Markdown links in the body, as OKF requires. `merged_into` is exported in the `loredesk:` frontmatter namespace that other OKF tools ignore (OKF export of salience and link weights/kinds in `loredesk:` is on the roadmap and not part of v0.2.0).
@@ -809,7 +811,19 @@ Start here. Progressive disclosure, like OKF `index.md`.
   waiting_on: WaitingOnTask[],       // my blocked tasks and their open blockers
   inbox_cursor: number,
   recent_changes: { id: string; title: string; at: string; author: string }[],
+  key_concepts?: OrientKeyConcept[],      // top visible knowledge concepts ranked by freshness, salience & confidence
   getting_started?: OrientGettingStarted  // omitted once >= 1 agent AND >= 1 knowledge concept exist
+}
+
+type OrientKeyConcept = {
+  id: string;
+  type: string;
+  title?: string;
+  updated_at: string;
+  score: number;                          // composite signalScore in [0, 1]
+  stale: boolean;
+  needs_confirmation: boolean;
+  verified_at?: string;
 }
 
 type BlockerSummary = {
@@ -849,6 +863,8 @@ type OrientGettingStarted = {
 
 `my_open_tasks` is unchanged (open or claimed tasks assigned to or leased by the caller). `waiting_on` lists the actor's `blocked` tasks (assigned to the actor, leased by the actor, or unassigned tasks blocked by an unfinished task the actor created), each with its open (not `done` or `cancelled`) blockers across `blocks`, `depends_on`, and unfinished subtasks, deduplicated and ordered deterministically. Blockers unreadable under path-prefix ACL are omitted completely; anonymous `public-read` calls return `waiting_on: []`.
 
+`key_concepts` surfaces up to 10 (`ORIENT_KEY_CONCEPTS_LIMIT`) visible non-archived knowledge concepts (`type NOT IN ('Task', 'Project')`) ranked by `signalScore` descending (combining freshness, composite salience, confidence, and staleness penalty), then `updated_at` descending, then `id` ascending, with explicit `stale`, `needs_confirmation`, and optional `verified_at` cues. Under path-prefix ACL, both concepts and link counts are strictly ACL-filtered so hidden concepts never appear or shift scores. Anonymous `public-read` calls include only published knowledge concepts and readable published fallback revisions (using neutral fallback stats and `linkCount = 0`).
+
 **First-run `getting_started` (zero-noise rule):** `getting_started` is included **only** while `!(connected_agents > 0 && total_concepts > 0)`. Once a desk has at least one registered agent actor (`kind = 'agent'`) and at least one visible non-archived knowledge concept (`type NOT IN ('Task', 'Project')`), the `getting_started` key is omitted completely so mature desks carry zero extra payload. When `connected_agents === 0`, `next_step` recommends `connect_agent` (`npx loredesk connect`); when `connected_agents > 0 && total_concepts === 0`, `next_step` recommends `import_docs` (`npx loredesk import --from markdown ./docs`). Under path-prefix ACL, `total_concepts` and `imported_docs` count only concepts readable by the caller. Anonymous `public-read` calls (`publicRead.orient()`) **never** return `getting_started`.
 
 **Web UI first-run onboarding:** When signed in (local or token mode) and not dismissed (`localStorage["loredesk.onboarding.dismissed"]`), the Knowledge home view (`/`) maps `orient.getting_started` into four states:
@@ -861,7 +877,7 @@ While onboarding is active (`!readOnly && !dismissed && orient.getting_started`)
 
 ### `search`
 
-The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion (`k = 60`), so inflected languages like Polish and typos still match. Title and description weigh more than body. Current-state search orders by the fused RRF score and uses the bounded salience × recency × usage boost (`[0.874, 1.15]`) only to break ties between equal scores (see *How weights are used* above); `as_of` searches use a neutral boost (`1.0`).
+The way into knowledge (while `orient` is the way into work). Lexical search over two indexes, whole words and trigrams, fused with Reciprocal Rank Fusion (`k = 60`), so inflected languages like Polish and typos still match. Title and description weigh more than body. Current-state search blends the fused RRF score with freshness, composite salience, confidence, and staleness signals (see *How weights are used* above) and returns explicit `stale`, `needs_confirmation`, and optional `verified_at` cues on each hit; `as_of` searches keep neutral base RRF ordering and omit current-state cues.
 
 **Optional hybrid vector search (off by default).** Pure TypeScript with zero native dependencies and no separate vector database. Enable by setting `LOREDESK_EMBEDDING_API_KEY` (OpenAI-compatible `/embeddings` endpoint, default `text-embedding-3-small`), or both `LOREDESK_EMBEDDING_BASE_URL` (HTTPS, or `http://` strictly on loopback hosts for local Ollama/vLLM/LM Studio) and `LOREDESK_EMBEDDING_MODEL`, with optional `LOREDESK_EMBEDDING_DIMENSIONS` and `LOREDESK_EMBEDDING_TIMEOUT_MS`. Little-endian IEEE 754 float32 embeddings and SHA-256 `content_hash` values are stored in `concept_vectors` (`BLOB` on SQLite, `BYTEA` on PostgreSQL; deleted transactionally when concepts are deleted), kept fresh in the background after committed writes, and backfilled on demand via `loredesk embed [--force] [--limit <n>]`. When enabled, the cosine-similarity retriever enforces identical SQL filters and ACL visibility checks before scoring, joins the same RRF (`k = 60`) fusion, and fails open to lexical search on any provider error or invalid vector.
 
@@ -871,7 +887,8 @@ The way into knowledge (while `orient` is the way into work). Lexical search ove
   include_drafts?: boolean; limit?: number /* default 10, max 50 */ }
 // output
 { hits: { id: string; type: string; title?: string; description?: string;
-          snippet: string; score: number }[] }
+          snippet: string; score: number;
+          stale?: boolean; needs_confirmation?: boolean; verified_at?: string }[] }
 ```
 
 ### `read`

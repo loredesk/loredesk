@@ -2194,4 +2194,76 @@ describe("REST API contract tests", () => {
     });
     expect(docsOnlyOrient.getting_started?.next_step.id).toBe("connect_agent");
   });
+
+  it("exposes stale, needs_confirmation, verified_at cues in REST search & orient and enforces ACL (Issue #156)", async () => {
+    const clock = createFakeClock("2026-09-01T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { name: "Owner" });
+    await desk.actors.addActor("agent:notes", { name: "Notes Bot" });
+    const scopedActor = await desk.actors.addActor("agent:scoped", {
+      name: "Scoped Bot",
+      withToken: true,
+    });
+    await desk.acl.set("agent:scoped", "", "none");
+    await desk.acl.set("agent:scoped", "pub/", "read");
+
+    await desk.changes.write("agent:notes", {
+      id: "pub/old-sla-note",
+      type: "Note",
+      title: "Support SLA target",
+      description: "Legacy support SLA target note",
+      body: "Support SLA target is 72 hours for standard tickets.",
+    });
+
+    clock.set("2026-12-01T10:00:00.000Z");
+    await desk.changes.write("human:owner", {
+      id: "pub/new-sla-decision",
+      type: "Decision",
+      title: "Support SLA decision",
+      description: "Approved support SLA target",
+      body: "Support SLA target is 4 hours for enterprise and 24 hours for standard tickets.",
+    });
+    await desk.changes.write("human:owner", {
+      id: "secret/sla-internal",
+      type: "Decision",
+      title: "Internal SLA escalation",
+      body: "Hidden SLA escalation referencing [Old SLA](../pub/old-sla-note.md).",
+    });
+
+    const app = createApp({ desk, authMode: "token" });
+
+    // REST search validates against SearchOutputSchema, orders verified recent decision #1, and enforces ACL
+    const searchRes = await req(app, "GET", "/api/v1/search?q=support+sla+target", {
+      token: scopedActor.token as string,
+    });
+    expect(searchRes.status).toBe(200);
+    const searchOut = SearchOutputSchema.parse(await searchRes.json());
+    expect(searchOut.hits.map((h) => h.id)).toEqual(["pub/new-sla-decision", "pub/old-sla-note"]);
+    expect(searchOut.hits[0]?.stale).toBe(false);
+    expect(searchOut.hits[0]?.needs_confirmation).toBe(false);
+    expect(searchOut.hits[0]?.verified_at).toBe("2026-12-01T10:00:00.000Z");
+    expect(searchOut.hits[1]?.stale).toBe(true);
+    expect(searchOut.hits[1]?.needs_confirmation).toBe(true);
+    expect(searchOut.hits[1]?.verified_at).toBeUndefined();
+
+    // REST orient validates against OrientOutputSchema, returns key_concepts with cues, and enforces ACL
+    const orientRes = await req(app, "GET", "/api/v1/orient", {
+      token: scopedActor.token as string,
+    });
+    expect(orientRes.status).toBe(200);
+    const orientOut = OrientOutputSchema.parse(await orientRes.json());
+    expect(orientOut.key_concepts?.map((k) => k.id)).toEqual([
+      "pub/new-sla-decision",
+      "pub/old-sla-note",
+    ]);
+    expect(orientOut.key_concepts?.[0]?.stale).toBe(false);
+    expect(orientOut.key_concepts?.[0]?.needs_confirmation).toBe(false);
+    expect(orientOut.key_concepts?.[0]?.verified_at).toBe("2026-12-01T10:00:00.000Z");
+    expect(orientOut.key_concepts?.[1]?.stale).toBe(true);
+    expect(orientOut.key_concepts?.[1]?.needs_confirmation).toBe(true);
+    expect(orientOut.key_concepts?.[1]?.verified_at).toBeUndefined();
+  });
 });

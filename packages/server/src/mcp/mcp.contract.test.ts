@@ -59,9 +59,14 @@ async function callErr(client: Client, name: string, args: Record<string, unknow
 async function connectInMemory(
   desk: ReturnType<typeof createDesk>,
   actor: string,
+  options: { authenticated?: boolean } = {},
 ): Promise<{ client: Client; close: () => Promise<void> }> {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const server = createMcpServer({ desk, actor });
+  const server = createMcpServer({
+    desk,
+    actor,
+    ...(options.authenticated !== undefined ? { authenticated: options.authenticated } : {}),
+  });
   const client = new Client({ name: "contract-test", version: "0.1.0" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
   return {
@@ -1942,5 +1947,75 @@ describe("MCP contract tests", () => {
     expect("getting_started" in parsedMature).toBe(false);
     const validatedMature = TOOL_CONTRACTS.orient.output.parse(parsedMature);
     expect(validatedMature.getting_started).toBeUndefined();
+  });
+
+  it("exposes stale, needs_confirmation, and verified_at cues in MCP search & orient and enforces ACL (Issue #156)", async () => {
+    const clock = createFakeClock("2026-09-01T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { name: "Owner" });
+    await desk.actors.addActor("agent:notes", { name: "Notes Bot" });
+    await desk.actors.addActor("agent:scoped", { name: "Scoped Bot" });
+    await desk.acl.set("agent:scoped", "", "none");
+    await desk.acl.set("agent:scoped", "pub/", "read");
+
+    // Older contradicting note (> 30 days stale)
+    await desk.changes.write("agent:notes", {
+      id: "pub/old-token-ttl",
+      type: "Note",
+      title: "Token expiry policy",
+      description: "Legacy token expiry notes",
+      body: "Token expiry policy sets session tokens to expire after 30 days.",
+    });
+
+    // Advance 90 days and write a verified recent decision + a hidden secret decision
+    clock.set("2026-12-01T10:00:00.000Z");
+    await desk.changes.write("human:owner", {
+      id: "pub/new-token-ttl",
+      type: "Decision",
+      title: "Token expiry decision",
+      description: "Updated token expiry standard",
+      body: "Token expiry is 12 hours for all interactive sessions.",
+    });
+    await desk.changes.write("human:owner", {
+      id: "secret/internal-token-ttl",
+      type: "Decision",
+      title: "Secret token expiry decision",
+      body: "Confidential token expiry override linking to [Old](../pub/old-token-ttl.md).",
+    });
+
+    const owner = await connectInMemory(desk, "human:owner", { authenticated: true });
+    const scoped = await connectInMemory(desk, "agent:scoped", { authenticated: true });
+    cleanups.push(() => owner.close());
+    cleanups.push(() => scoped.close());
+
+    // MCP search: verified recent decision outranks older contradicting note with explicit cues
+    const scopedSearch = await callOk(scoped.client, "search", { query: "token expiry policy" });
+    expect(scopedSearch.hits.map((h) => h.id)).toEqual(["pub/new-token-ttl", "pub/old-token-ttl"]);
+    expect(scopedSearch.hits[0]?.stale).toBe(false);
+    expect(scopedSearch.hits[0]?.needs_confirmation).toBe(false);
+    expect(scopedSearch.hits[0]?.verified_at).toBe("2026-12-01T10:00:00.000Z");
+    expect(scopedSearch.hits[1]?.stale).toBe(true);
+    expect(scopedSearch.hits[1]?.needs_confirmation).toBe(true);
+    expect(scopedSearch.hits[1]?.verified_at).toBeUndefined();
+
+    // MCP orient: key_concepts exposes ranked visible concepts with cues and excludes hidden concepts
+    const scopedOrient = await callOk(scoped.client, "orient", {});
+    expect(scopedOrient.key_concepts?.map((k) => k.id)).toEqual([
+      "pub/new-token-ttl",
+      "pub/old-token-ttl",
+    ]);
+    expect(scopedOrient.key_concepts?.[0]?.stale).toBe(false);
+    expect(scopedOrient.key_concepts?.[0]?.needs_confirmation).toBe(false);
+    expect(scopedOrient.key_concepts?.[0]?.verified_at).toBe("2026-12-01T10:00:00.000Z");
+    expect(scopedOrient.key_concepts?.[1]?.stale).toBe(true);
+    expect(scopedOrient.key_concepts?.[1]?.needs_confirmation).toBe(true);
+    expect(scopedOrient.key_concepts?.[1]?.verified_at).toBeUndefined();
+
+    // Unrestricted owner sees secret/internal-token-ttl in orient.key_concepts
+    const ownerOrient = await callOk(owner.client, "orient", {});
+    expect(ownerOrient.key_concepts?.map((k) => k.id)).toContain("secret/internal-token-ttl");
   });
 });

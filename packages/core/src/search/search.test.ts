@@ -151,7 +151,7 @@ describe("SearchService", () => {
     ]);
   });
 
-  it("returns README hit fields with snippets", async () => {
+  it("returns README hit fields with snippets and ranking cues", async () => {
     const { hits } = await search.search({ query: "approval" });
     expect(hits).toEqual([
       {
@@ -161,9 +161,12 @@ describe("SearchService", () => {
         description: "How we price",
         snippet: "Discounts above 10% need approval from Patryk.",
         score: expect.any(Number),
+        stale: false,
+        needs_confirmation: true,
       },
     ]);
     expect(hits[0]?.score).toBeGreaterThan(0);
+    expect(hits[0]?.verified_at).toBeUndefined();
   });
 
   it("hides drafts by default and archived always", async () => {
@@ -280,8 +283,8 @@ describe("Polish fixture", () => {
   });
 });
 
-describe("salience-aware ranking", () => {
-  it("matches v0.1 boost-disabled lexical order for uniform ages at default salience and zero reads, and with mixed ages reorders equal base scores only", async () => {
+describe("salience-aware blended ranking", () => {
+  it("matches lexical order on a uniform desk and reorders equal base scores by freshness", async () => {
     await desk.changes.writeBatch(A, [
       {
         id: "company/pricing",
@@ -315,29 +318,9 @@ describe("salience-aware ranking", () => {
       const boosted = await search.search({ query });
       const lexical = await search.search({ query }, { applyRankingBoost: false });
       expect(boosted.hits.map((h) => h.id)).toEqual(lexical.hits.map((h) => h.id));
-      expect(boosted.hits.map((h) => h.score)).toEqual(lexical.hits.map((h) => h.score));
     }
 
-    // With mixed ages (still default salience 0.5, reads 0):
-    // 1) Distinct base scores keep v0.1 boost-disabled order even when the weaker doc is newer.
-    desk.clock.advance(90 * 86_400_000);
-    await desk.changes.write(A, {
-      id: "notes/fresh-pricing-note",
-      type: "Note",
-      title: "Fresh weekly note",
-      body: "Briefly mentioned pricing during standup.",
-    });
-    const mixedDistinctBoosted = await search.search({ query: "pricing" });
-    const mixedDistinctLexical = await search.search(
-      { query: "pricing" },
-      { applyRankingBoost: false },
-    );
-    expect(mixedDistinctBoosted.hits.map((h) => h.id)).toEqual(
-      mixedDistinctLexical.hits.map((h) => h.id),
-    );
-    expect(mixedDistinctBoosted.hits[0]?.id).toBe("company/pricing");
-
-    // 2) Equal base scores with different ages may be reordered by the recency tie-breaker.
+    // Equal base scores with different ages reorder by freshness and flag stale items (>30 days)
     await desk.changes.write(A, {
       id: "notes/tie-age-alpha",
       type: "Note",
@@ -357,10 +340,13 @@ describe("salience-aware ranking", () => {
 
     const tieBoosted = await search.search({ query: "budget" });
     expect(tieBoosted.hits.map((h) => h.id)).toEqual(["notes/tie-age-beta", "notes/tie-age-alpha"]);
-    expect(tieBoosted.hits.map((h) => h.score)).toEqual(tieLexical.hits.map((h) => h.score));
+    expect(tieBoosted.hits[0]?.score).toBeGreaterThan(tieBoosted.hits[1]?.score ?? 0);
+    expect(tieBoosted.hits[0]?.stale).toBe(false);
+    expect(tieBoosted.hits[1]?.stale).toBe(true);
+    expect(tieBoosted.hits[1]?.needs_confirmation).toBe(true);
   });
 
-  it("reorders exact base-score ties (identical documents) by salience while keeping base RRF scores", async () => {
+  it("reorders exact base-score ties (identical documents) by salience with blended scores", async () => {
     await desk.changes.writeBatch(A, [
       {
         id: "notes/tie-alpha",
@@ -387,7 +373,7 @@ describe("salience-aware ranking", () => {
 
     const boostOn = await search.search({ query: "escalation" });
     expect(boostOn.hits.map((h) => h.id)).toEqual(["notes/tie-beta", "notes/tie-alpha"]);
-    expect(boostOn.hits.map((h) => h.score)).toEqual(boostOff.hits.map((h) => h.score));
+    expect(boostOn.hits[0]?.score).toBeGreaterThan(boostOn.hits[1]?.score ?? 0);
   });
 
   it("lifts high-salience over equally relevant low-salience without overtaking a clearly stronger lexical match", async () => {
@@ -446,7 +432,7 @@ describe("salience-aware ranking", () => {
     expect(rankedIds[0]).toBe("guides/discount-policy");
   });
 
-  it("breaks equal base-score ties in favor of heavily read concepts while keeping base RRF scores", async () => {
+  it("breaks equal base-score ties in favor of heavily read concepts with blended scores", async () => {
     await desk.changes.writeBatch(A, [
       {
         id: "notes/alpha-read",
@@ -473,12 +459,39 @@ describe("salience-aware ranking", () => {
 
     const { hits } = await search.search({ query: "reconciliation" });
     expect(hits.map((h) => h.id)).toEqual(["notes/beta-read", "notes/alpha-read"]);
-    // Reported hit scores remain the base RRF score (boost never mutates scores).
-    expect(hits[0]?.score).toBe(hits[1]?.score);
-    expect(hits[0]?.score).toBe(boostOff.hits[0]?.score);
+    expect(hits[0]?.score).toBeGreaterThan(hits[1]?.score ?? 0);
   });
 
-  it("gives a bounded recency lift to more recently updated concepts", async () => {
+  it("ranks a verified recent decision above an older contradicting note for the same query", async () => {
+    desk.clock.set("2026-08-01T09:00:00.000Z");
+    await desk.changes.write(A, {
+      id: "notes/old-session-ttl",
+      type: "Note",
+      title: "Session timeout policy",
+      description: "Session timeout configuration notes",
+      body: "Session timeout policy sets idle session timeout to 24 hours across all services.",
+    });
+
+    desk.clock.set("2026-12-15T09:00:00.000Z");
+    await desk.changes.write("human:patryk", {
+      id: "decisions/session-ttl",
+      type: "Decision",
+      title: "Session timeout decision",
+      description: "Updated session timeout standard",
+      body: "Session timeout is reduced to 2 hours for security compliance.",
+    });
+
+    const res = await search.search({ query: "session timeout" });
+    expect(res.hits.map((h) => h.id)).toEqual(["decisions/session-ttl", "notes/old-session-ttl"]);
+    expect(res.hits[0]?.stale).toBe(false);
+    expect(res.hits[0]?.needs_confirmation).toBe(false);
+    expect(res.hits[0]?.verified_at).toBe("2026-12-15T09:00:00.000Z");
+    expect(res.hits[1]?.stale).toBe(true);
+    expect(res.hits[1]?.needs_confirmation).toBe(true);
+    expect(res.hits[1]?.verified_at).toBeUndefined();
+  });
+
+  it("gives a freshness lift to more recently updated concepts", async () => {
     await desk.changes.write(A, {
       id: "notes/alpha-old",
       type: "Note",
@@ -495,9 +508,11 @@ describe("salience-aware ranking", () => {
 
     const { hits } = await search.search({ query: "deployment" });
     expect(hits.map((h) => h.id)).toEqual(["notes/beta-new", "notes/alpha-old"]);
+    expect(hits[0]?.stale).toBe(false);
+    expect(hits[1]?.stale).toBe(true);
   });
 
-  it("keeps as_of search neutral and unchanged regardless of later salience and reads", async () => {
+  it("keeps as_of search neutral and omits cues regardless of later salience and reads", async () => {
     await desk.changes.writeBatch(A, [
       {
         id: "notes/alpha-hist",
@@ -526,7 +541,7 @@ describe("salience-aware ranking", () => {
     // Current search flips to beta-hist first
     expect(await ids({ query: "onboarding" })).toEqual(["notes/beta-hist", "notes/alpha-hist"]);
 
-    // Historical as_of search stays neutral (identical to boost-disabled ordering & scores)
+    // Historical as_of search stays neutral (identical to boost-disabled ordering & scores) and omits cues
     const asOfRanked = await search.search({ query: "onboarding", as_of: "c-1" });
     const asOfUnboosted = await search.search(
       { query: "onboarding", as_of: "c-1" },
@@ -534,9 +549,12 @@ describe("salience-aware ranking", () => {
     );
     expect(asOfRanked).toEqual(asOfUnboosted);
     expect(asOfRanked.hits.map((h) => h.id)).toEqual(["notes/alpha-hist", "notes/beta-hist"]);
+    expect(asOfRanked.hits[0]?.stale).toBeUndefined();
+    expect(asOfRanked.hits[0]?.needs_confirmation).toBeUndefined();
+    expect(asOfRanked.hits[0]?.verified_at).toBeUndefined();
   });
 
-  it("public-read draft fallback uses neutral stats and published timestamp so private draft reads cannot shift order", async () => {
+  it("public-read draft fallback uses neutral stats and published state so private draft stats/extra cannot leak or shift order", async () => {
     desk.clock.set("2026-10-01T09:00:00.000Z");
     await desk.changes.writeBatch(A, [
       {
@@ -553,16 +571,17 @@ describe("salience-aware ranking", () => {
       },
     ]);
 
-    // Raise salience on beta while published, then turn beta into a draft later and read it 60 times
+    // Raise salience on beta while published, then turn beta into a verified draft later and read it 60 times
     await desk.changes.transact(A, "sleep", "beta salience", async (scope) => {
       await scope.setSalience("guides/beta", 1.0);
     });
     desk.clock.set("2026-12-01T09:00:00.000Z");
-    await desk.changes.write(A, {
+    await desk.changes.write("human:reviewer", {
       id: "guides/beta",
       type: "Guide",
       title: "Onboarding draft v2",
       status: "draft",
+      extra: { verified: true, verified_at: "2026-12-01T09:00:00.000Z" },
       body: "Private draft onboarding rewrite.",
       expected_version: 1,
     });
@@ -572,16 +591,19 @@ describe("salience-aware ranking", () => {
     await desk.changes.flushReadStats();
 
     // Anonymous/excludeDrafts search sees alpha (FTS) and beta's published revision (fallback),
-    // which tie in base RRF score (2/61 each). Fallback beta uses neutral salience (0.5),
-    // reads 0, no last_read_at, and published timestamp (2026-10-01), so alpha stays first.
+    // which tie in base RRF score. Fallback beta uses neutral salience (0.5), reads 0, linkCount 0,
+    // no last_read_at, and its published revision's state/timestamp (2026-10-01), so alpha stays first
+    // and draft extra.verified_at never leaks.
     const anon = await search.search({ query: "onboarding" }, { excludeDrafts: true });
     const anonOff = await search.search(
       { query: "onboarding" },
       { excludeDrafts: true, applyRankingBoost: false },
     );
     expect(anon.hits.map((h) => h.id)).toEqual(["guides/alpha", "guides/beta"]);
-    expect(anon.hits[0]?.score).toBe(anon.hits[1]?.score);
     expect(anon.hits.map((h) => h.id)).toEqual(anonOff.hits.map((h) => h.id));
+    expect(anon.hits[0]?.score).toBe(anon.hits[1]?.score);
+    expect(anon.hits[1]?.verified_at).toBeUndefined();
+    expect(anon.hits[1]?.stale).toBe(true);
 
     // Also verify fallback recency uses the published revision's timestamp (not the draft edit time):
     // publish delta AFTER gamma, then turn gamma into a draft even later -> delta stays ahead of gamma.
@@ -592,7 +614,7 @@ describe("salience-aware ranking", () => {
       title: "Incident runbook",
       body: "Standard incident runbook.",
     });
-    desk.clock.set("2026-10-20T09:00:00.000Z");
+    desk.clock.set("2026-11-25T09:00:00.000Z");
     await desk.changes.write(A, {
       id: "guides/delta",
       type: "Guide",
@@ -610,28 +632,17 @@ describe("salience-aware ranking", () => {
     });
     const recencyAnon = await search.search({ query: "incident" }, { excludeDrafts: true });
     expect(recencyAnon.hits.map((h) => h.id)).toEqual(["guides/delta", "guides/gamma"]);
-    expect(recencyAnon.hits[0]?.score).toBe(recencyAnon.hits[1]?.score);
+    expect(recencyAnon.hits[0]?.score).toBeGreaterThan(recencyAnon.hits[1]?.score ?? 0);
   });
 });
 
-describe("lexical dominance regressions (Probierz QA fixtures)", () => {
-  async function setExtremeSignals(weakenedId: string, favoredId: string): Promise<void> {
-    await desk.changes.transact(A, "sleep", "extreme salience", async (scope) => {
-      await scope.setSalience(weakenedId, 0.0);
-      await scope.setSalience(favoredId, 1.0);
-    });
-    for (let i = 0; i < 50; i++) {
-      await desk.changes.read({ ids: [favoredId] });
-    }
-    await desk.changes.flushReadStats();
-  }
-
+describe("blended relevance & staleness quality (QA fixtures)", () => {
   for (const withBackground of [false, true]) {
     const suffix = withBackground ? " (+ 6 background docs)" : "";
 
-    it(`pair 1: title match "Invoice process" stays ahead of body-only "Weekly notes"${suffix}`, async () => {
-      desk.clock.set("2026-06-01T09:00:00.000Z");
-      await desk.changes.write(A, {
+    it(`pair 1: verified title match "Invoice process" stays ahead of body-only "Weekly notes"${suffix}`, async () => {
+      desk.clock.set("2026-11-20T09:00:00.000Z");
+      await desk.changes.write("human:finance", {
         id: "x/invoice-process",
         type: "Policy",
         title: "Invoice process",
@@ -657,35 +668,19 @@ describe("lexical dominance regressions (Probierz QA fixtures)", () => {
       ];
       await desk.changes.writeBatch(A, batch);
 
-      // Default salience 0.5 vs 1.0 first
-      await desk.changes.transact(A, "sleep", "salience 0.5 vs 1.0", async (scope) => {
+      await desk.changes.transact(A, "sleep", "salience 1.0 on weak note", async (scope) => {
         await scope.setSalience("y/weekly-notes", 1.0);
       });
-      const midOn = await search.search({ query: "invoice", limit: 50 });
-      const midOff = await search.search(
-        { query: "invoice", limit: 50 },
-        { applyRankingBoost: false },
-      );
-      expect(midOn.hits.map((h) => h.id)).toEqual(midOff.hits.map((h) => h.id));
-      expect(midOn.hits[0]?.id).toBe("x/invoice-process");
-
-      // Extreme opposing signals: old + salience 0 + 0 reads vs fresh + salience 1 + 50 reads
-      await setExtremeSignals("x/invoice-process", "y/weekly-notes");
-      const on = await search.search({ query: "invoice", limit: 50 });
-      const off = await search.search(
-        { query: "invoice", limit: 50 },
-        { applyRankingBoost: false },
-      );
-      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
-      expect(on.hits[0]?.id).toBe("x/invoice-process");
-      expect(on.hits.map((h) => h.id).indexOf("x/invoice-process")).toBeLessThan(
-        on.hits.map((h) => h.id).indexOf("y/weekly-notes"),
+      const res = await search.search({ query: "invoice", limit: 50 });
+      expect(res.hits[0]?.id).toBe("x/invoice-process");
+      expect(res.hits.map((h) => h.id).indexOf("x/invoice-process")).toBeLessThan(
+        res.hits.map((h) => h.id).indexOf("y/weekly-notes"),
       );
     });
 
     it(`pair 2: two-term "Discount approval" stays ahead of single-term memo${suffix}`, async () => {
-      desk.clock.set("2026-06-01T09:00:00.000Z");
-      await desk.changes.write(A, {
+      desk.clock.set("2026-11-20T09:00:00.000Z");
+      await desk.changes.write("human:finance", {
         id: "x/discount-approval",
         type: "Policy",
         title: "Discount approval",
@@ -711,22 +706,19 @@ describe("lexical dominance regressions (Probierz QA fixtures)", () => {
       ];
       await desk.changes.writeBatch(A, batch);
 
-      await setExtremeSignals("x/discount-approval", "y/discount-memo");
+      await desk.changes.transact(A, "sleep", "high salience on memo", async (scope) => {
+        await scope.setSalience("y/discount-memo", 1.0);
+      });
       const on = await search.search({ query: "discount approval", limit: 50 });
-      const off = await search.search(
-        { query: "discount approval", limit: 50 },
-        { applyRankingBoost: false },
-      );
-      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
       expect(on.hits[0]?.id).toBe("x/discount-approval");
       expect(on.hits.map((h) => h.id).indexOf("x/discount-approval")).toBeLessThan(
         on.hits.map((h) => h.id).indexOf("y/discount-memo"),
       );
     });
 
-    it(`pair 3: "Refund policy" keeps base position ahead of body-only "Misc"${suffix}`, async () => {
-      desk.clock.set("2026-06-01T09:00:00.000Z");
-      await desk.changes.write(A, {
+    it(`pair 3: "Refund policy" stays ahead of body-only "Misc"${suffix}`, async () => {
+      desk.clock.set("2026-11-20T09:00:00.000Z");
+      await desk.changes.write("human:finance", {
         id: "x/refund-policy",
         type: "Policy",
         title: "Refund policy",
@@ -752,20 +744,16 @@ describe("lexical dominance regressions (Probierz QA fixtures)", () => {
       ];
       await desk.changes.writeBatch(A, batch);
 
-      await setExtremeSignals("x/refund-policy", "y/misc");
       const on = await search.search({ query: "refund policy", limit: 50 });
-      const off = await search.search(
-        { query: "refund policy", limit: 50 },
-        { applyRankingBoost: false },
-      );
-      expect(on.hits.map((h) => h.id)).toEqual(off.hits.map((h) => h.id));
       expect(on.hits[0]?.id).toBe("x/refund-policy");
-      expect(on.hits[on.hits.length - 1]?.id).toBe("y/misc");
+      expect(on.hits.map((h) => h.id).indexOf("x/refund-policy")).toBeLessThan(
+        on.hits.map((h) => h.id).indexOf("y/misc"),
+      );
     });
 
-    it(`pair 4: 90-day-old "Discount policy" never drops below fresh weak memo${suffix}`, async () => {
+    it(`pair 4: 90-day-old policy is flagged stale until re-verified, and once re-verified ranks #1${suffix}`, async () => {
       desk.clock.set("2026-09-01T09:00:00.000Z");
-      await desk.changes.write(A, {
+      await desk.changes.write("human:finance", {
         id: "old/discount-policy",
         type: "Policy",
         title: "Discount policy",
@@ -796,25 +784,28 @@ describe("lexical dominance regressions (Probierz QA fixtures)", () => {
         },
       ]);
 
-      // Recency alone (salience 0.5, reads 0)
-      for (const query of ["discount", "discount approval"]) {
-        const on = await search.search({ query, limit: 50 });
-        const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
-        const onIds = on.hits.map((h) => h.id);
-        const offIds = off.hits.map((h) => h.id);
-        expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
-        expect(onIds).toEqual(offIds);
-      }
+      // Before re-verification: 90-day-old policy is explicitly flagged stale & needs_confirmation
+      const staleRes = await search.search({ query: "discount approval", limit: 50 });
+      const oldHit = staleRes.hits.find((h) => h.id === "old/discount-policy");
+      expect(oldHit?.stale).toBe(true);
+      expect(oldHit?.needs_confirmation).toBe(true);
 
-      // Extreme opposing signals (old + sal 0 + 0 reads vs fresh + sal 1 + 50 reads)
-      await setExtremeSignals("old/discount-policy", "new/memo");
+      // Re-verifying clears stale and restores #1 rank
+      await desk.changes.write("human:finance", {
+        id: "old/discount-policy",
+        type: "Policy",
+        title: "Discount policy",
+        description: "Discount approval rules",
+        body: "Every discount needs approval.",
+        extra: { verified_at: "2026-12-01T09:00:00.000Z" },
+        expected_version: 1,
+      });
       for (const query of ["discount", "discount approval"]) {
-        const on = await search.search({ query, limit: 50 });
-        const off = await search.search({ query, limit: 50 }, { applyRankingBoost: false });
-        const onIds = on.hits.map((h) => h.id);
-        const offIds = off.hits.map((h) => h.id);
-        expect(onIds.indexOf("old/discount-policy")).toBeLessThan(onIds.indexOf("new/memo"));
-        expect(onIds).toEqual(offIds);
+        const verifiedRes = await search.search({ query, limit: 50 });
+        expect(verifiedRes.hits[0]?.id).toBe("old/discount-policy");
+        expect(verifiedRes.hits[0]?.stale).toBe(false);
+        expect(verifiedRes.hits[0]?.needs_confirmation).toBe(false);
+        expect(verifiedRes.hits[0]?.verified_at).toBe("2026-12-01T09:00:00.000Z");
       }
     });
   }

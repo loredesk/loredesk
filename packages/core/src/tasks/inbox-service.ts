@@ -1,6 +1,8 @@
 import {
+  ACL_SQL_MAX_RULES,
   type AclView,
   type AclVisibility,
+  aclReadableConceptSql,
   canReadTask,
   classifyChangesForAcl,
   createEventAclContext,
@@ -12,15 +14,18 @@ import {
 import type { Clock } from "../clock.js";
 import { ChangeService } from "../concepts/change-service.js";
 import { leaseLive } from "../concepts/structured.js";
+import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId } from "../ids.js";
+import { evaluateConceptRanking, type PartialRankingWeights } from "../search/ranking.js";
 import { jsonExtractText, likeInsensitive, stringPosition } from "../storage/dialect.js";
-import type { Storage } from "../storage/types.js";
+import type { SqlValue, Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "./lifecycle.js";
 import type { TaskStateName } from "./types.js";
 
 export const DEFAULT_INBOX_LIMIT = 50;
 export const MAX_INBOX_LIMIT = 200;
 export const RECENT_CHANGES = 10;
+export const ORIENT_KEY_CONCEPTS_LIMIT = 10;
 
 export interface InboxInput {
   /** Cursor from orient or a previous inbox call; events after it are returned. */
@@ -93,6 +98,17 @@ export interface OrientGettingStarted {
   next_step: OrientGettingStartedNextStep;
 }
 
+export interface OrientKeyConcept {
+  id: string;
+  type: string;
+  title?: string;
+  updated_at: string;
+  score: number;
+  stale: boolean;
+  needs_confirmation: boolean;
+  verified_at?: string;
+}
+
 export interface OrientResult {
   actor: string;
   sections: OrientSection[];
@@ -100,6 +116,7 @@ export interface OrientResult {
   waiting_on: WaitingOnTask[];
   inbox_cursor: number;
   recent_changes: { id: string; title: string; at: string; author: string }[];
+  key_concepts?: OrientKeyConcept[];
   getting_started?: OrientGettingStarted;
 }
 
@@ -324,6 +341,157 @@ async function findVisibleEventsHead(tx: Storage, eventCtx: EventAclContext): Pr
   }
 }
 
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw || raw === "[]") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseExtraJson(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+interface KeyConceptRow {
+  id: string;
+  type: string;
+  title: string | null;
+  status: ConceptStatus;
+  author: string | null;
+  tags: string;
+  extra: string;
+  updated_at: string;
+  salience: number | null;
+  reads: number | null;
+  last_read_at: string | null;
+  inbound_links?: number | string | null;
+  outbound_links?: number | string | null;
+}
+
+async function computeKeyConcepts(
+  tx: Storage,
+  now: string,
+  acl: AclView | null,
+  visibility: AclVisibility | undefined,
+  rankingWeights: PartialRankingWeights | undefined,
+): Promise<OrientKeyConcept[]> {
+  const useSqlAcl = acl === null || acl.rules.length <= ACL_SQL_MAX_RULES;
+  let rows: KeyConceptRow[];
+  let jsLinkCounts: Map<string, number> | undefined;
+
+  if (acl === null) {
+    rows = await tx.all<KeyConceptRow>(
+      `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+              s.salience, s.reads, s.last_read_at,
+              (SELECT COUNT(*) FROM links l WHERE l.dst = c.id AND l.src <> c.id) AS inbound_links,
+              (SELECT COUNT(*) FROM links l WHERE l.src = c.id AND l.dst <> c.id) AS outbound_links
+       FROM concepts c
+       LEFT JOIN concept_stats s ON s.concept_id = c.id
+       WHERE c.status <> 'archived' AND c.type NOT IN ('Task', 'Project')`,
+    );
+  } else if (useSqlAcl) {
+    const conceptAclSql = aclReadableConceptSql(acl, "c.id");
+    const srcAclSql = aclReadableConceptSql(acl, "l.src");
+    const dstAclSql = aclReadableConceptSql(acl, "l.dst");
+    const params: SqlValue[] = [...srcAclSql.params, ...dstAclSql.params, ...conceptAclSql.params];
+    rows = await tx.all<KeyConceptRow>(
+      `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+              s.salience, s.reads, s.last_read_at,
+              (SELECT COUNT(*) FROM links l WHERE l.dst = c.id AND l.src <> c.id AND (${srcAclSql.sql})) AS inbound_links,
+              (SELECT COUNT(*) FROM links l WHERE l.src = c.id AND l.dst <> c.id AND (${dstAclSql.sql})) AS outbound_links
+       FROM concepts c
+       LEFT JOIN concept_stats s ON s.concept_id = c.id
+       WHERE c.status <> 'archived' AND c.type NOT IN ('Task', 'Project')
+         AND (${conceptAclSql.sql})`,
+      params,
+    );
+  } else {
+    const [rawRows, linkRows] = await Promise.all([
+      tx.all<KeyConceptRow>(
+        `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+                s.salience, s.reads, s.last_read_at
+         FROM concepts c
+         LEFT JOIN concept_stats s ON s.concept_id = c.id
+         WHERE c.status <> 'archived' AND c.type NOT IN ('Task', 'Project')`,
+      ),
+      tx.all<{ src: string; dst: string }>("SELECT src, dst FROM links WHERE src <> dst"),
+    ]);
+    rows = rawRows;
+    jsLinkCounts = new Map<string, number>();
+    const visibleIds = new Set<string>();
+    for (const row of rows) {
+      if (!visibility || visibility.canReadId(row.id)) {
+        visibleIds.add(row.id);
+      }
+    }
+    for (const link of linkRows) {
+      if (visibleIds.has(link.dst) && (!visibility || visibility.canReadId(link.src))) {
+        jsLinkCounts.set(link.dst, (jsLinkCounts.get(link.dst) ?? 0) + 1);
+      }
+      if (visibleIds.has(link.src) && (!visibility || visibility.canReadId(link.dst))) {
+        jsLinkCounts.set(link.src, (jsLinkCounts.get(link.src) ?? 0) + 1);
+      }
+    }
+  }
+
+  const scored: { item: OrientKeyConcept; signalScore: number }[] = [];
+  for (const row of rows) {
+    if (visibility && !visibility.canReadId(row.id)) continue;
+    const linkCount =
+      jsLinkCounts !== undefined
+        ? (jsLinkCounts.get(row.id) ?? 0)
+        : Number(row.inbound_links ?? 0) + Number(row.outbound_links ?? 0);
+    const evaluation = evaluateConceptRanking(
+      {
+        type: row.type,
+        status: row.status,
+        author: row.author,
+        tags: parseTagsJson(row.tags),
+        extra: parseExtraJson(row.extra),
+        updatedAt: row.updated_at,
+        salience: row.salience,
+        reads: row.reads,
+        lastReadAt: row.last_read_at,
+        linkCount,
+        now,
+      },
+      rankingWeights,
+    );
+    const item: OrientKeyConcept = {
+      id: row.id,
+      type: row.type,
+      updated_at: row.updated_at,
+      score: Math.round(evaluation.signalScore * 1e6) / 1e6,
+      stale: evaluation.stale,
+      needs_confirmation: evaluation.needs_confirmation,
+    };
+    if (row.title !== null) item.title = row.title;
+    if (evaluation.verified_at !== undefined) item.verified_at = evaluation.verified_at;
+    scored.push({ item, signalScore: evaluation.signalScore });
+  }
+
+  scored.sort((a, b) => {
+    if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
+    if (b.item.updated_at !== a.item.updated_at) {
+      return a.item.updated_at < b.item.updated_at ? 1 : -1;
+    }
+    return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+  });
+
+  return scored.slice(0, ORIENT_KEY_CONCEPTS_LIMIT).map((entry) => entry.item);
+}
+
 /**
  * inbox and orient: read views over events, tasks and concepts.
  */
@@ -331,12 +499,21 @@ export class InboxService {
   readonly #storage: Storage;
   readonly #clock: Clock;
   readonly #changes: ChangeService;
+  readonly #rankingWeights?: PartialRankingWeights;
 
-  constructor(options: { storage: Storage; clock: Clock; changes?: ChangeService }) {
+  constructor(options: {
+    storage: Storage;
+    clock: Clock;
+    changes?: ChangeService;
+    rankingWeights?: PartialRankingWeights;
+  }) {
     this.#storage = options.storage;
     this.#clock = options.clock;
     this.#changes =
       options.changes ?? new ChangeService({ storage: options.storage, clock: options.clock });
+    if (options.rankingWeights !== undefined) {
+      this.#rankingWeights = options.rankingWeights;
+    }
   }
 
   /**
@@ -745,7 +922,10 @@ export class InboxService {
         return summary;
       });
 
-      const getting_started = await computeGettingStarted(tx, waiting_on.length, visibility);
+      const [getting_started, key_concepts] = await Promise.all([
+        computeGettingStarted(tx, waiting_on.length, visibility),
+        computeKeyConcepts(tx, now, acl, visibility, this.#rankingWeights),
+      ]);
 
       if (acl === null) {
         const head =
@@ -783,6 +963,7 @@ export class InboxService {
           waiting_on,
           inbox_cursor: head,
           recent_changes,
+          key_concepts,
         };
         if (getting_started !== undefined) {
           result.getting_started = getting_started;
@@ -850,6 +1031,7 @@ export class InboxService {
         waiting_on,
         inbox_cursor: head,
         recent_changes,
+        key_concepts,
       };
       if (getting_started !== undefined) {
         result.getting_started = getting_started;

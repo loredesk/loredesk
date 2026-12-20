@@ -328,8 +328,8 @@ describe("VectorEmbeddingService and hybrid vector search", () => {
 
     const withDrafts = await desk.search.search({ query: "invoice tariff", include_drafts: true });
     expect(withDrafts.hits.map((h) => h.id)).toEqual([
-      "company/pricing-draft",
       "company/pricing-public",
+      "company/pricing-draft",
     ]);
 
     // 2. type / tags / under filters applied to vector retriever

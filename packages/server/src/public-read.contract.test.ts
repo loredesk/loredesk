@@ -4172,14 +4172,26 @@ describe("public-read auth mode contract tests", () => {
     });
     cleanups.push(() => server.close());
 
-    // Anonymous REST search: identical alpha & beta tie in base RRF score (2/61);
-    // fallback beta uses neutral usage/salience and its published timestamp (2026-10-01),
-    // so private draft reads cannot push beta ahead of alpha.
+    // Anonymous REST search: identical alpha & beta tie in base RRF score;
+    // fallback beta uses neutral usage/salience, linkCount = 0, and its published timestamp
+    // (2026-10-01), so private draft reads/salience cannot push beta ahead of alpha (alpha has
+    // 1 visible outbound link so alpha.score >= beta.score).
     const searchRes = await fetch(`${server.url}/api/v1/search?q=onboarding`);
     expect(searchRes.status).toBe(200);
-    const searchJson = (await searchRes.json()) as { hits: { id: string; score: number }[] };
+    const searchJson = (await searchRes.json()) as {
+      hits: {
+        id: string;
+        score: number;
+        stale?: boolean;
+        needs_confirmation?: boolean;
+        verified_at?: string;
+      }[];
+    };
     expect(searchJson.hits.map((h) => h.id)).toEqual(["guides/alpha", "guides/beta"]);
-    expect(searchJson.hits[0]?.score).toBe(searchJson.hits[1]?.score);
+    expect(searchJson.hits[0]?.score).toBeGreaterThanOrEqual(searchJson.hits[1]?.score ?? 0);
+    expect(searchJson.hits[0]?.stale).toBe(true);
+    expect(searchJson.hits[1]?.stale).toBe(true);
+    expect(searchJson.hits[1]?.needs_confirmation).toBe(true);
 
     // Anonymous REST read(with_backlinks): fallback guides/beta prefers link_meta (0.9) over
     // live draft links (0.1), so it stays ahead of guides/mid (0.6) and guides/alpha (default 0.5).
@@ -4198,9 +4210,28 @@ describe("public-read auth mode contract tests", () => {
         name: "search",
         arguments: { query: "onboarding" },
       })) as ToolCallResult,
-    ) as { hits: { id: string; score: number }[] };
-    expect(mcpSearch.hits.map((h) => h.id)).toEqual(["guides/alpha", "guides/beta"]);
-    expect(mcpSearch.hits[0]?.score).toBe(mcpSearch.hits[1]?.score);
+    ) as {
+      hits: {
+        id: string;
+        score: number;
+        stale?: boolean;
+        needs_confirmation?: boolean;
+        verified_at?: string;
+      }[];
+    };
+    expect(mcpSearch.hits).toEqual(searchJson.hits);
+
+    // Anonymous orient exposes key_concepts for published + fallback concepts without leaking draft titles
+    const orientRes = await fetch(`${server.url}/api/v1/orient`);
+    expect(orientRes.status).toBe(200);
+    const orientJson = (await orientRes.json()) as {
+      key_concepts?: { id: string; title?: string; stale: boolean; needs_confirmation: boolean }[];
+    };
+    const orientBeta = orientJson.key_concepts?.find((k) => k.id === "guides/beta");
+    expect(orientBeta).toBeDefined();
+    expect(orientBeta?.title).not.toContain("draft rewrite");
+    expect(orientBeta?.stale).toBe(true);
+    expect(orientBeta?.needs_confirmation).toBe(true);
 
     const mcpRead = parseToolJson(
       (await anonClient.callTool({

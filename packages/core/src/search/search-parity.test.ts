@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createAclView } from "../acl/index.js";
+import { createDesk } from "../desk.js";
 import { createTestDesk, type TestDesk } from "../testing.js";
 import { escapeLikePattern, pgExactTsQuery, pgStemTsQuery } from "./query.js";
 import { SearchService } from "./search-service.js";
@@ -427,7 +429,7 @@ describe("cross-engine search ranking parity (golden corpus)", () => {
     ]);
   });
 
-  it("applies pure-TS salience tie-breaking identically on equal base RRF scores", async () => {
+  it("applies pure-TS blended salience ranking identically on equal base RRF scores", async () => {
     const lexical = await search.search({ query: "quaternion" }, { applyRankingBoost: false });
     expect(lexical.hits.map((h) => h.id)).toEqual(["parity/tie-alpha", "parity/tie-beta"]);
     expect(lexical.hits[0]?.score).toBe(lexical.hits[1]?.score);
@@ -439,10 +441,118 @@ describe("cross-engine search ranking parity (golden corpus)", () => {
 
     const boosted = await search.search({ query: "quaternion" });
     expect(boosted.hits.map((h) => h.id)).toEqual(["parity/tie-beta", "parity/tie-alpha"]);
-    expect(boosted.hits.map((h) => h.score)).toEqual(lexical.hits.map((h) => h.score));
+    expect(boosted.hits[0]?.score).toBeGreaterThan(boosted.hits[1]?.score ?? 0);
+    expect(boosted.hits[0]?.stale).toBe(false);
+    expect(boosted.hits[0]?.needs_confirmation).toBe(true);
 
-    // Historical as_of remains neutral regardless of later salience updates
+    // Historical as_of remains neutral and omits cues regardless of later salience updates
     const asOf = await search.search({ query: "quaternion", as_of: "c-1" });
     expect(asOf.hits.map((h) => h.id)).toEqual(["parity/tie-alpha", "parity/tie-beta"]);
+    expect(asOf.hits[0]?.stale).toBeUndefined();
+    expect(asOf.hits[0]?.needs_confirmation).toBeUndefined();
+    expect(asOf.hits[0]?.verified_at).toBeUndefined();
+  });
+
+  it("maintains SQLite/PostgreSQL parity for blended ranking, cues, ACL link isolation, and orient.key_concepts", async () => {
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    await fullDesk.actors.addActor("human:reviewer", { name: "Reviewer" });
+
+    // Older contradicting note (90 days ago)
+    desk.clock.set("2026-09-01T09:00:00.000Z");
+    await fullDesk.changes.write(ACTOR, {
+      id: "pub/old-retention-note",
+      type: "Note",
+      title: "Artifact retention policy",
+      description: "Artifact retention policy legacy note",
+      body: "Artifact retention policy keeps artifacts for 7 days.",
+    });
+
+    // Recent verified decision (today)
+    desk.clock.set("2026-12-01T09:00:00.000Z");
+    await fullDesk.changes.write("human:reviewer", {
+      id: "pub/new-retention-decision",
+      type: "Decision",
+      title: "Artifact retention decision",
+      description: "Updated artifact retention standard",
+      body: "Artifact retention is 30 days for audit compliance.",
+    });
+
+    // Two identical public notes: one receives links ONLY from secret/ concepts
+    await fullDesk.changes.writeBatch(ACTOR, [
+      {
+        id: "pub/link-alpha",
+        type: "Note",
+        title: "Photon calibration",
+        body: "Photon calibration reference.",
+      },
+      {
+        id: "pub/link-beta",
+        type: "Note",
+        title: "Photon calibration",
+        body: "Photon calibration reference.",
+      },
+      {
+        id: "secret/hub-1",
+        type: "Note",
+        title: "Hidden hub 1",
+        body: "Secret reference to [Beta](../pub/link-beta.md).",
+      },
+      {
+        id: "secret/hub-2",
+        type: "Note",
+        title: "Hidden hub 2",
+        body: "Another secret reference to [Beta](../pub/link-beta.md).",
+      },
+      {
+        id: "secret/hub-3",
+        type: "Note",
+        title: "Hidden hub 3",
+        body: "Third secret reference to [Beta](../pub/link-beta.md).",
+      },
+    ]);
+
+    // 1. Blended ranking puts verified recent decision ahead of older contradicting note
+    const res = await fullDesk.search.search({ query: "artifact retention policy", limit: 10 });
+    expect(res.hits.slice(0, 2).map((h) => h.id)).toEqual([
+      "pub/new-retention-decision",
+      "pub/old-retention-note",
+    ]);
+    expect(res.hits[0]?.stale).toBe(false);
+    expect(res.hits[0]?.needs_confirmation).toBe(false);
+    expect(res.hits[0]?.verified_at).toBe("2026-12-01T09:00:00.000Z");
+    expect(res.hits[1]?.stale).toBe(true);
+    expect(res.hits[1]?.needs_confirmation).toBe(true);
+    expect(res.hits[1]?.verified_at).toBeUndefined();
+
+    // 2. ACL link isolation: unrestricted caller sees link-beta boosted by 3 inbound links from secret/*
+    const unrestricted = await fullDesk.search.search({ query: "photon" });
+    expect(unrestricted.hits.map((h) => h.id)).toEqual(["pub/link-beta", "pub/link-alpha"]);
+    expect(unrestricted.hits[0]?.score).toBeGreaterThan(unrestricted.hits[1]?.score ?? 0);
+
+    // Scoped caller with secret/ = none sees 0 inbound links on link-beta -> exact tie broken by id ASC
+    const scopedAcl = createAclView("agent:scoped", [
+      { actor: "agent:scoped", prefix: "", access: "none" },
+      { actor: "agent:scoped", prefix: "pub/", access: "read" },
+    ]);
+    const scoped = await fullDesk.search.search({ query: "photon" }, { acl: scopedAcl });
+    expect(scoped.hits.map((h) => h.id)).toEqual(["pub/link-alpha", "pub/link-beta"]);
+    expect(scoped.hits[0]?.score).toBe(scoped.hits[1]?.score);
+
+    // 3. orient.key_concepts parity & ACL isolation
+    const orientScoped = await fullDesk.inbox.orient("agent:scoped", { acl: scopedAcl });
+    const scopedKeys = orientScoped.key_concepts ?? [];
+    expect(scopedKeys.length).toBeGreaterThan(0);
+    expect(scopedKeys[0]?.id).toBe("pub/new-retention-decision");
+    expect(scopedKeys[0]?.stale).toBe(false);
+    expect(scopedKeys[0]?.needs_confirmation).toBe(false);
+    expect(scopedKeys[0]?.verified_at).toBe("2026-12-01T09:00:00.000Z");
+    expect(scopedKeys.some((k) => k.id.startsWith("secret/"))).toBe(false);
+
+    const alphaKc = scopedKeys.find((k) => k.id === "pub/link-alpha");
+    const betaKc = scopedKeys.find((k) => k.id === "pub/link-beta");
+    expect(alphaKc).toBeDefined();
+    expect(betaKc).toBeDefined();
+    // Under ACL hiding secret/*, link-beta's score must equal link-alpha's score (hidden links not counted)
+    expect(betaKc?.score).toBe(alphaKc?.score);
   });
 });

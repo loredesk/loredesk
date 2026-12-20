@@ -25,6 +25,7 @@ export {
   InboxEventSchema,
   OrientGettingStartedNextStepSchema,
   OrientGettingStartedSchema,
+  OrientKeyConceptSchema,
   OrientSectionSchema,
   ProjectFieldsSchema,
   ProjectStateNameSchema,

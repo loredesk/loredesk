@@ -1,9 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   areBaseScoresTied,
+  type BlendedRankedEntry,
+  blendSearchScore,
   clamp01,
   compareRanked,
+  computeConfidenceScore,
+  computeFreshnessScore,
+  computeSalienceScore,
   DEFAULT_RANK_SALIENCE,
+  DEFAULT_RANKING_WEIGHTS,
+  DEFAULT_STALE_AFTER_DAYS,
+  evaluateConceptRanking,
+  LINK_SATURATION_COUNT,
+  MIN_BLEND_MULTIPLIER,
   RANK_BOOST_MAX,
   RANK_BOOST_MIN,
   RANK_SCORE_TIE_EPSILON,
@@ -12,8 +22,11 @@ import {
   RECENCY_WEIGHT,
   rankBoost,
   recencyFactor,
+  resolveRankingWeights,
+  resolveVerifiedAt,
   SALIENCE_WEIGHT,
   salienceFactor,
+  sortBlendedRanked,
   sortRanked,
   USAGE_SATURATION_READS,
   USAGE_WEIGHT,
@@ -261,5 +274,273 @@ describe("tie-breaker comparator and sorter", () => {
         }
       }
     }
+  });
+});
+
+describe("v0.5.0 blended ranking & explicit cues", () => {
+  it("resolves ranking weights with sane defaults and guards invalid overrides", () => {
+    expect(resolveRankingWeights()).toEqual(DEFAULT_RANKING_WEIGHTS);
+    expect(
+      resolveRankingWeights({
+        relevance: 0.5,
+        freshness: 0.2,
+        salience: 0.15,
+        confidence: 0.15,
+        stalePenalty: 0.25,
+        freshnessHalfLifeDays: 14,
+        staleAfterDays: 45,
+      }),
+    ).toEqual({
+      relevance: 0.5,
+      freshness: 0.2,
+      salience: 0.15,
+      confidence: 0.15,
+      stalePenalty: 0.25,
+      freshnessHalfLifeDays: 14,
+      staleAfterDays: 45,
+    });
+
+    // Invalid overrides fall back to defaults
+    expect(
+      resolveRankingWeights({
+        relevance: -1,
+        freshness: Number.NaN,
+        salience: Number.POSITIVE_INFINITY,
+        confidence: -0.2,
+        stalePenalty: -0.5,
+        freshnessHalfLifeDays: 0,
+        staleAfterDays: -5,
+      }),
+    ).toEqual(DEFAULT_RANKING_WEIGHTS);
+  });
+
+  it("resolves verified_at across explicit flags, timestamps, human authorship, and unverified tags", () => {
+    // Explicit verified: false always clears verification
+    expect(
+      resolveVerifiedAt({
+        status: "published",
+        author: "human:patryk",
+        extra: { verified: false, verified_at: "2026-12-10T00:00:00.000Z" },
+        updatedAt: NOW,
+      }),
+    ).toBeUndefined();
+
+    // Explicit valid verified_at takes precedence
+    expect(
+      resolveVerifiedAt({
+        status: "published",
+        author: "agent:bot",
+        extra: { verified_at: "2026-12-12T00:00:00.000Z" },
+        updatedAt: daysAgo(50),
+      }),
+    ).toBe("2026-12-12T00:00:00.000Z");
+
+    // Explicit verified: true uses updatedAt
+    expect(
+      resolveVerifiedAt({
+        status: "published",
+        author: "agent:bot",
+        extra: { verified: true },
+        updatedAt: "2026-12-11T00:00:00.000Z",
+      }),
+    ).toBe("2026-12-11T00:00:00.000Z");
+
+    // Human-authored published concept without unverified tags resolves verified_at = updatedAt
+    expect(
+      resolveVerifiedAt({
+        status: "published",
+        author: "human:patryk",
+        tags: ["architecture", "core"],
+        updatedAt: NOW,
+      }),
+    ).toBe(NOW);
+
+    // Unverified tags (case-insensitive) suppress implicit human verification
+    for (const tag of ["unverified", "Needs-Confirmation", "NEEDS-REVIEW"]) {
+      expect(
+        resolveVerifiedAt({
+          status: "published",
+          author: "human:patryk",
+          tags: [tag],
+          updatedAt: NOW,
+        }),
+      ).toBeUndefined();
+    }
+
+    // Drafts or agent-authored concepts without explicit verification are unverified
+    expect(
+      resolveVerifiedAt({
+        status: "draft",
+        author: "human:patryk",
+        updatedAt: NOW,
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedAt({
+        status: "published",
+        author: "agent:writer",
+        updatedAt: NOW,
+      }),
+    ).toBeUndefined();
+  });
+
+  it("computes freshness from max(verifiedAt, updatedAt), falling back to lastReadAt or 0.5", () => {
+    expect(computeFreshnessScore(NOW, null, null, NOW, 30)).toBeCloseTo(1, 10);
+    expect(computeFreshnessScore(daysAgo(30), null, null, NOW, 30)).toBeCloseTo(0.5, 10);
+    expect(computeFreshnessScore(daysAgo(60), null, null, NOW, 30)).toBeCloseTo(0.25, 10);
+
+    // Recent verification refreshes an old updatedAt
+    expect(computeFreshnessScore(daysAgo(90), NOW, null, NOW, 30)).toBeCloseTo(1, 10);
+
+    // Falls back to lastReadAt when updatedAt & verifiedAt are absent
+    expect(computeFreshnessScore(null, null, daysAgo(30), NOW, 30)).toBeCloseTo(0.5, 10);
+    expect(computeFreshnessScore(null, null, null, NOW, 30)).toBe(0.5);
+  });
+
+  it("computes composite salience from stored salience, link count, reads, and type", () => {
+    const note = computeSalienceScore({ salience: 0.5, linkCount: 0, reads: 0, type: "Note" });
+    const policy = computeSalienceScore({ salience: 0.5, linkCount: 0, reads: 0, type: "Policy" });
+    const decision = computeSalienceScore({
+      salience: 0.5,
+      linkCount: 0,
+      reads: 0,
+      type: "Decision",
+    });
+    expect(decision).toBeGreaterThan(policy);
+    expect(policy).toBeGreaterThan(note);
+
+    // Policy/Architecture/ADR/Spec share 0.7 type signal
+    for (const type of ["policy", "Architecture", "ADR", "spec"]) {
+      expect(computeSalienceScore({ salience: 0.5, linkCount: 0, reads: 0, type })).toBeCloseTo(
+        policy,
+        10,
+      );
+    }
+
+    // Link connectivity saturates at LINK_SATURATION_COUNT
+    const linked = computeSalienceScore({
+      salience: 0.5,
+      linkCount: LINK_SATURATION_COUNT,
+      reads: 0,
+      type: "Note",
+    });
+    const overLinked = computeSalienceScore({
+      salience: 0.5,
+      linkCount: LINK_SATURATION_COUNT * 10,
+      reads: 0,
+      type: "Note",
+    });
+    expect(linked).toBeGreaterThan(note);
+    expect(overLinked).toBeCloseTo(linked, 10);
+
+    // Saturated max reaches 1.0
+    expect(
+      computeSalienceScore({
+        salience: 1,
+        linkCount: LINK_SATURATION_COUNT,
+        reads: USAGE_SATURATION_READS,
+        type: "Decision",
+      }),
+    ).toBeCloseTo(1, 10);
+  });
+
+  it("computes confidence from explicit extra.confidence, verification, status, and unverified caps", () => {
+    expect(computeConfidenceScore({ extra: { confidence: 0.82 } })).toBeCloseTo(0.82, 10);
+    expect(computeConfidenceScore({ extra: { confidence: "HIGH" } })).toBeCloseTo(0.95, 10);
+    expect(computeConfidenceScore({ extra: { confidence: "medium" } })).toBeCloseTo(0.6, 10);
+    expect(computeConfidenceScore({ extra: { confidence: "low" } })).toBeCloseTo(0.2, 10);
+
+    expect(computeConfidenceScore({ status: "draft" })).toBeCloseTo(0.25, 10);
+    expect(computeConfidenceScore({ status: "published", verifiedAt: NOW })).toBeCloseTo(1.0, 10);
+    expect(computeConfidenceScore({ status: "published", verifiedAt: null })).toBeCloseTo(0.45, 10);
+
+    // Explicit verified: false or unverified tags cap confidence at 0.35 even with high extra.confidence
+    expect(
+      computeConfidenceScore({
+        status: "published",
+        extra: { confidence: "high", verified: false },
+      }),
+    ).toBeCloseTo(0.35, 10);
+    expect(
+      computeConfidenceScore({
+        status: "published",
+        extra: { confidence: 0.9 },
+        tags: ["needs-review"],
+      }),
+    ).toBeCloseTo(0.35, 10);
+  });
+
+  it("evaluates cues, stale penalty, and multiplier floor accurately", () => {
+    const verifiedDecision = evaluateConceptRanking({
+      type: "Decision",
+      status: "published",
+      author: "human:patryk",
+      updatedAt: NOW,
+      salience: 0.8,
+      reads: 20,
+      linkCount: 5,
+      now: NOW,
+    });
+    expect(verifiedDecision.stale).toBe(false);
+    expect(verifiedDecision.needs_confirmation).toBe(false);
+    expect(verifiedDecision.verified_at).toBe(NOW);
+    expect(verifiedDecision.multiplier).toBeGreaterThan(1.1);
+
+    const staleOldNote = evaluateConceptRanking({
+      type: "Note",
+      status: "published",
+      author: "agent:bot",
+      updatedAt: daysAgo(DEFAULT_STALE_AFTER_DAYS + 30),
+      salience: 0.2,
+      reads: 0,
+      linkCount: 0,
+      now: NOW,
+    });
+    expect(staleOldNote.stale).toBe(true);
+    expect(staleOldNote.needs_confirmation).toBe(true);
+    expect("verified_at" in staleOldNote).toBe(false);
+    expect(staleOldNote.signalScore).toBeLessThan(verifiedDecision.signalScore);
+    expect(staleOldNote.multiplier).toBeLessThan(verifiedDecision.multiplier);
+    expect(staleOldNote.multiplier).toBeGreaterThanOrEqual(MIN_BLEND_MULTIPLIER);
+
+    // Huge stalePenalty clamps multiplier to MIN_BLEND_MULTIPLIER
+    const heavilyPenalized = evaluateConceptRanking(
+      {
+        type: "Note",
+        status: "draft",
+        extra: { stale: true },
+        updatedAt: daysAgo(90),
+        now: NOW,
+      },
+      { stalePenalty: 2.0 },
+    );
+    expect(heavilyPenalized.multiplier).toBe(MIN_BLEND_MULTIPLIER);
+    expect(heavilyPenalized.signalScore).toBe(0);
+
+    // blendSearchScore multiplies baseScore by evaluation.multiplier
+    expect(blendSearchScore(0.03, verifiedDecision)).toBeCloseTo(
+      0.03 * verifiedDecision.multiplier,
+      10,
+    );
+  });
+
+  it("sortBlendedRanked orders by blendedScore desc, then baseScore desc, then id asc with epsilon tolerance", () => {
+    const s1 = 1 / 61 + 1 / 62;
+    const s2 = 1 / 62 + 1 / 61;
+    const entries: BlendedRankedEntry[] = [
+      { id: "c/low", baseScore: 0.03, blendedScore: 0.02 },
+      { id: "b/tie-low-base", baseScore: 0.02, blendedScore: s1 },
+      { id: "a/tie-high-base", baseScore: 0.03, blendedScore: s2 },
+      { id: "d/tie-high-base-2", baseScore: 0.03, blendedScore: s1 },
+      { id: "z/top", baseScore: 0.025, blendedScore: 0.04 },
+    ];
+    const sorted = sortBlendedRanked(entries);
+    expect(sorted.map((e) => e.id)).toEqual([
+      "z/top",
+      "a/tie-high-base",
+      "d/tie-high-base-2",
+      "b/tie-low-base",
+      "c/low",
+    ]);
   });
 });

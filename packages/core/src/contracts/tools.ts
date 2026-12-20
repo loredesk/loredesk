@@ -11,6 +11,7 @@ import {
   ConceptStatusSchema,
   InboxEventSchema,
   OrientGettingStartedSchema,
+  OrientKeyConceptSchema,
   OrientSectionSchema,
   ProjectStateNameSchema,
   RecentChangeSchema,
@@ -37,6 +38,7 @@ export const OrientOutputSchema = z.object({
   waiting_on: z.array(WaitingOnTaskSchema),
   inbox_cursor: z.number().int().nonnegative(),
   recent_changes: z.array(RecentChangeSchema),
+  key_concepts: z.array(OrientKeyConceptSchema).optional(),
   getting_started: OrientGettingStartedSchema.optional(),
 });
 
