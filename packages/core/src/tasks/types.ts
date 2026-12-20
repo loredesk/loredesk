@@ -167,6 +167,7 @@ export interface TaskUpdateInput {
   tags_remove?: string[];
   remind_at?: string | null;
   recur?: string | null;
+  on_behalf_of?: string;
 }
 
 export interface TaskUpdateResult {

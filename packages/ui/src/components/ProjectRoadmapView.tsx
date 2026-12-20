@@ -192,7 +192,7 @@ export function ProjectRoadmapView({
           </strong>
         </span>
         <span class="kpi-chip">
-          Blocked on human{" "}
+          Needs human{" "}
           <strong class={summary.blocked_on_human_count > 0 ? "is-blocked-val" : ""}>
             {summary.blocked_on_human_count}
           </strong>
@@ -371,7 +371,7 @@ export function ProjectRoadmapView({
                         hasDates ? `${effStart} to ${effEnd}` : "unscheduled"
                       }, ${epic.percent_done}% done${
                         epic.blocked_on_human_count > 0
-                          ? `, ${epic.blocked_on_human_count} blocked on human`
+                          ? `, ${epic.blocked_on_human_count} needs human`
                           : ""
                       }`;
 
@@ -402,7 +402,7 @@ export function ProjectRoadmapView({
                               {epic.blocked_on_human_count > 0 ? (
                                 <span
                                   class="badge badge-blocked"
-                                  title={`${epic.blocked_on_human_count} blocked on human`}
+                                  title={`${epic.blocked_on_human_count} needs human`}
                                 >
                                   {epic.blocked_on_human_count}
                                 </span>
@@ -470,7 +470,7 @@ export function ProjectRoadmapView({
                                       : formatScheduleShortDate(child.due_date, refYear);
                                   const mAria = `Milestone: ${child.title}, due ${child.due_date}${
                                     child.is_overdue ? ", overdue" : ""
-                                  }${child.blocked_on_human ? ", blocked on human" : ""}`;
+                                  }${child.blocked_on_human ? ", needs human" : ""}`;
 
                                   return (
                                     <div
@@ -543,7 +543,7 @@ export function ProjectRoadmapView({
                                 );
                                 const tAria = `${capitalize(child.kind)}: ${child.title}, ${s} to ${e}, ${child.state}${
                                   child.is_overdue ? ", overdue" : ""
-                                }${child.blocked_on_human ? ", blocked on human" : ""}`;
+                                }${child.blocked_on_human ? ", needs human" : ""}`;
 
                                 return (
                                   <div
@@ -668,7 +668,7 @@ export function ProjectRoadmapView({
                         <div class="space-between">
                           {epic.blocked_on_human_count > 0 ? (
                             <span class="badge badge-blocked">
-                              {epic.blocked_on_human_count} blocked on human
+                              {epic.blocked_on_human_count} needs human
                             </span>
                           ) : (
                             <span class="muted" style={{ fontSize: "11.5px" }}>

@@ -31,7 +31,11 @@ import {
   formatSalienceValue,
   shouldShowSalienceBar,
 } from "./lib/salience.js";
-import { isOpenHumanTask, isTaskBlockedOnHuman } from "./pages/ProjectDetailPage.js";
+import {
+  describeProjectTaskBlockBadge,
+  isOpenHumanTask,
+  isTaskBlockedOnHuman,
+} from "./pages/ProjectDetailPage.js";
 
 describe("@loredesk/ui", () => {
   it("loads the package entry point", () => {
@@ -296,7 +300,7 @@ describe("@loredesk/ui", () => {
     expect(stripCompactMarkdownPrefix("  - Indented bullet")).toBe("Indented bullet");
   });
 
-  it("classifies open human-assigned project tasks as blocked on humans while keeping agent tasks ready", () => {
+  it("classifies open human-assigned project tasks as needing human action while keeping agent tasks ready", () => {
     expect(isOpenHumanTask({ state: "open", assignee: "human:anna" })).toBe(true);
     expect(isTaskBlockedOnHuman({ state: "open", assignee: "human:anna" })).toBe(true);
     expect(isOpenHumanTask({ state: "done", assignee: "human:anna" })).toBe(false);
@@ -305,6 +309,87 @@ describe("@loredesk/ui", () => {
     expect(isTaskBlockedOnHuman({ state: "open", assignee: "agent:coder-1" })).toBe(false);
     expect(isOpenHumanTask({ state: "open" })).toBe(false);
     expect(isTaskBlockedOnHuman({ state: "open" }, { assignee: "human:patryk" })).toBe(true);
+  });
+
+  it("describes project task badges consistently across Needs you / Needs <human> / Blocked on you / Blocked on <actor>", () => {
+    // Open human-assigned task (not blocked)
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "open", assignee: "human:patryk" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Needs you" });
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "open", assignee: "human:anna" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Needs ", actor: "human:anna" });
+    expect(
+      describeProjectTaskBlockBadge({ state: "open", assignee: "human:patryk" }, undefined),
+    ).toEqual({ prefix: "Needs ", actor: "human:patryk" });
+
+    // Blocked task (state === "blocked" or active blocker present)
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "blocked", assignee: "agent:sales" },
+        { assignee: "human:patryk" },
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Blocked on you" });
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "blocked", assignee: "agent:sales" },
+        { assignee: "human:anna" },
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Blocked on ", actor: "human:anna" });
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "blocked", assignee: "agent:sales" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Blocked" });
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "open", assignee: "human:patryk" },
+        { assignee: "human:anna" },
+        "human:patryk",
+      ),
+    ).toEqual({ prefix: "Blocked on ", actor: "human:anna" });
+
+    // Non-blocked / finished / agent tasks produce no badge
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "open", assignee: "agent:coder" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toBeNull();
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "claimed", assignee: "human:patryk" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toBeNull();
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "done", assignee: "human:patryk" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toBeNull();
+    expect(
+      describeProjectTaskBlockBadge(
+        { state: "cancelled", assignee: "human:patryk" },
+        undefined,
+        "human:patryk",
+      ),
+    ).toBeNull();
   });
 
   it("sends Authorization Bearer in token mode and x-loredesk-actor in local mode", async () => {

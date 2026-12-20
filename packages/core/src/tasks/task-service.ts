@@ -510,6 +510,27 @@ export class TaskService {
   ): Promise<TaskUpdateResult> {
     parseActorId(actor);
     assertNoDueInTaskUpdate(input);
+    let onBehalfOf: string | undefined;
+    if (input.on_behalf_of !== undefined) {
+      let parsed: ReturnType<typeof parseActorId>;
+      try {
+        parsed = parseActorId(input.on_behalf_of);
+      } catch {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Invalid on_behalf_of '${input.on_behalf_of}' (expected a human actor id 'human:<slug>')`,
+          { field: "on_behalf_of", on_behalf_of: input.on_behalf_of },
+        );
+      }
+      if (parsed.kind !== "human") {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Invalid on_behalf_of '${input.on_behalf_of}' (expected a human actor id 'human:<slug>')`,
+          { field: "on_behalf_of", on_behalf_of: input.on_behalf_of },
+        );
+      }
+      onBehalfOf = parsed.id;
+    }
     if (input.reassign !== undefined) parseActorId(input.reassign);
     if (typeof input.start_date === "string") {
       parseIsoCalendarDate(input.start_date, "start_date");
@@ -545,25 +566,29 @@ export class TaskService {
         }
       }
       const { holder, effective } = loaded;
+      const effectiveActor = onBehalfOf ?? actor;
       const id = input.id;
       const title = loaded.current.row.title;
       const next: TaskState = { ...loaded.task, state: effective };
       const events: [string, Record<string, unknown>][] = [];
       const result: TaskUpdateResult = { id, state: effective };
 
-      if (input.result !== undefined && input.state !== "done") {
-        throw new LoredeskError("INVALID_TRANSITION", "result is only accepted with state: done", {
-          id,
-        });
-      }
-      if (input.state !== undefined) {
-        const action: TaskAction =
-          input.state === "open" ? "release" : input.state === "done" ? "done" : "cancel";
-        if (
-          (action === "done" || action === "cancel") &&
-          loaded.task.assignee !== undefined &&
-          loaded.task.assignee !== actor
-        ) {
+      const assertAssigneeAllowed = () => {
+        if (onBehalfOf !== undefined) {
+          if (loaded.task.assignee !== onBehalfOf) {
+            throw new LoredeskError(
+              "NOT_ASSIGNED_TO_YOU",
+              loaded.task.assignee !== undefined
+                ? `${id} is assigned to ${loaded.task.assignee}`
+                : `${id} is unassigned (not assigned to ${onBehalfOf})`,
+              {
+                id,
+                assignee: loaded.task.assignee ?? null,
+                on_behalf_of: onBehalfOf,
+              },
+            );
+          }
+        } else if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
           throw new LoredeskError(
             "NOT_ASSIGNED_TO_YOU",
             `${id} is assigned to ${loaded.task.assignee}`,
@@ -573,14 +598,57 @@ export class TaskService {
             },
           );
         }
-        if (holder !== undefined && holder !== actor) {
+      };
+
+      const assertLeaseAllowed = () => {
+        if (holder !== undefined && holder !== effectiveActor && holder !== actor) {
           throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
             id,
             lease_owner: holder,
           });
         }
+      };
+
+      // Acting on behalf of a human is only allowed on tasks assigned to that human and not
+      // leased by a third actor, for every mutation (comment-only and metadata updates included).
+      if (onBehalfOf !== undefined) {
+        assertAssigneeAllowed();
+        assertLeaseAllowed();
+      }
+
+      const withOnBehalfOf = (payload: Record<string, unknown>): Record<string, unknown> =>
+        onBehalfOf !== undefined ? { ...payload, on_behalf_of: onBehalfOf } : payload;
+
+      if (input.result !== undefined && input.state !== "done") {
+        throw new LoredeskError("INVALID_TRANSITION", "result is only accepted with state: done", {
+          id,
+        });
+      }
+      if (input.state !== undefined) {
+        const directOnBehalfDone =
+          input.state === "done" &&
+          onBehalfOf !== undefined &&
+          effective === "open" &&
+          loaded.task.assignee === onBehalfOf;
+        const action: TaskAction =
+          input.state === "open"
+            ? "release"
+            : input.state === "done"
+              ? directOnBehalfDone
+                ? "done_on_behalf"
+                : "done"
+              : "cancel";
+        if (
+          action === "done" ||
+          action === "done_on_behalf" ||
+          action === "cancel" ||
+          onBehalfOf !== undefined
+        ) {
+          assertAssigneeAllowed();
+        }
+        assertLeaseAllowed();
         next.state = transition(effective, action);
-        if (action === "done") {
+        if (action === "done" || action === "done_on_behalf") {
           // ASSUMPTION: a missing result is reported as INVALID_TRANSITION (no dedicated code).
           if (input.result === undefined || input.result.trim() === "") {
             throw new LoredeskError("INVALID_TRANSITION", "result is required when state = done", {
@@ -588,11 +656,11 @@ export class TaskService {
             });
           }
           next.result = input.result;
-          events.push(["task.done", { title, result: input.result }]);
+          events.push(["task.done", withOnBehalfOf({ title, result: input.result })]);
         } else if (action === "cancel") {
-          events.push(["task.cancelled", { title }]);
+          events.push(["task.cancelled", withOnBehalfOf({ title })]);
         } else {
-          events.push(["task.released", { title }]);
+          events.push(["task.released", withOnBehalfOf({ title })]);
         }
       }
       if (input.reassign !== undefined) {
@@ -603,32 +671,27 @@ export class TaskService {
             { id },
           );
         }
-        if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
-          throw new LoredeskError(
-            "NOT_ASSIGNED_TO_YOU",
-            `${id} is assigned to ${loaded.task.assignee}`,
-            {
-              id,
-              assignee: loaded.task.assignee,
-            },
-          );
-        }
-        if (holder !== undefined && holder !== actor) {
-          throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
-            id,
-            lease_owner: holder,
-          });
-        }
-        if (next.state === "claimed" && holder === actor && input.reassign !== actor) {
+        assertAssigneeAllowed();
+        assertLeaseAllowed();
+        if (
+          next.state === "claimed" &&
+          holder !== undefined &&
+          (holder === actor || holder === effectiveActor) &&
+          input.reassign !== holder
+        ) {
           // Handing off a claimed task releases the live lease so assignee and lease_owner stay consistent.
           next.state = transition(next.state, "release");
-          events.push(["task.released", { title }]);
+          events.push(["task.released", withOnBehalfOf({ title })]);
         }
         if (input.reassign !== loaded.task.assignee) {
           next.assignee = input.reassign;
           events.push([
             "task.assigned",
-            { title, assignee: input.reassign, previous: loaded.task.assignee ?? null },
+            withOnBehalfOf({
+              title,
+              assignee: input.reassign,
+              previous: loaded.task.assignee ?? null,
+            }),
           ]);
         }
       }
@@ -771,22 +834,8 @@ export class TaskService {
             { id },
           );
         }
-        if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
-          throw new LoredeskError(
-            "NOT_ASSIGNED_TO_YOU",
-            `${id} is assigned to ${loaded.task.assignee}`,
-            {
-              id,
-              assignee: loaded.task.assignee,
-            },
-          );
-        }
-        if (holder !== undefined && holder !== actor) {
-          throw new LoredeskError("LEASE_HELD", `${id} is claimed by ${holder}`, {
-            id,
-            lease_owner: holder,
-          });
-        }
+        assertAssigneeAllowed();
+        assertLeaseAllowed();
         if (input.remind_at === null) {
           delete next.remind_at;
         } else if (input.remind_at !== undefined) {
@@ -863,7 +912,7 @@ export class TaskService {
       for (const [kind, payload] of events) await scope.event(kind, id, payload);
       if (input.comment !== undefined) {
         // ASSUMPTION: comments are events (task.commented), not part of the versioned body.
-        await scope.event("task.commented", id, { title, comment: input.comment });
+        await scope.event("task.commented", id, withOnBehalfOf({ title, comment: input.comment }));
       }
 
       result.state = next.state;
