@@ -299,6 +299,7 @@ export class SystemUpdateService {
   #status: UpdateStatus = "idle";
   #error: string | null = null;
   #recommendedCommandOverride: string | null = null;
+  #inFlightCheck: Promise<SystemUpdateInfo> | null = null;
   #activeJob: Promise<void> | null = null;
 
   constructor(options: SystemUpdateServiceOptions = {}) {
@@ -378,15 +379,32 @@ export class SystemUpdateService {
       return this.#buildSnapshot();
     }
 
+    if (this.#inFlightCheck !== null) {
+      return this.#inFlightCheck;
+    }
+
+    const checkPromise = this.#fetchUpdateInfo().finally(() => {
+      if (this.#inFlightCheck === checkPromise) {
+        this.#inFlightCheck = null;
+      }
+    });
+    this.#inFlightCheck = checkPromise;
+    return checkPromise;
+  }
+
+  async #fetchUpdateInfo(): Promise<SystemUpdateInfo> {
     this.#status = "checking";
     try {
       const res = await this.#fetchImpl(this.#registryUrl, {
         headers: { accept: "application/json" },
+        redirect: "error",
         signal: AbortSignal.timeout(this.#timeoutMs),
       });
       if (!res.ok) {
         this.#checkedAt = new Date(this.#now()).toISOString();
-        this.#status = "idle";
+        if (this.#getStatus() === "checking") {
+          this.#status = "idle";
+        }
         this.#error = `npm registry returned HTTP ${res.status}. Try again later.`;
         return this.#buildSnapshot();
       }
@@ -395,7 +413,9 @@ export class SystemUpdateService {
       const rawVersion = typeof payload.version === "string" ? payload.version.trim() : "";
       if (!isValidSemver(rawVersion)) {
         this.#checkedAt = new Date(this.#now()).toISOString();
-        this.#status = "idle";
+        if (this.#getStatus() === "checking") {
+          this.#status = "idle";
+        }
         this.#error = "npm registry returned an invalid semver version.";
         return this.#buildSnapshot();
       }
@@ -406,11 +426,15 @@ export class SystemUpdateService {
       this.#checkedAt = new Date(checkedMs).toISOString();
       this.#error = null;
       this.#recommendedCommandOverride = null;
-      this.#status = "idle";
+      if (this.#getStatus() === "checking") {
+        this.#status = "idle";
+      }
       return this.#buildSnapshot();
     } catch {
       this.#checkedAt = new Date(this.#now()).toISOString();
-      this.#status = "idle";
+      if (this.#getStatus() === "checking") {
+        this.#status = "idle";
+      }
       this.#error = "Could not reach npm registry. Check your internet connection.";
       return this.#buildSnapshot();
     }
@@ -448,6 +472,10 @@ export class SystemUpdateService {
     } else {
       if (this.#latestVersion === null) {
         await this.getUpdateInfo({ refresh: true });
+        const statusAfterRefresh = this.#getStatus();
+        if (statusAfterRefresh === "upgrading" || statusAfterRefresh === "restarting") {
+          throw new LoredeskError("CONFLICT", "An upgrade is already in progress");
+        }
       }
       if (this.#latestVersion === null) {
         throw new LoredeskError(

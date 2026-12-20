@@ -104,14 +104,29 @@ describeUpgradeUi("loredesk Web UI self-upgrade e2e", () => {
     cleanups.push(() => context.close());
     const page = await context.newPage();
 
-    // 1. Desktop Dark mode: verify sidebar update pill + settings gear dot
+    // 1. Desktop Dark mode: verify sidebar version badge, update pill + settings gear dot
     await page.goto(`${server.url}/?theme=dark`, { waitUntil: "domcontentloaded" });
     const pill = page.locator('[data-testid="sidebar-update-pill"]');
     await pill.waitFor({ state: "visible", timeout: 10_000 });
     expect(await pill.textContent()).toContain("v0.6.0");
     expect(await page.locator('[data-testid="sidebar-settings-dot"]').isVisible()).toBe(true);
 
-    // Navigate to /settings via sidebar pill
+    // Persistent sidebar version badge links to /settings when self-upgrade UI is enabled
+    const versionBadge = page.locator('[data-testid="sidebar-version-badge"]');
+    await versionBadge.waitFor({ state: "visible", timeout: 10_000 });
+    expect((await versionBadge.textContent())?.trim()).toMatch(/^v\d+\.\d+\.\d+/);
+    expect(await versionBadge.evaluate((el) => el.tagName)).toBe("A");
+    expect(await versionBadge.getAttribute("href")).toBe("/settings");
+
+    await versionBadge.click();
+    await page.locator('[data-testid="update-card"]').waitFor({ state: "visible" });
+    expect(new URL(page.url()).pathname).toBe("/settings");
+
+    // Navigate back to / and verify navigating to /settings via sidebar pill
+    await page.locator(".sidebar-brand").click();
+    await page.waitForFunction(
+      () => (globalThis as unknown as { location: { pathname: string } }).location.pathname === "/",
+    );
     await pill.locator(".sidebar-update-link").click();
     await page.locator('[data-testid="update-card"]').waitFor({ state: "visible" });
     expect(new URL(page.url()).pathname).toBe("/settings");
@@ -137,6 +152,7 @@ describeUpgradeUi("loredesk Web UI self-upgrade e2e", () => {
         }
         const dom = globalThis as unknown as BrowserDom;
         const selectors = [
+          ".sidebar-version-badge",
           ".sidebar-update-pill",
           ".update-card",
           ".update-confirm-bar",
@@ -248,10 +264,11 @@ describeUpgradeUi("loredesk Web UI self-upgrade e2e", () => {
     expect(mobileMetrics.copyHeight).toBeGreaterThanOrEqual(44);
     expect(mobileMetrics.checkHeight).toBeGreaterThanOrEqual(44);
 
-    // Open mobile drawer and verify sidebar update pill + dismiss touch targets >= 44px
+    // Open mobile drawer and verify sidebar version badge, update pill + dismiss touch targets >= 44px
     await page.locator(".topbar-menu-btn").click();
     const drawerPill = page.locator('[data-testid="sidebar-update-pill"]');
     await drawerPill.waitFor({ state: "visible" });
+    expect(await page.locator('[data-testid="sidebar-version-badge"]').isVisible()).toBe(true);
     const drawerMetrics = await page.evaluate(() => {
       interface BrowserMetricsDom {
         innerWidth: number;
@@ -274,5 +291,58 @@ describeUpgradeUi("loredesk Web UI self-upgrade e2e", () => {
     expect(drawerMetrics.overflow).toBeLessThanOrEqual(0);
     expect(drawerMetrics.dismissWidth).toBeGreaterThanOrEqual(44);
     expect(drawerMetrics.dismissHeight).toBeGreaterThanOrEqual(44);
+  });
+
+  it("renders a static non-interactive SPAN version badge and hides settings when allowSelfUpgrade is false", async () => {
+    if (!browser) throw new Error("Browser not initialized");
+
+    const storage = await openDatabase({ path: ":memory:" });
+    const desk = createDesk({ storage });
+    cleanups.push(() => desk.close());
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      uiDir: uiDistDir,
+      writeDiscovery: false,
+      allowSelfUpgrade: false,
+    });
+    cleanups.push(() => server.close());
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    cleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const updateCheckResponse = page.waitForResponse(
+      (res) => res.url().includes("/api/system/update"),
+      { timeout: 10_000 },
+    );
+    await page.goto(`${server.url}/?theme=dark`, { waitUntil: "domcontentloaded" });
+    expect((await updateCheckResponse).status()).toBe(403);
+
+    const badge = page.locator('[data-testid="sidebar-version-badge"]');
+    await badge.waitFor({ state: "visible", timeout: 10_000 });
+    expect((await badge.textContent())?.trim()).toMatch(/^v\d+\.\d+\.\d+/);
+    expect(await badge.evaluate((el) => el.tagName)).toBe("SPAN");
+    expect(await badge.getAttribute("href")).toBeNull();
+    expect(await page.locator('[data-testid="sidebar-settings-btn"]').count()).toBe(0);
+
+    await badge.click();
+    expect(new URL(page.url()).pathname).not.toBe("/settings");
+    expect(new URL(page.url()).pathname).toBe("/");
+
+    // Verify 0 overflow on 390px mobile drawer with static version badge
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator(".topbar-menu-btn").click();
+    await badge.waitFor({ state: "visible" });
+    const mobileOverflow = await page.evaluate(() => {
+      const dom = globalThis as unknown as {
+        innerWidth: number;
+        document: { documentElement: { scrollWidth: number } };
+      };
+      return dom.document.documentElement.scrollWidth - dom.innerWidth;
+    });
+    expect(mobileOverflow).toBeLessThanOrEqual(0);
   });
 });
