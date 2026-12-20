@@ -164,6 +164,9 @@ export function MyTasksPage({
   const [activeId, setActiveId] = useState<string | undefined>(selectedId);
   const [deepLinkedId, setDeepLinkedId] = useState<string | undefined>(selectedId);
   const lastInternalSelectRef = useRef<string | undefined>(undefined);
+  // External deep-link id whose tab was already auto-selected; prevents SSE/polling refreshes
+  // of allTasks from yanking the user back to the deep-linked task's tab after they switch tabs.
+  const handledExternalDeepLinkRef = useRef<string | undefined>(undefined);
   const lastScrolledDeepLinkRef = useRef<string | undefined>(undefined);
 
   const [conceptCache, setConceptCache] = useState<Record<string, Concept>>({});
@@ -399,13 +402,18 @@ export function MyTasksPage({
 
   // Keep active selection & tab coherent with URL selectedId (matching full or short ID)
   useEffect(() => {
-    if (!selectedId || allTasks.length === 0) return;
+    if (!selectedId) {
+      handledExternalDeepLinkRef.current = undefined;
+      return;
+    }
+    if (allTasks.length === 0) return;
     const found = findTaskById(allTasks, selectedId);
     if (!found) return;
     setActiveId(found.id);
 
     const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
-    if (isExternalDeepLink) {
+    if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
+      handledExternalDeepLinkRef.current = selectedId;
       if (!readOnly && found.assignee === api.actor && isActiveTask(found)) {
         setTab("needs_you");
         setInboxFilter("all");
@@ -596,12 +604,19 @@ export function MyTasksPage({
   const handleTabChange = useCallback(
     (nextTab: TaskTab) => {
       if (pendingUndoRef.current) void commitPendingUndo();
+      // The user explicitly picked a tab: the deep link is handled, and the stale
+      // ?selected= from the previous tab must not pin (or re-switch) the view.
+      if (selectedId) {
+        handledExternalDeepLinkRef.current = selectedId;
+        lastInternalSelectRef.current = undefined;
+        navigateTo(tasksHref(), true);
+      }
       setTab(nextTab);
       setReplyOpenId(null);
       setNotice(null);
       setError(null);
     },
-    [commitPendingUndo],
+    [commitPendingUndo, selectedId],
   );
 
   // Queue a 1-tap Approve / Reject / Dismiss with optimistic removal + 4s Undo toast

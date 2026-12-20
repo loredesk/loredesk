@@ -1748,4 +1748,84 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 90_000);
+
+  it("keeps the user-selected My tasks tab after live refreshes when ?selected= deep-links a task from another tab", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-tab-hijack-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "tab-hijack.db");
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const humanClient = createClient({ baseUrl: server.url, actor: "human:local" });
+    const agentTask = await humanClient.taskCreate({
+      title: "Agent refactors billing ledger",
+      body: "Delegated to the coder agent.",
+      assignee: "agent:coder",
+    });
+    await humanClient.taskCreate({
+      title: "Review ledger migration plan",
+      body: "Human decision needed.",
+      assignee: "human:local",
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/tasks?selected=${encodeURIComponent(agentTask.id)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    const needsYouTab = page.getByRole("tab", { name: /Needs you/ });
+    const waitingTab = page.getByRole("tab", { name: /Waiting on agents/ });
+    await expect
+      .poll(() => waitingTab.getAttribute("aria-selected"), { timeout: 20_000 })
+      .toBe("true");
+    expect(await waitingTab.getAttribute("aria-selected")).toBe("true");
+
+    await needsYouTab.click();
+    expect(await needsYouTab.getAttribute("aria-selected")).toBe("true");
+    expect(await waitingTab.getAttribute("aria-selected")).toBe("false");
+
+    // Live backend mutation via REST, then an in-page action that reloads allTasks
+    // (the same refresh path that used to re-apply the stale deep-link tab).
+    const liveTitle = "Live refresh arrives while on Needs you";
+    await humanClient.taskCreate({
+      title: liveTitle,
+      body: "Created through the REST API.",
+      assignee: "human:local",
+    });
+    const reviewCard = page
+      .getByTestId("inbox-card")
+      .filter({ hasText: "Review ledger migration plan" })
+      .first();
+    await reviewCard.waitFor({ state: "visible" });
+    await reviewCard.getByRole("button", { name: /^Answer/ }).click();
+    await reviewCard.locator("textarea").fill("Plan approved.");
+    await reviewCard.getByRole("button", { name: /^Send & unblock/ }).click();
+    await page
+      .getByTestId("inbox-card")
+      .filter({ hasText: liveTitle })
+      .first()
+      .waitFor({ state: "visible", timeout: 20_000 });
+    await page.waitForTimeout(500);
+
+    expect(await needsYouTab.getAttribute("aria-selected")).toBe("true");
+    expect(await needsYouTab.getAttribute("class")).toContain("active");
+    expect(await waitingTab.getAttribute("aria-selected")).toBe("false");
+    expect(new URL(page.url()).searchParams.get("selected")).toBeNull();
+    expect(pageErrors).toEqual([]);
+  });
 });
