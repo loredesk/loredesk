@@ -3197,6 +3197,175 @@ describe("Issue #158: webhook channels, deliveries, test endpoint, signed inboun
     expect(ErrorEnvelopeSchema.parse(await disabledRes.json()).error.code).toBe("FORBIDDEN");
   });
 
+  it("rejects cross-channel cryptographic signature algorithm confusion on POST /api/v1/webhooks/:id/reply", async () => {
+    const clock = createFakeClock("2026-12-18T13:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:admin", { withToken: true });
+    await desk.actors.addActor("agent:worker", { withToken: true });
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const spkiDer = publicKey.export({ format: "der", type: "spki" });
+    const discordPubKeyHex = spkiDer.subarray(spkiDer.length - 32).toString("hex");
+
+    const slackSecret = "slack_reply_signing_secret_02";
+    const genericSecret = "whsec_generic_reply_secret_03";
+
+    const whDiscord = await desk.webhooks.register("human:admin", {
+      url: "https://discord.com/api/webhooks/111222333/discordSecretABC",
+      channel: "discord",
+      filter_mode: "blocking_human",
+      secret: discordPubKeyHex,
+    });
+    const whSlack = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.slack.com/services/T1/B2/secretTokenABC",
+      channel: "slack",
+      filter_mode: "blocking_human",
+      secret: slackSecret,
+    });
+    const whSlackWithPubKeySecret = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.slack.com/services/T1/B2/secretTokenDEF",
+      channel: "slack",
+      filter_mode: "blocking_human",
+      secret: discordPubKeyHex,
+    });
+    const whGeneric = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.example.com/generic",
+      channel: "generic",
+      secret: genericSecret,
+    });
+    const whGenericWithPubKeySecret = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.example.com/generic-ed",
+      channel: "generic",
+      secret: discordPubKeyHex,
+    });
+
+    const app = createApp({ desk, authMode: "public-read", publicRateLimit: 0, uiDir: false });
+    const nowSec = Math.floor(Date.parse(clock.now()) / 1000);
+    const signDiscord = (body: string) =>
+      cryptoSign(null, Buffer.from(`${String(nowSec)}${body}`, "utf8"), privateKey).toString("hex");
+
+    const parent = await desk.tasks.taskCreate("agent:worker", {
+      title: "Ship release",
+      body: "Blocked on security sign-off.",
+      assignee: "agent:worker",
+    });
+    await desk.tasks.taskClaim("agent:worker", { id: parent.id });
+    const openTask = await desk.tasks.taskCreate("agent:worker", {
+      title: "Approve deployment?",
+      body: "Please review and approve.",
+      assignee: "human:admin",
+      blocks: parent.id,
+    });
+
+    const replyBody = JSON.stringify({ task_id: openTask.id, reply: "Forged approval" });
+
+    const assertRejectedAndTaskUntouched = async (
+      webhookId: string,
+      headers: Record<string, string>,
+      label: string,
+    ) => {
+      const res = await app.request(`/api/v1/webhooks/${webhookId}/reply`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...headers,
+        },
+        body: replyBody,
+      });
+      expect(res.status, label).toBe(401);
+      expect(res.headers.get("cache-control"), label).toBe("no-store");
+      const err = ErrorEnvelopeSchema.parse(await res.json());
+      expect(err.error.code, label).toBe("UNAUTHORIZED");
+      expect(err.error.message, label).toBe("Invalid webhook signature");
+
+      const readRes = await desk.changes.read({ ids: [openTask.id] });
+      expect(readRes.concepts[0]?.task?.state, `${label} task state`).toBe("open");
+    };
+
+    // 1. Discord webhook + valid HMAC-SHA256 signed with the public key hex via X-Loredesk-Signature -> 401
+    await assertRejectedAndTaskUntouched(
+      whDiscord.id,
+      {
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(discordPubKeyHex, nowSec, replyBody),
+      },
+      "discord + X-Loredesk-Signature",
+    );
+
+    // 2. Discord webhook + valid Slack v0= HMAC signed with the public key hex via X-Slack-Signature -> 401
+    await assertRejectedAndTaskUntouched(
+      whDiscord.id,
+      {
+        [SLACK_TIMESTAMP_HEADER]: String(nowSec),
+        [SLACK_SIGNATURE_HEADER]: signSlackWebhookPayload(discordPubKeyHex, nowSec, replyBody),
+      },
+      "discord + X-Slack-Signature",
+    );
+
+    // 3. Slack webhook + valid X-Loredesk-Signature (signed with its secret) -> 401
+    await assertRejectedAndTaskUntouched(
+      whSlack.id,
+      {
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(slackSecret, nowSec, replyBody),
+      },
+      "slack + X-Loredesk-Signature",
+    );
+
+    // 4. Slack webhook + X-Signature-Ed25519 headers (both mismatched and matching pubkey secret) -> 401
+    await assertRejectedAndTaskUntouched(
+      whSlack.id,
+      {
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(replyBody),
+      },
+      "slack + X-Signature-Ed25519",
+    );
+    await assertRejectedAndTaskUntouched(
+      whSlackWithPubKeySecret.id,
+      {
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(replyBody),
+      },
+      "slack (pubkey secret) + valid X-Signature-Ed25519",
+    );
+
+    // 5. Generic webhook + valid X-Slack-Signature (signed with its secret) -> 401
+    await assertRejectedAndTaskUntouched(
+      whGeneric.id,
+      {
+        [SLACK_TIMESTAMP_HEADER]: String(nowSec),
+        [SLACK_SIGNATURE_HEADER]: signSlackWebhookPayload(genericSecret, nowSec, replyBody),
+      },
+      "generic + X-Slack-Signature",
+    );
+
+    // 6. Generic webhook + X-Signature-Ed25519 headers (both mismatched and matching pubkey secret) -> 401
+    await assertRejectedAndTaskUntouched(
+      whGeneric.id,
+      {
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(replyBody),
+      },
+      "generic + X-Signature-Ed25519",
+    );
+    await assertRejectedAndTaskUntouched(
+      whGenericWithPubKeySecret.id,
+      {
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(replyBody),
+      },
+      "generic (pubkey secret) + valid X-Signature-Ed25519",
+    );
+  });
+
   it("enforces unrestricted human admin ACL on all webhook management routes and validates OpenAPI 3.1 contract + env bootstrap", async () => {
     const clock = createFakeClock("2026-12-18T14:00:00.000Z");
     const storage = await openDatabase({ path: ":memory:", clock });

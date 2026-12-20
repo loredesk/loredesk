@@ -1743,27 +1743,38 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const wh = await desk.webhooks.getForReply(id);
       const nowSeconds = Math.floor(Date.parse(desk.clock.now()) / 1000);
 
-      const loredeskSig = c.req.raw.headers.get(WEBHOOK_SIGNATURE_HEADER);
-      const loredeskTs = c.req.raw.headers.get(WEBHOOK_TIMESTAMP_HEADER);
-      const slackSig = c.req.raw.headers.get(SLACK_SIGNATURE_HEADER);
-      const slackTs = c.req.raw.headers.get(SLACK_TIMESTAMP_HEADER);
-      const discordSig = c.req.raw.headers.get(DISCORD_SIGNATURE_HEADER);
-      const discordTs = c.req.raw.headers.get(DISCORD_TIMESTAMP_HEADER);
-
       let verified = false;
       if (wh !== null) {
-        if (loredeskSig !== null && loredeskTs !== null) {
-          verified = verifyWebhookSignature(wh.secret, loredeskTs, rawBody, loredeskSig, {
-            nowSeconds,
-          });
-        } else if (slackSig !== null && slackTs !== null) {
-          verified = verifySlackWebhookSignature(wh.secret, slackTs, rawBody, slackSig, {
-            nowSeconds,
-          });
-        } else if (discordSig !== null && discordTs !== null) {
-          verified = verifyDiscordInteractionSignature(wh.secret, discordTs, rawBody, discordSig, {
-            nowSeconds,
-          });
+        // Bind signature verifier strictly to the webhook's registered channel to
+        // prevent algorithm confusion (e.g., forging HMAC using a Discord Ed25519 public key).
+        if (wh.channel === "discord") {
+          const discordSig = c.req.raw.headers.get(DISCORD_SIGNATURE_HEADER);
+          const discordTs = c.req.raw.headers.get(DISCORD_TIMESTAMP_HEADER);
+          if (discordSig !== null && discordTs !== null) {
+            verified = verifyDiscordInteractionSignature(
+              wh.secret,
+              discordTs,
+              rawBody,
+              discordSig,
+              { nowSeconds },
+            );
+          }
+        } else if (wh.channel === "slack") {
+          const slackSig = c.req.raw.headers.get(SLACK_SIGNATURE_HEADER);
+          const slackTs = c.req.raw.headers.get(SLACK_TIMESTAMP_HEADER);
+          if (slackSig !== null && slackTs !== null) {
+            verified = verifySlackWebhookSignature(wh.secret, slackTs, rawBody, slackSig, {
+              nowSeconds,
+            });
+          }
+        } else {
+          const loredeskSig = c.req.raw.headers.get(WEBHOOK_SIGNATURE_HEADER);
+          const loredeskTs = c.req.raw.headers.get(WEBHOOK_TIMESTAMP_HEADER);
+          if (loredeskSig !== null && loredeskTs !== null) {
+            verified = verifyWebhookSignature(wh.secret, loredeskTs, rawBody, loredeskSig, {
+              nowSeconds,
+            });
+          }
         }
       }
 

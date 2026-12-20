@@ -7,7 +7,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createClient } from "@loredesk/client";
 import {
   openDesk,
-  signWebhookPayload,
+  SLACK_SIGNATURE_HEADER,
+  SLACK_TIMESTAMP_HEADER,
+  signSlackWebhookPayload,
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
@@ -315,19 +317,19 @@ describe("loredesk webhooks CLI and end-to-end blocking task reply flow", () => 
     expect(parsedSlack.text).toContain(ownTask.id);
     expect(Array.isArray(parsedSlack.blocks)).toBe(true);
 
-    // Send signed inbound reply to POST /api/v1/webhooks/:id/reply
+    // Send signed inbound Slack reply to POST /api/v1/webhooks/:id/reply
     const replyBody = JSON.stringify({
       task_id: blockingAsk.id,
       reply: "Approved — tag v1.0 and ship!",
     });
     const replyTs = String(Math.floor(Date.now() / 1000));
-    const replySig = signWebhookPayload(secret, replyTs, replyBody);
+    const replySig = signSlackWebhookPayload(secret, replyTs, replyBody);
     const replyRes = await fetch(`${server.url}/api/v1/webhooks/${wh.id}/reply`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        [WEBHOOK_TIMESTAMP_HEADER]: replyTs,
-        [WEBHOOK_SIGNATURE_HEADER]: replySig,
+        [SLACK_TIMESTAMP_HEADER]: replyTs,
+        [SLACK_SIGNATURE_HEADER]: replySig,
       },
       body: replyBody,
     });
