@@ -748,4 +748,191 @@ describe("orient", () => {
     expect(serialized).not.toContain("Secret assigned task");
     expect(serialized).not.toContain(unassignedBlockedByHidden.id);
   });
+
+  it("returns getting_started on an empty desk with connect_agent next_step", async () => {
+    const view = await inbox.orient(HUMAN);
+    expect(view.getting_started).toEqual({
+      connected_agents: 0,
+      connected_agent_ids: [],
+      imported_docs: 0,
+      total_concepts: 0,
+      open_blockers: 0,
+      steps: {
+        connect_agent: false,
+        import_docs: false,
+      },
+      next_step: {
+        id: "connect_agent",
+        label: "Connect local AI agents",
+        command: "npx loredesk connect",
+        hint: "Auto-detects Claude Code, Cursor, Codex, and Gemini CLI.",
+      },
+    });
+  });
+
+  it("switches getting_started next_step to import_docs once agents are connected and caps agent ids at 6", async () => {
+    const actors = new ActorService({ storage: desk.storage, clock: desk.clock });
+    await actors.addActor(HUMAN, { name: "Patryk" });
+    const agentNames = [
+      "agent:claude-code",
+      "agent:cursor",
+      "agent:codex",
+      "agent:gemini-cli",
+      "agent:ops",
+      "agent:sales",
+      "agent:zeta",
+    ];
+    for (const id of agentNames) {
+      desk.clock.advance(1000);
+      await actors.addActor(id, { name: id });
+    }
+    // Tasks and projects alone do not count as knowledge concepts in total_concepts
+    const projects = new ProjectService({ changes: desk.changes });
+    await projects.projectCreate(HUMAN, { slug: "alpha", title: "Alpha", goal: "Goal" });
+    const blocked = await tasks.taskCreate(HUMAN, {
+      title: "Blocked task",
+      body: "",
+      assignee: HUMAN,
+    });
+    await tasks.taskCreate(HUMAN, {
+      title: "Open blocker",
+      body: "",
+      blocks: blocked.id,
+    });
+
+    const view = await inbox.orient(HUMAN);
+    expect(view.getting_started).toEqual({
+      connected_agents: 7,
+      connected_agent_ids: agentNames.slice(0, 6),
+      imported_docs: 0,
+      total_concepts: 0,
+      open_blockers: 1,
+      steps: {
+        connect_agent: true,
+        import_docs: false,
+      },
+      next_step: {
+        id: "import_docs",
+        label: "Import existing docs or repo rules",
+        command: "npx loredesk import --from markdown ./docs",
+        hint: "Import Markdown docs, CLAUDE.md (--from agents-md), or GitHub issues, or call write_concept.",
+      },
+    });
+  });
+
+  it("counts provenance imported_docs vs manual total_concepts and recommends connect_agent when docs exist without agents", async () => {
+    await desk.changes.write(HUMAN, {
+      id: "docs/manual",
+      type: "Guide",
+      title: "Manual doc",
+      body: "Written manually.",
+    });
+    await desk.changes.write(HUMAN, {
+      id: "docs/from-markdown",
+      type: "Guide",
+      title: "Imported markdown",
+      body: "Imported via CLI.",
+      extra: {
+        provenance: {
+          source: "markdown",
+          imported_at: "2026-12-15T22:01:00.000Z",
+        },
+      },
+    });
+    await desk.changes.write(HUMAN, {
+      id: "docs/from-source-type",
+      type: "Guide",
+      title: "Imported source_type",
+      body: "Imported with source_type.",
+      extra: {
+        provenance: {
+          source_type: "agents-md",
+        },
+      },
+    });
+    await desk.changes.write(HUMAN, {
+      id: "docs/archived-doc",
+      type: "Guide",
+      title: "Archived doc",
+      body: "Excluded.",
+      status: "archived",
+      extra: {
+        provenance: {
+          imported_at: "2026-12-15T22:02:00.000Z",
+        },
+      },
+    });
+
+    const view = await inbox.orient(HUMAN);
+    expect(view.getting_started).toEqual({
+      connected_agents: 0,
+      connected_agent_ids: [],
+      imported_docs: 2,
+      total_concepts: 3,
+      open_blockers: 0,
+      steps: {
+        connect_agent: false,
+        import_docs: true,
+      },
+      next_step: {
+        id: "connect_agent",
+        label: "Connect local AI agents",
+        command: "npx loredesk connect",
+        hint: "Auto-detects Claude Code, Cursor, Codex, and Gemini CLI.",
+      },
+    });
+  });
+
+  it("omits getting_started completely on mature desks (zero-noise rule)", async () => {
+    const actors = new ActorService({ storage: desk.storage, clock: desk.clock });
+    await actors.addActor("agent:claude-code", { name: "Claude Code" });
+    await desk.changes.write(HUMAN, {
+      id: "docs/architecture",
+      type: "Concept",
+      title: "Architecture",
+      body: "Overview.",
+    });
+
+    const view = await inbox.orient(HUMAN);
+    expect(view.getting_started).toBeUndefined();
+    expect("getting_started" in view).toBe(false);
+    expect(Object.keys(view)).not.toContain("getting_started");
+  });
+
+  it("enforces ACL visibility on getting_started total_concepts and imported_docs", async () => {
+    const actors = new ActorService({ storage: desk.storage, clock: desk.clock });
+    await actors.addActor(AGENT, { name: "Sales Agent" });
+    await desk.changes.write(HUMAN, {
+      id: "secret/internal",
+      type: "Note",
+      title: "Secret Note",
+      body: "Confidential.",
+      extra: {
+        provenance: {
+          imported_at: "2026-12-15T22:05:00.000Z",
+        },
+      },
+    });
+
+    const aclService = new AclService({ storage: desk.storage, clock: desk.clock });
+    await aclService.set(AGENT, "secret/", "none");
+    const acl = await aclService.viewFor(AGENT);
+
+    // Without visible concepts, AGENT still sees import_docs next_step (and 0 hidden docs counted)
+    const restrictedView = await inbox.orient(AGENT, { acl });
+    expect(restrictedView.getting_started).toBeDefined();
+    expect(restrictedView.getting_started?.total_concepts).toBe(0);
+    expect(restrictedView.getting_started?.imported_docs).toBe(0);
+    expect(restrictedView.getting_started?.next_step.id).toBe("import_docs");
+
+    // Once a visible concept exists for AGENT, getting_started is omitted
+    await desk.changes.write(HUMAN, {
+      id: "public/readme",
+      type: "Guide",
+      title: "Public README",
+      body: "Visible.",
+    });
+    const matureRestrictedView = await inbox.orient(AGENT, { acl });
+    expect("getting_started" in matureRestrictedView).toBe(false);
+  });
 });

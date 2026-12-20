@@ -545,4 +545,29 @@ describe("PublicReadService anonymous ACL", () => {
     const graphV2 = await desk.publicRead.getGraph({ as_of: cV2 });
     expect(graphV2.nodes.map((n) => n.id)).not.toContain(task.id);
   });
+
+  it("never exposes getting_started in publicRead.orient() on empty or partial desks (fast path and ACL path)", async () => {
+    const clock = createFakeClock("2026-12-17T11:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    // Brand-new empty desk: fast path
+    const emptyFast = await desk.publicRead.orient();
+    expect(emptyFast.actor).toBe("anonymous");
+    expect("getting_started" in emptyFast).toBe(false);
+    expect(emptyFast.getting_started).toBeUndefined();
+
+    // Partial desk (agent registered, 0 concepts): fast path
+    await desk.actors.addActor("agent:claude-code", { name: "Claude Code" });
+    const partialFast = await desk.publicRead.orient();
+    expect("getting_started" in partialFast).toBe(false);
+    expect(partialFast.getting_started).toBeUndefined();
+
+    // Anonymous ACL path
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "private/", "none");
+    const partialAcl = await desk.publicRead.orient();
+    expect("getting_started" in partialAcl).toBe(false);
+    expect(partialAcl.getting_started).toBeUndefined();
+  });
 });

@@ -9,6 +9,7 @@ import {
   ConceptSchema,
   createDesk,
   createFakeClock,
+  createLoredeskClient,
   DiffOutputSchema,
   ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
@@ -2090,5 +2091,107 @@ describe("REST API contract tests", () => {
     const orient3 = OrientOutputSchema.parse(await orientRes3.json());
     expect(orient3.waiting_on).toEqual([]);
     expect(orient3.my_open_tasks.map((t) => t.id)).toEqual([quote.id]);
+  });
+
+  it("returns orient getting_started on empty/partial desks, omits it on mature desks, and exposes it in OpenAPI + createLoredeskClient (Issue #153)", async () => {
+    const clock = createFakeClock("2026-12-19T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    // OpenAPI OrientOutput schema includes optional getting_started
+    const openapiRes = await req(app, "GET", "/api/v1/openapi.json", { actor: "human:local" });
+    expect(openapiRes.status).toBe(200);
+    const openapi = (await openapiRes.json()) as {
+      components: { schemas: { OrientOutput: { properties: Record<string, unknown> } } };
+    };
+    expect(openapi.components.schemas.OrientOutput.properties).toHaveProperty("getting_started");
+
+    // 1. Empty desk -> connect_agent
+    const client = createLoredeskClient({
+      baseUrl: "http://127.0.0.1",
+      headers: { [ACTOR_HEADER]: "human:local", host: "127.0.0.1" },
+      fetch: (input, init) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        return Promise.resolve(app.request(url, init));
+      },
+    });
+    const emptyOrient = OrientOutputSchema.parse(await client.orient());
+    expect(emptyOrient.getting_started).toEqual({
+      connected_agents: 0,
+      connected_agent_ids: [],
+      imported_docs: 0,
+      total_concepts: 0,
+      open_blockers: 0,
+      steps: { connect_agent: false, import_docs: false },
+      next_step: {
+        id: "connect_agent",
+        label: "Connect local AI agents",
+        command: "npx loredesk connect",
+        hint: "Auto-detects Claude Code, Cursor, Codex, and Gemini CLI.",
+      },
+    });
+
+    // 2A. Partial desk: agent connected, 0 docs -> import_docs
+    await desk.actors.addActor("agent:claude-code", { name: "Claude Code" });
+    const agentOnlyOrient = OrientOutputSchema.parse(await client.orient());
+    expect(agentOnlyOrient.getting_started).toEqual({
+      connected_agents: 1,
+      connected_agent_ids: ["agent:claude-code"],
+      imported_docs: 0,
+      total_concepts: 0,
+      open_blockers: 0,
+      steps: { connect_agent: true, import_docs: false },
+      next_step: {
+        id: "import_docs",
+        label: "Import existing docs or repo rules",
+        command: "npx loredesk import --from markdown ./docs",
+        hint: "Import Markdown docs, CLAUDE.md (--from agents-md), or GitHub issues, or call write_concept.",
+      },
+    });
+
+    // 3. Mature desk: agent + concept -> getting_started omitted completely
+    await req(app, "PUT", "/api/v1/concepts/docs/welcome", {
+      actor: "human:local",
+      body: {
+        type: "Guide",
+        title: "Welcome",
+        body: "First concept.",
+      },
+    });
+    const matureRes = await req(app, "GET", "/api/v1/orient", { actor: "human:local" });
+    expect(matureRes.status).toBe(200);
+    const matureRaw = (await matureRes.json()) as Record<string, unknown>;
+    expect("getting_started" in matureRaw).toBe(false);
+    expect(OrientOutputSchema.parse(matureRaw).getting_started).toBeUndefined();
+
+    // 2B. Separate desk with docs only (0 agents) -> connect_agent with total_concepts > 0
+    const storage2 = await openDatabase({ path: ":memory:", clock });
+    const desk2 = createDesk({ storage: storage2, clock });
+    cleanups.push(() => desk2.close());
+    const app2 = createApp({ desk: desk2 });
+    await req(app2, "PUT", "/api/v1/concepts/guides/setup", {
+      actor: "human:local",
+      body: {
+        type: "Guide",
+        title: "Setup",
+        body: "Imported guide.",
+        extra: { provenance: { source: "markdown", imported_at: "2026-12-19T12:00:00.000Z" } },
+      },
+    });
+    const docsOnlyRes = await req(app2, "GET", "/api/v1/orient", { actor: "human:local" });
+    expect(docsOnlyRes.status).toBe(200);
+    const docsOnlyOrient = OrientOutputSchema.parse(await docsOnlyRes.json());
+    expect(docsOnlyOrient.getting_started?.connected_agents).toBe(0);
+    expect(docsOnlyOrient.getting_started?.total_concepts).toBe(1);
+    expect(docsOnlyOrient.getting_started?.imported_docs).toBe(1);
+    expect(docsOnlyOrient.getting_started?.steps).toEqual({
+      connect_agent: false,
+      import_docs: true,
+    });
+    expect(docsOnlyOrient.getting_started?.next_step.id).toBe("connect_agent");
   });
 });

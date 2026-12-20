@@ -107,10 +107,17 @@ function encodeConceptPath(id: string): string {
     .join("/");
 }
 
+export interface SubscribeEventsOptions {
+  types?: string[];
+  onEvent: () => void;
+  onError?: (err: unknown) => void;
+}
+
 export interface ApiClient {
   readonly actor: string;
   health(): Promise<HealthOutput>;
   orient(): Promise<OrientOutput>;
+  subscribeEvents(options: SubscribeEventsOptions): () => void;
   search(params: {
     query: string;
     type?: string;
@@ -280,6 +287,117 @@ export function createApiClient(
     health: () => request<HealthOutput>("GET", "/api/v1/health"),
 
     orient: () => request<OrientOutput>("GET", "/api/v1/orient"),
+
+    subscribeEvents: (options) => {
+      const controller = new AbortController();
+      let closed = false;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+      const qs = new URLSearchParams();
+      if (options.types && options.types.length > 0) {
+        qs.set("types", options.types.join(","));
+      }
+      const query = qs.toString();
+      const headers: Record<string, string> = { accept: "text/event-stream" };
+      if (token) {
+        headers.authorization = `Bearer ${token}`;
+      } else if (actor) {
+        headers["x-loredesk-actor"] = actor;
+      }
+
+      const run = async () => {
+        try {
+          const res = await fetch(`${prefix}/api/v1/events/stream${query ? `?${query}` : ""}`, {
+            method: "GET",
+            headers,
+            signal: controller.signal,
+          });
+          if (closed) return;
+          if (!res.ok) {
+            const err = new ApiError(
+              res.status,
+              "HTTP_ERROR",
+              `HTTP ${res.status} ${res.statusText}`,
+            );
+            if (res.status === 401) {
+              onUnauthorized?.(err);
+            }
+            options.onError?.(err);
+            return;
+          }
+          if (!res.body) return;
+
+          reader = res.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          let hasData = false;
+
+          while (!closed) {
+            const chunk = await reader.read();
+            if (closed || chunk.done) break;
+            buffer += decoder.decode(chunk.value, { stream: true });
+
+            let newlineIdx = buffer.indexOf("\n");
+            while (newlineIdx !== -1) {
+              let line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
+              if (line.endsWith("\r")) {
+                line = line.slice(0, -1);
+              }
+              if (line === "") {
+                if (hasData) {
+                  hasData = false;
+                  if (!closed) options.onEvent();
+                }
+              } else if (line.startsWith("data:")) {
+                hasData = true;
+              }
+              newlineIdx = buffer.indexOf("\n");
+            }
+          }
+
+          if (!closed) {
+            const trailing = buffer + decoder.decode();
+            if (trailing.startsWith("data:")) {
+              hasData = true;
+            }
+            if (hasData) {
+              options.onEvent();
+            }
+          }
+        } catch (err: unknown) {
+          if (closed || controller.signal.aborted) return;
+          options.onError?.(err);
+        } finally {
+          if (reader) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors during teardown
+            }
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore releaseLock errors during teardown
+            }
+            reader = undefined;
+          }
+        }
+      };
+
+      void run();
+
+      return () => {
+        if (closed) return;
+        closed = true;
+        controller.abort();
+        if (reader) {
+          const activeReader = reader;
+          reader = undefined;
+          void activeReader.cancel().catch(() => {});
+        }
+      };
+    },
 
     search: (params) => {
       const qs = new URLSearchParams({ q: params.query });

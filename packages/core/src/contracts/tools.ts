@@ -10,6 +10,7 @@ import {
   ConceptSchema,
   ConceptStatusSchema,
   InboxEventSchema,
+  OrientGettingStartedSchema,
   OrientSectionSchema,
   ProjectStateNameSchema,
   RecentChangeSchema,
@@ -36,6 +37,7 @@ export const OrientOutputSchema = z.object({
   waiting_on: z.array(WaitingOnTaskSchema),
   inbox_cursor: z.number().int().nonnegative(),
   recent_changes: z.array(RecentChangeSchema),
+  getting_started: OrientGettingStartedSchema.optional(),
 });
 
 // --- 2. search ---

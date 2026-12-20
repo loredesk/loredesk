@@ -631,6 +631,8 @@ export {
   type InboxResult,
   InboxService,
   MAX_INBOX_LIMIT,
+  type OrientGettingStarted,
+  type OrientGettingStartedNextStep,
   type OrientResult,
   type OrientSection,
   summarizeEvent,

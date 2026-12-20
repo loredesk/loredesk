@@ -641,9 +641,17 @@ export function MyTasksPage({
             </div>
           ) : tabTasks.length === 0 ? (
             <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
-              {tab === "needs_you"
-                ? `No open tasks assigned to ${api.actor}.`
-                : "No tasks in this view."}
+              <div>
+                {tab === "needs_you"
+                  ? `No open tasks assigned to ${api.actor}.`
+                  : "No tasks in this view."}
+              </div>
+              {!readOnly && allTasks.length === 0 && (
+                <div class="tasks-empty-tip">
+                  Tip: import GitHub issues with{" "}
+                  <span class="mono">loredesk import --from github owner/repo</span>
+                </div>
+              )}
             </div>
           ) : (
             tabTasks.map((t) => {

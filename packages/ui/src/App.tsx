@@ -336,13 +336,28 @@ function DeskShell({
       .catch(() => {});
   }, [api]);
 
+  const lastOnboardingAgentsRef = useRef<number | null | undefined>(undefined);
+
   useEffect(() => {
+    lastOnboardingAgentsRef.current = undefined;
     refreshShell();
   }, [refreshShell]);
 
-  const handleOrientLoaded = useCallback((orient: OrientOutput) => {
-    setOpenTaskCount(orient.my_open_tasks.length);
-  }, []);
+  const handleOrientLoaded = useCallback(
+    (orient: OrientOutput) => {
+      setOpenTaskCount(orient.my_open_tasks.length);
+      const currentAgents = orient.getting_started ? orient.getting_started.connected_agents : null;
+      const prevAgents = lastOnboardingAgentsRef.current;
+      lastOnboardingAgentsRef.current = currentAgents;
+      if (prevAgents !== undefined && prevAgents !== currentAgents) {
+        api
+          .listActors()
+          .then((res) => setActors(res.actors))
+          .catch(() => {});
+      }
+    },
+    [api],
+  );
 
   // Global keyboard shortcuts: /, g h, g t, g p, g e, ?, Escape
   useEffect(() => {

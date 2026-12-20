@@ -139,6 +139,26 @@ export const OrientSectionSchema = z.object({
   description: z.string().optional(),
 });
 
+export const OrientGettingStartedNextStepSchema = z.object({
+  id: z.enum(["connect_agent", "import_docs"]),
+  label: z.string(),
+  command: z.string(),
+  hint: z.string(),
+});
+
+export const OrientGettingStartedSchema = z.object({
+  connected_agents: z.number().int().nonnegative(),
+  connected_agent_ids: z.array(z.string()),
+  imported_docs: z.number().int().nonnegative(),
+  total_concepts: z.number().int().nonnegative(),
+  open_blockers: z.number().int().nonnegative(),
+  steps: z.object({
+    connect_agent: z.boolean(),
+    import_docs: z.boolean(),
+  }),
+  next_step: OrientGettingStartedNextStepSchema,
+});
+
 export const RecentChangeSchema = z.object({
   id: z.string(),
   title: z.string(),

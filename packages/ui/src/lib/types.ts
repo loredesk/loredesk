@@ -98,6 +98,26 @@ export interface RecentChange {
   author: string;
 }
 
+export interface OrientGettingStartedNextStep {
+  id: "connect_agent" | "import_docs";
+  label: string;
+  command: string;
+  hint: string;
+}
+
+export interface OrientGettingStarted {
+  connected_agents: number;
+  connected_agent_ids: string[];
+  imported_docs: number;
+  total_concepts: number;
+  open_blockers: number;
+  steps: {
+    connect_agent: boolean;
+    import_docs: boolean;
+  };
+  next_step: OrientGettingStartedNextStep;
+}
+
 export interface OrientOutput {
   actor: string;
   sections: OrientSection[];
@@ -105,6 +125,7 @@ export interface OrientOutput {
   waiting_on: WaitingOnTask[];
   inbox_cursor: number;
   recent_changes: RecentChange[];
+  getting_started?: OrientGettingStarted;
 }
 
 export interface SearchHit {
