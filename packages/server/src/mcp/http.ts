@@ -17,6 +17,7 @@ export interface McpHttpOptions {
   version?: string;
   resolveBearerToken?: ResolveBearerToken;
   resourceMetadataUrl?: string;
+  sleeperConfigured?: boolean;
 }
 
 /**
@@ -60,6 +61,9 @@ export async function handleMcpHttpRequest(
           actor: principal.actor,
           authenticated: principal.authenticated,
           ...(principal.scopes !== undefined ? { scopes: principal.scopes } : {}),
+          ...(options.sleeperConfigured !== undefined
+            ? { sleeperConfigured: options.sleeperConfigured }
+            : {}),
           ...(options.version !== undefined ? { version: options.version } : {}),
         },
   );

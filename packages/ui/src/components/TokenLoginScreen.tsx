@@ -62,7 +62,7 @@ export function TokenLoginScreen({
             aria-label={isDark ? "Light theme" : "Dark theme"}
             onClick={onToggleTheme}
           >
-            {isDark ? <IconSun /> : <IconMoon />}
+            {isDark ? <IconSun /> : <IconMoon size={14} />}
           </button>
         </div>
 

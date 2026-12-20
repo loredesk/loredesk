@@ -2,6 +2,12 @@ import { z } from "zod";
 import { LoredeskError } from "../errors.js";
 import { SLEEP_OP_REJECTION_CODES, SLEEP_PROPOSAL_KINDS } from "../sleep/ops.js";
 import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
+import {
+  MAX_SLEEP_PROPOSALS_LIMIT,
+  SLEEP_PROPOSAL_STATUSES,
+  SLEEP_REVIEW_KIND_FILTER_VALUES,
+  SLEEP_REVIEW_PROPOSAL_KINDS,
+} from "../sleep/review.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
@@ -13,6 +19,7 @@ import {
   OrientGettingStartedSchema,
   OrientKeyConceptSchema,
   OrientSectionSchema,
+  OrientSleepBriefSchema,
   ProjectStateNameSchema,
   RecentChangeSchema,
   ScratchKeySummarySchema,
@@ -40,6 +47,7 @@ export const OrientOutputSchema = z.object({
   recent_changes: z.array(RecentChangeSchema),
   key_concepts: z.array(OrientKeyConceptSchema).optional(),
   getting_started: OrientGettingStartedSchema.optional(),
+  sleep_brief: OrientSleepBriefSchema.optional(),
 });
 
 // --- 2. search ---
@@ -607,6 +615,173 @@ export const ExportOutputSchema = z.object({
   data: z.string(),
 });
 
+// --- 22. sleep_review ---
+
+export const SleepReviewProposalKindSchema = z.enum(SLEEP_REVIEW_PROPOSAL_KINDS);
+export const SleepReviewKindFilterSchema = z.enum(SLEEP_REVIEW_KIND_FILTER_VALUES);
+export const SleepProposalStatusSchema = z.enum(SLEEP_PROPOSAL_STATUSES);
+
+export const SleepProposalEvidenceSchema = z.object({
+  label: z.string(),
+  value: z.string(),
+  href: z.string().optional(),
+});
+
+export const SleepReviewProposalSchema = z.object({
+  id: z.string(),
+  sleep_id: z.number().int().nonnegative(),
+  kind: SleepReviewProposalKindSchema,
+  status: SleepProposalStatusSchema,
+  title: z.string(),
+  why: z.string(),
+  safe: z.boolean(),
+  human_protected: z.boolean(),
+  targets: z.array(z.string()),
+  proposed_body: z.string().optional(),
+  proposed_title: z.string().optional(),
+  proposed_tags: z.array(z.string()).optional(),
+  merge_from: z.string().optional(),
+  merge_into: z.string().optional(),
+  diff: z.string().optional(),
+  evidence: z.array(SleepProposalEvidenceSchema),
+  created_at: z.string(),
+  decided_at: z.string().optional(),
+  decided_by: z.string().optional(),
+  decision_change_id: z.string().optional(),
+  note: z.string().optional(),
+  reject_reason: z.string().optional(),
+  reverted_at: z.string().optional(),
+  reverted_by: z.string().optional(),
+  revert_change_id: z.string().optional(),
+});
+
+export const SleepBriefLastRunSchema = z.object({
+  sleep_id: z.number().int().positive(),
+  actor: z.string(),
+  started_at: z.string(),
+  ended_at: z.string().nullable(),
+  change_id: z.string().optional(),
+  report_id: z.string().optional(),
+  concepts_scanned: z.number().int().nonnegative(),
+  ops_applied: z.number().int().nonnegative(),
+  auto_applied: z.number().int().nonnegative(),
+  proposals_created: z.number().int().nonnegative(),
+});
+
+export const SleepBriefCountsSchema = z.object({
+  pending: z.number().int().nonnegative(),
+  safe_pending: z.number().int().nonnegative(),
+  approved: z.number().int().nonnegative(),
+  rejected: z.number().int().nonnegative(),
+  reverted: z.number().int().nonnegative(),
+  by_kind: z.object({
+    merge: z.number().int().nonnegative(),
+    conflict: z.number().int().nonnegative(),
+    promote: z.number().int().nonnegative(),
+    stale: z.number().int().nonnegative(),
+    link: z.number().int().nonnegative(),
+    rewrite: z.number().int().nonnegative(),
+    archive: z.number().int().nonnegative(),
+  }),
+});
+
+export const SleepBriefOutputSchema = z.object({
+  sleeper_configured: z.boolean(),
+  last_run: SleepBriefLastRunSchema.nullable(),
+  counts: SleepBriefCountsSchema,
+  proposals: z.array(SleepReviewProposalSchema),
+  recent_decisions: z.array(SleepReviewProposalSchema),
+});
+
+export const SleepApproveOutputSchema = z.object({
+  proposal_id: z.string(),
+  status: z.literal("approved"),
+  change_id: z.string(),
+  revert_hint: z.string(),
+  proposal: SleepReviewProposalSchema,
+});
+
+export const SleepRejectOutputSchema = z.object({
+  proposal_id: z.string(),
+  status: z.literal("rejected"),
+  proposal: SleepReviewProposalSchema,
+});
+
+export const SleepSkippedProposalSchema = z.object({
+  proposal_id: z.string(),
+  reason: z.string(),
+});
+
+export const SleepApproveSafeOutputSchema = z.object({
+  approved: z.array(SleepApproveOutputSchema),
+  skipped: z.array(SleepSkippedProposalSchema),
+});
+
+export const SleepRevertOutputSchema = z.object({
+  proposal_id: z.string(),
+  status: z.literal("reverted"),
+  reverted_change_id: z.string(),
+  revert_change_id: z.string().optional(),
+  proposal: SleepReviewProposalSchema,
+});
+
+export const SleepReviewActionSchema = z.enum([
+  "list",
+  "approve",
+  "reject",
+  "approve_safe",
+  "revert",
+]);
+
+export const SleepReviewInputSchema = z.object({
+  action: SleepReviewActionSchema.describe(
+    "Review action: list, approve, reject, approve_safe, or revert",
+  ),
+  status: z
+    .enum(["pending", "all"])
+    .optional()
+    .describe("Filter proposals by status for action='list' (default 'pending')"),
+  kind: SleepReviewKindFilterSchema.optional().describe(
+    "Filter proposals by kind for action='list' (merge, conflict, promote, stale, link, rewrite, archive, or aliases dedupe/contradiction)",
+  ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_SLEEP_PROPOSALS_LIMIT)
+    .optional()
+    .describe("Maximum proposals to return for action='list' (default 50, max 200)"),
+  proposal_id: z
+    .string()
+    .optional()
+    .describe("Target proposal concept id (required for approve, reject, revert)"),
+  edited_body: z
+    .string()
+    .optional()
+    .describe("Optional replacement body before approving (action='approve')"),
+  edited_title: z
+    .string()
+    .optional()
+    .describe("Optional replacement title before approving (action='approve')"),
+  note: z.string().optional().describe("Optional decision note (action='approve')"),
+  reason: z.string().optional().describe("Optional rejection reason (action='reject')"),
+  proposal_ids: z
+    .array(z.string())
+    .optional()
+    .describe(
+      "Optional subset of proposal ids to consider for action='approve_safe' (only safe, non-human-protected, non-conflict proposals are ever approved)",
+    ),
+  log: z.string().optional().describe("Optional revert log message (action='revert')"),
+});
+
+export const SleepReviewOutputSchema = z.union([
+  SleepBriefOutputSchema,
+  SleepApproveOutputSchema,
+  SleepRejectOutputSchema,
+  SleepApproveSafeOutputSchema,
+  SleepRevertOutputSchema,
+]);
+
 // --- Sleeper tools (exposed only to actors with the 'sleeper' role) ---
 
 export const CandidateRefSchema = z.object({
@@ -857,6 +1032,7 @@ export const TOOL_NAMES = [
   "events",
   "actors",
   "export",
+  "sleep_review",
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -1048,6 +1224,13 @@ export const TOOL_CONTRACTS = {
     input: ExportInputSchema,
     output: ExportOutputSchema,
   },
+  sleep_review: {
+    name: "sleep_review",
+    description:
+      "Review and decide Morning Brief sleep consolidation proposals: list pending/all proposals with diffs and evidence, approve (with optional edited body/title), reject without touching concepts, bulk approve_safe (never approving human-protected or conflict proposals), or atomically revert an approved proposal.",
+    input: SleepReviewInputSchema,
+    output: SleepReviewOutputSchema,
+  },
 } as const satisfies Record<ToolName, ToolContract>;
 
 export type ToolInput<T extends ToolName> = z.infer<(typeof TOOL_CONTRACTS)[T]["input"]>;
@@ -1072,7 +1255,7 @@ export function toMcpJsonSchema(schema: z.ZodType): McpJsonSchema {
   return rest as McpJsonSchema;
 }
 
-/** Generates the ordered list of all 21 MCP tool definitions and their JSON Schemas. */
+/** Generates the ordered list of all 22 MCP tool definitions and their JSON Schemas. */
 export function generateMcpTools(): McpToolDefinition[] {
   return TOOL_NAMES.map((name) => {
     const contract = TOOL_CONTRACTS[name];

@@ -115,6 +115,8 @@ export interface CallToolOptions {
   authenticated?: boolean;
   /** Optional OAuth 2.1 granted scopes restricting mutating tools (`mcp:write`). */
   scopes?: readonly string[];
+  /** Optional override for whether a sleep LLM runner/provider is configured. */
+  sleeperConfigured?: boolean;
 }
 
 /**
@@ -164,7 +166,12 @@ export async function callTool(
   }
 
   if (options.scopes !== undefined) {
-    if (!READ_ONLY_MCP_TOOLS.has(name)) {
+    const isSleepReviewRead =
+      name === "sleep_review" &&
+      typeof args === "object" &&
+      args !== null &&
+      (args as { action?: unknown }).action === "list";
+    if (!READ_ONLY_MCP_TOOLS.has(name) && !isSleepReviewRead) {
       if (!options.scopes.includes("mcp:write")) {
         throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:write' scope");
       }
@@ -176,7 +183,12 @@ export async function callTool(
   switch (name) {
     case "orient": {
       TOOL_CONTRACTS.orient.input.parse(args);
-      return desk.inbox.orient(actor, { acl });
+      return desk.inbox.orient(actor, {
+        acl,
+        ...(options.sleeperConfigured !== undefined
+          ? { sleeperConfigured: options.sleeperConfigured }
+          : {}),
+      });
     }
     case "search": {
       const input = TOOL_CONTRACTS.search.input.parse(args);
@@ -305,6 +317,84 @@ export async function callTool(
         encoding: "base64",
         data: Buffer.from(archive).toString("base64"),
       };
+    }
+    case "sleep_review": {
+      const input = TOOL_CONTRACTS.sleep_review.input.parse(args);
+      switch (input.action) {
+        case "list":
+          return desk.sleep.brief({
+            ...stripUndefined({
+              status: input.status,
+              kind: input.kind,
+              limit: input.limit,
+            }),
+            acl,
+            ...(options.sleeperConfigured !== undefined
+              ? { sleeperConfigured: options.sleeperConfigured }
+              : {}),
+          });
+        case "approve": {
+          if (!input.proposal_id) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "sleep_review action 'approve' requires 'proposal_id'",
+            );
+          }
+          return desk.sleep.approveProposal(
+            actor,
+            stripUndefined({
+              proposal_id: input.proposal_id,
+              edited_body: input.edited_body,
+              edited_title: input.edited_title,
+              note: input.note,
+            }),
+            { acl },
+          );
+        }
+        case "reject": {
+          if (!input.proposal_id) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "sleep_review action 'reject' requires 'proposal_id'",
+            );
+          }
+          return desk.sleep.rejectProposal(
+            actor,
+            stripUndefined({
+              proposal_id: input.proposal_id,
+              reason: input.reason,
+            }),
+            { acl },
+          );
+        }
+        case "approve_safe": {
+          return desk.sleep.approveSafeProposals(
+            actor,
+            {
+              ...(input.proposal_ids !== undefined ? { proposal_ids: input.proposal_ids } : {}),
+              // MCP approve_safe ALWAYS enforces only_safe: true.
+              only_safe: true,
+            },
+            { acl },
+          );
+        }
+        case "revert": {
+          if (!input.proposal_id) {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "sleep_review action 'revert' requires 'proposal_id'",
+            );
+          }
+          return desk.sleep.revertProposal(
+            actor,
+            stripUndefined({
+              proposal_id: input.proposal_id,
+              log: input.log,
+            }),
+            { acl },
+          );
+        }
+      }
     }
   }
 }

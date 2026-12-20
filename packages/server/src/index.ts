@@ -116,6 +116,14 @@ export {
   type RateLimitResult,
 } from "./rate-limit.js";
 export { type RegisterRestOptions, registerRestRoutes } from "./rest/routes.js";
+export {
+  collectServerSleepSecrets,
+  redactSleepSecrets,
+  redactSleepValue,
+  type SleepRunner,
+  type SleepRunnerContext,
+  type SleepRunnerResult,
+} from "./rest/sleep-redact.js";
 export { createTarGz } from "./rest/tar.js";
 export {
   isJsonContentType,

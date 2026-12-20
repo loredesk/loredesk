@@ -300,6 +300,12 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/changes/c-1/revert", {}],
       ["POST", "/api/v1/tags", { name: "v1" }],
       ["POST", "/api/v1/sleeps", {}],
+      ["GET", "/api/v1/sleep/brief"],
+      ["POST", "/api/v1/sleep/proposals/bulk-approve", {}],
+      ["POST", "/api/v1/sleep/proposals/sp-101/approve", {}],
+      ["POST", "/api/v1/sleep/proposals/sp-101/reject", {}],
+      ["POST", "/api/v1/sleep/proposals/sp-101/revert", {}],
+      ["POST", "/api/v1/sleep/run", {}],
       ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
       ["GET", "/api/v1/webhooks"],
       ["PATCH", "/api/v1/webhooks/wh_missing", { enabled: true }],
@@ -351,6 +357,7 @@ describe("public-read auth mode contract tests", () => {
     expect(orient.actor).toBe("anonymous");
     expect(orient.my_open_tasks).toEqual([]);
     expect(orient.waiting_on).toEqual([]);
+    expect("sleep_brief" in orient).toBe(false);
     expect(orient.sections.map((s) => s.path)).not.toContain("internal");
     expect(orient.sections.find((s) => s.path === "company")?.concepts).toBe(2);
     expect(JSON.stringify(orient)).not.toContain("secret");
@@ -657,6 +664,7 @@ describe("public-read auth mode contract tests", () => {
       ["revert", { target: "c-1" }],
       ["tag", { name: "v1" }],
       ["export", {}],
+      ["sleep_review", { action: "list" }],
       ["sleep_begin", {}],
       ["future_tool_xyz", {}],
     ];

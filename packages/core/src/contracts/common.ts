@@ -31,6 +31,9 @@ export const EVENT_KINDS = [
   "sleep.due",
   "sleep.committed",
   "sleep.aborted",
+  "sleep.proposal.approved",
+  "sleep.proposal.rejected",
+  "sleep.proposal.reverted",
 ] as const;
 
 export type EventKind = (typeof EVENT_KINDS)[number];
@@ -168,6 +171,14 @@ export const OrientKeyConceptSchema = z.object({
   stale: z.boolean(),
   needs_confirmation: z.boolean(),
   verified_at: z.string().optional(),
+});
+
+export const OrientSleepBriefSchema = z.object({
+  sleeper_configured: z.boolean(),
+  pending_proposals: z.number().int().nonnegative(),
+  safe_proposals: z.number().int().nonnegative(),
+  last_sleep_at: z.string().nullable(),
+  last_sleep_id: z.number().int().positive().optional(),
 });
 
 export const RecentChangeSchema = z.object({

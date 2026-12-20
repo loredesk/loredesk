@@ -25,6 +25,8 @@ export type CreateMcpServerOptions =
       authenticated?: boolean;
       /** Optional OAuth 2.1 granted scopes restricting tool execution (never elevates actor roles or ACL). */
       scopes?: readonly string[];
+      /** Optional override for whether a sleep LLM runner/provider is configured. */
+      sleeperConfigured?: boolean;
       anonymous?: false;
       version?: string;
     }
@@ -45,6 +47,7 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
   const actor = options.anonymous ? null : parseActorId(options.actor).id;
   const authenticated = options.anonymous ? false : (options.authenticated ?? false);
   const scopes = options.anonymous ? undefined : options.scopes;
+  const sleeperConfigured = options.anonymous ? undefined : options.sleeperConfigured;
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: MCP_SERVER_INSTRUCTIONS },
@@ -68,6 +71,7 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
           : await callTool(options.desk, actor, request.params.name, request.params.arguments, {
               authenticated,
               ...(scopes !== undefined ? { scopes } : {}),
+              ...(sleeperConfigured !== undefined ? { sleeperConfigured } : {}),
             });
       return {
         content: [{ type: "text", text: JSON.stringify(result) }],

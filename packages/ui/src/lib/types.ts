@@ -118,6 +118,14 @@ export interface OrientGettingStarted {
   next_step: OrientGettingStartedNextStep;
 }
 
+export interface OrientSleepBrief {
+  sleeper_configured: boolean;
+  pending_proposals: number;
+  safe_proposals: number;
+  last_sleep_at: string | null;
+  last_sleep_id?: number;
+}
+
 export interface OrientOutput {
   actor: string;
   sections: OrientSection[];
@@ -126,6 +134,113 @@ export interface OrientOutput {
   inbox_cursor: number;
   recent_changes: RecentChange[];
   getting_started?: OrientGettingStarted;
+  sleep_brief?: OrientSleepBrief;
+}
+
+export type SleepReviewProposalKind =
+  "merge" | "conflict" | "promote" | "stale" | "link" | "rewrite" | "archive";
+
+export type SleepProposalStatus = "pending" | "approved" | "rejected" | "reverted";
+
+export interface SleepProposalEvidence {
+  label: string;
+  value: string;
+  href?: string;
+}
+
+export interface SleepReviewProposal {
+  id: string;
+  sleep_id: number;
+  kind: SleepReviewProposalKind;
+  status: SleepProposalStatus;
+  title: string;
+  why: string;
+  safe: boolean;
+  human_protected: boolean;
+  targets: string[];
+  proposed_body?: string;
+  proposed_title?: string;
+  proposed_tags?: string[];
+  merge_from?: string;
+  merge_into?: string;
+  diff?: string;
+  evidence: SleepProposalEvidence[];
+  created_at: string;
+  decided_at?: string;
+  decided_by?: string;
+  decision_change_id?: string;
+  note?: string;
+  reject_reason?: string;
+  reverted_at?: string;
+  reverted_by?: string;
+  revert_change_id?: string;
+}
+
+export interface SleepBriefLastRun {
+  sleep_id: number;
+  actor: string;
+  started_at: string;
+  ended_at: string | null;
+  change_id?: string;
+  report_id?: string;
+  concepts_scanned: number;
+  ops_applied: number;
+  auto_applied: number;
+  proposals_created: number;
+}
+
+export interface SleepBriefCounts {
+  pending: number;
+  safe_pending: number;
+  approved: number;
+  rejected: number;
+  reverted: number;
+  by_kind: Record<SleepReviewProposalKind, number>;
+}
+
+export interface SleepBriefOutput {
+  sleeper_configured: boolean;
+  last_run: SleepBriefLastRun | null;
+  counts: SleepBriefCounts;
+  proposals: SleepReviewProposal[];
+  recent_decisions: SleepReviewProposal[];
+}
+
+export interface SleepApproveOutput {
+  proposal_id: string;
+  status: "approved";
+  change_id: string;
+  revert_hint: string;
+  proposal: SleepReviewProposal;
+}
+
+export interface SleepRejectOutput {
+  proposal_id: string;
+  status: "rejected";
+  proposal: SleepReviewProposal;
+}
+
+export interface SleepApproveSafeOutput {
+  approved: SleepApproveOutput[];
+  skipped: { proposal_id: string; reason: string }[];
+}
+
+export interface SleepRevertOutput {
+  proposal_id: string;
+  status: "reverted";
+  reverted_change_id: string;
+  revert_change_id?: string;
+  proposal: SleepReviewProposal;
+}
+
+export interface SleepRunOutput {
+  status: "completed" | "dry_run" | "nothing_to_do";
+  sleep_id?: number;
+  change_id?: string;
+  report_id?: string;
+  applied: number;
+  proposals_created: number;
+  summary: string;
 }
 
 export interface SearchHit {

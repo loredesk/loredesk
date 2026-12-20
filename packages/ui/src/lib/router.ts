@@ -17,7 +17,8 @@ export type Route =
       select?: string;
       mode?: GraphMode;
     }
-  | { page: "history" };
+  | { page: "history" }
+  | { page: "sleep" };
 
 function decodeSegments(raw: string): string {
   return raw
@@ -84,6 +85,10 @@ export function parseRoute(pathname: string, search: string): Route {
     return { page: "history" };
   }
 
+  if (clean === "/sleep") {
+    return { page: "sleep" };
+  }
+
   if (clean.startsWith("/concepts/")) {
     const id = decodeSegments(clean.slice("/concepts/".length));
     if (id !== "") {
@@ -113,6 +118,10 @@ export function projectHref(projectId: string): string {
 
 export function tasksHref(selectedTaskId?: string): string {
   return selectedTaskId ? `/tasks?selected=${encodeURIComponent(selectedTaskId)}` : "/tasks";
+}
+
+export function sleepHref(): string {
+  return "/sleep";
 }
 
 export function graphHref(opts?: {

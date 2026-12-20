@@ -788,13 +788,13 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Twenty-one tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+Twenty-two tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
 During MCP initialization, the server returns `instructions` in the `initialize` result for both Streamable HTTP (`/mcp`) and stdio (including embedded and proxy modes), telling agents to start every session with `orient` (workspace context, open tasks, inbox cursor), call `task_claim` before working on a task and keep it updated with `task_update`, and ask a human a question by creating a blocking task with `task_create` assigned to the human and picking up the answer from `inbox`.
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_NOT_RUNNING`, `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `PAYLOAD_TOO_LARGE` (HTTP `413`), `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_IN_PROGRESS` (HTTP `409`), `SLEEP_NOT_RUNNING`, `SLEEPER_NOT_CONFIGURED` (HTTP `422`), `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `PAYLOAD_TOO_LARGE` (HTTP `413`), `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
 
 ### `orient`
 
@@ -812,7 +812,16 @@ Start here. Progressive disclosure, like OKF `index.md`.
   inbox_cursor: number,
   recent_changes: { id: string; title: string; at: string; author: string }[],
   key_concepts?: OrientKeyConcept[],      // top visible knowledge concepts ranked by freshness, salience & confidence
-  getting_started?: OrientGettingStarted  // omitted once >= 1 agent AND >= 1 knowledge concept exist
+  getting_started?: OrientGettingStarted, // omitted once >= 1 agent AND >= 1 knowledge concept exist
+  sleep_brief?: OrientSleepBrief          // omitted when ACL-visible pending_proposals === 0 (always omitted in public-read)
+}
+
+type OrientSleepBrief = {
+  sleeper_configured: boolean;
+  pending_proposals: number;
+  safe_proposals: number;
+  last_sleep_at: string | null;
+  last_sleep_id?: number;
 }
 
 type OrientKeyConcept = {
@@ -866,6 +875,8 @@ type OrientGettingStarted = {
 `key_concepts` surfaces up to 10 (`ORIENT_KEY_CONCEPTS_LIMIT`) visible non-archived knowledge concepts (`type NOT IN ('Task', 'Project')`) ranked by `signalScore` descending (combining freshness, composite salience, confidence, and staleness penalty), then `updated_at` descending, then `id` ascending, with explicit `stale`, `needs_confirmation`, and optional `verified_at` cues. Under path-prefix ACL, both concepts and link counts are strictly ACL-filtered so hidden concepts never appear or shift scores. Anonymous `public-read` calls include only published knowledge concepts and readable published fallback revisions (using neutral fallback stats and `linkCount = 0`).
 
 **First-run `getting_started` (zero-noise rule):** `getting_started` is included **only** while `!(connected_agents > 0 && total_concepts > 0)`. Once a desk has at least one registered agent actor (`kind = 'agent'`) and at least one visible non-archived knowledge concept (`type NOT IN ('Task', 'Project')`), the `getting_started` key is omitted completely so mature desks carry zero extra payload. When `connected_agents === 0`, `next_step` recommends `connect_agent` (`npx loredesk connect`); when `connected_agents > 0 && total_concepts === 0`, `next_step` recommends `import_docs` (`npx loredesk import --from markdown ./docs`). Under path-prefix ACL, `total_concepts` and `imported_docs` count only concepts readable by the caller. Anonymous `public-read` calls (`publicRead.orient()`) **never** return `getting_started`.
+
+**Morning brief `sleep_brief` (zero-noise rule):** `sleep_brief` is included **only** when the caller has at least one ACL-visible pending `SleepProposal` (`pending_proposals > 0`). When `pending_proposals === 0`, `sleep_brief` is omitted completely so clean mornings add zero noise to agent prompts. Anonymous `public-read` calls (`publicRead.orient()`) **always** omit `sleep_brief`.
 
 **Web UI first-run onboarding:** When signed in (local or token mode) and not dismissed (`localStorage["loredesk.onboarding.dismissed"]`), the Knowledge home view (`/`) maps `orient.getting_started` into four states:
 - **Empty (`connected_agents === 0 && total_concepts === 0`):** renders the flat `.onboarding-card` checklist (live status strip + Step 1 `npx loredesk connect` + Step 2 `loredesk import` with `Markdown` / `CLAUDE.md` / `GitHub issues` command chips + manual `New concept` / `Skip to Knowledge →` footer) instead of empty placeholder cards.
@@ -1216,11 +1227,47 @@ Export the desk as an OKF bundle (`.tar.gz` archive, base64-encoded) without wri
 }
 ```
 
+### `sleep_review`
+
+Review and decide Morning Brief sleep consolidation proposals (`SleepProposal` draft concepts created by `loredesk-sleeper` or `sleep_apply`). Every action shares the exact same state as the `/sleep` Web UI and `/api/v1/sleep/*` REST endpoints so humans can triage proposals entirely through their agent without opening the browser. Unavailable to anonymous `public-read` callers (`PUBLIC_READ_ONLY`).
+
+```ts
+// input
+{
+  action: "list" | "approve" | "reject" | "approve_safe" | "revert";
+  // for action = "list"
+  status?: "pending" | "all";          // default "pending"
+  kind?: "merge" | "conflict" | "promote" | "stale" | "link" | "rewrite" | "archive" | "dedupe" | "contradiction";
+  limit?: number;                      // default 50, range 1..200
+  // for action = "approve" | "reject" | "revert"
+  proposal_id?: string;
+  // for action = "approve"
+  edited_body?: string;
+  edited_title?: string;
+  note?: string;
+  // for action = "reject"
+  reason?: string;
+  // for action = "approve_safe"
+  proposal_ids?: string[];
+  // for action = "revert"
+  log?: string;
+}
+```
+
+**Proposal normalization, safety invariants, and atomicity:**
+- **Kind normalization:** `SleepProposeOp` kinds `"dedupe"` and `"contradiction"` normalize to `"merge"` and `"conflict"`; `"merge"`, `"conflict"`, `"promote"`, `"stale"`, `"link"`, `"rewrite"`, and `"archive"` are all supported directly (and `"dedupe"` / `"contradiction"` are accepted as kind filter aliases).
+- **Dynamic protection & safety:** `human_protected` is computed dynamically from live target state (`true` if any target concept has `contentAuthorOf(tx, id)` starting with `"human:"` OR `resolveVerifiedAt(...) !== undefined`). `safe` is `true` **only** when the normalized kind is in `["promote", "stale", "link"]` AND `human_protected === false`. `"merge"`, `"conflict"`, `"rewrite"`, and `"archive"` are always `safe: false`.
+- **`approve`:** enforces ACL read/write on the proposal and all targets (hidden target → `NOT_FOUND`, read-only → `FORBIDDEN`), rejects non-pending proposals (`INVALID_TRANSITION`), applies target mutations (`merge` updates `merge_into`, rewires inbound links, archives `merge_from` with `superseded_by`; `stale` adds `"stale"` tag + `extra.stale = true`; `promote` creates/updates target; `link` adds link; `rewrite`/`conflict` updates target; `archive` sets status `"archived"`) and marks the proposal `"approved"` with `decision_change_id` **atomically** in one `ChangeService` transaction, and emits `sleep.proposal.approved`.
+- **`reject`:** leaves all target concepts untouched, updates only the `SleepProposal` concept (`status: "rejected"`, optional `reject_reason`), and emits `sleep.proposal.rejected`.
+- **`approve_safe`:** **never** approves any proposal with `human_protected === true` or `kind === "conflict"` (even if explicitly listed in `proposal_ids`), and in MCP always requires `safe === true`; returns `{ approved, skipped }`.
+- **`revert`:** verifies `status === "approved"` and `decision_change_id`, calls `ChangeService.revert(actor, decision_change_id)` to atomically restore all target concepts to their exact pre-approval state, marks the proposal `"reverted"` (with `reverted_at`, `reverted_by`, `revert_change_id`), and emits `sleep.proposal.reverted`.
+- **ACL isolation:** proposals whose concept or any target concept is unreadable under the caller's path-prefix ACL are never listed, counted, or disclosed (`NOT_FOUND`).
+
 ### Sleeper tools
 
 Exposed only to actors with the `sleeper` role persisted in `actor_roles` on the desk host via the desk-host CLI (`loredesk actor role grant <actor> sleeper`, `loredesk actor role revoke <actor> sleeper`, `loredesk actor role list [<actor>]`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`). Role management is never exposed over REST or MCP.
 
-In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio proxy mode), the three sleeper tools (`sleep_begin`, `sleep_apply`, `sleep_end`) appear only when the calling actor holds the `sleeper` role. Non-sleeper actors see only the 21 standard tools and receive `NOT_SLEEPER` (`403`) if they invoke a sleeper tool directly; anonymous `public-read` callers never see sleeper tools and receive `PUBLIC_READ_ONLY` (`403`).
+In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio proxy mode), the three sleeper tools (`sleep_begin`, `sleep_apply`, `sleep_end`) appear only when the calling actor holds the `sleeper` role. Non-sleeper actors see only the 22 standard tools and receive `NOT_SLEEPER` (`403`) if they invoke a sleeper tool directly; anonymous `public-read` callers never see sleeper tools and receive `PUBLIC_READ_ONLY` (`403`).
 
 #### `sleep_begin`
 
@@ -1347,7 +1394,7 @@ Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_
 
 ## Events
 
-`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted`
+`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted` · `sleep.proposal.approved` · `sleep.proposal.rejected` · `sleep.proposal.reverted`
 
 ### Webhooks
 
@@ -1458,6 +1505,12 @@ The same operations over HTTP for your own runtime or scripts.
 | `POST` | `/api/v1/tags` | `tag` (tag the current state) |
 | `POST` | `/api/v1/sleeps` | `sleep_begin` (returns HTTP `201`; sleeper role required) |
 | `PATCH` | `/api/v1/sleeps/{id}` | `sleep_apply` (body `{ "ops": [...] }`) or `sleep_end` (body `{ "end": { "commit": true|false, "summary": "..." } }`); sleeper role required |
+| `GET` | `/api/v1/sleep/brief?status=&kind=&limit=` | Morning Brief (`sleeper_configured`, `last_run`, `counts`, `proposals`, `recent_decisions`); ACL-filtered, denied anonymously (`403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/sleep/proposals/bulk-approve` | bulk-approve safe proposals (`{ proposal_ids?, only_safe? }`); never approves `human_protected` or `conflict` proposals; denied anonymously (`403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/sleep/proposals/{id}/approve` | atomically approve proposal (`{ body?, edited_body?, title?, edited_title?, note? }`); `{id}` may be URL-encoded (e.g. `sleep%2Fproposals%2F1`); denied anonymously (`403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/sleep/proposals/{id}/reject` | reject proposal without modifying any target concept (`{ reason? }`); denied anonymously (`403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/sleep/proposals/{id}/revert` | atomically revert an approved proposal (`{ log? }`); denied anonymously (`403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/sleep/run` | trigger a local consolidation sleep pass (`409 SLEEP_IN_PROGRESS` when a sleep is running, `422 SLEEPER_NOT_CONFIGURED` when unconfigured; strictly redacts all API keys, tokens, Bearer headers, URL userinfo, and sensitive query params from responses and error messages; denied anonymously with `403 PUBLIC_READ_ONLY`) |
 | `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `POST` | `/api/v1/import?onExisting=&default_type=&default_status=&log=` | import an OKF `.tar.gz` archive (`human:*` admin only; `Cache-Control: no-store`; `Content-Type: application/gzip`, `application/x-gzip`, or `application/octet-stream`; streaming 10 MiB hard limit returning `413 PAYLOAD_TOO_LARGE`; `onExisting=skip\|update\|error` default `update`, `409 VERSION_CONFLICT` on `error`; validates tar checksums, path traversal, symlinks/devices, duplicates, and gzip bombs returning `400 INVALID_INPUT`) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
@@ -1471,7 +1524,12 @@ The same operations over HTTP for your own runtime or scripts.
 | `PATCH` | `/api/v1/webhooks/{id}` | re-enable webhook (`{ "enabled": true }`; resumes from oldest undelivered `seq`; `human:*` only) |
 | `DELETE` | `/api/v1/webhooks/{id}` | remove webhook registration (`human:*` only) |
 
-MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless disabled via `--no-mcp` / `LOREDESK_NO_MCP=1`). The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/projects`, `/projects/*`, `/graph`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless disabled via `--no-mcp` / `LOREDESK_NO_MCP=1`). The pre-built web UI is served at `/` with SPA fallback for client routes (`/concepts/*`, `/tasks`, `/sleep`, `/projects`, `/projects/*`, `/graph`, `/history`); static assets stay public in all modes. In `token` mode the web UI prompts for an actor token, keeps it in `sessionStorage` for the browser tab, and sends it as `Authorization: Bearer <token>` on API calls; in `public-read` mode without a stored token the web UI renders read-only with a discreet `"Read-only public desk"` banner, hides all write controls and draft toggles, and offers an optional `"Sign in"` flow (`local` mode needs no login).
+
+**Morning brief Web UI (`/sleep`):** accessible directly below `My tasks` in the sidebar (with crescent-moon icon, count badge shown only when `pending > 0`, keyboard shortcut `g s`, and an optional 1-line banner on `/` shown only when `pending_proposals > 0`). Renders three states with flat hairline borders (zero `box-shadow`, zero gradients, Light + Dark themes, 390px mobile responsive):
+1. **Pending proposals (`pending > 0`):** summary bar with real `last_run` stats + Dream journal & Graph · Last night links, segmented kind filters, 1-click `Approve` / inline `Edit` (`Save & approve`) / `Reject`, expandable inline diff & evidence (no modals), 1-click `Approve safe (N)`, immediate `Revert` toast, and `j`/`k`/`a`/`r`/`e`/`Space` keyboard shortcuts (ignored while typing in inputs).
+2. **Clean morning (`pending === 0 && sleeper_configured`):** calm state card with last sleep stats, Dream journal link, recent decisions with 1-click `Revert`, `View in Graph (Last night)`, and `Run sleep now`.
+3. **Unconfigured sleeper (`sleeper_configured === false && pending === 0`):** calm setup card with 2 copyable local CLI setup steps (`LOREDESK_SLEEP_BASE_URL` + `npx loredesk sleep run`), `Check sleeper status`, and `Read Sleep Mode docs`.
 
 ### Headless API sidecar mode, env bootstrap, and admin REST CRUD
 

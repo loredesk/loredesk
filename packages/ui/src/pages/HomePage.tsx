@@ -1,6 +1,6 @@
 import type { TargetedEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { IconSearch } from "../components/Icons.js";
+import { IconMoon, IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { OnboardingChecklist } from "../components/OnboardingChecklist.js";
 import { TopBar } from "../components/TopBar.js";
@@ -17,7 +17,7 @@ import {
   resolveOnboardingViewState,
   writeOnboardingDismissed,
 } from "../lib/onboarding.js";
-import { conceptHref, navigateTo, tasksHref } from "../lib/router.js";
+import { conceptHref, navigateTo, sleepHref, tasksHref } from "../lib/router.js";
 import type { ConceptListItem, OrientOutput, SearchHit } from "../lib/types.js";
 
 export interface HomePageProps {
@@ -286,6 +286,27 @@ export function HomePage({
           </div>
 
           {error && <div class="banner banner-error">{error}</div>}
+
+          {!readOnly && orient?.sleep_brief && orient.sleep_brief.pending_proposals > 0 && (
+            <section
+              class="brief-home-banner"
+              role="status"
+              aria-label="Morning brief pending proposals"
+              data-testid="home-sleep-brief-banner"
+            >
+              <span class="brief-home-banner-main">
+                <IconMoon size={15} />
+                <span>
+                  Last night&apos;s sleep left{" "}
+                  <strong>{orient.sleep_brief.pending_proposals}</strong>{" "}
+                  {orient.sleep_brief.pending_proposals === 1 ? "proposal" : "proposals"} waiting
+                </span>
+              </span>
+              <Link href={sleepHref()} class="brief-home-banner-link">
+                Review Morning brief →
+              </Link>
+            </section>
+          )}
 
           {!readOnly && showNewConcept && (
             <form class="card stack" onSubmit={handleCreateConcept}>

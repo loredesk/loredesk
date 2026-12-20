@@ -20,6 +20,12 @@ import type {
   ProjectSummary,
   RevertOutput,
   SearchOutput,
+  SleepApproveOutput,
+  SleepApproveSafeOutput,
+  SleepBriefOutput,
+  SleepRejectOutput,
+  SleepRevertOutput,
+  SleepRunOutput,
   TagOutput,
   TaskClaimOutput,
   TaskCreateInput,
@@ -198,6 +204,32 @@ export interface ApiClient {
     include_archived?: boolean;
     limit?: number;
   }): Promise<GraphHeatOutput>;
+  sleepBrief(params?: {
+    status?: "pending" | "all";
+    kind?: string;
+    limit?: number;
+  }): Promise<SleepBriefOutput>;
+  approveSleepProposal(
+    id: string,
+    input?: {
+      body?: string;
+      edited_body?: string;
+      title?: string;
+      edited_title?: string;
+      note?: string;
+    },
+  ): Promise<SleepApproveOutput>;
+  rejectSleepProposal(id: string, input?: { reason?: string }): Promise<SleepRejectOutput>;
+  revertSleepProposal(id: string, input?: { log?: string }): Promise<SleepRevertOutput>;
+  bulkApproveSleepProposals(input?: {
+    proposal_ids?: string[];
+    only_safe?: boolean;
+  }): Promise<SleepApproveSafeOutput>;
+  runSleep(input?: {
+    dry_run?: boolean;
+    focus?: string[];
+    max_items?: number;
+  }): Promise<SleepRunOutput>;
 }
 
 export interface CreateApiClientOptions {
@@ -600,5 +632,45 @@ export function createApiClient(
       const q = qs.toString();
       return request<GraphHeatOutput>("GET", `/api/v1/graph/heat${q ? `?${q}` : ""}`);
     },
+
+    sleepBrief: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.status) qs.set("status", params.status);
+      if (params.kind) qs.set("kind", params.kind);
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      const q = qs.toString();
+      return request<SleepBriefOutput>("GET", `/api/v1/sleep/brief${q ? `?${q}` : ""}`);
+    },
+
+    approveSleepProposal: (id, input = {}) =>
+      request<SleepApproveOutput>(
+        "POST",
+        `/api/v1/sleep/proposals/${encodeURIComponent(id)}/approve`,
+        { body: input },
+      ),
+
+    rejectSleepProposal: (id, input = {}) =>
+      request<SleepRejectOutput>(
+        "POST",
+        `/api/v1/sleep/proposals/${encodeURIComponent(id)}/reject`,
+        { body: input },
+      ),
+
+    revertSleepProposal: (id, input = {}) =>
+      request<SleepRevertOutput>(
+        "POST",
+        `/api/v1/sleep/proposals/${encodeURIComponent(id)}/revert`,
+        { body: input },
+      ),
+
+    bulkApproveSleepProposals: (input = {}) =>
+      request<SleepApproveSafeOutput>("POST", "/api/v1/sleep/proposals/bulk-approve", {
+        body: input,
+      }),
+
+    runSleep: (input = {}) =>
+      request<SleepRunOutput>("POST", "/api/v1/sleep/run", {
+        body: input,
+      }),
   };
 }

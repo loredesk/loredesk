@@ -41,6 +41,7 @@ import {
   isLoopbackHost,
   isUnspecifiedHost,
   probeServerInfo,
+  type SleepRunner,
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
@@ -764,12 +765,88 @@ function assertDbPathUsable(rawDbPath: string, options: { allowMissingParent: bo
   }
 }
 
+function createCliSleepRunner(
+  env: Record<string, string | undefined>,
+  maxOps: number | undefined,
+  customFetch: typeof globalThis.fetch | undefined,
+): SleepRunner {
+  const providerOptions = {
+    provider: env.LOREDESK_SLEEP_PROVIDER,
+    model: env.LOREDESK_SLEEP_MODEL,
+    baseUrl: env.LOREDESK_SLEEP_BASE_URL,
+    apiKey: env.LOREDESK_SLEEP_API_KEY,
+  };
+  const extraSecrets = collectSleeperSecrets(
+    {
+      apiKey: providerOptions.apiKey,
+      baseUrl: providerOptions.baseUrl,
+    },
+    env,
+  );
+
+  return {
+    isConfigured(): boolean {
+      try {
+        resolveProviderConfig(providerOptions, env);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async run(ctx) {
+      try {
+        resolveProviderConfig(providerOptions, env);
+      } catch (err) {
+        if (err instanceof SleeperConfigError) {
+          throw new LoredeskError(
+            "SLEEPER_NOT_CONFIGURED",
+            redactSleeperSecrets(err.message, extraSecrets),
+          );
+        }
+        throw err;
+      }
+
+      const sleeperActor = "agent:loredesk-sleeper";
+      const hasRole = await ctx.desk.actors.hasRole(sleeperActor, "sleeper");
+      if (!hasRole) {
+        await ctx.desk.actors.addActor(sleeperActor, { name: "Loredesk Sleeper" });
+        await ctx.desk.actors.grantRole(sleeperActor, "sleeper");
+      }
+
+      const result = await runSleepCycle({
+        adapter: createLocalDeskAdapter(ctx.desk, sleeperActor),
+        providerOptions,
+        env,
+        ...(customFetch !== undefined ? { fetch: customFetch } : {}),
+        ...(ctx.dryRun !== undefined ? { dryRun: ctx.dryRun } : {}),
+        ...(ctx.focus !== undefined ? { focus: ctx.focus.join(",") } : {}),
+        ...(ctx.maxItems !== undefined ? { maxItems: ctx.maxItems } : {}),
+        ...(maxOps !== undefined ? { maxOps } : {}),
+        extraSecrets,
+      });
+
+      const proposalsCreated = result.proposals.filter((op) => op.op === "propose").length;
+      const summary = redactSleeperSecrets(formatSleeperRunReport(result), extraSecrets);
+      return {
+        status: result.status === "committed" ? "completed" : result.status,
+        ...(result.sleep_id !== undefined ? { sleep_id: result.sleep_id } : {}),
+        ...(result.change_id !== undefined ? { change_id: result.change_id } : {}),
+        ...(result.report_id !== undefined ? { report_id: result.report_id } : {}),
+        applied: result.totals.applied,
+        proposals_created: proposalsCreated,
+        summary,
+      };
+    },
+  };
+}
+
 async function runServe(config: CliConfig, io: CliIo): Promise<number> {
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const dbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
   const firstRun = dbPath !== ":memory:" && !existsSync(dbPath);
   const env = io.env ?? process.env;
   const embeddingProvider = createEmbeddingProviderFromEnv(env);
+  const sleepRunner = createCliSleepRunner(env, config.sleep.maxOps, io.fetch);
   const running = await startNodeServer({
     dbPath,
     host: config.host,
@@ -783,6 +860,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     mcp: !config.noMcp,
     env,
     sleep: config.sleep,
+    sleepRunner,
     stderr: io.stderr,
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
     ...(config.publicUrl !== undefined ? { publicUrl: config.publicUrl } : {}),
