@@ -2125,4 +2125,75 @@ describe("task_update on_behalf_of", () => {
       ),
     ).toBe("NOT_FOUND");
   });
+
+  it("rejects comment-only and metadata-only on_behalf_of updates on tasks not assigned to that human or leased by another actor, without forging audit events", async () => {
+    const unassigned = await tasks.taskCreate(AGENT, { title: "Unassigned", body: "x" });
+    const otherHuman = await tasks.taskCreate(AGENT, {
+      title: "Other human",
+      body: "x",
+      assignee: "human:other",
+    });
+    const leasedByOther = await tasks.taskCreate(OTHER, {
+      title: "Agent B work",
+      body: "x",
+      assignee: OTHER,
+    });
+    await tasks.taskClaim(OTHER, { id: leasedByOther.id });
+    const humanLeasedByOther = await tasks.taskCreate(OTHER, {
+      title: "Human task claimed by agent B",
+      body: "x",
+      assignee: HUMAN,
+    });
+    await desk.storage.run(
+      "UPDATE tasks SET state = 'claimed', lease_owner = ?, lease_until = ? WHERE concept_id = ?",
+      [OTHER, "2099-12-16T00:00:00.000Z", humanLeasedByOther.id],
+    );
+    const countForged = async () =>
+      (
+        await desk.storage.all<{ payload: string }>(
+          "SELECT payload FROM events WHERE payload LIKE ?",
+          ["%on_behalf_of%"],
+        )
+      ).length;
+    const before = await countForged();
+
+    const mutations: Record<string, unknown>[] = [
+      { comment: "forged comment" },
+      { priority: 1 },
+      { start_date: "2026-12-01", due_date: "2026-12-31" },
+      { tags_add: ["forged"] },
+    ];
+    for (const m of mutations) {
+      for (const id of [unassigned.id, otherHuman.id, leasedByOther.id]) {
+        expect(
+          await errorCode(() =>
+            tasks.taskUpdate(AGENT, { id, on_behalf_of: HUMAN, ...m } as never),
+          ),
+        ).toBe("NOT_ASSIGNED_TO_YOU");
+      }
+      expect(
+        await errorCode(() =>
+          tasks.taskUpdate(AGENT, {
+            id: humanLeasedByOther.id,
+            on_behalf_of: HUMAN,
+            ...m,
+          } as never),
+        ),
+      ).toBe("LEASE_HELD");
+    }
+    expect(await countForged()).toBe(before);
+  });
+
+  it("still allows comment-only and metadata on_behalf_of updates on an unleased task assigned to that human", async () => {
+    const humanTask = await tasks.taskCreate(AGENT, { title: "Mine", body: "x", assignee: HUMAN });
+    await tasks.taskUpdate(AGENT, { id: humanTask.id, comment: "noted", on_behalf_of: HUMAN });
+    await tasks.taskUpdate(AGENT, { id: humanTask.id, priority: 1, on_behalf_of: HUMAN } as never);
+    const done = await tasks.taskUpdate(AGENT, {
+      id: humanTask.id,
+      state: "done",
+      result: "ok",
+      on_behalf_of: HUMAN,
+    });
+    expect(done.state).toBe("done");
+  });
 });

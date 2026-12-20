@@ -609,6 +609,13 @@ export class TaskService {
         }
       };
 
+      // Acting on behalf of a human is only allowed on tasks assigned to that human and not
+      // leased by a third actor, for every mutation (comment-only and metadata updates included).
+      if (onBehalfOf !== undefined) {
+        assertAssigneeAllowed();
+        assertLeaseAllowed();
+      }
+
       const withOnBehalfOf = (payload: Record<string, unknown>): Record<string, unknown> =>
         onBehalfOf !== undefined ? { ...payload, on_behalf_of: onBehalfOf } : payload;
 
