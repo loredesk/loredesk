@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
+### Highlights
+
+- **Projects & Roadmap** (#150, #171): `Epic → Story → Task` hierarchy with collapse-all epics, project filters, schedule metadata, and the Roadmap timeline view.
+- **Multi-agent coordination & handoffs** (#160, #173): Live `/agents` SSE coordination view, atomic task handoffs, and `waiting_on` dependency chains across agents and humans.
+- **Fast 390px Mobile Inbox** (#159, #172): Responsive 390px mobile inbox with 1-tap approvals, agent answers, and touch-friendly ergonomics.
+- **Web UI & CLI Self-Upgrade** (#176): `GET /api/system/update` (6h npm registry cache + offline fallback) and `POST /api/system/upgrade` (local-only, strict semver validation, `execFile` without shell), `/settings` Version & Updates page with inline confirmation and auto-reconnect, sidebar update indicator, and `loredesk version --check` / `loredesk upgrade` CLI parity.
+- **Dark Mode cool-slate palette redesign** (#174): Redesigned cool-slate dark theme tokens and updated WebGL knowledge graph colors.
+- **UI navigation polish** (#175): Fixed `My tasks` deep-link hijacking the active tab on refresh and refined `:focus-visible` tab styling.
+
 ## [0.5.0] - 2026-12-20
 
 ### Highlights
