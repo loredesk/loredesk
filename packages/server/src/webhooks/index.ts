@@ -7,6 +7,8 @@ export {
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookDispatcherStartOptions,
+  type WebhookTestDeliveryTarget,
+  type WebhookTestSender,
   type WebhookTickResult,
 } from "./dispatcher.js";
 export {

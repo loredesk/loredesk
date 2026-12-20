@@ -54,6 +54,7 @@ export {
   startStdioMcp,
 } from "./mcp/stdio.js";
 export {
+  bootstrapNotifyWebhooksFromEnv,
   type RunningNodeServer,
   type StartNodeServerOptions,
   type StartNodeServerWebhookOptions,
@@ -146,6 +147,8 @@ export {
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookDispatcherStartOptions,
+  type WebhookTestDeliveryTarget,
+  type WebhookTestSender,
   type WebhookTickResult,
   type WebhookTransport,
   type WebhookTransportRequest,

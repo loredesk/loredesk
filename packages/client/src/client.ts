@@ -72,6 +72,19 @@ import {
   TaskUpdateOutputSchema,
   type ToolInput,
   type ToolOutput,
+  type WebhookCreateContractInput,
+  type WebhookCreateContractOutput,
+  WebhookCreateOutputSchema,
+  type WebhookDeleteOutput,
+  WebhookDeleteOutputSchema,
+  type WebhookDeliveryListOutput,
+  WebhookDeliveryListOutputSchema,
+  type WebhookListOutput,
+  WebhookListOutputSchema,
+  type WebhookSummaryOutput,
+  WebhookSummarySchema,
+  type WebhookTestOutput,
+  WebhookTestOutputSchema,
   WriteOutputSchema,
 } from "@loredesk/core";
 
@@ -439,6 +452,51 @@ export class LoredeskClient {
 
   listActors(): Promise<ListActorsOutput> {
     return this.#json("GET", "/api/v1/actors", ListActorsOutputSchema);
+  }
+
+  createWebhook(input: WebhookCreateContractInput): Promise<WebhookCreateContractOutput> {
+    return this.#json("POST", "/api/v1/webhooks", WebhookCreateOutputSchema, { body: input });
+  }
+
+  listWebhooks(): Promise<WebhookListOutput> {
+    return this.#json("GET", "/api/v1/webhooks", WebhookListOutputSchema);
+  }
+
+  enableWebhook(id: string): Promise<WebhookSummaryOutput> {
+    return this.#json("PATCH", `/api/v1/webhooks/${encodeURIComponent(id)}`, WebhookSummarySchema, {
+      body: { enabled: true },
+    });
+  }
+
+  deleteWebhook(id: string): Promise<WebhookDeleteOutput> {
+    return this.#json(
+      "DELETE",
+      `/api/v1/webhooks/${encodeURIComponent(id)}`,
+      WebhookDeleteOutputSchema,
+    );
+  }
+
+  listWebhookDeliveries(
+    id: string,
+    options: { limit?: number } = {},
+  ): Promise<WebhookDeliveryListOutput> {
+    const params = new URLSearchParams();
+    if (options.limit !== undefined) params.set("limit", String(options.limit));
+    const qs = params.toString();
+    return this.#json(
+      "GET",
+      `/api/v1/webhooks/${encodeURIComponent(id)}/deliveries${qs ? `?${qs}` : ""}`,
+      WebhookDeliveryListOutputSchema,
+    );
+  }
+
+  testWebhook(id: string): Promise<WebhookTestOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/webhooks/${encodeURIComponent(id)}/test`,
+      WebhookTestOutputSchema,
+      { body: {} },
+    );
   }
 
   async #json<T>(

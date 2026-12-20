@@ -26,6 +26,7 @@ import { registerRestRoutes } from "./rest/routes.js";
 import type { SleepRunner } from "./rest/sleep-redact.js";
 import { registerSecurityMiddleware } from "./security.js";
 import { registerStaticUi } from "./static-ui.js";
+import type { WebhookTestSender } from "./webhooks/index.js";
 
 export interface CreateAppOptions {
   desk: Desk;
@@ -71,6 +72,8 @@ export interface CreateAppOptions {
   oauth?: OAuthOptions;
   /** Optional local sleep runner callback (wired from CLI; keeps server free of LLM SDK deps). */
   sleepRunner?: SleepRunner;
+  /** Optional webhook test delivery callback (wired from WebhookDispatcher.sendTest). */
+  webhookTestSender?: WebhookTestSender;
   /** Optional environment map for sleeper configuration detection and secret redaction. */
   env?: Record<string, string | undefined>;
 }
@@ -273,6 +276,9 @@ export function createApp(options: CreateAppOptions): Hono {
       ? { resolveBearerToken: effectiveResolveBearerToken }
       : {}),
     ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
+    ...(options.webhookTestSender !== undefined
+      ? { webhookTestSender: options.webhookTestSender }
+      : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
   });
 

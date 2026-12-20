@@ -11,11 +11,13 @@ import {
   type EmbeddingProvider,
   hasReadRestrictions,
   openDesk,
+  parseActorId,
   type SleepConfig,
+  type WebhookChannel,
   type WebhookDnsLookup,
 } from "@loredesk/core";
 import type { Hono } from "hono";
-import { type AuthMode, resolveAuthMode } from "./actor.js";
+import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
 import type { SleepRunner } from "./rest/sleep-redact.js";
@@ -120,6 +122,44 @@ function discoveryHostFor(host: string): string {
 }
 
 /**
+ * Idempotently registers outbound notification webhooks configured via environment variables:
+ * - `LOREDESK_NOTIFY_SLACK_URL` (channel: `"slack"`)
+ * - `LOREDESK_NOTIFY_DISCORD_URL` (channel: `"discord"`)
+ * - `LOREDESK_NOTIFY_WEBHOOK_URL` (channel: `"generic"`)
+ *
+ * Each webhook uses `filter_mode: "blocking_human"` and optional `LOREDESK_NOTIFY_SECRET`.
+ * Skips any URL that is already registered. Never logs URLs or secrets.
+ */
+export async function bootstrapNotifyWebhooksFromEnv(
+  desk: Desk,
+  actor: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<number> {
+  const entries: readonly { envKey: string; channel: WebhookChannel }[] = [
+    { envKey: "LOREDESK_NOTIFY_SLACK_URL", channel: "slack" },
+    { envKey: "LOREDESK_NOTIFY_DISCORD_URL", channel: "discord" },
+    { envKey: "LOREDESK_NOTIFY_WEBHOOK_URL", channel: "generic" },
+  ];
+  const rawSecret = env.LOREDESK_NOTIFY_SECRET?.trim();
+  const secret = rawSecret !== undefined && rawSecret !== "" ? rawSecret : undefined;
+
+  let registered = 0;
+  for (const { envKey, channel } of entries) {
+    const rawUrl = env[envKey]?.trim();
+    if (rawUrl === undefined || rawUrl === "") continue;
+    if (await desk.webhooks.hasWebhookForUrl(rawUrl)) continue;
+    await desk.webhooks.register(actor, {
+      url: rawUrl,
+      channel,
+      filter_mode: "blocking_human",
+      ...(secret !== undefined ? { secret } : {}),
+    });
+    registered += 1;
+  }
+  return registered;
+}
+
+/**
  * Starts the Loredesk HTTP server (Hono on Node) and registers its discovery file
  * so `loredesk mcp` processes proxy to it instead of opening a second SQLite writer.
  */
@@ -163,7 +203,14 @@ export async function startNodeServer(
     }));
 
   try {
-    await bootstrapAdminFromEnv(desk, env);
+    const adminBootstrap = await bootstrapAdminFromEnv(desk, env);
+    const candidateActor =
+      adminBootstrap.bootstrapped && adminBootstrap.actor !== undefined
+        ? adminBootstrap.actor.id
+        : (options.defaultActor ?? DEFAULT_LOCAL_ACTOR);
+    const notifyActor =
+      parseActorId(candidateActor).kind === "human" ? candidateActor : DEFAULT_LOCAL_ACTOR;
+    await bootstrapNotifyWebhooksFromEnv(desk, notifyActor, env);
   } catch (error) {
     if (ownsDesk) await desk.close();
     throw error;
@@ -196,6 +243,7 @@ export async function startNodeServer(
     ...(options.headless !== undefined ? { headless: options.headless } : {}),
     ...(options.mcp !== undefined ? { mcp: options.mcp } : {}),
     ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
+    webhookTestSender: (target) => webhookDispatcher.sendTest(target),
     env,
     ...(options.headless
       ? { uiDir: false }

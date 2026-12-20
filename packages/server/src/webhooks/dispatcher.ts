@@ -3,6 +3,9 @@ import {
   type ClaimedWebhookDelivery,
   type Clock,
   DEFAULT_WEBHOOK_CLAIM_LEASE_MS,
+  formatWebhookDeliveryBody,
+  formatWebhookTestBody,
+  generateWebhookDeliveryId,
   type PinnedAddress,
   redactWebhookSecret,
   type SafeWebhookUrlResult,
@@ -11,8 +14,10 @@ import {
   WEBHOOK_EVENT_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
+  type WebhookChannel,
   type WebhookDnsLookup,
   type WebhookService,
+  type WebhookTestOutput,
 } from "@loredesk/core";
 import {
   sendPinnedWebhookRequest,
@@ -107,7 +112,16 @@ function isRetryableConnectError(error: unknown): boolean {
   return codes.some((code) => RETRYABLE_CONNECT_ERROR_CODES.has(code));
 }
 
-function formatSafeError(error: unknown, secret?: string): string {
+export interface WebhookTestDeliveryTarget {
+  id: string;
+  url: string;
+  secret: string;
+  channel: WebhookChannel;
+}
+
+export type WebhookTestSender = (target: WebhookTestDeliveryTarget) => Promise<WebhookTestOutput>;
+
+function formatSafeError(error: unknown, secret?: string, rawUrl?: string): string {
   let raw = "Network error";
   if (error instanceof Error) {
     const code =
@@ -127,7 +141,7 @@ function formatSafeError(error: unknown, secret?: string): string {
       raw = base;
     }
   }
-  return redactWebhookSecret(raw, secret);
+  return redactWebhookSecret(raw, secret, rawUrl);
 }
 
 function isStorageClosedError(error: unknown): boolean {
@@ -379,10 +393,14 @@ export class WebhookDispatcher {
     try {
       safeTarget = await assertSafeWebhookUrl(claimed.url, {
         allowPrivate: this.#allowPrivate,
+        requireHttps: claimed.channel === "slack" || claimed.channel === "discord",
         lookup: this.#lookup,
       });
     } catch (error) {
-      return this.#recordFailureOutcome(claimed, formatSafeError(error, claimed.secret));
+      return this.#recordFailureOutcome(
+        claimed,
+        formatSafeError(error, claimed.secret, claimed.url),
+      );
     }
 
     const candidateAddresses = deduplicateAddresses(safeTarget.addresses);
@@ -390,13 +408,9 @@ export class WebhookDispatcher {
       return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
     }
 
-    const rawBody = JSON.stringify({
-      seq: claimed.event.seq,
-      at: claimed.event.at,
-      kind: claimed.event.kind,
-      actor: claimed.event.actor,
-      concept_id: claimed.event.concept_id,
-      payload: claimed.event.payload,
+    const rawBody = formatWebhookDeliveryBody(claimed.channel, claimed.event, {
+      filterMode: claimed.filterMode,
+      task: claimed.taskContext,
     });
     const timestamp = String(Math.floor(Date.parse(this.#clock.now()) / 1000));
     const signature = signWebhookPayload(claimed.secret, timestamp, rawBody);
@@ -460,7 +474,7 @@ export class WebhookDispatcher {
       }
       const message = timedOut
         ? `Request timed out after ${this.#requestTimeoutMs}ms`
-        : formatSafeError(error, claimed.secret);
+        : formatSafeError(error, claimed.secret, claimed.url);
       return this.#recordFailureOutcome(claimed, message);
     } finally {
       clearTimeout(timeoutTimer);
@@ -496,7 +510,7 @@ export class WebhookDispatcher {
       const outcome = await this.#webhooks.recordDeliveryFailure(
         claimed.deliveryId,
         claimed.webhookId,
-        redactWebhookSecret(errorMessage, claimed.secret),
+        redactWebhookSecret(errorMessage, claimed.secret, claimed.url),
       );
       if (outcome.webhookDisabled) return "disabled";
       return outcome.status === "failed" ? "failed" : "retrying";
@@ -504,6 +518,107 @@ export class WebhookDispatcher {
       if (isStorageClosedError(error) || this.#stopped) return "aborted";
       throw error;
     }
+  }
+
+  /**
+   * Sends a single signed test delivery to `target` using the exact same SSRF checks,
+   * IP-pinned transport, timeout, no-redirect policy, and secret/URL redaction as live deliveries.
+   */
+  async sendTest(target: WebhookTestDeliveryTarget): Promise<WebhookTestOutput> {
+    let safeTarget: SafeWebhookUrlResult;
+    try {
+      safeTarget = await assertSafeWebhookUrl(target.url, {
+        allowPrivate: this.#allowPrivate,
+        requireHttps: target.channel === "slack" || target.channel === "discord",
+        lookup: this.#lookup,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        error: formatSafeError(error, target.secret, target.url),
+      };
+    }
+
+    const candidateAddresses = deduplicateAddresses(safeTarget.addresses);
+    if (candidateAddresses.length === 0) {
+      return { ok: false, error: "Webhook hostname resolved to no addresses" };
+    }
+
+    const now = this.#clock.now();
+    const rawBody = formatWebhookTestBody(target.channel, target.id, now);
+    const timestamp = String(Math.floor(Date.parse(now) / 1000));
+    const signature = signWebhookPayload(target.secret, timestamp, rawBody);
+    const deliveryId = generateWebhookDeliveryId();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
+      [WEBHOOK_SIGNATURE_HEADER]: signature,
+      [WEBHOOK_EVENT_HEADER]: "webhook.test",
+      [WEBHOOK_DELIVERY_HEADER]: deliveryId,
+      "User-Agent": "Loredesk-Webhook/0.2",
+    };
+
+    const requestController = new AbortController();
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      requestController.abort(new Error(`Request timed out after ${this.#requestTimeoutMs}ms`));
+    }, this.#requestTimeoutMs);
+    timeoutTimer.unref?.();
+
+    let response: WebhookTransportResponse | undefined;
+    try {
+      for (let i = 0; i < candidateAddresses.length; i += 1) {
+        const pinnedAddress = candidateAddresses[i];
+        if (!pinnedAddress) continue;
+        try {
+          response = await this.#transport({
+            url: safeTarget.url,
+            pinnedAddress,
+            allowPrivate: this.#allowPrivate,
+            headers,
+            body: rawBody,
+            signal: requestController.signal,
+          });
+          break;
+        } catch (error) {
+          if (
+            !timedOut &&
+            !requestController.signal.aborted &&
+            i + 1 < candidateAddresses.length &&
+            isRetryableConnectError(error)
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    } catch (error) {
+      const message = timedOut
+        ? `Request timed out after ${this.#requestTimeoutMs}ms`
+        : formatSafeError(error, target.secret, target.url);
+      return { ok: false, error: message };
+    } finally {
+      clearTimeout(timeoutTimer);
+    }
+
+    if (!response) {
+      return { ok: false, error: "Webhook hostname resolved to no addresses" };
+    }
+
+    if (response.status >= 200 && response.status < 300) {
+      return { ok: true, status: response.status };
+    }
+
+    const reason =
+      response.status >= 300 && response.status < 400
+        ? `Redirect not followed (HTTP ${response.status})`
+        : `HTTP ${response.status}`;
+    return {
+      ok: false,
+      status: response.status,
+      error: redactWebhookSecret(reason, target.secret, target.url),
+    };
   }
 
   async #releaseBestEffort(deliveryId: string): Promise<void> {

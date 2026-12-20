@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { createHmac } from "node:crypto";
+import { createHmac, sign as cryptoSign, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -10,8 +10,15 @@ import type { TLSSocket } from "node:tls";
 import {
   createDesk,
   createFakeClock,
+  DISCORD_SIGNATURE_HEADER,
+  DISCORD_TIMESTAMP_HEADER,
   ErrorEnvelopeSchema,
+  generateOpenApiSpec,
   openDatabase,
+  SLACK_SIGNATURE_HEADER,
+  SLACK_TIMESTAMP_HEADER,
+  signSlackWebhookPayload,
+  signWebhookPayload,
   verifyWebhookSignature,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
@@ -20,14 +27,21 @@ import {
   WebhookCreateOutputSchema,
   WebhookDeleteOutputSchema,
   WebhookDeliveryBodySchema,
+  WebhookDeliveryListOutputSchema,
   type WebhookDnsLookup,
   WebhookListOutputSchema,
+  WebhookReplyOutputSchema,
   WebhookSummarySchema,
+  WebhookTestOutputSchema,
 } from "@loredesk/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_HEADER } from "../actor.js";
 import { createApp } from "../app.js";
-import { type StartNodeServerWebhookOptions, startNodeServer } from "../node-server.js";
+import {
+  bootstrapNotifyWebhooksFromEnv,
+  type StartNodeServerWebhookOptions,
+  startNodeServer,
+} from "../node-server.js";
 import {
   createPinnedWebhookLookup,
   createPinnedWebhookTransport,
@@ -2627,5 +2641,641 @@ describe("webhooks REST contracts and dispatcher", () => {
     expect(afterRestricted?.disabled).toBe(false);
     expect(afterRestricted?.consecutive_failures).toBe(0);
     expect(whOpen.id).toBeTruthy();
+  });
+});
+
+describe("Issue #158: webhook channels, deliveries, test endpoint, signed inbound replies, ACL, and env bootstrap", () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  const CHANNEL_LOOKUP: WebhookDnsLookup = async (hostname) => {
+    if (
+      hostname === "hooks.slack.com" ||
+      hostname === "discord.com" ||
+      hostname === "hooks.example.com"
+    ) {
+      return [{ address: "93.184.216.34", family: 4 }];
+    }
+    if (hostname === "localhost" || hostname === "127.0.0.1") {
+      return [{ address: "127.0.0.1", family: 4 }];
+    }
+    throw new Error(`ENOTFOUND ${hostname}`);
+  };
+
+  it("delivers Slack, Discord, and generic blocking_human payloads with HMAC verification and redacts URLs/secrets across GET, deliveries, test, and errors", async () => {
+    const clock = createFakeClock("2026-12-18T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP, maxAttempts: 2, backoffMs: [5_000] },
+    });
+    cleanups.push(() => desk.close());
+
+    const admin = await desk.actors.addActor("human:admin", { withToken: true });
+    await desk.actors.addActor("agent:ops", { withToken: true });
+    const token = admin.token as string;
+
+    const captured: {
+      url: string;
+      headers: Record<string, string>;
+      body: string;
+    }[] = [];
+    let forceTestRedirect: number | null = null;
+    let forceErrorWithUrlAndSecret = false;
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: CHANNEL_LOOKUP,
+      transport: async (req) => {
+        if (forceErrorWithUrlAndSecret) {
+          throw new Error(`Upstream rejected ${req.url.href} with secret slack_sign_secret_123456`);
+        }
+        if (forceTestRedirect !== null) {
+          return { status: forceTestRedirect };
+        }
+        captured.push({ url: req.url.href, headers: req.headers, body: req.body });
+        return { status: 200 };
+      },
+    });
+
+    const app = createApp({
+      desk,
+      authMode: "token",
+      uiDir: false,
+      webhookTestSender: (target) => dispatcher.sendTest(target),
+    });
+
+    const slackSecret = "slack_sign_secret_123456";
+    const discordSecret = "discord_sign_secret_1234";
+    const genericSecret = "generic_sign_secret_1234";
+    const rawSlackUrl =
+      "https://hooks.slack.com/services/T11111/B22222/secretSlackToken999?token=qsec_1234";
+    const rawDiscordUrl = "https://discord.com/api/webhooks/777888999/secretDiscordTokenXYZ";
+    const rawGenericUrl = "https://hooks.example.com/events?api_key=gkey_9999";
+
+    const createOne = async (payload: Record<string, unknown>) => {
+      const res = await app.request("/api/v1/webhooks", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(201);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      return WebhookCreateOutputSchema.parse(await res.json());
+    };
+
+    const whSlack = await createOne({
+      url: rawSlackUrl,
+      channel: "slack",
+      filter_mode: "blocking_human",
+      secret: slackSecret,
+    });
+    const whDiscord = await createOne({
+      url: rawDiscordUrl,
+      channel: "discord",
+      filter_mode: "blocking_human",
+      secret: discordSecret,
+    });
+    const whGeneric = await createOne({
+      url: rawGenericUrl,
+      channel: "generic",
+      filter_mode: "blocking_human",
+      secret: genericSecret,
+    });
+
+    // Registration responses return redacted URLs
+    expect(whSlack.url).toBe("https://hooks.slack.com/services/[REDACTED]?token=[REDACTED]");
+    expect(whDiscord.url).toBe("https://discord.com/api/webhooks/777888999/[REDACTED]");
+    expect(whGeneric.url).toBe("https://hooks.example.com/events?api_key=[REDACTED]");
+
+    // GET /api/v1/webhooks redacts URLs and never leaks secrets
+    const listRes = await app.request("/api/v1/webhooks", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(listRes.status).toBe(200);
+    expect(listRes.headers.get("cache-control")).toBe("no-store");
+    const listText = await listRes.text();
+    expect(listText).not.toContain("secretSlackToken999");
+    expect(listText).not.toContain("qsec_1234");
+    expect(listText).not.toContain("secretDiscordTokenXYZ");
+    expect(listText).not.toContain("gkey_9999");
+    expect(listText).not.toContain(slackSecret);
+    expect(listText).not.toContain(discordSecret);
+    expect(listText).not.toContain(genericSecret);
+    const listed = WebhookListOutputSchema.parse(JSON.parse(listText));
+    expect(listed.webhooks.every((w) => w.has_secret === true)).toBe(true);
+
+    // Create blocking human task -> all 3 channels receive formatted, signed deliveries
+    const parent = await desk.tasks.taskCreate("agent:ops", {
+      title: "Deploy v2",
+      body: "Waiting for approval.",
+      assignee: "agent:ops",
+    });
+    await desk.tasks.taskClaim("agent:ops", { id: parent.id });
+    const blocker = await desk.tasks.taskCreate("agent:ops", {
+      title: "Approve prod deploy?",
+      body: "Verify checklist before prod push.",
+      assignee: "human:admin",
+      blocks: parent.id,
+    });
+
+    const tick = await dispatcher.tick();
+    expect(tick.delivered).toBe(3);
+    expect(captured).toHaveLength(3);
+
+    const nowSec = Math.floor(Date.parse(clock.now()) / 1000);
+    const slackCap = captured.find((c) => c.url.includes("hooks.slack.com"));
+    const discordCap = captured.find((c) => c.url.includes("discord.com"));
+    const genericCap = captured.find((c) => c.url.includes("hooks.example.com"));
+    if (!slackCap || !discordCap || !genericCap) {
+      throw new Error("Expected deliveries for all 3 webhook channels");
+    }
+
+    expect(
+      verifyWebhookSignature(
+        slackSecret,
+        slackCap.headers[WEBHOOK_TIMESTAMP_HEADER] ?? "",
+        slackCap.body,
+        slackCap.headers[WEBHOOK_SIGNATURE_HEADER] ?? "",
+        { nowSeconds: nowSec },
+      ),
+    ).toBe(true);
+    expect(JSON.parse(slackCap.body)).toMatchObject({
+      text: expect.stringContaining(blocker.id),
+      blocks: expect.any(Array),
+    });
+
+    expect(
+      verifyWebhookSignature(
+        discordSecret,
+        discordCap.headers[WEBHOOK_TIMESTAMP_HEADER] ?? "",
+        discordCap.body,
+        discordCap.headers[WEBHOOK_SIGNATURE_HEADER] ?? "",
+        { nowSeconds: nowSec },
+      ),
+    ).toBe(true);
+    expect(JSON.parse(discordCap.body)).toMatchObject({
+      content: expect.stringContaining(blocker.id),
+      embeds: [expect.objectContaining({ title: "Approve prod deploy?" })],
+    });
+
+    expect(
+      verifyWebhookSignature(
+        genericSecret,
+        genericCap.headers[WEBHOOK_TIMESTAMP_HEADER] ?? "",
+        genericCap.body,
+        genericCap.headers[WEBHOOK_SIGNATURE_HEADER] ?? "",
+        { nowSeconds: nowSec },
+      ),
+    ).toBe(true);
+    expect(JSON.parse(genericCap.body)).toMatchObject({
+      kind: "task.created",
+      concept_id: blocker.id,
+      task: expect.objectContaining({ id: blocker.id, blocks: parent.id }),
+    });
+
+    // POST /api/v1/webhooks/:id/test: success, redirects (301/302/307/308), and error redaction
+    const okTestRes = await app.request(`/api/v1/webhooks/${whSlack.id}/test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(okTestRes.status).toBe(200);
+    expect(WebhookTestOutputSchema.parse(await okTestRes.json())).toEqual({
+      ok: true,
+      status: 200,
+    });
+
+    for (const redirectCode of [301, 302, 307, 308]) {
+      forceTestRedirect = redirectCode;
+      const rRes = await app.request(`/api/v1/webhooks/${whDiscord.id}/test`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(rRes.status).toBe(200);
+      expect(WebhookTestOutputSchema.parse(await rRes.json())).toMatchObject({
+        ok: false,
+        status: redirectCode,
+        error: expect.stringContaining(`Redirect not followed (HTTP ${redirectCode})`),
+      });
+    }
+    forceTestRedirect = null;
+
+    // Force transport error echoing raw URL + secret -> test AND delivery logs redact both!
+    forceErrorWithUrlAndSecret = true;
+    const errTestRes = await app.request(`/api/v1/webhooks/${whSlack.id}/test`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(errTestRes.status).toBe(200);
+    const errTestBody = await errTestRes.text();
+    expect(errTestBody).not.toContain("secretSlackToken999");
+    expect(errTestBody).not.toContain("qsec_1234");
+    expect(errTestBody).not.toContain(slackSecret);
+    expect(WebhookTestOutputSchema.parse(JSON.parse(errTestBody))).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("[REDACTED]"),
+    });
+
+    // Trigger another blocking task while failing to verify GET /api/v1/webhooks/:id/deliveries redacts errors
+    await desk.tasks.taskCreate("agent:ops", {
+      title: "Second approval",
+      body: "Will fail delivery.",
+      assignee: "human:admin",
+      blocks: parent.id,
+    });
+    await dispatcher.tick();
+    const delivRes = await app.request(`/api/v1/webhooks/${whSlack.id}/deliveries?limit=10`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delivRes.status).toBe(200);
+    const delivText = await delivRes.text();
+    expect(delivText).not.toContain("secretSlackToken999");
+    expect(delivText).not.toContain("qsec_1234");
+    expect(delivText).not.toContain(slackSecret);
+    const delivs = WebhookDeliveryListOutputSchema.parse(JSON.parse(delivText));
+    expect(delivs.deliveries.length).toBeGreaterThanOrEqual(2);
+    expect(delivs.deliveries.some((d) => d.last_error?.includes("[REDACTED]"))).toBe(true);
+  });
+
+  it("handles signed inbound POST /api/v1/webhooks/:id/reply (Loredesk HMAC, Slack v0= JSON & form, Discord Ed25519 PING & reply) with strict auth, disabled, size, and ACL enforcement", async () => {
+    const clock = createFakeClock("2026-12-18T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:admin", { withToken: true });
+    await desk.actors.addActor("human:readonly", { withToken: true });
+    await desk.actors.addActor("human:hidden", { withToken: true });
+    await desk.actors.addActor("agent:worker", { withToken: true });
+    await desk.acl.set("human:readonly", "", "read");
+    await desk.acl.set("human:hidden", "tasks/", "none");
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const spkiDer = publicKey.export({ format: "der", type: "spki" });
+    const discordPubKeyHex = spkiDer.subarray(spkiDer.length - 32).toString("hex");
+
+    const loredeskSecret = "whsec_loredesk_reply_secret_01";
+    const slackSecret = "slack_reply_signing_secret_02";
+
+    const whGeneric = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.example.com/generic",
+      secret: loredeskSecret,
+    });
+    const whSlack = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.slack.com/services/T1/B2/secretTokenABC",
+      channel: "slack",
+      filter_mode: "blocking_human",
+      secret: slackSecret,
+    });
+    const whDiscord = await desk.webhooks.register("human:admin", {
+      url: "https://discord.com/api/webhooks/111222333/discordSecretABC",
+      channel: "discord",
+      filter_mode: "blocking_human",
+      secret: discordPubKeyHex,
+    });
+
+    // Use public-read mode to prove reply endpoint works WITHOUT Bearer token via cryptographic signature!
+    const app = createApp({ desk, authMode: "public-read", publicRateLimit: 0, uiDir: false });
+    const nowSec = Math.floor(Date.parse(clock.now()) / 1000);
+
+    // 1. Unsigned / invalid / tampered / replay / unknown webhook -> 401
+    for (const reqInit of [
+      {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task_id: "tasks/t-1", reply: "hi" }),
+      },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+          [WEBHOOK_SIGNATURE_HEADER]: "sha256=deadbeef",
+        },
+        body: JSON.stringify({ task_id: "tasks/t-1", reply: "hi" }),
+      },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec - 301),
+          [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(
+            loredeskSecret,
+            nowSec - 301,
+            JSON.stringify({ task_id: "tasks/t-1", reply: "hi" }),
+          ),
+        },
+        body: JSON.stringify({ task_id: "tasks/t-1", reply: "hi" }),
+      },
+    ]) {
+      const res = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+        method: "POST",
+        ...reqInit,
+      });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+
+    const unknownRes = await app.request("/api/v1/webhooks/wh_missing/reply", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, "{}"),
+      },
+      body: "{}",
+    });
+    expect(unknownRes.status).toBe(401);
+
+    // 2. Oversized body (> 64 KiB) -> 413 PAYLOAD_TOO_LARGE
+    const hugeBody = "x".repeat(65 * 1024);
+    const hugeRes = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, hugeBody),
+      },
+      body: hugeBody,
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // 3. Loredesk HMAC reply: comment + done unblocks parent and delivers task.unblocked to waiting agent inbox!
+    const orientBefore = await desk.inbox.orient("agent:worker");
+    const parent1 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Build report",
+      body: "Waiting for human answer.",
+      assignee: "agent:worker",
+    });
+    await desk.tasks.taskClaim("agent:worker", { id: parent1.id });
+    const ask1 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Which region?",
+      body: "EU or US?",
+      assignee: "human:admin",
+      blocks: parent1.id,
+    });
+
+    // Comment action
+    const commentBody = JSON.stringify({
+      task_id: ask1.id,
+      reply: "Checking with finance first",
+      action: "comment",
+    });
+    const commentRes = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, commentBody),
+      },
+      body: commentBody,
+    });
+    expect(commentRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await commentRes.json())).toEqual({
+      ok: true,
+      task_id: ask1.id,
+      state: "open",
+      actor: "human:admin",
+    });
+
+    // ACL enforcement on reply: restricted read-only human -> 403, hidden human -> 404, agent actor -> 403, unknown human -> 403
+    for (const [actorId, expectedStatus] of [
+      ["human:readonly", 403],
+      ["human:hidden", 404],
+      ["agent:worker", 403],
+      ["human:ghost", 403],
+    ] as const) {
+      const aclBody = JSON.stringify({ task_id: ask1.id, reply: "Denied", actor: actorId });
+      const aclRes = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+          [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, aclBody),
+        },
+        body: aclBody,
+      });
+      expect(aclRes.status, `actor ${actorId}`).toBe(expectedStatus);
+    }
+
+    // Done action -> claims open task, marks done, unblocks parent, agent inbox receives task.unblocked!
+    const doneBody = JSON.stringify({ task_id: ask1.id, reply: "Use EU region." });
+    const doneRes = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, doneBody),
+      },
+      body: doneBody,
+    });
+    expect(doneRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await doneRes.json())).toEqual({
+      ok: true,
+      task_id: ask1.id,
+      state: "done",
+      actor: "human:admin",
+      unblocked_parent: parent1.id,
+    });
+    const workerInbox = await desk.inbox.inbox("agent:worker", {
+      since: orientBefore.inbox_cursor,
+    });
+    expect(
+      workerInbox.events.some((ev) => ev.kind === "task.unblocked" && ev.concept_id === parent1.id),
+    ).toBe(true);
+
+    // 4. Slack v0= form-urlencoded slash command reply + JSON reply
+    const parent2 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Send invoice",
+      body: "Blocked on PO.",
+      assignee: "agent:worker",
+    });
+    await desk.tasks.taskClaim("agent:worker", { id: parent2.id });
+    const ask2 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Provide PO number",
+      body: "Need PO #.",
+      assignee: "human:admin",
+      blocks: parent2.id,
+    });
+    const slackFormBody = new URLSearchParams({
+      command: "/loredesk",
+      text: `${ask2.id} PO-2026-9988 approved`,
+    }).toString();
+    const slackFormRes = await app.request(`/api/v1/webhooks/${whSlack.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        [SLACK_TIMESTAMP_HEADER]: String(nowSec),
+        [SLACK_SIGNATURE_HEADER]: signSlackWebhookPayload(slackSecret, nowSec, slackFormBody),
+      },
+      body: slackFormBody,
+    });
+    expect(slackFormRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await slackFormRes.json())).toEqual({
+      ok: true,
+      task_id: ask2.id,
+      state: "done",
+      actor: "human:admin",
+      unblocked_parent: parent2.id,
+    });
+
+    // 5. Discord Ed25519 PING ({ type: 1 }) & signed task reply
+    const signDiscord = (body: string) =>
+      cryptoSign(null, Buffer.from(`${String(nowSec)}${body}`, "utf8"), privateKey).toString("hex");
+
+    const pingBody = JSON.stringify({ type: 1 });
+    const pingRes = await app.request(`/api/v1/webhooks/${whDiscord.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(pingBody),
+      },
+      body: pingBody,
+    });
+    expect(pingRes.status).toBe(200);
+    expect(await pingRes.json()).toEqual({ type: 1 });
+
+    const parent3 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Publish post",
+      body: "Blocked on copy review.",
+      assignee: "agent:worker",
+    });
+    await desk.tasks.taskClaim("agent:worker", { id: parent3.id });
+    const ask3 = await desk.tasks.taskCreate("agent:worker", {
+      title: "Approve copy?",
+      body: "Draft ready.",
+      assignee: "human:admin",
+      blocks: parent3.id,
+    });
+    const discordReplyBody = JSON.stringify({ task_id: ask3.id, reply: "Looks great, ship it!" });
+    const discordReplyRes = await app.request(`/api/v1/webhooks/${whDiscord.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [DISCORD_TIMESTAMP_HEADER]: String(nowSec),
+        [DISCORD_SIGNATURE_HEADER]: signDiscord(discordReplyBody),
+      },
+      body: discordReplyBody,
+    });
+    expect(discordReplyRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await discordReplyRes.json())).toEqual({
+      ok: true,
+      task_id: ask3.id,
+      state: "done",
+      actor: "human:admin",
+      unblocked_parent: parent3.id,
+    });
+
+    // 6. Disabled webhook -> 403 FORBIDDEN even with valid signature
+    await storage.run("UPDATE webhooks SET disabled = 1 WHERE id = ?", [whGeneric.id]);
+    const disabledBody = JSON.stringify({ task_id: ask1.id, reply: "Too late" });
+    const disabledRes = await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(loredeskSecret, nowSec, disabledBody),
+      },
+      body: disabledBody,
+    });
+    expect(disabledRes.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await disabledRes.json()).error.code).toBe("FORBIDDEN");
+  });
+
+  it("enforces unrestricted human admin ACL on all webhook management routes and validates OpenAPI 3.1 contract + env bootstrap", async () => {
+    const clock = createFakeClock("2026-12-18T14:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: CHANNEL_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    const admin = await desk.actors.addActor("human:admin", { withToken: true });
+    const restricted = await desk.actors.addActor("human:restricted", { withToken: true });
+    const agent = await desk.actors.addActor("agent:bot", { withToken: true });
+    await desk.acl.set("human:restricted", "finance/", "read");
+
+    const wh = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.example.com/ops",
+    });
+
+    const app = createApp({ desk, authMode: "token", uiDir: false });
+
+    const mgmtRequests: [string, string, unknown?][] = [
+      ["POST", "/api/v1/webhooks", { url: "https://hooks.example.com/new" }],
+      ["GET", "/api/v1/webhooks"],
+      ["PATCH", `/api/v1/webhooks/${wh.id}`, { enabled: true }],
+      ["DELETE", `/api/v1/webhooks/${wh.id}`],
+      ["GET", `/api/v1/webhooks/${wh.id}/deliveries`],
+      ["POST", `/api/v1/webhooks/${wh.id}/test`, {}],
+    ];
+
+    for (const [label, tok] of [
+      ["agent", agent.token as string],
+      ["restricted human", restricted.token as string],
+    ] as const) {
+      for (const [method, path, body] of mgmtRequests) {
+        const headers: Record<string, string> = { Authorization: `Bearer ${tok}` };
+        const init: RequestInit = { method, headers };
+        if (body !== undefined) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(body);
+        }
+        const res = await app.request(path, init);
+        expect(res.status, `${label} ${method} ${path}`).toBe(403);
+        expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("FORBIDDEN");
+      }
+    }
+
+    // Idempotent env bootstrap (Slack, Discord, generic) with LOREDESK_NOTIFY_SECRET
+    const envVars = {
+      LOREDESK_NOTIFY_SLACK_URL: "https://hooks.slack.com/services/T9/B8/secretEnvSlack999",
+      LOREDESK_NOTIFY_DISCORD_URL: "https://discord.com/api/webhooks/555666/secretEnvDiscord999",
+      LOREDESK_NOTIFY_WEBHOOK_URL: "https://hooks.example.com/notify-env",
+      LOREDESK_NOTIFY_SECRET: "shared_env_notify_secret_1234",
+    };
+    const firstBoot = await bootstrapNotifyWebhooksFromEnv(desk, "human:admin", envVars);
+    expect(firstBoot).toBe(3);
+    const secondBoot = await bootstrapNotifyWebhooksFromEnv(desk, "human:admin", envVars);
+    expect(secondBoot).toBe(0);
+
+    const allListed = await desk.webhooks.list("human:admin");
+    expect(allListed.some((w) => w.channel === "slack" && w.filter_mode === "blocking_human")).toBe(
+      true,
+    );
+    expect(
+      allListed.some((w) => w.channel === "discord" && w.filter_mode === "blocking_human"),
+    ).toBe(true);
+
+    // OpenAPI 3.1 contract check
+    const spec = generateOpenApiSpec();
+    expect(spec.paths["/api/v1/webhooks/{id}/deliveries"]).toBeDefined();
+    expect(spec.paths["/api/v1/webhooks/{id}/test"]).toBeDefined();
+    expect(spec.paths["/api/v1/webhooks/{id}/reply"]).toBeDefined();
+    expect(spec.components.schemas.WebhookChannel).toBeDefined();
+    expect(spec.components.schemas.WebhookFilterMode).toBeDefined();
+    expect(spec.components.schemas.WebhookDelivery).toBeDefined();
+    expect(spec.components.schemas.WebhookDeliveryListOutput).toBeDefined();
+    expect(spec.components.schemas.WebhookTestOutput).toBeDefined();
+    expect(spec.components.schemas.WebhookReplyInput).toBeDefined();
+    expect(spec.components.schemas.WebhookReplyOutput).toBeDefined();
+    expect(admin.token).toBeTruthy();
   });
 });
