@@ -714,7 +714,17 @@ export const FOLDER_PALETTE: readonly string[] = [
   "#b08918", // ochre
 ];
 
+export const FOLDER_PALETTE_DARK: readonly string[] = [
+  "#818cf8", // architecture — luminous indigo
+  "#f59e6b", // decisions — warm apricot-coral
+  "#34d399", // projects — mint emerald
+  "#e879a8", // runbooks — soft orchid-rose
+  "#56b4f9", // specs — clear sky-azure
+  "#eab354", // tasks — warm champagne-gold
+];
+
 const ROOT_FOLDER_COLOR = "#64748b";
+export const ROOT_FOLDER_COLOR_DARK = "#8b90a6";
 const GOLDEN_ANGLE_DEG = 137.50776405003785;
 const GOLDEN_ANGLE_RAD = Math.PI * (3 - Math.sqrt(5));
 
@@ -754,12 +764,13 @@ function hslToHex(h: number, s: number, l: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-function paletteColorAt(index: number): string {
-  const preset = FOLDER_PALETTE[index];
+function paletteColorAt(index: number, isDark = false): string {
+  const palette = isDark ? FOLDER_PALETTE_DARK : FOLDER_PALETTE;
+  const preset = palette[index];
   if (preset !== undefined) return preset;
-  const overflow = index - FOLDER_PALETTE.length;
+  const overflow = index - palette.length;
   const hue = (overflow * GOLDEN_ANGLE_DEG + 23) % 360;
-  return hslToHex(hue, 64, 44);
+  return isDark ? hslToHex(hue, 72, 68) : hslToHex(hue, 64, 44);
 }
 
 /** Fast deterministic FNV-1a 32-bit hash for stable colors and coordinates. */
@@ -781,11 +792,14 @@ function hashUnit(key: string, salt: string): number {
  * Assigns distinct, deterministic hex colors to every folder in `folders` by sorted index
  * across the 6-color palette, falling back to golden-angle HSL beyond 6 folders.
  */
-export function buildFolderColorMap(folders: readonly string[]): Map<string, string> {
-  const map = new Map<string, string>([["", ROOT_FOLDER_COLOR]]);
+export function buildFolderColorMap(
+  folders: readonly string[],
+  isDark = false,
+): Map<string, string> {
+  const map = new Map<string, string>([["", isDark ? ROOT_FOLDER_COLOR_DARK : ROOT_FOLDER_COLOR]]);
   const sorted = [...new Set(folders.filter((f) => f !== ""))].sort();
   sorted.forEach((folder, idx) => {
-    map.set(folder, paletteColorAt(idx));
+    map.set(folder, paletteColorAt(idx, isDark));
   });
   return map;
 }
@@ -794,15 +808,20 @@ export function buildFolderColorMap(folders: readonly string[]): Map<string, str
  * Returns a stable hex color for a top-level folder name.
  * When `allFolders` is provided, assigns by sorted folder index so distinct folders never collide.
  */
-export function folderColor(folder: string, allFolders?: readonly string[]): string {
-  if (folder === "") return ROOT_FOLDER_COLOR;
+export function folderColor(
+  folder: string,
+  allFolders?: readonly string[],
+  isDark = false,
+): string {
+  if (folder === "") return isDark ? ROOT_FOLDER_COLOR_DARK : ROOT_FOLDER_COLOR;
   if (allFolders && allFolders.length > 0) {
     const sorted = [...new Set([...allFolders, folder].filter((f) => f !== ""))].sort();
     const idx = sorted.indexOf(folder);
-    return paletteColorAt(Math.max(idx, 0));
+    return paletteColorAt(Math.max(idx, 0), isDark);
   }
-  const index = hashString(folder) % FOLDER_PALETTE.length;
-  return FOLDER_PALETTE[index] ?? "#5b5bd6";
+  const palette = isDark ? FOLDER_PALETTE_DARK : FOLDER_PALETTE;
+  const index = hashString(folder) % palette.length;
+  return palette[index] ?? (isDark ? "#818cf8" : "#5b5bd6");
 }
 
 function clamp01(value: number): number {
@@ -867,6 +886,7 @@ export function buildLocalGraph(
   options: BuildLocalOptions = {},
 ): Graph<SigmaNodeAttributes, SigmaEdgeAttributes> {
   const compact = Boolean(options.compact);
+  const isDark = Boolean(options.isDark);
   const graph = new Graph<SigmaNodeAttributes, SigmaEdgeAttributes>({
     type: "directed",
     multi: false,
@@ -874,10 +894,10 @@ export function buildLocalGraph(
   const nodeMap = new Map<string, GraphNode>();
   for (const node of data.nodes) nodeMap.set(node.id, node);
 
-  const folderColors = buildFolderColorMap([
-    ...data.folders,
-    ...data.nodes.map((node) => node.folder),
-  ]);
+  const folderColors = buildFolderColorMap(
+    [...data.folders, ...data.nodes.map((node) => node.folder)],
+    isDark,
+  );
 
   // Undirected BFS to assign rings (0 = center, 1 = 1-hop, 2 = 2-hop, ...)
   const adj = new Map<string, string[]>();
@@ -1089,7 +1109,7 @@ export function buildLocalGraph(
           ? Math.min(7.2, Math.max(4.8, baseSize * 0.54))
           : Math.min(6.0, Math.max(4.2, baseSize * 0.46))
       : baseSize;
-    const centerColor = compact && options.isDark ? "#5b5bd6" : "#16161d";
+    const centerColor = isDark ? "#818cf8" : "#16161d";
     graph.addNode(node.id, {
       label: options.labelMode === "id" ? node.id : nodeLabel(node),
       ...(node.title ? { title: node.title } : {}),
@@ -1097,7 +1117,9 @@ export function buildLocalGraph(
       x,
       y,
       size,
-      color: isCenter ? centerColor : (folderColors.get(node.folder) ?? folderColor(node.folder)),
+      color: isCenter
+        ? centerColor
+        : (folderColors.get(node.folder) ?? folderColor(node.folder, undefined, isDark)),
       shape: node.orphan ? "orphan" : "circle",
       zIndex: isCenter ? 10 : hop === 1 ? 4 : 1,
       conceptId: node.id,
@@ -1118,7 +1140,7 @@ export function buildLocalGraph(
     const rawEdgeSize = computeEdgeSize(edge.weight, data.nodes.length);
     const attrs: SigmaEdgeAttributes = {
       size: compact ? Math.max(0.7, rawEdgeSize * 0.62) : rawEdgeSize,
-      color: "#d5d5dd",
+      color: isDark ? "#2e3142" : "#d5d5dd",
       weight: edge.weight,
     };
     if (edge.kind !== undefined) attrs.kind = edge.kind;
@@ -1140,6 +1162,8 @@ export interface BuildExploreOptions {
   maxLabels?: number;
   /** Full folder list across the desk/timeline so cluster positions stay stable during as_of replay. */
   stableFolders?: readonly string[];
+  /** Dark theme flag for harmonious folder and edge colors on dark canvas. */
+  isDark?: boolean;
 }
 
 interface PlacedNode {
@@ -1238,11 +1262,11 @@ export function buildExploreGraph(
     ),
   ].sort();
 
-  const folderColors = buildFolderColorMap([
-    ...folderList,
-    ...data.folders,
-    ...nodes.map((node) => node.folder),
-  ]);
+  const isDark = Boolean(options.isDark);
+  const folderColors = buildFolderColorMap(
+    [...folderList, ...data.folders, ...nodes.map((node) => node.folder)],
+    isDark,
+  );
 
   const metricValue = (n: GraphNode): number => {
     if (sizeBy === "reads") return n.reads;
@@ -1673,7 +1697,7 @@ export function buildExploreGraph(
       x: pos.x,
       y: pos.y,
       size: pos.size,
-      color: folderColors.get(node.folder) ?? folderColor(node.folder),
+      color: folderColors.get(node.folder) ?? folderColor(node.folder, undefined, isDark),
       shape: node.orphan ? "orphan" : "circle",
       zIndex: node.orphan ? 0 : isHub ? 8 : 1 + Math.min(5, node.degree),
       conceptId: node.id,
@@ -1696,7 +1720,7 @@ export function buildExploreGraph(
     const baseEdgeSize = computeEdgeSize(edge.weight, nodes.length);
     const attrs: SigmaEdgeAttributes = {
       size: crossFolder ? Math.max(0.5, baseEdgeSize * 0.42) : Math.max(0.8, baseEdgeSize * 0.65),
-      color: crossFolder ? "#e6e6eb" : "#d5d5dd",
+      color: isDark ? (crossFolder ? "#212330" : "#2e3142") : crossFolder ? "#e6e6eb" : "#d5d5dd",
       weight: edge.weight,
       crossFolder,
     };
@@ -1720,6 +1744,18 @@ export const LAST_NIGHT_NODE_COLORS: Record<GraphLastNightNodeAction, string> = 
   salience_down: "#f43f5e",
 };
 
+export const LAST_NIGHT_NODE_COLORS_DARK: Record<GraphLastNightNodeAction, string> = {
+  added: "#34d399",
+  updated: "#56b4f9",
+  archived: "#8b90a6",
+  salience_up: "#fbbf24",
+  salience_down: "#fb7185",
+};
+
+export function lastNightNodeColor(action: GraphLastNightNodeAction, isDark = false): string {
+  return isDark ? LAST_NIGHT_NODE_COLORS_DARK[action] : LAST_NIGHT_NODE_COLORS[action];
+}
+
 export const LAST_NIGHT_EDGE_COLORS: Record<GraphLastNightEdgeAction, string> = {
   strengthened: "#10b981",
   added: "#10b981",
@@ -1734,10 +1770,26 @@ export const HEALTH_OVERLAY_COLORS = {
   islandEdge: "#a78bfa",
 } as const;
 
+export const HEALTH_OVERLAY_COLORS_DARK = {
+  orphan: "#fbbf24",
+  island: "#c084fc",
+  duplicate: "#fb7185",
+  islandEdge: "#d8b4fe",
+} as const;
+
+export function healthOverlayColors(isDark = false): {
+  readonly orphan: string;
+  readonly island: string;
+  readonly duplicate: string;
+  readonly islandEdge: string;
+} {
+  return isDark ? HEALTH_OVERLAY_COLORS_DARK : HEALTH_OVERLAY_COLORS;
+}
+
 export const AGENT_ACCESS_COLORS: Record<AclAccess, { light: string; dark: string }> = {
   write: { light: "#10b981", dark: "#34d399" },
   read: { light: "#3b82f6", dark: "#60a5fa" },
-  none: { light: "#fca5a5", dark: "#7f1d1d" },
+  none: { light: "#fca5a5", dark: "#fb7185" },
 };
 
 function lerpChannel(a: number, b: number, t: number): number {
@@ -1785,12 +1837,12 @@ export function heatColor(heat: number, isDark = false): string {
   return last ? rgbHex(last[1][0], last[1][1], last[1][2]) : "#dc2626";
 }
 
-function dimNodeColor(isDark: boolean): string {
-  return isDark ? "#334155" : "#d4d4dc";
+export function dimNodeColor(isDark: boolean): string {
+  return isDark ? "#2a2d3d" : "#d4d4dc";
 }
 
-function dimEdgeColor(isDark: boolean): string {
-  return isDark ? "#1e293b" : "#ebebf0";
+export function dimEdgeColor(isDark: boolean): string {
+  return isDark ? "#181a24" : "#ebebf0";
 }
 
 /**
@@ -1821,7 +1873,7 @@ export function applyLastNightOverlay(
     const action = nodeActionById.get(nodeId);
     if (action) {
       next.mergeNodeAttributes(nodeId, {
-        color: LAST_NIGHT_NODE_COLORS[action],
+        color: lastNightNodeColor(action, isDark),
         size: Math.max(attrs.size, 7),
         zIndex: 10,
         ...(showChangedLabels ? { showLabel: true } : {}),
@@ -1879,6 +1931,7 @@ export function applyHealthOverlay(
 
   const dimNode = dimNodeColor(isDark);
   const dimEdge = dimEdgeColor(isDark);
+  const overlayColors = healthOverlayColors(isDark);
   const totalFlagged = orphanIds.size + islandIds.size + duplicateIds.size;
   const labelFlagged = totalFlagged <= 150;
 
@@ -1889,7 +1942,7 @@ export function applyHealthOverlay(
 
     if (isDup) {
       next.mergeNodeAttributes(nodeId, {
-        color: HEALTH_OVERLAY_COLORS.duplicate,
+        color: overlayColors.duplicate,
         shape: isOrphan ? "orphan" : "circle",
         size: Math.max(attrs.size, 7.5),
         zIndex: 12,
@@ -1897,7 +1950,7 @@ export function applyHealthOverlay(
       });
     } else if (isOrphan) {
       next.mergeNodeAttributes(nodeId, {
-        color: HEALTH_OVERLAY_COLORS.orphan,
+        color: overlayColors.orphan,
         shape: "orphan",
         size: Math.max(attrs.size, 6.5),
         zIndex: 10,
@@ -1905,7 +1958,7 @@ export function applyHealthOverlay(
       });
     } else if (isIsland) {
       next.mergeNodeAttributes(nodeId, {
-        color: HEALTH_OVERLAY_COLORS.island,
+        color: overlayColors.island,
         shape: "circle",
         size: Math.max(attrs.size, 7),
         zIndex: 9,
@@ -1923,7 +1976,7 @@ export function applyHealthOverlay(
   next.forEachEdge((edgeKey, attrs, source, target) => {
     if (islandIds.has(source) && islandIds.has(target)) {
       next.mergeEdgeAttributes(edgeKey, {
-        color: HEALTH_OVERLAY_COLORS.islandEdge,
+        color: overlayColors.islandEdge,
         size: Math.max(attrs.size * 1.4, 1.6),
       });
     } else {
@@ -1953,7 +2006,7 @@ export function applyAgentViewOverlay(
   }
 
   const dimEdge = dimEdgeColor(isDark);
-  const liveEdge = isDark ? "#475569" : "#cbd5e1";
+  const liveEdge = isDark ? "#3a3e54" : "#cbd5e1";
 
   next.forEachNode((nodeId, attrs) => {
     const access = accessById.get(nodeId) ?? "none";

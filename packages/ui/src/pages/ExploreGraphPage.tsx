@@ -17,9 +17,10 @@ import {
   buildLocalGraph,
   folderColor,
   type GraphSizeMetric,
-  HEALTH_OVERLAY_COLORS,
+  healthOverlayColors,
   heatColor,
-  LAST_NIGHT_NODE_COLORS,
+  LAST_NIGHT_EDGE_COLORS,
+  lastNightNodeColor,
 } from "../lib/graph-layout.js";
 import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
 import type {
@@ -515,7 +516,7 @@ export function ExploreGraphPage({
           return true;
         }),
       };
-      return buildLocalGraph(filtered, centerNodeId, { labelMode: "id" });
+      return buildLocalGraph(filtered, centerNodeId, { labelMode: "id", isDark });
     }
     return buildExploreGraph(data, {
       hideOrphans: !showOrphans,
@@ -523,8 +524,18 @@ export function ExploreGraphPage({
       hideTasks: !showTasks,
       sizeBy,
       stableFolders,
+      isDark,
     });
-  }, [data, centerNodeId, showOrphans, effectiveShowDrafts, showTasks, sizeBy, stableFolders]);
+  }, [
+    data,
+    centerNodeId,
+    showOrphans,
+    effectiveShowDrafts,
+    showTasks,
+    sizeBy,
+    stableFolders,
+    isDark,
+  ]);
 
   const graph = useMemo(() => {
     if (!baseGraph) return null;
@@ -545,8 +556,8 @@ export function ExploreGraphPage({
 
   const folderColorMap = useMemo(() => {
     const all = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
-    return buildFolderColorMap([...all, ...(data?.folders ?? [])]);
-  }, [stableFolders, data]);
+    return buildFolderColorMap([...all, ...(data?.folders ?? [])], isDark);
+  }, [stableFolders, data, isDark]);
 
   const selectedNode: GraphNode | undefined = useMemo(() => {
     if (!data || !selectedNodeId) return undefined;
@@ -765,32 +776,38 @@ export function ExploreGraphPage({
 
           <div class="mode-stat-grid">
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.added }} />
+              <span class="swatch" style={{ background: lastNightNodeColor("added", isDark) }} />
               <span>Added</span>
               <strong class="mono">{summary.added}</strong>
             </div>
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.updated }} />
+              <span class="swatch" style={{ background: lastNightNodeColor("updated", isDark) }} />
               <span>Updated</span>
               <strong class="mono">{summary.updated}</strong>
             </div>
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.archived }} />
+              <span class="swatch" style={{ background: lastNightNodeColor("archived", isDark) }} />
               <span>Archived</span>
               <strong class="mono">{summary.archived}</strong>
             </div>
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.salience_up }} />
+              <span
+                class="swatch"
+                style={{ background: lastNightNodeColor("salience_up", isDark) }}
+              />
               <span>Boosted</span>
               <strong class="mono">{summary.salience_up}</strong>
             </div>
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: LAST_NIGHT_NODE_COLORS.salience_down }} />
+              <span
+                class="swatch"
+                style={{ background: lastNightNodeColor("salience_down", isDark) }}
+              />
               <span>Decayed</span>
               <strong class="mono">{summary.salience_down}</strong>
             </div>
             <div class="mode-stat-pill">
-              <span class="swatch" style={{ background: "#3b82f6" }} />
+              <span class="swatch" style={{ background: LAST_NIGHT_EDGE_COLORS.retyped }} />
               <span>Links</span>
               <strong class="mono">{summary.links_changed}</strong>
             </div>
@@ -815,7 +832,7 @@ export function ExploreGraphPage({
                   >
                     <span
                       class="swatch"
-                      style={{ background: LAST_NIGHT_NODE_COLORS[item.action] }}
+                      style={{ background: lastNightNodeColor(item.action, isDark) }}
                     />
                     <span class="mode-list-main">
                       <span class="mode-list-title">{item.title ?? item.id}</span>
@@ -996,7 +1013,10 @@ export function ExploreGraphPage({
                         style={{ padding: 0, border: "none", background: "transparent" }}
                         onClick={() => focusNodeOnCanvas(item.id)}
                       >
-                        <span class="swatch" style={{ background: HEALTH_OVERLAY_COLORS.orphan }} />
+                        <span
+                          class="swatch"
+                          style={{ background: healthOverlayColors(isDark).orphan }}
+                        />
                         <span class="mode-list-main">
                           <span class="mode-list-title">{item.title ?? item.id}</span>
                           <span class="mono muted mode-list-sub">
@@ -1053,7 +1073,7 @@ export function ExploreGraphPage({
                         <span class="row" style={{ gap: "6px" }}>
                           <span
                             class="swatch"
-                            style={{ background: HEALTH_OVERLAY_COLORS.island }}
+                            style={{ background: healthOverlayColors(isDark).island }}
                           />
                           <strong style={{ fontSize: "12px" }}>{isl.size} concepts</strong>
                         </span>
@@ -1513,7 +1533,10 @@ export function ExploreGraphPage({
                       />
                       <span
                         class="swatch"
-                        style={{ background: folderColorMap.get(folder) ?? folderColor(folder) }}
+                        style={{
+                          background:
+                            folderColorMap.get(folder) ?? folderColor(folder, undefined, isDark),
+                        }}
                       />
                       <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                         {folderLabel(folder)}
@@ -1869,7 +1892,8 @@ export function ExploreGraphPage({
                     class="swatch"
                     style={{
                       background:
-                        folderColorMap.get(selectedNode.folder) ?? folderColor(selectedNode.folder),
+                        folderColorMap.get(selectedNode.folder) ??
+                        folderColor(selectedNode.folder, undefined, isDark),
                     }}
                   />
                   <span class="badge badge-policy">{selectedNode.type}</span>
@@ -1889,7 +1913,9 @@ export function ExploreGraphPage({
                 <div class="mode-inspector-callout">
                   <span
                     class="swatch"
-                    style={{ background: LAST_NIGHT_NODE_COLORS[selectedLastNightInfo.action] }}
+                    style={{
+                      background: lastNightNodeColor(selectedLastNightInfo.action, isDark),
+                    }}
                   />
                   <span>
                     Sleep action:{" "}

@@ -19,7 +19,9 @@ export {
   computeEdgeSize,
   computeNodeSize,
   FOLDER_PALETTE,
+  FOLDER_PALETTE_DARK,
   folderColor,
+  ROOT_FOLDER_COLOR_DARK,
   type SigmaEdgeAttributes,
   type SigmaNodeAttributes,
 } from "./lib/graph-layout.js";

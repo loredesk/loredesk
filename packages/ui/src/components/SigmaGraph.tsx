@@ -278,9 +278,11 @@ export function SigmaGraph({
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, r + (isCompact ? 3.8 : 4.8), 0, Math.PI * 2);
       ctx.strokeStyle = strong
-        ? "#5b5bd6"
+        ? dark
+          ? "#818cf8"
+          : "#5b5bd6"
         : dark
-          ? "rgba(237, 237, 242, 0.55)"
+          ? "rgba(242, 243, 247, 0.55)"
           : "rgba(22, 22, 29, 0.35)";
       ctx.lineWidth = strong ? (isCompact ? 2 : 2.5) : 1.5;
       ctx.stroke();
@@ -466,9 +468,9 @@ export function SigmaGraph({
 
       const haloFill = dark ? "rgba(14, 14, 18, 0.88)" : "rgba(255, 255, 255, 0.92)";
       const haloStroke = dark ? "rgba(14, 14, 18, 0.96)" : "rgba(255, 255, 255, 0.96)";
-      const hoverBg = dark ? "#16161c" : "#ffffff";
-      const hoverBorder = dark ? "#36347a" : "#dcdbf8";
-      const textInk = dark ? "#ededf2" : "#16161d";
+      const hoverBg = dark ? "#15161e" : "#ffffff";
+      const hoverBorder = dark ? "rgba(124, 124, 245, 0.42)" : "#dcdbf8";
+      const textInk = dark ? "#f2f3f7" : "#16161d";
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -642,10 +644,10 @@ export function SigmaGraph({
     // Draw lower-priority labels first so emphasized/hovered labels always sit cleanly on top
     const haloFill = dark ? "rgba(14, 14, 18, 0.88)" : "rgba(255, 255, 255, 0.90)";
     const haloStroke = dark ? "rgba(14, 14, 18, 0.96)" : "rgba(255, 255, 255, 0.96)";
-    const hoverBorder = dark ? "#2e2e37" : "#e2e2e8";
-    const textInk = dark ? "#ededf2" : "#16161d";
+    const hoverBorder = dark ? "rgba(255, 255, 255, 0.14)" : "#e2e2e8";
+    const textInk = dark ? "#f2f3f7" : "#16161d";
     // Non-neighbor labels stay clearly readable (~75% contrast of normal text) instead of fading out
-    const mutedTextInk = dark ? "#b4b4be" : "#4a4a55";
+    const mutedTextInk = dark ? "#a6aabf" : "#4a4a55";
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -730,7 +732,7 @@ export function SigmaGraph({
               cursor: "pointer",
               shape: { attribute: "shape", defaultValue: "circle" },
               labelColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#ededf2" : "#16161d",
+                graphState.isDark ? "#f2f3f7" : "#16161d",
               labelFont: (_attrs, _state, graphState) =>
                 graphState.monoLabels ? MONO_FONT_FAMILY : SANS_FONT_FAMILY,
               labelSize: (_attrs, _state, graphState) => (graphState.monoLabels ? 11.5 : 12),
@@ -751,9 +753,9 @@ export function SigmaGraph({
                   ? "visible"
                   : "hidden",
               backdropColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#16161c" : "#ffffff",
+                graphState.isDark ? "#15161e" : "#ffffff",
               backdropBorderColor: (_attrs, _state, graphState) =>
-                graphState.isDark ? "#26262e" : "#e6e6eb",
+                graphState.isDark ? "rgba(255, 255, 255, 0.12)" : "#e6e6eb",
               depth: (_attrs, state) =>
                 state.isHovered || state.isHighlighted ? "topNodes" : "nodes",
               opacity: (_attrs, state, graphState) =>
@@ -769,9 +771,9 @@ export function SigmaGraph({
               size: (attrs, state) =>
                 state.isHighlighted ? Math.max(1.75, attrs.size * 1.6) : attrs.size,
               color: (attrs, state, graphState) => {
-                if (state.isHighlighted) return "#5b5bd6";
+                if (state.isHighlighted) return graphState.isDark ? "#818cf8" : "#5b5bd6";
                 if (graphState.isDark) {
-                  return attrs.crossFolder ? "#26262e" : "#33333d";
+                  return attrs.crossFolder ? "#212330" : "#2e3142";
                 }
                 if (attrs.crossFolder) return "#e6e6eb";
                 return attrs.color;
