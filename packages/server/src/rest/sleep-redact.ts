@@ -108,9 +108,12 @@ export function collectServerSleepSecrets(
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "XAI_API_KEY",
     "LOREDESK_LLM_API_KEY",
     "LOREDESK_SLEEP_API_KEY",
     "LOREDESK_TOKEN",
+    "LOREDESK_ADMIN_TOKEN",
+    "GITHUB_TOKEN",
   ];
   for (const name of directVars) {
     addSecret(secrets, env[name], 3);

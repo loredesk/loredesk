@@ -18,7 +18,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER } from "./actor.js";
 import { createApp } from "./app.js";
 import { createMcpServer } from "./mcp/server.js";
-import type { SleepRunner } from "./rest/sleep-redact.js";
+import {
+  collectServerSleepSecrets,
+  redactSleepSecrets,
+  type SleepRunner,
+} from "./rest/sleep-redact.js";
 
 interface ToolCallResult {
   isError?: boolean;
@@ -411,5 +415,132 @@ describe("Morning Brief & sleep_review contract tests", () => {
     });
     expect(busyRes.status).toBe(409);
     expect(ErrorEnvelopeSchema.parse(await busyRes.json()).error.code).toBe("SLEEP_IN_PROGRESS");
+  });
+
+  it("enforces human-or-sleeper role and unrestricted full-desk ACL on POST /api/v1/sleep/run", async () => {
+    const clock = createFakeClock("2026-12-20T04:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const limitedAgent = await desk.actors.addActor("agent:limited", {
+      name: "Limited Agent",
+      withToken: true,
+    });
+    const workerAgent = await desk.actors.addActor("agent:worker", {
+      name: "Worker Agent",
+      withToken: true,
+    });
+    const limitedHuman = await desk.actors.addActor("human:limited", {
+      name: "Limited Human",
+      withToken: true,
+    });
+    const ownerHuman = await desk.actors.addActor("human:owner", {
+      name: "Owner Human",
+      withToken: true,
+    });
+    const sleeperAgent = await desk.actors.addActor("agent:sleeper", {
+      name: "Sleeper Agent",
+      withToken: true,
+    });
+    await desk.actors.grantRole("agent:sleeper", "sleeper");
+    await desk.acl.set("agent:limited", "secret/", "none");
+    await desk.acl.set("human:limited", "secret/", "none");
+
+    let runCalls = 0;
+    const spyRunner: SleepRunner = {
+      isConfigured: () => true,
+      async run() {
+        runCalls += 1;
+        return {
+          status: "completed",
+          sleep_id: runCalls,
+          applied: 0,
+          proposals_created: 0,
+          summary: "Spy sleep pass completed.",
+        };
+      },
+    };
+
+    const app = createApp({ desk, authMode: "token", sleepRunner: spyRunner });
+    const unconfiguredApp = createApp({ desk, authMode: "token", env: {} });
+
+    const postRun = (targetApp: ReturnType<typeof createApp>, token: string) =>
+      targetApp.request("/api/v1/sleep/run", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+
+    // Unauthorized callers get 403 FORBIDDEN on both configured and unconfigured servers
+    for (const deniedToken of [
+      limitedAgent.token as string,
+      workerAgent.token as string,
+      limitedHuman.token as string,
+    ]) {
+      const res = await postRun(app, deniedToken);
+      expect(res.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("FORBIDDEN");
+
+      const unconfRes = await postRun(unconfiguredApp, deniedToken);
+      expect(unconfRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await unconfRes.json()).error.code).toBe("FORBIDDEN");
+    }
+    expect(runCalls).toBe(0);
+
+    // Unrestricted human -> 200, runner called
+    const humanRes = await postRun(app, ownerHuman.token as string);
+    expect(humanRes.status).toBe(200);
+    expect(SleepRunOutputSchema.parse(await humanRes.json()).status).toBe("completed");
+    expect(runCalls).toBe(1);
+
+    // Unrestricted sleeper-role agent -> 200, runner called
+    const sleeperRes = await postRun(app, sleeperAgent.token as string);
+    expect(sleeperRes.status).toBe(200);
+    expect(SleepRunOutputSchema.parse(await sleeperRes.json()).status).toBe("completed");
+    expect(runCalls).toBe(2);
+
+    // Authorization still runs before SLEEP_IN_PROGRESS
+    await desk.changes.write("human:owner", {
+      id: "company/note",
+      type: "Note",
+      body: "Triggerable change.",
+    });
+    await desk.sleep.begin("agent:sleeper");
+    for (const deniedToken of [
+      limitedAgent.token as string,
+      workerAgent.token as string,
+      limitedHuman.token as string,
+    ]) {
+      const busyDeniedRes = await postRun(app, deniedToken);
+      expect(busyDeniedRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await busyDeniedRes.json()).error.code).toBe("FORBIDDEN");
+    }
+    expect(runCalls).toBe(2);
+  });
+
+  it("redacts non-prefixed secrets from XAI_API_KEY, LOREDESK_ADMIN_TOKEN, and GITHUB_TOKEN", () => {
+    const xaiSecret = "opaque-xai-secret-value-111";
+    const adminSecret = "opaque-admin-token-value-222";
+    const githubSecret = "opaque-github-token-value-333";
+
+    const secrets = collectServerSleepSecrets({
+      XAI_API_KEY: xaiSecret,
+      LOREDESK_ADMIN_TOKEN: adminSecret,
+      GITHUB_TOKEN: githubSecret,
+    });
+
+    const leaked = `Provider error with ${xaiSecret}, admin ${adminSecret}, and github ${githubSecret}`;
+    const redacted = redactSleepSecrets(leaked, secrets);
+
+    expect(redacted).not.toContain(xaiSecret);
+    expect(redacted).not.toContain(adminSecret);
+    expect(redacted).not.toContain(githubSecret);
+    expect(redacted).toBe(
+      "Provider error with [REDACTED], admin [REDACTED], and github [REDACTED]",
+    );
   });
 });

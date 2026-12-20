@@ -19,6 +19,7 @@ import {
   GraphQuerySchema,
   generateOpenApiSpec,
   hasReadRestrictions,
+  hasWriteRestrictions,
   type ImportExistingStrategy,
   InboxInputSchema,
   importFiles,
@@ -1533,6 +1534,24 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
 
     try {
       const principal = await actorPrincipalOf(c);
+      const isHuman = parseActorId(principal.actor).kind === "human";
+      const isAuthorizedRole = isHuman || (await desk.actors.hasRole(principal.actor, "sleeper"));
+      if (!isAuthorizedRole) {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Only human actors or actors holding the 'sleeper' role can trigger a sleep run.",
+          { actor: principal.actor },
+        );
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      if (hasReadRestrictions(acl) || hasWriteRestrictions(acl)) {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Triggering a sleep run requires unrestricted full-desk ACL access.",
+          { actor: principal.actor },
+        );
+      }
+
       const body = RestSleepRunBodySchema.parse(await parseJsonBody(c.req.raw, true));
 
       const status = await desk.sleep.getStatus(1);
