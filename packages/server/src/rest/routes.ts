@@ -37,6 +37,7 @@ import {
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
   parseActorId,
+  RestProjectRoadmapQuerySchema,
   RestSleepBriefQuerySchema,
   RestSleepPatchBodySchema,
   RestSleepProposalApproveBodySchema,
@@ -298,6 +299,13 @@ function normalizeTaskIdParam(raw: string): string {
   if (/^t-[a-z2-7]{6}$/.test(decoded)) {
     return `tasks/${decoded}`;
   }
+  return decoded;
+}
+
+function normalizeProjectIdParam(raw: string): string {
+  const decoded = decodePathParam(raw);
+  if (decoded.startsWith("projects/")) return decoded;
+  if (decoded !== "" && !decoded.includes("/")) return `projects/${decoded}`;
   return decoded;
 }
 
@@ -719,6 +727,39 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
+  // GET /api/v1/projects/{id}/roadmap?status=&assignee=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=
+  app.get("/api/v1/projects/*", async (c) => {
+    try {
+      const rawTail = extractRawTail(c.req.url, "/api/v1/projects/");
+      if (!rawTail.endsWith("/roadmap") || rawTail.length <= "/roadmap".length) {
+        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      }
+      const project = normalizeProjectIdParam(rawTail.slice(0, -"/roadmap".length));
+      const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = RestProjectRoadmapQuerySchema.parse({
+        status: nonEmptyParam(url.searchParams.get("status")),
+        assignee: nonEmptyParam(url.searchParams.get("assignee")),
+        priority: parseIntParam("priority", url.searchParams.get("priority") ?? undefined),
+        tag: nonEmptyParam(url.searchParams.get("tag")),
+        q: nonEmptyParam(url.searchParams.get("q")),
+        overdue: parseBoolParam(url.searchParams.get("overdue") ?? undefined),
+        has_due_date: parseBoolParam(url.searchParams.get("has_due_date") ?? undefined),
+        due_before: nonEmptyParam(url.searchParams.get("due_before")),
+        due_after: nonEmptyParam(url.searchParams.get("due_after")),
+      });
+      const input = { project, ...stripUndefined(query) };
+      if (principal.kind === "anonymous") {
+        assertPublicReadAllowed("project_roadmap");
+        return c.json(await desk.publicRead.projectRoadmap(input));
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      return c.json(await desk.tasks.projectRoadmap(input, { acl }));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
   // POST /api/v1/projects
   app.post("/api/v1/projects", async (c) => {
     try {
@@ -734,7 +775,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=
+  // GET /api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&limit=
   app.get("/api/v1/tasks", async (c) => {
     try {
       const principal = await principalOf(c);
@@ -743,6 +784,14 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         project: nonEmptyParam(url.searchParams.get("project")),
         assignee: nonEmptyParam(url.searchParams.get("assignee")),
         state: nonEmptyParam(url.searchParams.get("state")),
+        status: nonEmptyParam(url.searchParams.get("status")),
+        priority: parseIntParam("priority", url.searchParams.get("priority") ?? undefined),
+        tag: nonEmptyParam(url.searchParams.get("tag")),
+        q: nonEmptyParam(url.searchParams.get("q")),
+        overdue: parseBoolParam(url.searchParams.get("overdue") ?? undefined),
+        has_due_date: parseBoolParam(url.searchParams.get("has_due_date") ?? undefined),
+        due_before: nonEmptyParam(url.searchParams.get("due_before")),
+        due_after: nonEmptyParam(url.searchParams.get("due_after")),
         kind: nonEmptyParam(url.searchParams.get("kind")),
         parent: nonEmptyParam(url.searchParams.get("parent")),
         blocks: nonEmptyParam(url.searchParams.get("blocks")),

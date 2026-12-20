@@ -22,14 +22,17 @@ import {
   OrientSleepBriefSchema,
   ProjectStateNameSchema,
   RecentChangeSchema,
+  ScheduleSourceSchema,
   ScratchKeySummarySchema,
   ScratchOpSchema,
   ScratchUsageSchema,
   SearchHitSchema,
+  TaskDerivedScheduleSchema,
   TaskFieldsSchema,
   TaskRefSchema,
   TaskRollupSchema,
   TaskStateNameSchema,
+  TaskStatusFilterSchema,
   TaskSummarySchema,
   WaitingOnTaskSchema,
 } from "./common.js";
@@ -206,14 +209,130 @@ export const ProjectCreateOutputSchema = z.object({
   version: z.number().int().min(1),
 });
 
+// --- 7b. project_roadmap ---
+
+export const ProjectRoadmapInputSchema = z.object({
+  project: z.string().describe("Project concept id (projects/<slug>)"),
+  status: TaskStatusFilterSchema.optional().describe(
+    "Filter by planning or raw status: ready, in_progress, blocked_human, waiting, done, open, claimed, blocked, or cancelled",
+  ),
+  assignee: z
+    .string()
+    .optional()
+    .describe("Filter by exact assignee actor id or prefix ('human:' or 'agent:')"),
+  priority: z
+    .number()
+    .int()
+    .min(0)
+    .max(3)
+    .optional()
+    .describe("Filter by priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  tag: z.string().optional().describe("Filter by exact concept tag"),
+  q: z.string().optional().describe("Case-insensitive text match across id, title, assignee, tags"),
+  overdue: z
+    .boolean()
+    .optional()
+    .describe("Filter by whether due_date is overdue relative to today"),
+  has_due_date: z.boolean().optional().describe("Filter by whether the task has a due_date"),
+  due_before: z.string().optional().describe("Filter tasks with due_date on or before YYYY-MM-DD"),
+  due_after: z.string().optional().describe("Filter tasks with due_date on or after YYYY-MM-DD"),
+});
+
+export const RoadmapItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  kind: z.string(),
+  state: TaskStateNameSchema,
+  ready: z.boolean(),
+  assignee: z.string().optional(),
+  lease_owner: z.string().optional(),
+  lease_until: z.string().optional(),
+  parent: z.string().optional(),
+  priority: z.number().int().min(0).max(3),
+  tags: z.array(z.string()),
+  blocked_on_human: z.boolean(),
+  is_milestone: z.boolean(),
+  start_date: z.string().optional(),
+  due_date: z.string().optional(),
+  effective_start_date: z.string().optional(),
+  effective_due_date: z.string().optional(),
+  schedule_source: ScheduleSourceSchema,
+  is_overdue: z.boolean(),
+  is_due_today: z.boolean(),
+  days_overdue: z.number().int().positive().optional(),
+});
+
+export const ProjectRoadmapEpicSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  kind: z.string(),
+  state: TaskStateNameSchema,
+  assignee: z.string().optional(),
+  priority: z.number().int().min(0).max(3),
+  tags: z.array(z.string()),
+  percent_done: z.number().min(0).max(100),
+  blocked_on_human_count: z.number().int().nonnegative(),
+  overdue_count: z.number().int().nonnegative(),
+  start_date: z.string().optional(),
+  due_date: z.string().optional(),
+  effective_start_date: z.string().optional(),
+  effective_due_date: z.string().optional(),
+  schedule_source: ScheduleSourceSchema,
+  children: z.array(RoadmapItemSchema),
+});
+
+export const ProjectRoadmapOutputSchema = z.object({
+  project_id: z.string(),
+  title: z.string(),
+  today: z.string(),
+  window: z.object({
+    start_date: z.string().nullable(),
+    end_date: z.string().nullable(),
+  }),
+  summary: z.object({
+    total_tasks: z.number().int().nonnegative(),
+    scheduled_count: z.number().int().nonnegative(),
+    unscheduled_count: z.number().int().nonnegative(),
+    overdue_count: z.number().int().nonnegative(),
+    due_today_count: z.number().int().nonnegative(),
+    blocked_on_human_count: z.number().int().nonnegative(),
+  }),
+  epics: z.array(ProjectRoadmapEpicSchema),
+  unscheduled: z.array(RoadmapItemSchema),
+});
+
 // --- 8. task_list ---
 
 export const TaskListInputSchema = z.object({
   project: z.string().optional().describe("Filter by project concept id (projects/<slug>)"),
-  assignee: z.string().optional().describe("Filter by assignee actor id ('agent:*' or 'human:*')"),
+  assignee: z
+    .string()
+    .optional()
+    .describe(
+      "Filter by exact assignee actor id ('agent:*' or 'human:*') or prefix ('human:' or 'agent:')",
+    ),
   state: TaskStateNameSchema.optional().describe(
     "Filter by task state: open, claimed, blocked, done, or cancelled",
   ),
+  status: TaskStatusFilterSchema.optional().describe(
+    "Filter by planning or raw status: ready, in_progress, blocked_human, waiting, done, open, claimed, blocked, or cancelled",
+  ),
+  priority: z
+    .number()
+    .int()
+    .min(0)
+    .max(3)
+    .optional()
+    .describe("Filter by priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  tag: z.string().optional().describe("Filter by exact concept tag"),
+  q: z.string().optional().describe("Case-insensitive text match across id, title, assignee, tags"),
+  overdue: z
+    .boolean()
+    .optional()
+    .describe("Filter by whether due_date is overdue relative to today"),
+  has_due_date: z.boolean().optional().describe("Filter by whether the task has a due_date"),
+  due_before: z.string().optional().describe("Filter tasks with due_date on or before YYYY-MM-DD"),
+  due_after: z.string().optional().describe("Filter tasks with due_date on or after YYYY-MM-DD"),
   kind: z.string().optional().describe("Filter by task kind"),
   parent: z.string().optional().describe("Filter by parent task id"),
   blocks: z.string().optional().describe("Filter by blocked task id"),
@@ -239,7 +358,11 @@ export const TaskListItemSchema = z.object({
   blocks: z.string().optional(),
   depends_on: z.array(z.string()),
   priority: z.number().int().min(0).max(3),
+  start_date: z.string().optional(),
   due: z.string().optional(),
+  due_date: z.string().optional(),
+  tags: z.array(z.string()),
+  schedule: TaskDerivedScheduleSchema.optional(),
   ready: z.boolean(),
   lease_owner: z.string().optional(),
   lease_until: z.string().optional(),
@@ -280,7 +403,15 @@ export const TaskCreateInputSchema = z.object({
     .max(3)
     .optional()
     .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  start_date: z
+    .string()
+    .optional()
+    .describe("Optional schedule start date (ISO calendar date YYYY-MM-DD)"),
   due: z.string().optional().describe("Due date (ISO 8601 date or timestamp)"),
+  due_date: z
+    .string()
+    .optional()
+    .describe("Optional schedule due date (ISO calendar date YYYY-MM-DD; synced with due)"),
   tags: z.array(z.string()).optional().describe("Task tags"),
   remind_at: z
     .string()
@@ -350,6 +481,25 @@ export const TaskUpdateInputSchema = z.object({
     .max(MAX_LEASE_SECONDS)
     .optional()
     .describe("Seconds to extend the active lease (capped at 7200s from now)"),
+  start_date: z
+    .string()
+    .nullable()
+    .optional()
+    .describe("Schedule start date (ISO calendar date YYYY-MM-DD), or null to clear"),
+  due_date: z
+    .string()
+    .nullable()
+    .optional()
+    .describe("Schedule due date (ISO calendar date YYYY-MM-DD), or null to clear"),
+  priority: z
+    .number()
+    .int()
+    .min(0)
+    .max(3)
+    .optional()
+    .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  tags_add: z.array(z.string()).optional().describe("Concept tags to add to the task"),
+  tags_remove: z.array(z.string()).optional().describe("Concept tags to remove from the task"),
   remind_at: z
     .string()
     .nullable()
@@ -1018,6 +1168,7 @@ export const TOOL_NAMES = [
   "concept_list",
   "project_list",
   "project_create",
+  "project_roadmap",
   "task_list",
   "task_create",
   "task_claim",
@@ -1050,6 +1201,7 @@ export const PUBLIC_READ_TOOLS = [
   "diff",
   "concept_list",
   "project_list",
+  "project_roadmap",
   "task_list",
   "changes",
   "events",
@@ -1128,17 +1280,24 @@ export const TOOL_CONTRACTS = {
     input: ProjectCreateInputSchema,
     output: ProjectCreateOutputSchema,
   },
+  project_roadmap: {
+    name: "project_roadmap",
+    description:
+      "Return a project planning roadmap with epic schedules (explicit or derived), progress, blockers, overdue summary, and unscheduled tasks.",
+    input: ProjectRoadmapInputSchema,
+    output: ProjectRoadmapOutputSchema,
+  },
   task_list: {
     name: "task_list",
     description:
-      "List tasks with optional project, assignee, state, kind, parent, and blocks filters (finalises expired leases).",
+      "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
     input: TaskListInputSchema,
     output: TaskListOutputSchema,
   },
   task_create: {
     name: "task_create",
     description:
-      "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), dependencies (depends_on), and blocking (blocks).",
+      "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     input: TaskCreateInputSchema,
     output: TaskCreateOutputSchema,
   },
@@ -1152,7 +1311,7 @@ export const TOOL_CONTRACTS = {
   task_update: {
     name: "task_update",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, or set/clear remind_at and recur (due cannot be changed via task_update).",
+      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
   },

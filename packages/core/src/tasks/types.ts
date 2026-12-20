@@ -24,7 +24,9 @@ export interface TaskState {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  start_date?: string;
   due?: string;
+  due_date?: string;
   remind_at?: string;
   recur?: string;
   refs: TaskRef[];
@@ -78,7 +80,9 @@ export function canonicalTask(task: TaskState): TaskState {
     "project",
     "parent",
     "blocks",
+    "start_date",
     "due",
+    "due_date",
     "remind_at",
     "recur",
     "result",
@@ -123,7 +127,9 @@ export interface TaskCreateInput {
   blocks?: string;
   refs?: TaskRef[];
   priority?: number;
+  start_date?: string;
   due?: string;
+  due_date?: string;
   tags?: string[];
   remind_at?: string;
   recur?: string;
@@ -154,6 +160,11 @@ export interface TaskUpdateInput {
   depends_on_remove?: string[];
   refs_add?: TaskRef[];
   extend_lease_seconds?: number;
+  start_date?: string | null;
+  due_date?: string | null;
+  priority?: number;
+  tags_add?: string[];
+  tags_remove?: string[];
   remind_at?: string | null;
   recur?: string | null;
 }

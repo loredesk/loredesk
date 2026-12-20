@@ -152,7 +152,13 @@ export {
   openDesk,
   type WebhookDeskOptions,
 } from "./desk.js";
-export { ERROR_CODES, type ErrorCode, isLoredeskError, LoredeskError } from "./errors.js";
+export {
+  ERROR_CODES,
+  type ErrorCode,
+  isLoredeskError,
+  LoredeskError,
+  type LoredeskErrorCode,
+} from "./errors.js";
 export {
   CONCEPT_STATUSES,
   type ConceptDocument,
@@ -730,6 +736,32 @@ export {
   tryParseRrule,
   type WeekdayCode,
 } from "./tasks/rrule.js";
+export {
+  buildProjectRoadmap,
+  collectDescendantScheduleDates,
+  computeDerivedSchedule,
+  diffCalendarDays,
+  extractCalendarDate,
+  type FilterableTask,
+  type IsoCalendarDate,
+  isIsoCalendarDate,
+  isTaskBlockedOnHuman,
+  matchesTaskFilter,
+  type ProjectRoadmapEpic,
+  type ProjectRoadmapOutput,
+  parseIsoCalendarDate,
+  type RoadmapItem,
+  type RoadmapTaskInput,
+  type ScheduleDatePair,
+  type ScheduleSource,
+  TASK_STATUS_FILTERS,
+  type TaskDerivedSchedule,
+  type TaskFilterCriteria,
+  type TaskStatusFilter,
+  todayCalendarDate,
+  validateScheduleRange,
+  validateTaskFilterDates,
+} from "./tasks/schedule.js";
 export {
   canTransition,
   isFinished,

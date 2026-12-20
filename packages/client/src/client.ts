@@ -31,7 +31,11 @@ import {
   OrientOutputSchema,
   type OrientSleepBrief,
   ProjectCreateOutputSchema,
+  type ProjectRoadmapEpic,
+  type ProjectRoadmapOutput,
+  ProjectRoadmapOutputSchema,
   type RejectProposalResult,
+  type RestProjectRoadmapQuery,
   type RestSleepBriefQuery,
   type RestSleepProposalApproveBody,
   type RestSleepProposalBulkApproveBody,
@@ -42,6 +46,7 @@ import {
   type RevertOutput,
   RevertOutputSchema,
   type RevertProposalResult,
+  type RoadmapItem,
   ScratchOutputSchema,
   SearchOutputSchema,
   type SkippedProposal,
@@ -69,6 +74,8 @@ import {
   TagOutputSchema,
   TaskClaimOutputSchema,
   TaskCreateOutputSchema,
+  type TaskDerivedSchedule,
+  type TaskStatusFilter,
   TaskUpdateOutputSchema,
   type ToolInput,
   type ToolOutput,
@@ -92,7 +99,10 @@ export type {
   ApproveProposalResult,
   ApproveSafeProposalsResult,
   OrientSleepBrief,
+  ProjectRoadmapEpic,
+  ProjectRoadmapOutput,
   RejectProposalResult,
+  RestProjectRoadmapQuery,
   RestSleepBriefQuery,
   RestSleepProposalApproveBody,
   RestSleepProposalBulkApproveBody,
@@ -100,6 +110,7 @@ export type {
   RestSleepProposalRevertBody,
   RestSleepRunBody,
   RevertProposalResult,
+  RoadmapItem,
   SkippedProposal,
   SleepBriefCounts,
   SleepBriefLastRun,
@@ -110,6 +121,8 @@ export type {
   SleepReviewProposal,
   SleepReviewProposalKind,
   SleepRunOutput,
+  TaskDerivedSchedule,
+  TaskStatusFilter,
 };
 
 export interface LoredeskClientOptions {
@@ -428,11 +441,41 @@ export class LoredeskClient {
     return this.#json("GET", "/api/v1/projects", ListProjectsOutputSchema);
   }
 
+  projectRoadmap(
+    project: string,
+    query: RestProjectRoadmapQuery = {},
+  ): Promise<ProjectRoadmapOutput> {
+    const params = new URLSearchParams();
+    if (query.status !== undefined) params.set("status", query.status);
+    if (query.assignee !== undefined) params.set("assignee", query.assignee);
+    if (query.priority !== undefined) params.set("priority", String(query.priority));
+    if (query.tag !== undefined) params.set("tag", query.tag);
+    if (query.q !== undefined) params.set("q", query.q);
+    if (query.overdue !== undefined) params.set("overdue", String(query.overdue));
+    if (query.has_due_date !== undefined) params.set("has_due_date", String(query.has_due_date));
+    if (query.due_before !== undefined) params.set("due_before", query.due_before);
+    if (query.due_after !== undefined) params.set("due_after", query.due_after);
+    const qs = params.toString();
+    return this.#json(
+      "GET",
+      `/api/v1/projects/${encodeConceptPath(project)}/roadmap${qs ? `?${qs}` : ""}`,
+      ProjectRoadmapOutputSchema,
+    ) as Promise<ProjectRoadmapOutput>;
+  }
+
   listTasks(query: ListTasksQuery = {}): Promise<ListTasksOutput> {
     const params = new URLSearchParams();
     if (query.project !== undefined) params.set("project", query.project);
     if (query.assignee !== undefined) params.set("assignee", query.assignee);
     if (query.state !== undefined) params.set("state", query.state);
+    if (query.status !== undefined) params.set("status", query.status);
+    if (query.priority !== undefined) params.set("priority", String(query.priority));
+    if (query.tag !== undefined) params.set("tag", query.tag);
+    if (query.q !== undefined) params.set("q", query.q);
+    if (query.overdue !== undefined) params.set("overdue", String(query.overdue));
+    if (query.has_due_date !== undefined) params.set("has_due_date", String(query.has_due_date));
+    if (query.due_before !== undefined) params.set("due_before", query.due_before);
+    if (query.due_after !== undefined) params.set("due_after", query.due_after);
     if (query.kind !== undefined) params.set("kind", query.kind);
     if (query.parent !== undefined) params.set("parent", query.parent);
     if (query.blocks !== undefined) params.set("blocks", query.blocks);

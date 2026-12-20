@@ -23,6 +23,7 @@ import type {
   ListProjectsOutput,
   ListTasksOutput,
   ListTasksQuery,
+  RestProjectRoadmapQuery,
   RestTaskUpdateBody,
   RestWriteBody,
 } from "./contracts/rest.js";
@@ -31,6 +32,7 @@ import type { ImportExistingStrategy, ImportResult } from "./okf/types.js";
 import type { SearchResult } from "./search/search-service.js";
 import type { ReindexEmbeddingsResult } from "./search/vector-search.js";
 import type { InboxInput, InboxResult, OrientResult } from "./tasks/inbox-service.js";
+import type { ProjectRoadmapOutput } from "./tasks/schedule.js";
 import type { TaskClaimResult } from "./tasks/task-service.js";
 import type {
   ProjectCreateInput,
@@ -165,6 +167,7 @@ export interface LoredeskClient {
   projects: {
     list(): Promise<ListProjectsOutput>;
     create(body: ProjectCreateInput): Promise<ProjectCreateResult>;
+    roadmap(id: string, query?: RestProjectRoadmapQuery): Promise<ProjectRoadmapOutput>;
   };
   tasks: {
     list(query?: ListTasksQuery): Promise<ListTasksOutput>;
@@ -515,6 +518,23 @@ export function createLoredeskClient(options: LoredeskClientOptions): LoredeskCl
     projects: {
       list: () => requestJson<ListProjectsOutput>("GET", "/api/v1/projects"),
       create: (body) => requestJson<ProjectCreateResult>("POST", "/api/v1/projects", { body }),
+      roadmap: (id, query = {}) => {
+        const qs = buildQueryString({
+          status: query.status,
+          assignee: query.assignee,
+          priority: query.priority,
+          tag: query.tag,
+          q: query.q,
+          overdue: query.overdue,
+          has_due_date: query.has_due_date,
+          due_before: query.due_before,
+          due_after: query.due_after,
+        });
+        return requestJson<ProjectRoadmapOutput>(
+          "GET",
+          `/api/v1/projects/${encodeConceptPath(id)}/roadmap${qs}`,
+        );
+      },
     },
 
     tasks: {
@@ -523,6 +543,14 @@ export function createLoredeskClient(options: LoredeskClientOptions): LoredeskCl
           project: query.project,
           assignee: query.assignee,
           state: query.state,
+          status: query.status,
+          priority: query.priority,
+          tag: query.tag,
+          q: query.q,
+          overdue: query.overdue,
+          has_due_date: query.has_due_date,
+          due_before: query.due_before,
+          due_after: query.due_after,
           kind: query.kind,
           parent: query.parent,
           blocks: query.blocks,
