@@ -11,6 +11,7 @@ import {
   MIN_ISLAND_MAX_SIZE,
 } from "../graph/graph-modes.js";
 import { DEFAULT_GRAPH_LIMIT, MAX_GRAPH_LIMIT, MAX_LOCAL_DEPTH } from "../graph/graph-service.js";
+import { MAX_SLEEP_PROPOSALS_LIMIT } from "../sleep/review.js";
 import { AclAccessSchema, AclRuleSchema } from "./acl.js";
 import { ConceptStatusSchema } from "./common.js";
 import {
@@ -35,7 +36,13 @@ import {
   ProjectTaskCountsSchema,
   RevertOutputSchema,
   RevertToolInputSchema,
+  SleepApproveOutputSchema,
+  SleepApproveSafeOutputSchema,
+  SleepBriefOutputSchema,
   SleepOpSchema,
+  SleepRejectOutputSchema,
+  SleepRevertOutputSchema,
+  SleepReviewKindFilterSchema,
   TagInputSchema,
   TagOutputSchema,
   TaskListInputSchema,
@@ -76,6 +83,61 @@ export const RestSleepEndBodySchema = z
 /** PATCH /api/v1/sleeps/{id} request body: either `{ ops: [...] }` (apply) or `{ end: { commit, summary } }` (end). */
 export const RestSleepPatchBodySchema = z.union([RestSleepApplyBodySchema, RestSleepEndBodySchema]);
 
+// --- Morning Brief & Sleep Review REST contracts ---
+
+export const RestSleepBriefQuerySchema = z.object({
+  status: z.enum(["pending", "all"]).optional(),
+  kind: SleepReviewKindFilterSchema.optional(),
+  limit: z.number().int().min(1).max(MAX_SLEEP_PROPOSALS_LIMIT).optional(),
+});
+
+export const RestSleepProposalApproveBodySchema = z
+  .object({
+    body: z.string().optional(),
+    edited_body: z.string().optional(),
+    title: z.string().optional(),
+    edited_title: z.string().optional(),
+    note: z.string().optional(),
+  })
+  .strict();
+
+export const RestSleepProposalRejectBodySchema = z
+  .object({
+    reason: z.string().optional(),
+  })
+  .strict();
+
+export const RestSleepProposalBulkApproveBodySchema = z
+  .object({
+    proposal_ids: z.array(z.string()).optional(),
+    only_safe: z.boolean().optional(),
+  })
+  .strict();
+
+export const RestSleepProposalRevertBodySchema = z
+  .object({
+    log: z.string().optional(),
+  })
+  .strict();
+
+export const RestSleepRunBodySchema = z
+  .object({
+    dry_run: z.boolean().optional(),
+    focus: z.array(z.string()).optional(),
+    max_items: z.number().int().min(1).max(500).optional(),
+  })
+  .strict();
+
+export const SleepRunOutputSchema = z.object({
+  status: z.enum(["completed", "dry_run", "nothing_to_do"]),
+  sleep_id: z.number().int().positive().optional(),
+  change_id: z.string().optional(),
+  report_id: z.string().optional(),
+  applied: z.number().int().nonnegative(),
+  proposals_created: z.number().int().nonnegative(),
+  summary: z.string(),
+});
+
 // Re-export shared MCP/REST schemas under their REST-oriented names (one schema per contract).
 export {
   ActorSummarySchema,
@@ -90,6 +152,11 @@ export {
   ProjectSummarySchema,
   ProjectTaskCountsSchema,
   RevertOutputSchema,
+  SleepApproveOutputSchema,
+  SleepApproveSafeOutputSchema,
+  SleepBriefOutputSchema,
+  SleepRejectOutputSchema,
+  SleepRevertOutputSchema,
   TagInputSchema,
   TagOutputSchema,
   TaskListItemSchema,
@@ -436,6 +503,15 @@ export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;
 export type RestSleepApplyBody = z.infer<typeof RestSleepApplyBodySchema>;
 export type RestSleepEndBody = z.infer<typeof RestSleepEndBodySchema>;
 export type RestSleepPatchBody = z.infer<typeof RestSleepPatchBodySchema>;
+export type RestSleepBriefQuery = z.infer<typeof RestSleepBriefQuerySchema>;
+export type RestSleepProposalApproveBody = z.infer<typeof RestSleepProposalApproveBodySchema>;
+export type RestSleepProposalRejectBody = z.infer<typeof RestSleepProposalRejectBodySchema>;
+export type RestSleepProposalBulkApproveBody = z.infer<
+  typeof RestSleepProposalBulkApproveBodySchema
+>;
+export type RestSleepProposalRevertBody = z.infer<typeof RestSleepProposalRevertBodySchema>;
+export type RestSleepRunBody = z.infer<typeof RestSleepRunBodySchema>;
+export type SleepRunOutput = z.infer<typeof SleepRunOutputSchema>;
 export type ConceptHistoryOutput = z.infer<typeof ConceptHistoryOutputSchema>;
 export type DiffOutput = z.infer<typeof DiffOutputSchema>;
 export type ChangeSummary = z.infer<typeof ChangeSummarySchema>;

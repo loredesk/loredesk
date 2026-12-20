@@ -18,6 +18,7 @@ import type { Hono } from "hono";
 import { type AuthMode, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
+import type { SleepRunner } from "./rest/sleep-redact.js";
 import {
   parseWebhookAllowPrivateEnv,
   WebhookDispatcher,
@@ -84,6 +85,8 @@ export interface StartNodeServerOptions {
   embeddingProvider?: EmbeddingProvider;
   /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
   stderr?: (text: string) => void;
+  /** Optional local sleep runner callback for POST /api/v1/sleep/run. */
+  sleepRunner?: SleepRunner;
 }
 
 export interface RunningNodeServer {
@@ -192,6 +195,8 @@ export async function startNodeServer(
     ...(options.trustProxy !== undefined ? { trustProxy: options.trustProxy } : {}),
     ...(options.headless !== undefined ? { headless: options.headless } : {}),
     ...(options.mcp !== undefined ? { mcp: options.mcp } : {}),
+    ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
+    env,
     ...(options.headless
       ? { uiDir: false }
       : options.uiDir !== undefined

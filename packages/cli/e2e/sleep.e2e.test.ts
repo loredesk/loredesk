@@ -656,4 +656,127 @@ describe("loredesk sleep cycle e2e (packed CLI: MCP and REST)", () => {
     expect(revertedEdge?.kind).toBeUndefined();
     expect(postRevertGraph.nodes.find((n) => n.id === STAGING_ID)?.salience).toBeCloseTo(0.5, 5);
   });
+
+  it("drives Morning Brief proposals end-to-end across sleep_apply propose, orient.sleep_brief, REST /api/v1/sleep/*, and MCP sleep_review", async () => {
+    if (!packed) throw new Error("Packed CLI not initialized");
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-sleep-brief-e2e-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "lore.db");
+
+    runNpx(packed.tarball, ["actor", "add", "agent:sleeper", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    runNpx(
+      packed.tarball,
+      ["actor", "role", "grant", "agent:sleeper", "sleeper", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+
+    const server = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    cleanups.push(() => server.stop());
+
+    const writer = createClient({ baseUrl: server.url, actor: "agent:writer" });
+    const human = createClient({ baseUrl: server.url, actor: "human:reviewer" });
+    const sleeper = createClient({ baseUrl: server.url, actor: "agent:sleeper" });
+
+    await writer.write({
+      id: "legacy/v01-doc",
+      type: "Guide",
+      title: "v0.1 Guide",
+      body: "Old v0.1 guide.",
+      status: "published",
+    });
+    await human.write({
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing",
+      body: "Starter: 1 seat.",
+      status: "published",
+    });
+    await writer.write({
+      id: "billing/plans-old",
+      type: "Policy",
+      title: "Old Plans",
+      body: "Starter: 3 seats.",
+      status: "published",
+    });
+
+    // Clean morning -> orient omits sleep_brief
+    const cleanOrient = await human.orient();
+    expect("sleep_brief" in cleanOrient).toBe(false);
+
+    // Sleeper commits 2 proposals (1 safe stale, 1 human-protected dedupe)
+    const begun = await sleeper.sleepBegin();
+    await sleeper.sleepApply({
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-v01",
+          proposal_kind: "stale",
+          targets: ["legacy/v01-doc"],
+          title: "Flag legacy/v01-doc stale",
+          body: "Unverified legacy guide.",
+          why: "Superseded by v0.4",
+        },
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-pricing",
+          proposal_kind: "dedupe",
+          targets: ["billing/plans-old", "company/pricing"],
+          merge_from: "billing/plans-old",
+          merge_into: "company/pricing",
+          title: "Merge billing/plans-old into company/pricing",
+          body: "Duplicate pricing docs.",
+          proposed_body: "Starter: 1 seat.\nTeam: 10 seats.",
+          why: "Both pages define seat tiers",
+        },
+      ],
+    });
+    await sleeper.sleepEnd({
+      sleep_id: begun.sleep_id,
+      commit: true,
+      summary: "Created 2 Morning Brief proposals.",
+    });
+
+    // orient now reports sleep_brief with 2 pending (1 safe)
+    const morningOrient = await human.orient();
+    expect(morningOrient.sleep_brief).toMatchObject({
+      pending_proposals: 2,
+      safe_proposals: 1,
+      last_sleep_id: begun.sleep_id,
+    });
+
+    // REST bulk-approve approves only safe stale proposal, skips human-protected merge
+    const bulk = await human.bulkApproveSleepProposals({ only_safe: true });
+    expect(bulk.approved.map((a) => a.proposal_id)).toEqual(["sleep/proposals/stale-v01"]);
+    expect(bulk.skipped).toEqual([
+      { proposal_id: "sleep/proposals/dedupe-pricing", reason: "human_protected" },
+    ]);
+    expect((await human.readConcept("legacy/v01-doc")).tags).toContain("stale");
+
+    // REST approve with edit on the human-protected merge, then revert via REST
+    const approvedMerge = await human.approveSleepProposal("sleep/proposals/dedupe-pricing", {
+      edited_body: "Starter: 1 seat.\nTeam: 12 seats.",
+    });
+    expect(approvedMerge.status).toBe("approved");
+    expect((await human.readConcept("company/pricing")).body).toBe(
+      "Starter: 1 seat.\nTeam: 12 seats.",
+    );
+    expect((await human.readConcept("billing/plans-old")).status).toBe("archived");
+
+    // Once 0 pending remain, orient omits sleep_brief again
+    const clearedOrient = await human.orient();
+    expect("sleep_brief" in clearedOrient).toBe(false);
+
+    // Revert restores exact pre-approval state
+    const reverted = await human.revertSleepProposal("sleep/proposals/dedupe-pricing");
+    expect(reverted.status).toBe("reverted");
+    expect((await human.readConcept("company/pricing")).body).toBe("Starter: 1 seat.");
+    expect((await human.readConcept("billing/plans-old")).status).toBe("published");
+  });
 });

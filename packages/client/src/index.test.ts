@@ -314,4 +314,129 @@ describe("@loredesk/client", () => {
       body: "Always cap retries at 5.",
     });
   });
+
+  it("supports Morning Brief & sleep review methods on LoredeskClient", async () => {
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      writeDiscovery: false,
+      sleepRunner: {
+        isConfigured: () => true,
+        async run() {
+          return {
+            status: "completed",
+            sleep_id: 1,
+            applied: 1,
+            proposals_created: 2,
+            summary: "Ran local sleeper.",
+          };
+        },
+      },
+    });
+    cleanups.push(() => server.close());
+
+    await server.desk.actors.addActor("agent:sleeper", { name: "Sleeper" });
+    await server.desk.actors.grantRole("agent:sleeper", "sleeper");
+    await server.desk.changes.write("agent:worker", {
+      id: "docs/old",
+      type: "Guide",
+      title: "Old Guide",
+      body: "Legacy guide.",
+      status: "published",
+    });
+    await server.desk.changes.write("human:patryk", {
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing",
+      body: "Starter: 1 seat.",
+      status: "published",
+    });
+    await server.desk.changes.write("agent:sleeper", {
+      id: "sleep/proposals/stale-1",
+      type: "SleepProposal",
+      title: "Mark docs/old stale",
+      status: "draft",
+      body: "Old guide",
+      extra: {
+        proposal: {
+          kind: "stale",
+          status: "pending",
+          sleep_id: 1,
+          targets: ["docs/old"],
+          why: "Outdated guide",
+        },
+      },
+    });
+    await server.desk.changes.write("agent:sleeper", {
+      id: "sleep/proposals/rewrite-1",
+      type: "SleepProposal",
+      title: "Update pricing",
+      status: "draft",
+      body: "Pricing update",
+      extra: {
+        proposal: {
+          kind: "rewrite",
+          status: "pending",
+          sleep_id: 1,
+          targets: ["company/pricing"],
+          proposed_body: "Starter: 1 seat.\nTeam: 10 seats.",
+          why: "Add team tier",
+        },
+      },
+    });
+
+    const client = createClient({ baseUrl: server.url, actor: "human:patryk" });
+
+    const brief = await client.sleepBrief();
+    expect(brief.sleeper_configured).toBe(true);
+    expect(brief.counts.pending).toBe(2);
+    expect(brief.counts.safe_pending).toBe(1);
+
+    // Bulk approve safe -> approves stale-1, skips human-protected rewrite-1
+    const bulk = await client.bulkApproveSleepProposals({ only_safe: true });
+    expect(bulk.approved.map((a) => a.proposal_id)).toEqual(["sleep/proposals/stale-1"]);
+    expect(bulk.skipped).toEqual([
+      { proposal_id: "sleep/proposals/rewrite-1", reason: "human_protected" },
+    ]);
+
+    // Revert approved slashed proposal
+    const reverted = await client.revertSleepProposal("sleep/proposals/stale-1");
+    expect(reverted.status).toBe("reverted");
+
+    // Approve slashed proposal with edited body
+    const approved = await client.approveSleepProposal("sleep/proposals/rewrite-1", {
+      edited_body: "Starter: 1 seat.\nTeam: 15 seats.",
+      note: "Updated cap",
+    });
+    expect(approved.status).toBe("approved");
+    expect((await client.readConcept("company/pricing")).body).toBe(
+      "Starter: 1 seat.\nTeam: 15 seats.",
+    );
+
+    // Reject another proposal
+    await server.desk.changes.write("agent:sleeper", {
+      id: "sp-reject-client",
+      type: "SleepProposal",
+      title: "Archive docs/old",
+      status: "draft",
+      body: "Archive",
+      extra: {
+        proposal: {
+          kind: "archive",
+          status: "pending",
+          sleep_id: 1,
+          targets: ["docs/old"],
+          why: "Not needed",
+        },
+      },
+    });
+    const rejected = await client.rejectSleepProposal("sp-reject-client", {
+      reason: "Keep for now",
+    });
+    expect(rejected.status).toBe("rejected");
+
+    // Run sleep now
+    const runRes = await client.runSleep({});
+    expect(runRes).toMatchObject({ status: "completed", proposals_created: 2 });
+  });
 });

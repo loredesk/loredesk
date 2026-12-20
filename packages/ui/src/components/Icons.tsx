@@ -241,7 +241,7 @@ export function IconSun({ size = 14, class: cls }: IconProps) {
   );
 }
 
-export function IconMoon({ size = 14, class: cls }: IconProps) {
+export function IconMoon({ size = 16, class: cls }: IconProps) {
   return (
     <svg
       viewBox="0 0 16 16"
@@ -255,7 +255,7 @@ export function IconMoon({ size = 14, class: cls }: IconProps) {
       class={cls}
       aria-hidden="true"
     >
-      <path d="M13.2 9.6A5.4 5.4 0 1 1 6.4 2.8a4.3 4.3 0 0 0 6.8 6.8z" />
+      <path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z" />
     </svg>
   );
 }

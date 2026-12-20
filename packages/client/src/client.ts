@@ -1,4 +1,6 @@
 import {
+  type ApproveProposalResult,
+  type ApproveSafeProposalsResult,
   type Concept,
   type ConceptHistoryOutput,
   ConceptHistoryOutputSchema,
@@ -27,17 +29,42 @@ import {
   ListTasksOutputSchema,
   type ListTasksQuery,
   OrientOutputSchema,
+  type OrientSleepBrief,
   ProjectCreateOutputSchema,
+  type RejectProposalResult,
+  type RestSleepBriefQuery,
+  type RestSleepProposalApproveBody,
+  type RestSleepProposalBulkApproveBody,
+  type RestSleepProposalRejectBody,
+  type RestSleepProposalRevertBody,
+  type RestSleepRunBody,
   type RevertInput,
   type RevertOutput,
   RevertOutputSchema,
+  type RevertProposalResult,
   ScratchOutputSchema,
   SearchOutputSchema,
+  type SkippedProposal,
   SleepApplyOutputSchema,
+  SleepApproveOutputSchema,
+  SleepApproveSafeOutputSchema,
   SleepBeginOutputSchema,
+  type SleepBriefCounts,
+  type SleepBriefLastRun,
+  SleepBriefOutputSchema,
+  type SleepBriefResult,
   SleepEndOutputSchema,
   type SleeperToolInput,
   type SleeperToolOutput,
+  type SleepProposalEvidence,
+  type SleepProposalStatus,
+  SleepRejectOutputSchema,
+  SleepRevertOutputSchema,
+  type SleepReviewKindFilter,
+  type SleepReviewProposal,
+  type SleepReviewProposalKind,
+  type SleepRunOutput,
+  SleepRunOutputSchema,
   type TagOutput,
   TagOutputSchema,
   TaskClaimOutputSchema,
@@ -47,6 +74,30 @@ import {
   type ToolOutput,
   WriteOutputSchema,
 } from "@loredesk/core";
+
+export type {
+  ApproveProposalResult,
+  ApproveSafeProposalsResult,
+  OrientSleepBrief,
+  RejectProposalResult,
+  RestSleepBriefQuery,
+  RestSleepProposalApproveBody,
+  RestSleepProposalBulkApproveBody,
+  RestSleepProposalRejectBody,
+  RestSleepProposalRevertBody,
+  RestSleepRunBody,
+  RevertProposalResult,
+  SkippedProposal,
+  SleepBriefCounts,
+  SleepBriefLastRun,
+  SleepBriefResult,
+  SleepProposalEvidence,
+  SleepProposalStatus,
+  SleepReviewKindFilter,
+  SleepReviewProposal,
+  SleepReviewProposalKind,
+  SleepRunOutput,
+};
 
 export interface LoredeskClientOptions {
   /** Base URL of the Loredesk HTTP server, e.g. `http://localhost:4747`. */
@@ -247,6 +298,72 @@ export class LoredeskClient {
     return this.#json("PATCH", `/api/v1/sleeps/${input.sleep_id}`, SleepEndOutputSchema, {
       body: { end: { commit: input.commit, summary: input.summary } },
     });
+  }
+
+  sleepBrief(query: RestSleepBriefQuery = {}): Promise<SleepBriefResult> {
+    const params = new URLSearchParams();
+    if (query.status !== undefined) params.set("status", query.status);
+    if (query.kind !== undefined) params.set("kind", query.kind);
+    if (query.limit !== undefined) params.set("limit", String(query.limit));
+    const qs = params.toString();
+    return this.#json(
+      "GET",
+      `/api/v1/sleep/brief${qs ? `?${qs}` : ""}`,
+      SleepBriefOutputSchema,
+    ) as Promise<SleepBriefResult>;
+  }
+
+  approveSleepProposal(
+    id: string,
+    input: RestSleepProposalApproveBody = {},
+  ): Promise<ApproveProposalResult> {
+    return this.#json(
+      "POST",
+      `/api/v1/sleep/proposals/${encodeURIComponent(id)}/approve`,
+      SleepApproveOutputSchema,
+      { body: input },
+    ) as Promise<ApproveProposalResult>;
+  }
+
+  rejectSleepProposal(
+    id: string,
+    input: RestSleepProposalRejectBody = {},
+  ): Promise<RejectProposalResult> {
+    return this.#json(
+      "POST",
+      `/api/v1/sleep/proposals/${encodeURIComponent(id)}/reject`,
+      SleepRejectOutputSchema,
+      { body: input },
+    ) as Promise<RejectProposalResult>;
+  }
+
+  revertSleepProposal(
+    id: string,
+    input: RestSleepProposalRevertBody = {},
+  ): Promise<RevertProposalResult> {
+    return this.#json(
+      "POST",
+      `/api/v1/sleep/proposals/${encodeURIComponent(id)}/revert`,
+      SleepRevertOutputSchema,
+      { body: input },
+    ) as Promise<RevertProposalResult>;
+  }
+
+  bulkApproveSleepProposals(
+    input: RestSleepProposalBulkApproveBody = {},
+  ): Promise<ApproveSafeProposalsResult> {
+    return this.#json(
+      "POST",
+      "/api/v1/sleep/proposals/bulk-approve",
+      SleepApproveSafeOutputSchema,
+      { body: input },
+    ) as Promise<ApproveSafeProposalsResult>;
+  }
+
+  runSleep(input: RestSleepRunBody = {}): Promise<SleepRunOutput> {
+    return this.#json("POST", "/api/v1/sleep/run", SleepRunOutputSchema, {
+      body: input,
+    }) as Promise<SleepRunOutput>;
   }
 
   async exportTarGz(

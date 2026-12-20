@@ -36,6 +36,7 @@ import { ConceptPage } from "./pages/ConceptPage.js";
 import { ExploreGraphPage } from "./pages/ExploreGraphPage.js";
 import { HistoryPage } from "./pages/HistoryPage.js";
 import { HomePage } from "./pages/HomePage.js";
+import { MorningBriefPage } from "./pages/MorningBriefPage.js";
 import { MyTasksPage } from "./pages/MyTasksPage.js";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
@@ -194,6 +195,7 @@ function DeskShell({
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
   const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
+  const [pendingSleepCount, setPendingSleepCount] = useState<number>(0);
   const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
 
   const [globalSearch, setGlobalSearch] = useState("");
@@ -324,7 +326,10 @@ function DeskShell({
   const refreshShell = useCallback(() => {
     api
       .orient()
-      .then((res) => setOpenTaskCount(res.my_open_tasks.length))
+      .then((res) => {
+        setOpenTaskCount(res.my_open_tasks.length);
+        setPendingSleepCount(res.sleep_brief?.pending_proposals ?? 0);
+      })
       .catch(() => {});
     api
       .listActors()
@@ -346,6 +351,7 @@ function DeskShell({
   const handleOrientLoaded = useCallback(
     (orient: OrientOutput) => {
       setOpenTaskCount(orient.my_open_tasks.length);
+      setPendingSleepCount(orient.sleep_brief?.pending_proposals ?? 0);
       const currentAgents = orient.getting_started ? orient.getting_started.connected_agents : null;
       const prevAgents = lastOnboardingAgentsRef.current;
       lastOnboardingAgentsRef.current = currentAgents;
@@ -409,6 +415,9 @@ function DeskShell({
         } else if (e.key === "t") {
           e.preventDefault();
           navigateTo("/tasks");
+        } else if (e.key === "s") {
+          e.preventDefault();
+          navigateTo("/sleep");
         } else if (e.key === "p") {
           e.preventDefault();
           navigateTo("/projects");
@@ -512,6 +521,23 @@ function DeskShell({
               </span>
               <span class="sidebar-nav-label">{readOnly ? "Tasks" : "My tasks"}</span>
               {!readOnly && openTaskCount > 0 && <span class="nav-badge">{openTaskCount}</span>}
+            </Link>
+
+            <Link
+              href="/sleep"
+              class={`sidebar-nav-link${route.page === "sleep" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+              data-testid="nav-morning-brief"
+            >
+              <span class="sidebar-nav-icon">
+                <IconMoon size={16} />
+              </span>
+              <span class="sidebar-nav-label">Morning brief</span>
+              {!readOnly && pendingSleepCount > 0 && (
+                <span class="nav-badge" data-testid="nav-morning-brief-badge">
+                  {pendingSleepCount}
+                </span>
+              )}
             </Link>
 
             <Link
@@ -677,7 +703,7 @@ function DeskShell({
                 aria-label={isDark ? "Light theme" : "Dark theme"}
                 onClick={onToggleTheme}
               >
-                {isDark ? <IconSun /> : <IconMoon />}
+                {isDark ? <IconSun /> : <IconMoon size={14} />}
               </button>
 
               <button
@@ -789,6 +815,14 @@ function DeskShell({
               onDeskChanged={refreshShell}
             />
           )}
+          {route.page === "sleep" && (
+            <MorningBriefPage
+              api={api}
+              deskName={deskName}
+              readOnly={readOnly}
+              onProposalsChanged={refreshShell}
+            />
+          )}
         </main>
 
         {showShortcuts && (
@@ -812,6 +846,8 @@ function DeskShell({
                 <dd>Go to Knowledge</dd>
                 <dt class="mono">g t</dt>
                 <dd>{readOnly ? "Go to Tasks" : "Go to My tasks"}</dd>
+                <dt class="mono">g s</dt>
+                <dd>Go to Morning brief</dd>
                 <dt class="mono">g p</dt>
                 <dd>Go to Projects</dd>
                 <dt class="mono">g e</dt>

@@ -17,6 +17,7 @@ import { leaseLive } from "../concepts/structured.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { formatChangeId, parseActorId } from "../ids.js";
 import { evaluateConceptRanking, type PartialRankingWeights } from "../search/ranking.js";
+import { computeOrientSleepBriefInTx, type OrientSleepBrief } from "../sleep/review.js";
 import { jsonExtractText, likeInsensitive, stringPosition } from "../storage/dialect.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import { expireExpiredLeases } from "./lifecycle.js";
@@ -118,6 +119,7 @@ export interface OrientResult {
   recent_changes: { id: string; title: string; at: string; author: string }[];
   key_concepts?: OrientKeyConcept[];
   getting_started?: OrientGettingStarted;
+  sleep_brief?: OrientSleepBrief;
 }
 
 interface EventRow {
@@ -698,7 +700,10 @@ export class InboxService {
     });
   }
 
-  async orient(actor: string, options: { acl?: AclView | null } = {}): Promise<OrientResult> {
+  async orient(
+    actor: string,
+    options: { acl?: AclView | null; sleeperConfigured?: boolean } = {},
+  ): Promise<OrientResult> {
     parseActorId(actor);
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
@@ -922,10 +927,19 @@ export class InboxService {
         return summary;
       });
 
-      const [getting_started, key_concepts] = await Promise.all([
+      const [getting_started, key_concepts, sleepBriefCandidate] = await Promise.all([
         computeGettingStarted(tx, waiting_on.length, visibility),
         computeKeyConcepts(tx, now, acl, visibility, this.#rankingWeights),
+        computeOrientSleepBriefInTx(tx, {
+          acl,
+          ...(visibility !== undefined ? { visibility } : {}),
+          ...(options.sleeperConfigured !== undefined
+            ? { sleeperConfigured: options.sleeperConfigured }
+            : {}),
+        }),
       ]);
+      const sleep_brief =
+        sleepBriefCandidate.pending_proposals > 0 ? sleepBriefCandidate : undefined;
 
       if (acl === null) {
         const head =
@@ -967,6 +981,9 @@ export class InboxService {
         };
         if (getting_started !== undefined) {
           result.getting_started = getting_started;
+        }
+        if (sleep_brief !== undefined) {
+          result.sleep_brief = sleep_brief;
         }
         return result;
       }
@@ -1035,6 +1052,9 @@ export class InboxService {
       };
       if (getting_started !== undefined) {
         result.getting_started = getting_started;
+      }
+      if (sleep_brief !== undefined) {
+        result.sleep_brief = sleep_brief;
       }
       return result;
     });

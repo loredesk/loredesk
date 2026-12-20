@@ -688,5 +688,78 @@
       },
       "additionalProperties": false
     }
+  },
+  {
+    "name": "sleep_review",
+    "description": "Review and decide Morning Brief sleep consolidation proposals: list pending/all proposals with diffs and evidence, approve (with optional edited body/title), reject without touching concepts, bulk approve_safe (never approving human-protected or conflict proposals), or atomically revert an approved proposal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "approve", "reject", "approve_safe", "revert"],
+          "description": "Review action: list, approve, reject, approve_safe, or revert"
+        },
+        "status": {
+          "description": "Filter proposals by status for action='list' (default 'pending')",
+          "type": "string",
+          "enum": ["pending", "all"]
+        },
+        "kind": {
+          "description": "Filter proposals by kind for action='list' (merge, conflict, promote, stale, link, rewrite, archive, or aliases dedupe/contradiction)",
+          "type": "string",
+          "enum": [
+            "merge",
+            "conflict",
+            "promote",
+            "stale",
+            "link",
+            "rewrite",
+            "archive",
+            "dedupe",
+            "contradiction"
+          ]
+        },
+        "limit": {
+          "description": "Maximum proposals to return for action='list' (default 50, max 200)",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "proposal_id": {
+          "description": "Target proposal concept id (required for approve, reject, revert)",
+          "type": "string"
+        },
+        "edited_body": {
+          "description": "Optional replacement body before approving (action='approve')",
+          "type": "string"
+        },
+        "edited_title": {
+          "description": "Optional replacement title before approving (action='approve')",
+          "type": "string"
+        },
+        "note": {
+          "description": "Optional decision note (action='approve')",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Optional rejection reason (action='reject')",
+          "type": "string"
+        },
+        "proposal_ids": {
+          "description": "Optional subset of proposal ids to consider for action='approve_safe' (only safe, non-human-protected, non-conflict proposals are ever approved)",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "log": {
+          "description": "Optional revert log message (action='revert')",
+          "type": "string"
+        }
+      },
+      "required": ["action"],
+      "additionalProperties": false
+    }
   }
 ]

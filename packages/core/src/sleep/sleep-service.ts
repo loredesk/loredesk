@@ -55,6 +55,28 @@ import {
   SCRATCH_CANDIDATE_LIMIT,
   type ScratchCandidate,
 } from "./packet.js";
+import {
+  type ApproveProposalInput,
+  type ApproveProposalResult,
+  type ApproveSafeProposalsInput,
+  type ApproveSafeProposalsResult,
+  approveSafeSleepProposals,
+  approveSleepProposal,
+  getOrientSleepBrief,
+  getSleepBrief,
+  type ListProposalsOptions,
+  listSleepProposals,
+  type OrientSleepBrief,
+  type RejectProposalInput,
+  type RejectProposalResult,
+  type RevertProposalInput,
+  type RevertProposalResult,
+  rejectSleepProposal,
+  revertSleepProposal,
+  type SleepBriefOptions,
+  type SleepBriefResult,
+  type SleepReviewProposal,
+} from "./review.js";
 
 export const DEFAULT_SLEEP_LEASE_SECONDS = 1800;
 export const MIN_SLEEP_LEASE_SECONDS = 60;
@@ -1382,5 +1404,58 @@ export class SleepService {
         },
       };
     });
+  }
+
+  /** Returns the Morning Brief summary, counts, pending proposals, and recent decisions. */
+  async brief(options: SleepBriefOptions = {}): Promise<SleepBriefResult> {
+    return getSleepBrief(this.#changes, options);
+  }
+
+  /** Lists ACL-visible sleep consolidation proposals. */
+  async listProposals(options: ListProposalsOptions = {}): Promise<SleepReviewProposal[]> {
+    return listSleepProposals(this.#changes, options);
+  }
+
+  /** Atomically approves a pending proposal and applies its target mutation(s). */
+  async approveProposal(
+    actor: string,
+    input: ApproveProposalInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<ApproveProposalResult> {
+    return approveSleepProposal(this.#changes, actor, input, options);
+  }
+
+  /** Rejects a pending proposal without modifying any target concept. */
+  async rejectProposal(
+    actor: string,
+    input: RejectProposalInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<RejectProposalResult> {
+    return rejectSleepProposal(this.#changes, actor, input, options);
+  }
+
+  /** Bulk-approves safe proposals, strictly skipping human-protected and conflict proposals. */
+  async approveSafeProposals(
+    actor: string,
+    input: ApproveSafeProposalsInput = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<ApproveSafeProposalsResult> {
+    return approveSafeSleepProposals(this.#changes, actor, input, options);
+  }
+
+  /** Atomically reverts an approved proposal's change and marks the proposal as reverted. */
+  async revertProposal(
+    actor: string,
+    input: RevertProposalInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<RevertProposalResult> {
+    return revertSleepProposal(this.#changes, actor, input, options);
+  }
+
+  /** Returns the lightweight `orient.sleep_brief` summary. */
+  async getOrientSleepBrief(
+    options: { acl?: AclView | null; sleeperConfigured?: boolean } = {},
+  ): Promise<OrientSleepBrief> {
+    return getOrientSleepBrief(this.#changes, options);
   }
 }

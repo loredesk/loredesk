@@ -19,11 +19,13 @@ import {
   GraphQuerySchema,
   generateOpenApiSpec,
   hasReadRestrictions,
+  hasWriteRestrictions,
   type ImportExistingStrategy,
   InboxInputSchema,
   importFiles,
   isConceptStatus,
   isPublicReadTool,
+  isSleeperConfiguredFromEnv,
   ListChangesQuerySchema,
   ListConceptsQuerySchema,
   ListEventsQuerySchema,
@@ -33,7 +35,13 @@ import {
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
   parseActorId,
+  RestSleepBriefQuerySchema,
   RestSleepPatchBodySchema,
+  RestSleepProposalApproveBodySchema,
+  RestSleepProposalBulkApproveBodySchema,
+  RestSleepProposalRejectBodySchema,
+  RestSleepProposalRevertBodySchema,
+  RestSleepRunBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -42,6 +50,7 @@ import {
   SearchInputSchema,
   SleepBeginInputSchema,
   type SleepOp,
+  SleepRunOutputSchema,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
@@ -60,6 +69,12 @@ import {
   resolveHttpPrincipal,
   resolvePrincipalAcl,
 } from "../actor.js";
+import {
+  collectServerSleepSecrets,
+  redactSleepSecrets,
+  redactSleepValue,
+  type SleepRunner,
+} from "./sleep-redact.js";
 import { createTarGz } from "./tar.js";
 
 export interface RegisterRestOptions {
@@ -68,6 +83,8 @@ export interface RegisterRestOptions {
   authMode?: AuthMode;
   version?: string;
   resolveBearerToken?: ResolveBearerToken;
+  sleepRunner?: SleepRunner;
+  env?: Record<string, string | undefined>;
 }
 
 const MAX_IMPORT_ARCHIVE_BYTES = 10 * 1024 * 1024;
@@ -298,6 +315,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   const { desk } = options;
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
+  const sleepRunner = options.sleepRunner;
+  const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
+  const isSleeperConfigured = (): boolean =>
+    sleepRunner !== undefined ? sleepRunner.isConfigured() : isSleeperConfiguredFromEnv(routeEnv);
+  let sleepRunInFlight = false;
 
   const actorOptions = {
     authMode,
@@ -403,7 +425,12 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         return c.json(await desk.publicRead.orient());
       }
       const acl = await resolvePrincipalAcl(principal, desk);
-      return c.json(await desk.inbox.orient(principal.actor, { acl }));
+      return c.json(
+        await desk.inbox.orient(principal.actor, {
+          acl,
+          sleeperConfigured: isSleeperConfigured(),
+        }),
+      );
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -1339,6 +1366,240 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
+    }
+  });
+
+  // --- Morning Brief & Sleep Review (/api/v1/sleep/*) ---
+
+  const handleProposalApprove = async (c: Context, rawId: string) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const proposalId = decodePathParam(rawId);
+      const body = RestSleepProposalApproveBodySchema.parse(await parseJsonBody(c.req.raw, true));
+      const editedBody = body.edited_body ?? body.body;
+      const editedTitle = body.edited_title ?? body.title;
+      const result = await desk.sleep.approveProposal(
+        principal.actor,
+        stripUndefined({
+          proposal_id: proposalId,
+          edited_body: editedBody,
+          edited_title: editedTitle,
+          note: body.note,
+        }),
+        { acl },
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  };
+
+  const handleProposalReject = async (c: Context, rawId: string) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const proposalId = decodePathParam(rawId);
+      const body = RestSleepProposalRejectBodySchema.parse(await parseJsonBody(c.req.raw, true));
+      const result = await desk.sleep.rejectProposal(
+        principal.actor,
+        stripUndefined({
+          proposal_id: proposalId,
+          reason: body.reason,
+        }),
+        { acl },
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  };
+
+  const handleProposalRevert = async (c: Context, rawId: string) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const proposalId = decodePathParam(rawId);
+      const body = RestSleepProposalRevertBodySchema.parse(await parseJsonBody(c.req.raw, true));
+      const result = await desk.sleep.revertProposal(
+        principal.actor,
+        stripUndefined({
+          proposal_id: proposalId,
+          log: body.log,
+        }),
+        { acl },
+      );
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  };
+
+  // GET /api/v1/sleep/brief (denied anonymously with 403 PUBLIC_READ_ONLY)
+  app.get("/api/v1/sleep/brief", async (c) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const url = new URL(c.req.url);
+      const query = RestSleepBriefQuerySchema.parse({
+        status: nonEmptyParam(url.searchParams.get("status")),
+        kind: nonEmptyParam(url.searchParams.get("kind")),
+        limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+      });
+      const result = await desk.sleep.brief({
+        ...stripUndefined(query),
+        acl,
+        sleeperConfigured: isSleeperConfigured(),
+      });
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/sleep/proposals/bulk-approve (registered BEFORE :id routes so it never collides)
+  app.post("/api/v1/sleep/proposals/bulk-approve", async (c) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const body = RestSleepProposalBulkApproveBodySchema.parse(
+        await parseJsonBody(c.req.raw, true),
+      );
+      const result = await desk.sleep.approveSafeProposals(principal.actor, stripUndefined(body), {
+        acl,
+      });
+      return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/sleep/proposals/:id/approve
+  app.post("/api/v1/sleep/proposals/:id/approve", (c) =>
+    handleProposalApprove(c, c.req.param("id")),
+  );
+
+  // POST /api/v1/sleep/proposals/:id/reject
+  app.post("/api/v1/sleep/proposals/:id/reject", (c) => handleProposalReject(c, c.req.param("id")));
+
+  // POST /api/v1/sleep/proposals/:id/revert
+  app.post("/api/v1/sleep/proposals/:id/revert", (c) => handleProposalRevert(c, c.req.param("id")));
+
+  // Fallback for unencoded multi-segment proposal paths (e.g. /api/v1/sleep/proposals/sleep/proposals/1/approve)
+  app.post("/api/v1/sleep/proposals/*", (c) => {
+    const tail = extractRawTail(c.req.url, "/api/v1/sleep/proposals/");
+    if (tail.endsWith("/approve") && tail.length > "/approve".length) {
+      return handleProposalApprove(c, tail.slice(0, -"/approve".length));
+    }
+    if (tail.endsWith("/reject") && tail.length > "/reject".length) {
+      return handleProposalReject(c, tail.slice(0, -"/reject".length));
+    }
+    if (tail.endsWith("/revert") && tail.length > "/revert".length) {
+      return handleProposalRevert(c, tail.slice(0, -"/revert".length));
+    }
+    return errorResponse(
+      c,
+      new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`),
+    );
+  });
+
+  // POST /api/v1/sleep/run (409 SLEEP_IN_PROGRESS, 422 SLEEPER_NOT_CONFIGURED, strict secret redaction)
+  app.post("/api/v1/sleep/run", async (c) => {
+    setNoStore(c);
+    const secrets = collectServerSleepSecrets(routeEnv);
+    const redactMappedError = (err: unknown): Response => {
+      if (err instanceof LoredeskError) {
+        const code = err.code === "SLEEP_RUNNING" ? "SLEEP_IN_PROGRESS" : err.code;
+        const safeErr = new LoredeskError(
+          code,
+          redactSleepSecrets(err.message, secrets),
+          err.details !== undefined ? redactSleepValue(err.details, secrets) : undefined,
+        );
+        return errorResponse(c, safeErr);
+      }
+      const mapped = mapError(err);
+      if (mapped.status === 500 && err instanceof Error) {
+        return c.json(
+          {
+            error: {
+              code: "SLEEP_RUN_FAILED",
+              message: redactSleepSecrets(err.message || "Sleep run failed", secrets),
+            },
+          },
+          500,
+        );
+      }
+      return c.json(redactSleepValue(mapped.body, secrets), mapped.status as ContentfulStatusCode);
+    };
+
+    try {
+      const principal = await actorPrincipalOf(c);
+      const isHuman = parseActorId(principal.actor).kind === "human";
+      const isAuthorizedRole = isHuman || (await desk.actors.hasRole(principal.actor, "sleeper"));
+      if (!isAuthorizedRole) {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Only human actors or actors holding the 'sleeper' role can trigger a sleep run.",
+          { actor: principal.actor },
+        );
+      }
+      const acl = await resolvePrincipalAcl(principal, desk);
+      if (hasReadRestrictions(acl) || hasWriteRestrictions(acl)) {
+        throw new LoredeskError(
+          "FORBIDDEN",
+          "Triggering a sleep run requires unrestricted full-desk ACL access.",
+          { actor: principal.actor },
+        );
+      }
+
+      const body = RestSleepRunBodySchema.parse(await parseJsonBody(c.req.raw, true));
+
+      const status = await desk.sleep.getStatus(1);
+      const hasLiveSleep = status.running !== null && status.running.lease_until > desk.clock.now();
+      if (sleepRunInFlight || hasLiveSleep) {
+        throw new LoredeskError(
+          "SLEEP_IN_PROGRESS",
+          "A sleep cycle is already running on this desk.",
+          status.running !== null ? { sleep_id: status.running.id } : undefined,
+        );
+      }
+
+      if (!isSleeperConfigured() || sleepRunner === undefined) {
+        throw new LoredeskError(
+          "SLEEPER_NOT_CONFIGURED",
+          "Sleep Mode is not configured. Set LOREDESK_SLEEP_BASE_URL or OPENAI_API_KEY / ANTHROPIC_API_KEY and run via the Loredesk server or 'npx loredesk sleep run'.",
+        );
+      }
+
+      sleepRunInFlight = true;
+      try {
+        const rawResult = await sleepRunner.run({
+          desk,
+          actor: principal.actor,
+          ...(body.dry_run !== undefined ? { dryRun: body.dry_run } : {}),
+          ...(body.focus !== undefined ? { focus: body.focus } : {}),
+          ...(body.max_items !== undefined ? { maxItems: body.max_items } : {}),
+        });
+        const scrubbed = redactSleepValue(rawResult, secrets);
+        const validated = SleepRunOutputSchema.parse(scrubbed);
+        return c.json(validated);
+      } catch (runError) {
+        if (runError instanceof LoredeskError && runError.code === "NOTHING_TO_DO") {
+          return c.json(
+            SleepRunOutputSchema.parse({
+              status: "nothing_to_do",
+              applied: 0,
+              proposals_created: 0,
+              summary: "No new changes since the last sleep cycle.",
+            }),
+          );
+        }
+        throw runError;
+      } finally {
+        sleepRunInFlight = false;
+      }
+    } catch (error) {
+      return redactMappedError(error);
     }
   });
 

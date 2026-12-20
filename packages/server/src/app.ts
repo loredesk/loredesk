@@ -1,4 +1,4 @@
-import { type Desk, LoredeskError, mapError } from "@loredesk/core";
+import { type Desk, isSleeperConfiguredFromEnv, LoredeskError, mapError } from "@loredesk/core";
 import { type Context, Hono, type Next } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
@@ -23,6 +23,7 @@ import {
 import { normalizePublicUrl, registerPublicPageRoutes } from "./pages/index.js";
 import { createRateLimiter, DEFAULT_PUBLIC_RATE_LIMIT, getClientIp } from "./rate-limit.js";
 import { registerRestRoutes } from "./rest/routes.js";
+import type { SleepRunner } from "./rest/sleep-redact.js";
 import { registerSecurityMiddleware } from "./security.js";
 import { registerStaticUi } from "./static-ui.js";
 
@@ -68,6 +69,10 @@ export interface CreateAppOptions {
   requireHttps?: boolean;
   /** Optional single-tenant OAuth 2.1 authorization server and `.well-known` discovery for remote MCP. */
   oauth?: OAuthOptions;
+  /** Optional local sleep runner callback (wired from CLI; keeps server free of LLM SDK deps). */
+  sleepRunner?: SleepRunner;
+  /** Optional environment map for sleeper configuration detection and secret redaction. */
+  env?: Record<string, string | undefined>;
 }
 
 /**
@@ -267,15 +272,24 @@ export function createApp(options: CreateAppOptions): Hono {
     ...(effectiveResolveBearerToken !== undefined
       ? { resolveBearerToken: effectiveResolveBearerToken }
       : {}),
+    ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {}),
   });
 
   if (mcpEnabled) {
+    const mcpSleeperConfigured = (): boolean =>
+      options.sleepRunner !== undefined
+        ? options.sleepRunner.isConfigured()
+        : isSleeperConfiguredFromEnv(
+            options.env ?? (typeof process !== "undefined" ? process.env : {}),
+          );
     app.all("/mcp", (c) => {
       const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
       return handleMcpHttpRequest(c.req.raw, {
         desk: options.desk,
         defaultActor,
         authMode,
+        sleeperConfigured: mcpSleeperConfigured(),
         ...(options.version !== undefined ? { version: options.version } : {}),
         ...(effectiveResolveBearerToken !== undefined
           ? { resolveBearerToken: effectiveResolveBearerToken }
