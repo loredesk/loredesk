@@ -425,6 +425,33 @@ describe("SystemUpdateService & /api/system/update + /api/system/upgrade contrac
       expect(info.update_available).toBe(false);
       expect(info.error).toContain("Could not reach npm registry");
     });
+
+    it("passes redirect: 'error' in fetch init when calling the registry", async () => {
+      const storage = await openDatabase({ path: ":memory:" });
+      const desk = createDesk({ storage });
+      cleanups.push(() => desk.close());
+
+      const fetchSpy = vi.fn<typeof globalThis.fetch>(async () => makeRegistryResponse("0.6.0"));
+      const svc = new SystemUpdateService({
+        currentVersion: "0.5.0",
+        installMethod: "npm-global",
+        fetchImpl: fetchSpy,
+      });
+      const app = createApp({
+        desk,
+        authMode: "local",
+        allowSelfUpgrade: true,
+        systemUpdate: svc,
+      });
+
+      const res = await app.request("http://127.0.0.1:4747/api/system/update", {
+        headers: { host: "127.0.0.1:4747" },
+      });
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [, init] = fetchSpy.mock.calls[0] ?? [];
+      expect(init).toMatchObject({ redirect: "error" });
+    });
   });
 
   describe("POST /api/system/upgrade execution, validation, locking, and errors", () => {
@@ -579,6 +606,66 @@ describe("SystemUpdateService & /api/system/update + /api/system/upgrade contrac
 
       await new Promise((r) => setTimeout(r, 25));
       expect(onRestartSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("prevents cold-cache race when two concurrent POST /api/system/upgrade calls await a slow registry fetch", async () => {
+      const storage = await openDatabase({ path: ":memory:" });
+      const desk = createDesk({ storage });
+      cleanups.push(() => desk.close());
+
+      let releaseExec!: () => void;
+      const execGate = new Promise<void>((r) => {
+        releaseExec = r;
+      });
+      const execSpy = vi.fn<ExecFileLike>(async () => {
+        await execGate;
+        return { stdout: "added 1 package", stderr: "" };
+      });
+      const slowFetch = vi.fn<typeof globalThis.fetch>(async () => {
+        await new Promise((r) => setTimeout(r, 30));
+        return makeRegistryResponse("0.6.0");
+      });
+
+      const svc = new SystemUpdateService({
+        currentVersion: "0.5.0",
+        installMethod: "npm-global",
+        fetchImpl: slowFetch,
+        execFileImpl: execSpy,
+      });
+      const app = createApp({
+        desk,
+        authMode: "local",
+        allowSelfUpgrade: true,
+        systemUpdate: svc,
+      });
+
+      const reqInit = {
+        method: "POST",
+        headers: { host: "127.0.0.1:4747", "content-type": "application/json" },
+        body: JSON.stringify({}),
+      };
+      const [resA, resB] = await Promise.all([
+        app.request("http://127.0.0.1:4747/api/system/upgrade", reqInit),
+        app.request("http://127.0.0.1:4747/api/system/upgrade", reqInit),
+      ]);
+
+      const responses = [resA, resB];
+      const accepted = responses.filter((r) => r.status === 202);
+      const conflicted = responses.filter((r) => r.status === 409);
+      expect(accepted).toHaveLength(1);
+      expect(conflicted).toHaveLength(1);
+
+      const acceptedBody = SystemUpgradeResponseSchema.parse(await accepted[0]?.json());
+      expect(acceptedBody.ok).toBe(true);
+      expect(acceptedBody.target_version).toBe("0.6.0");
+
+      const conflictBody = ErrorEnvelopeSchema.parse(await conflicted[0]?.json());
+      expect(conflictBody.error.code).toBe("CONFLICT");
+
+      expect(execSpy).toHaveBeenCalledTimes(1);
+
+      releaseExec();
+      await svc.waitForActiveUpgrade();
     });
 
     it("records EACCES failure and updates recommended_command to sudo fallback", async () => {

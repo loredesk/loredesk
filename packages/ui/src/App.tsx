@@ -200,6 +200,7 @@ interface DeskShellProps {
   authMode: "local" | "token" | "public-read";
   readOnly?: boolean;
   deskName: string;
+  serverVersion?: string;
   token?: string;
   tokenActor?: string;
   initialOpenTaskCount?: number;
@@ -210,10 +211,17 @@ interface DeskShellProps {
   onSignOut?: () => void;
 }
 
+function formatVersionBadge(version: string | undefined): string | null {
+  const trimmed = version?.trim();
+  if (!trimmed) return null;
+  return /^v/i.test(trimmed) ? `v${trimmed.slice(1)}` : `v${trimmed}`;
+}
+
 function DeskShell({
   authMode,
   readOnly = false,
   deskName,
+  serverVersion,
   token,
   tokenActor,
   initialOpenTaskCount = 0,
@@ -570,6 +578,7 @@ function DeskShell({
   const currentInitials = actorInitials(actor, currentActorRecord?.name);
 
   const isDark = theme === "dark";
+  const versionBadgeText = formatVersionBadge(serverVersion);
   const hasUndismissedUpdate =
     canShowUpdateUI &&
     Boolean(
@@ -597,6 +606,29 @@ function DeskShell({
                 <span class="sidebar-desk-sub">Loredesk · {authMode}</span>
               </span>
             </Link>
+            {versionBadgeText &&
+              (canShowUpdateUI ? (
+                <a
+                  href={settingsHref()}
+                  class="sidebar-version-badge"
+                  data-testid="sidebar-version-badge"
+                  title="Version & Updates"
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                      return;
+                    }
+                    e.preventDefault();
+                    dismissMobileNavOnNavigate();
+                    navigateTo(settingsHref());
+                  }}
+                >
+                  {versionBadgeText}
+                </a>
+              ) : (
+                <span class="sidebar-version-badge is-static" data-testid="sidebar-version-badge">
+                  {versionBadgeText}
+                </span>
+              ))}
             <button
               ref={drawerCloseRef}
               type="button"
@@ -1113,6 +1145,7 @@ function DeskShell({
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(resolveInitialTheme);
   const [authState, setAuthState] = useState<AuthState>({ status: "checking" });
+  const [serverVersion, setServerVersion] = useState<string | undefined>(undefined);
   const [verifyingToken, setVerifyingToken] = useState(false);
   const initSeqRef = useRef(0);
 
@@ -1139,6 +1172,8 @@ export function App() {
     try {
       const health = await createApiClient({}).health();
       if (initSeqRef.current !== seq) return;
+      const nextVersion = typeof health.version === "string" ? health.version.trim() : "";
+      setServerVersion(nextVersion || undefined);
       const legacyDb = "db" in health && typeof health.db === "string" ? health.db : undefined;
       const deskName = deriveDeskName(legacyDb);
       if (health.auth !== "token" && health.auth !== "public-read") {
@@ -1345,6 +1380,7 @@ export function App() {
         authMode="public-read"
         readOnly
         deskName={authState.deskName}
+        {...(serverVersion !== undefined ? { serverVersion } : {})}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSignIn={() =>
@@ -1364,6 +1400,7 @@ export function App() {
       <DeskShell
         authMode={authState.serverAuth}
         deskName={authState.deskName}
+        {...(serverVersion !== undefined ? { serverVersion } : {})}
         token={activeToken}
         tokenActor={authState.actor}
         initialOpenTaskCount={authState.openTaskCount}
@@ -1379,6 +1416,7 @@ export function App() {
     <DeskShell
       authMode="local"
       deskName={authState.deskName}
+      {...(serverVersion !== undefined ? { serverVersion } : {})}
       theme={theme}
       onToggleTheme={toggleTheme}
     />
