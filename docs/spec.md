@@ -210,14 +210,33 @@ When `public-read` mode is active, Loredesk also serves indexable, server-render
 
 #### External agent connect contract (OSS & Cloud)
 
-`loredesk connect <actor>` prints ready-to-paste client snippets for Claude Code, Codex, Cursor, and custom runtimes:
+`loredesk connect` supports two workflows: **1-command auto-setup** (writing client MCP config files safely with backups, dry-run diffs, status checks, and optional managed rule files) and **snippet printing** (read-only setup commands for pasting):
 
-- **Local stdio** (`loredesk connect <actor>`): ensures the actor exists without issuing a token and prints local stdio snippets (`npx -y loredesk mcp --as <actor>`, appending `--db <absolute path>` when a non-default database is selected).
-- **Network / Cloud** (`loredesk connect <actor> --url <base>`): ensures the actor exists, issues an opaque `ld_*` Bearer token (stored only as a SHA-256 hash) if the actor does not already have one, and prints snippets targeting `<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>` (or `LOREDESK_TOKEN`):
-  - Claude Code: `claude mcp add --transport http loredesk <base>/mcp --header "Authorization: Bearer <token>"`
-  - Codex (`~/.codex/config.toml`): `[mcp_servers.loredesk]` with `url = "<base>/mcp"` and `bearer_token_env_var = "LOREDESK_TOKEN"`
-  - Cursor (`mcp.json`): `mcpServers.loredesk` with `url` and `headers.Authorization: "Bearer ${env:LOREDESK_TOKEN}"`
-  - Custom runtime: `LOREDESK_URL`, `LOREDESK_TOKEN`, REST `curl` against `/api/v1/orient`, Streamable HTTP at `<base>/mcp`, and stdio proxy `npx -y loredesk mcp --url <base> --token $LOREDESK_TOKEN`.
+- **1-command auto-setup** (`loredesk connect [--client <names>] [--dry-run] [--rule] [--url <base>] [--rotate] [--role <role>] [--db <path>] [--json]`):
+  - **Supported clients and config paths:**
+    - **Claude Code** (`claude-code`, alias `claude`, default actor `agent:claude-code`): `~/.claude.json` (JSON `mcpServers.loredesk`). Detected if `~/.claude.json` or `~/.claude` exists, or `claude` is on `PATH`.
+    - **Cursor** (`cursor`, default actor `agent:cursor`): `<cwd>/.cursor/mcp.json` when present, else `~/.cursor/mcp.json` when `~/.cursor` exists, else `<cwd>/.cursor/mcp.json` when `<cwd>/.cursor` exists, else `~/.cursor/mcp.json` (JSON `mcpServers.loredesk`). Detected if `~/.cursor` or `<cwd>/.cursor` exists, or `cursor` is on `PATH`.
+    - **Codex** (`codex`, default actor `agent:codex`): `~/.codex/config.toml` (TOML `[mcp_servers.loredesk]`, validated and merged with pure-TS comment/format preservation). Detected if `~/.codex/config.toml` or `~/.codex` exists, or `codex` is on `PATH`.
+    - **Gemini CLI** (`gemini-cli`, alias `gemini`, default actor `agent:gemini-cli`): `~/.gemini/settings.json` (JSON `mcpServers.loredesk`). Detected if `~/.gemini/settings.json` or `~/.gemini` exists, or `gemini` is on `PATH`.
+  - **Local vs remote entries:**
+    - Without `--url`, writes local stdio entries (`command: "npx"`, `args: ["-y", "loredesk", "mcp", "--as", <actor>, ...]` with `--db <abs>` for non-default DBs) and ensures each actor exists in the desk without issuing tokens.
+    - With `--url <base>`, enforces the full database mismatch guard before mutating DB or files, issues/rotates tokens as needed, and writes HTTP entries targeting `<base>/mcp` (`type: "http"` + `url` + `headers.Authorization` for Claude Code; `url` + `headers.Authorization` defaulting to `Bearer ${env:LOREDESK_TOKEN}` for Cursor; `url` + `bearer_token_env_var = "LOREDESK_TOKEN"` for Codex; `httpUrl` + `headers.Authorization` defaulting to `Bearer $LOREDESK_TOKEN` for Gemini CLI).
+  - **Safe merges, idempotency, and timestamped backups:**
+    - Malformed JSON, non-object JSON roots/`mcpServers`, or malformed/duplicate-section TOML files are rejected with a clear error and **never** overwritten.
+    - Unrelated JSON keys/servers and unrelated TOML comments, blank lines, ordering, and tables are preserved.
+    - Re-running when the entry already matches is a strict no-op (`changed: false`): no file is rewritten and **no backup is created**.
+    - Modifying an existing file first copies the original bytes verbatim to `<configPath>.loredesk-backup.<YYYYMMDDTHHMMSSZ>.bak` (appending `-1`, `-2`, ... on collision), then writes atomically via a sibling temp file and `rename()` (preserving file mode for existing files, or `0o600` when creating a new file containing a raw `ld_` token).
+  - **Preview (`--dry-run`):** prints unified diffs (`--- <path>` / `+++ <path>`) for every planned config and rule change while writing **nothing**, creating **no backups**, and **not mutating** the database.
+  - **Status check (`loredesk connect --status [--client <names>] [--url <base>] [--db <path>] [--json]`):** inspects each client without modifying files or opening the database, reporting `connected`, `outdated` (configured target/mode/db/actor differs from expected), `disconnected`, `not_detected`, or `error` (malformed config), plus `rulePath` and `ruleInstalled`. **Exit code:** returns `0` when all explicitly targeted `--client` entries are `connected`, or (without `--client`) when at least one client is detected and every detected client is `connected`; otherwise returns `1`.
+  - **Managed rule injection (`--rule`):** idempotently creates or updates `<!-- loredesk:start -->` ... `<!-- loredesk:end -->` start-of-session instructions (`orient`, `task_claim`, `write`) in `<cwd>/CLAUDE.md` (Claude Code), `<cwd>/.cursor/rules/loredesk.mdc` (Cursor, with YAML frontmatter `description` + `alwaysApply: true` on creation), and `<cwd>/AGENTS.md` (Codex and Gemini CLI, deduplicated). Appends cleanly without clobbering existing content, updates only between markers with a timestamped backup on changes, refuses unpaired/duplicate markers, and respects `--dry-run`.
+  - **No clients detected:** without `--client`, prints supported clients and suggests `--client <name>` or `--print`, exiting `0` (while `--status` exits `1`).
+- **Snippet printing** (`loredesk connect <actor>` or `loredesk connect --print [<actor>]`, defaulting `<actor>` to `agent:assistant` when omitted with `--print`): prints ready-to-paste client snippets for Claude Code, Codex, Cursor, and custom runtimes without editing client config files (preserving the exact `ConnectOutput` JSON shape):
+  - **Local stdio** (`loredesk connect <actor>`): ensures the actor exists without issuing a token and prints local stdio snippets (`npx -y loredesk mcp --as <actor>`, appending `--db <absolute path>` when a non-default database is selected).
+  - **Network / Cloud** (`loredesk connect <actor> --url <base>`): ensures the actor exists, issues an opaque `ld_*` Bearer token (stored only as a SHA-256 hash) if the actor does not already have one, and prints snippets targeting `<base>/mcp` and `<base>/api/v1/*` with `Authorization: Bearer <token>` (or `LOREDESK_TOKEN`):
+    - Claude Code: `claude mcp add --transport http loredesk <base>/mcp --header "Authorization: Bearer <token>"`
+    - Codex (`~/.codex/config.toml`): `[mcp_servers.loredesk]` with `url = "<base>/mcp"` and `bearer_token_env_var = "LOREDESK_TOKEN"`
+    - Cursor (`mcp.json`): `mcpServers.loredesk` with `url` and `headers.Authorization: "Bearer ${env:LOREDESK_TOKEN}"`
+    - Custom runtime: `LOREDESK_URL`, `LOREDESK_TOKEN`, REST `curl` against `/api/v1/orient`, Streamable HTTP at `<base>/mcp`, and stdio proxy `npx -y loredesk mcp --url <base> --token $LOREDESK_TOKEN`.
 - Tokens are shown only once at creation. Re-running `loredesk connect <actor> --url <base>` for an actor that already has a token does **not** rotate it; pass `--rotate` to invalidate the old token and issue a new one. Pass `--json` for machine-readable output (`actor`, `mode`, `url`, `mcpUrl`, `token`, `tokenIssued`, `snippets`). Passing an unspecified bind address (`0.0.0.0`, `::`) to `connect --url` emits a warning on stderr; likewise, binding `loredesk serve` to an unspecified host prints `http://<desk-host>:<port>` in the startup banner rather than `0.0.0.0` / `[::]`.
 - **Token issuance in OSS vs Cloud:** in OSS, issuing or rotating an actor token for a network connection (`loredesk connect <actor> --url <base> [--rotate]` or `loredesk actor add <id> --print-token`) is a desk-host CLI operation that writes the SHA-256 hash directly to the local database (no web UI involved). There is no remote token issuance endpoint in OSS, so a remote agent cannot issue or rotate tokens itself unless it has shell access on the desk host.
 - **Database mismatch guard (`connect --url`):** `connect --url` rejects `--db :memory:` immediately. Before opening writable or creating the local database, `loredesk connect <actor> --url <base>` probes `GET <base>/api/v1/health` with a short timeout and `redirect: "manual"` (only a direct HTTP `200` JSON response with `ok: true` counts; `3xx` redirects, non-`200` statuses, non-Loredesk responses, timeouts, and network errors are inconclusive):
@@ -1493,7 +1512,8 @@ Five additional REST-only endpoints (never exposed as MCP tools) power the mode 
 ```bash
 loredesk init [--template business|dev|maintainer|personal|research|sales|support] # new desk (empty or from starter template)
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
-loredesk connect <actor>      # print local stdio snippets (add --url <base> [--rotate], --role sleeper)
+loredesk connect              # auto-detect & configure Claude Code, Cursor, Codex, Gemini CLI (--client, --status, --dry-run, --rule, --url)
+loredesk connect <actor>      # print local stdio snippets (or --print [<actor>]; add --url <base> [--rotate], --role sleeper)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
 loredesk clone <source>       # clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory
@@ -1546,6 +1566,9 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` (checks target desk DB via `/api/v1/health` and verifies newly issued tokens), `mcp` stdio proxy, `search`, or `write` |
 | `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy), `search`, `write`, and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
+| `--client <names>` | – | auto-detect | Comma-separated client list for `connect` (`claude-code`, `cursor`, `codex`, `gemini-cli`; aliases `claude`, `gemini`) |
+| `--print` | – | `false` | Print client setup snippets without modifying config files (with `connect`; defaults actor to `agent:assistant` when omitted) |
+| `--rule` | – | `false` | Install or update managed Loredesk start-of-session rule markers (`CLAUDE.md`, `.cursor/rules/loredesk.mdc`, `AGENTS.md`) with `connect` |
 | `--name <display-name>` | – | actor slug | Display name persisted on `actor add` or `connect` (shown in `actor list` text and `--json` output) |
 | `--role <role>` | – | – | Grant a host-level role (e.g. `sleeper`) during `actor add` or `connect` |
 | `--type <type>` | – | `Concept` (on `write` create) | Filter by OKF concept type on `search`, or set OKF `type` on `write` (preserves existing `type` on update when omitted) |
@@ -1554,10 +1577,10 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--body <text>` | – | – | Markdown body for `write` (alternative: `--file <path>` or piped stdin) |
 | `--file <path>` | – | – | Read Markdown body for `write` from a UTF-8 file (use `-` for stdin) |
 | `--tags <t1,t2,...>` | – | – | Comma-separated tags for `write` |
-| `--status <status>` | – | – | Concept status for `write` (`draft`, `published`, or `archived`); boolean switch on `sleep --status` |
+| `--status <status>` | – | – | Concept status for `write` (`draft`, `published`, or `archived`); boolean switch on `sleep --status` and `connect --status` |
 | `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `research`, `sales`, `support`; see `docs/templates.md`) |
 | `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `obsidian`, `notion`, or `confluence` (folder or `.zip`) |
-| `--dry-run` | – | `true` (for `retention run`) | Preview `loredesk retention run` without writing files or modifying SQLite (default when neither `--dry-run` nor `--apply` is given; cannot be combined with `--apply`) |
+| `--dry-run` | – | `false` (`true` for `retention run`) | Preview `loredesk connect` (unified diff, zero writes/backups/DB changes) or `loredesk retention run` without writing files or modifying SQLite (default for `retention run`; cannot be combined with `--apply`) |
 | `--apply` | – | `false` | Execute `loredesk retention run` (requires retention to be enabled first) |
 | `--version-days <n>` | – | `30` | Integer day cutoff (`1..36500`) for squashing non-protected concept revisions to daily points |
 | `--event-days <n>` | – | `90` | Integer day cutoff (`1..36500`) for archiving events to JSONL and pruning them from `events` |
