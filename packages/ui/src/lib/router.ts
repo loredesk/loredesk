@@ -19,6 +19,7 @@ export type Route =
     }
   | { page: "history" }
   | { page: "sleep" }
+  | { page: "settings" }
   | {
       page: "agents";
       view?: "overview" | "chains";
@@ -110,6 +111,10 @@ export function parseRoute(pathname: string, search: string): Route {
     return { page: "sleep" };
   }
 
+  if (clean === "/settings") {
+    return { page: "settings" };
+  }
+
   if (clean === "/agents") {
     const rawView = params.get("view")?.trim();
     const view = rawView === "chains" || rawView === "overview" ? rawView : undefined;
@@ -164,6 +169,10 @@ export function inboxHref(selectedTaskId?: string): string {
 
 export function sleepHref(): string {
   return "/sleep";
+}
+
+export function settingsHref(): string {
+  return "/settings";
 }
 
 export function agentsHref(opts?: {

@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { spawn } from "node:child_process";
 import { existsSync, type Stats, statSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
@@ -45,12 +46,17 @@ import {
 } from "@loredesk/core";
 import {
   type AuthMode,
+  compareSemver,
   DEFAULT_LOCAL_ACTOR,
+  detectInstallMethod,
+  type ExecFileLike,
   isLoopbackHost,
   isUnspecifiedHost,
+  isValidSemver,
   parseWebhookAllowPrivateEnv,
   probeServerInfo,
   type SleepRunner,
+  SystemUpdateService,
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
@@ -122,6 +128,10 @@ export interface CliIo {
   signal?: AbortSignal;
   /** Optional custom fetch implementation (for tests). */
   fetch?: typeof globalThis.fetch;
+  /** Optional custom execFile implementation for `upgrade` (for tests). */
+  execFile?: ExecFileLike;
+  /** Optional custom restart hook for `serve` self-upgrade (for tests). */
+  onRestart?: () => void | Promise<void>;
 }
 
 const defaultIo: CliIo = {
@@ -163,6 +173,8 @@ export function formatHelp(): string {
     "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
     "  loredesk status               Quick desk status (DB, server, counts, onboarding, AI clients, next steps)",
     "  loredesk doctor               Diagnose Node, DB, server, MCP handshake, port, and AI clients",
+    "  loredesk version [--check]    Show Loredesk version (or check npm registry for updates with --check)",
+    "  loredesk upgrade [<version>]  Upgrade global Loredesk install (or print manual command for npx/docker/source)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import [<path>]      Import OKF, --from markdown|agents-md|obsidian|notion|confluence|github (--prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
@@ -251,6 +263,9 @@ export function formatHelp(): string {
     "  --kinds <k1,k2,...>           Comma-separated event kinds for `webhooks add`",
     "  --secret <secret>             Signing secret / Discord Ed25519 public key for `webhooks add`",
     "  --json                        Output machine-readable JSON",
+    "  --check                       Check npm registry for a newer version (with `version`)",
+    "  -y, --yes                     Skip interactive confirmation (with `upgrade`)",
+    "  --target <version>            Explicit target semver for `upgrade` (aliases: --to, --version)",
     "  -h, --help                    Show this help message",
     "  -v, --version                 Print version",
     "",
@@ -871,6 +886,16 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
   const env = io.env ?? process.env;
   const embeddingProvider = createEmbeddingProviderFromEnv(env);
   const sleepRunner = createCliSleepRunner(env, config.sleep.maxOps, io.fetch);
+  const onRestart =
+    io.onRestart ??
+    (() => {
+      const child = spawn(process.execPath, process.argv.slice(1), {
+        detached: true,
+        stdio: "inherit",
+      });
+      child.unref();
+      process.exit(0);
+    });
   const running = await startNodeServer({
     dbPath,
     host: config.host,
@@ -886,6 +911,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     sleep: config.sleep,
     sleepRunner,
     stderr: io.stderr,
+    onRestart,
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
     ...(config.publicUrl !== undefined ? { publicUrl: config.publicUrl } : {}),
     ...(config.actor !== undefined ? { defaultActor: config.actor } : {}),
@@ -3265,6 +3291,168 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           io.stdout(formatDeskDoctorText(report));
         }
         return report.exit_code;
+      }
+
+      case "version": {
+        if (positionals.length > 0) {
+          throw new Error("Usage: loredesk version [--check] [--json]");
+        }
+        if (!flags.check) {
+          if (flags.json) {
+            io.stdout(`${JSON.stringify({ version: CLI_VERSION }, null, 2)}\n`);
+          } else {
+            io.stdout(`${CLI_VERSION}\n`);
+          }
+          return 0;
+        }
+        const updateSvc = new SystemUpdateService({
+          currentVersion: CLI_VERSION,
+          installMethod: detectInstallMethod({ env }),
+          ...(io.fetch !== undefined ? { fetchImpl: io.fetch } : {}),
+        });
+        const info = await updateSvc.getUpdateInfo({ refresh: true });
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(info, null, 2)}\n`);
+          return 0;
+        }
+        io.stdout(`Current version:     v${info.current_version}\n`);
+        io.stdout(
+          `Latest version:      ${info.latest_version ? `v${info.latest_version}` : "unknown"}\n`,
+        );
+        io.stdout(`Install method:      ${info.install_method}\n`);
+        io.stdout(`Update available:    ${info.update_available ? "yes" : "no"}\n`);
+        if (info.recommended_command) {
+          io.stdout(`Recommended command: ${info.recommended_command}\n`);
+        }
+        if (info.release_url) {
+          io.stdout(`Release notes:       ${info.release_url}\n`);
+        }
+        if (info.error) {
+          io.stdout(`Warning:             ${info.error}\n`);
+        }
+        return 0;
+      }
+
+      case "upgrade": {
+        if (positionals.length > 1) {
+          throw new Error(
+            "Usage: loredesk upgrade [<version>] [--to <version> | --target <version> | --version <version>] [--yes] [--json]",
+          );
+        }
+        const rawTarget = flags.target ?? flags.to ?? positionals[0];
+        const targetVersion = rawTarget !== undefined ? rawTarget.trim() : undefined;
+        if (targetVersion !== undefined && !isValidSemver(targetVersion)) {
+          throw new LoredeskError("INVALID_INPUT", "Invalid semver target version");
+        }
+
+        const updateSvc = new SystemUpdateService({
+          currentVersion: CLI_VERSION,
+          installMethod: detectInstallMethod({ env }),
+          ...(io.fetch !== undefined ? { fetchImpl: io.fetch } : {}),
+          ...(io.execFile !== undefined ? { execFileImpl: io.execFile } : {}),
+        });
+
+        if (!updateSvc.canSelfUpgrade) {
+          const info = await updateSvc.getUpdateInfo({ refresh: true });
+          const cmd = info.recommended_command;
+          if (flags.json) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  upgraded: false,
+                  reason: "manual_upgrade_required",
+                  current_version: info.current_version,
+                  latest_version: info.latest_version,
+                  install_method: info.install_method,
+                  can_self_upgrade: false,
+                  recommended_command: cmd,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            return 0;
+          }
+          io.stdout(`Self-upgrade is disabled for install method '${info.install_method}'.\n`);
+          if (cmd) {
+            io.stdout(`Run manually: ${cmd}\n`);
+          }
+          return 0;
+        }
+
+        if (targetVersion === undefined) {
+          const info = await updateSvc.getUpdateInfo({ refresh: true });
+          if (info.error && !info.latest_version) {
+            throw new Error(info.error);
+          }
+          if (!info.update_available) {
+            if (flags.json) {
+              io.stdout(
+                `${JSON.stringify(
+                  {
+                    ok: true,
+                    upgraded: false,
+                    up_to_date: true,
+                    current_version: info.current_version,
+                    latest_version: info.latest_version,
+                    install_method: info.install_method,
+                  },
+                  null,
+                  2,
+                )}\n`,
+              );
+              return 0;
+            }
+            io.stdout(`Already up to date (v${info.current_version}).\n`);
+            return 0;
+          }
+        } else if (compareSemver(targetVersion, CLI_VERSION) <= 0) {
+          if (flags.json) {
+            io.stdout(
+              `${JSON.stringify(
+                {
+                  ok: true,
+                  upgraded: false,
+                  up_to_date: true,
+                  current_version: CLI_VERSION,
+                  target_version: targetVersion,
+                  install_method: updateSvc.installMethod,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            return 0;
+          }
+          io.stdout(`Already running v${CLI_VERSION} (target v${targetVersion} is not newer).\n`);
+          return 0;
+        }
+
+        const result = await updateSvc.triggerUpgrade({
+          ...(targetVersion !== undefined ? { targetVersion } : {}),
+          waitForCompletion: true,
+        });
+        if (flags.json) {
+          io.stdout(
+            `${JSON.stringify(
+              {
+                ok: true,
+                upgraded: true,
+                from_version: result.from_version,
+                target_version: result.target_version,
+                install_method: result.install_method,
+              },
+              null,
+              2,
+            )}\n`,
+          );
+          return 0;
+        }
+        io.stdout(
+          `Upgraded Loredesk from v${result.from_version} to v${result.target_version} via ${result.install_method}.\n`,
+        );
+        return 0;
       }
 
       default:

@@ -6,6 +6,7 @@ import {
   parseRoute,
   projectHref,
   resolveMarkdownConceptLink,
+  settingsHref,
   tasksHref,
 } from "./index.js";
 import {
@@ -69,11 +70,13 @@ describe("@loredesk/ui", () => {
       limit: 5000,
       asOf: "c-12",
     });
+    expect(parseRoute("/settings", "")).toEqual({ page: "settings" });
 
     expect(conceptHref("company/pricing")).toBe("/concepts/company/pricing");
     expect(conceptHref("company/pricing", { edit: true })).toBe("/concepts/company/pricing?edit=1");
     expect(projectHref("projects/acme")).toBe("/projects/acme");
     expect(tasksHref("tasks/t-abc123")).toBe("/tasks?selected=tasks%2Ft-abc123");
+    expect(settingsHref()).toBe("/settings");
   });
 
   it("resolves relative OKF markdown links to concept ids and ignores external links", () => {

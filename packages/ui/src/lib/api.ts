@@ -28,6 +28,8 @@ import type {
   SleepRejectOutput,
   SleepRevertOutput,
   SleepRunOutput,
+  SystemUpdateInfo,
+  SystemUpgradeResponse,
   TagOutput,
   TaskClaimOutput,
   TaskCreateInput,
@@ -141,6 +143,8 @@ export interface ProjectRoadmapParams {
 export interface ApiClient {
   readonly actor: string;
   health(): Promise<HealthOutput>;
+  getSystemUpdate(options?: { force?: boolean }): Promise<SystemUpdateInfo>;
+  triggerSystemUpgrade(targetVersion?: string): Promise<SystemUpgradeResponse>;
   orient(): Promise<OrientOutput>;
   subscribeEvents(options: SubscribeEventsOptions): () => void;
   search(params: {
@@ -353,6 +357,17 @@ export function createApiClient(
     actor,
 
     health: () => request<HealthOutput>("GET", "/api/v1/health"),
+
+    getSystemUpdate: (options) =>
+      request<SystemUpdateInfo>(
+        "GET",
+        options?.force ? "/api/system/update?refresh=1" : "/api/system/update",
+      ),
+
+    triggerSystemUpgrade: (targetVersion) =>
+      request<SystemUpgradeResponse>("POST", "/api/system/upgrade", {
+        body: targetVersion ? { target_version: targetVersion } : {},
+      }),
 
     orient: () => request<OrientOutput>("GET", "/api/v1/orient"),
 

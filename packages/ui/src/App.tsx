@@ -10,6 +10,7 @@ import {
   IconMoon,
   IconProjects,
   IconSearch,
+  IconSettings,
   IconSun,
   LoredeskLogo,
 } from "./components/Icons.js";
@@ -30,11 +31,12 @@ import {
   isValidActorId,
   stripActorPrefix,
 } from "./lib/format.js";
-import { agentsHref, navigateTo, parseRoute, type Route } from "./lib/router.js";
+import { agentsHref, navigateTo, parseRoute, type Route, settingsHref } from "./lib/router.js";
 import type {
   ActorSummary,
   AgentCoordinationResponse,
   OrientOutput,
+  SystemUpdateInfo,
   TaskListItem,
 } from "./lib/types.js";
 import { AgentsPage } from "./pages/AgentsPage.js";
@@ -46,6 +48,11 @@ import { MorningBriefPage } from "./pages/MorningBriefPage.js";
 import { MyTasksPage } from "./pages/MyTasksPage.js";
 import { ProjectDetailPage } from "./pages/ProjectDetailPage.js";
 import { ProjectsPage } from "./pages/ProjectsPage.js";
+import {
+  DISMISSED_UPDATE_STORAGE_KEY,
+  JUST_UPGRADED_STORAGE_KEY,
+  SettingsPage,
+} from "./pages/SettingsPage.js";
 
 const ACTOR_STORAGE_KEY = "loredesk.actor";
 const THEME_STORAGE_KEY = "loredesk.theme";
@@ -235,6 +242,27 @@ function DeskShell({
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const [updateInfo, setUpdateInfo] = useState<SystemUpdateInfo | null>(null);
+  const [canShowUpdateUI, setCanShowUpdateUI] = useState(false);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(DISMISSED_UPDATE_STORAGE_KEY)?.trim() || null;
+    } catch {
+      return null;
+    }
+  });
+  const [justUpgradedVersion, setJustUpgradedVersion] = useState<string | null>(() => {
+    try {
+      const val = window.sessionStorage.getItem(JUST_UPGRADED_STORAGE_KEY)?.trim() || null;
+      if (val) {
+        window.sessionStorage.removeItem(JUST_UPGRADED_STORAGE_KEY);
+      }
+      return val;
+    } catch {
+      return null;
+    }
+  });
+
   const searchInputRef = useRef<HTMLInputElement>(null);
   const actorFooterRef = useRef<HTMLDivElement>(null);
   const gPrefixRef = useRef<number>(0);
@@ -385,6 +413,45 @@ function DeskShell({
     refreshShell();
   }, [refreshShell]);
 
+  // Background version check ONLY in local writable mode; silent fallback on 403/404 or managed
+  useEffect(() => {
+    if (authMode !== "local" || readOnly) {
+      setCanShowUpdateUI(false);
+      setUpdateInfo(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getSystemUpdate()
+      .then((info) => {
+        if (cancelled) return;
+        if (info.install_method === "managed") {
+          setCanShowUpdateUI(false);
+          setUpdateInfo(null);
+          return;
+        }
+        setUpdateInfo(info);
+        setCanShowUpdateUI(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCanShowUpdateUI(false);
+        setUpdateInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, authMode, readOnly]);
+
+  const dismissUpdateVersion = useCallback((version: string) => {
+    setDismissedUpdateVersion(version);
+    try {
+      window.localStorage.setItem(DISMISSED_UPDATE_STORAGE_KEY, version);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
   const handleOrientLoaded = useCallback(
     (orient: OrientOutput) => {
       setOpenTaskCount(orient.my_open_tasks.length);
@@ -503,6 +570,13 @@ function DeskShell({
   const currentInitials = actorInitials(actor, currentActorRecord?.name);
 
   const isDark = theme === "dark";
+  const hasUndismissedUpdate =
+    canShowUpdateUI &&
+    Boolean(
+      updateInfo?.update_available &&
+        updateInfo.latest_version &&
+        dismissedUpdateVersion !== updateInfo.latest_version,
+    );
 
   return (
     <MobileNavContext.Provider value={mobileNavContextValue}>
@@ -720,6 +794,32 @@ function DeskShell({
               </div>
             )}
 
+            {hasUndismissedUpdate && updateInfo?.latest_version && (
+              <div class="sidebar-update-pill" data-testid="sidebar-update-pill" role="status">
+                <button
+                  type="button"
+                  class="sidebar-update-link"
+                  onClick={() => {
+                    dismissMobileNavOnNavigate();
+                    navigateTo(settingsHref());
+                  }}
+                >
+                  <span class="sidebar-update-dot" aria-hidden="true" />
+                  <span class="mono">v{updateInfo.latest_version}</span>
+                  <span>available</span>
+                </button>
+                <button
+                  type="button"
+                  class="sidebar-update-dismiss"
+                  aria-label={`Dismiss update v${updateInfo.latest_version}`}
+                  data-testid="sidebar-update-dismiss"
+                  onClick={() => dismissUpdateVersion(updateInfo.latest_version ?? "")}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
             <div class="sidebar-actor-row">
               {authMode === "local" ? (
                 <button
@@ -756,6 +856,29 @@ function DeskShell({
                     <span class="actor-id-sub">{actor}</span>
                   </span>
                 </div>
+              )}
+
+              {canShowUpdateUI && (
+                <button
+                  type="button"
+                  class={`sidebar-icon-btn${route.page === "settings" ? " active" : ""}`}
+                  title="Settings & Updates"
+                  aria-label="Settings and updates"
+                  data-testid="sidebar-settings-btn"
+                  onClick={() => {
+                    dismissMobileNavOnNavigate();
+                    navigateTo(settingsHref());
+                  }}
+                >
+                  <IconSettings size={14} />
+                  {hasUndismissedUpdate && (
+                    <span
+                      class="sidebar-settings-dot"
+                      data-testid="sidebar-settings-dot"
+                      aria-hidden="true"
+                    />
+                  )}
+                </button>
               )}
 
               <button
@@ -812,6 +935,29 @@ function DeskShell({
             >
               <span>{readOnlyNotice}</span>
               <button type="button" class="btn btn-sm" onClick={() => setReadOnlyNotice(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+          {justUpgradedVersion && route.page !== "settings" && (
+            <div
+              class="update-success-banner update-success-banner-shell"
+              role="status"
+              data-testid="update-success-banner"
+            >
+              <span>
+                Updated to <strong class="mono">v{justUpgradedVersion}</strong>
+                {" · "}
+                <a
+                  href={`https://github.com/loredesk/loredesk/releases/tag/v${justUpgradedVersion}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="update-banner-link"
+                >
+                  Release notes ↗
+                </a>
+              </span>
+              <button type="button" class="btn btn-sm" onClick={() => setJustUpgradedVersion(null)}>
                 Dismiss
               </button>
             </div>
@@ -886,6 +1032,18 @@ function DeskShell({
               deskName={deskName}
               readOnly={readOnly}
               onProposalsChanged={refreshShell}
+            />
+          )}
+          {route.page === "settings" && (
+            <SettingsPage
+              api={api}
+              deskName={deskName}
+              canShowUpdateUI={canShowUpdateUI}
+              updateInfo={updateInfo}
+              onUpdateInfoChange={setUpdateInfo}
+              coordinationSnapshot={coordinationSnapshot}
+              justUpgradedVersion={justUpgradedVersion}
+              onDismissJustUpgraded={() => setJustUpgradedVersion(null)}
             />
           )}
           {route.page === "agents" && (

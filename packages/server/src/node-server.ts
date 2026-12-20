@@ -20,7 +20,9 @@ import type { Hono } from "hono";
 import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
+import { MCP_SERVER_VERSION } from "./mcp/server.js";
 import type { SleepRunner } from "./rest/sleep-redact.js";
+import { detectInstallMethod, SystemUpdateService } from "./system-update.js";
 import {
   parseWebhookAllowPrivateEnv,
   WebhookDispatcher,
@@ -89,6 +91,15 @@ export interface StartNodeServerOptions {
   stderr?: (text: string) => void;
   /** Optional local sleep runner callback for POST /api/v1/sleep/run. */
   sleepRunner?: SleepRunner;
+  /**
+   * Enable local Web UI self-upgrade endpoints (`GET /api/system/update`, `POST /api/system/upgrade`).
+   * Defaults to `authMode === "local"` (never enabled in `public-read` or non-loopback `token` mode unless explicitly opted in).
+   */
+  allowSelfUpgrade?: boolean;
+  /** Optional injected SystemUpdateService (overrides the default instance when self-upgrade is enabled). */
+  systemUpdate?: SystemUpdateService;
+  /** Optional restart callback invoked after graceful `close()` when a self-upgrade finishes. */
+  onRestart?: () => void | Promise<void>;
 }
 
 export interface RunningNodeServer {
@@ -232,10 +243,31 @@ export async function startNodeServer(
       : {}),
   });
 
+  const allowSelfUpgrade =
+    options.allowSelfUpgrade !== undefined
+      ? options.allowSelfUpgrade && authMode !== "public-read"
+      : authMode === "local";
+  let closeRef: () => Promise<void> = async () => {};
+  const systemUpdate =
+    options.systemUpdate ??
+    (allowSelfUpgrade
+      ? new SystemUpdateService({
+          currentVersion: MCP_SERVER_VERSION,
+          installMethod: detectInstallMethod({ env }),
+          onRestart: async () => {
+            await closeRef();
+            await options.onRestart?.();
+          },
+        })
+      : undefined);
+
   const app = createApp({
     desk,
     dbPath,
     authMode,
+    version: MCP_SERVER_VERSION,
+    allowSelfUpgrade,
+    ...(systemUpdate !== undefined ? { systemUpdate } : {}),
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),
     ...(options.publicUrl !== undefined ? { publicUrl: options.publicUrl } : {}),
@@ -324,6 +356,7 @@ export async function startNodeServer(
       await desk.close();
     }
   };
+  closeRef = close;
 
   const writeStderr = options.stderr ?? ((text: string) => process.stderr.write(text));
   if (authMode === "public-read") {

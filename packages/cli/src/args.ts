@@ -121,6 +121,9 @@ export interface ParsedCli {
     expectOwner: string | undefined;
     expectVersion: number | undefined;
     leaseSeconds: number | undefined;
+    check: boolean;
+    yes: boolean;
+    target: string | undefined;
   };
 }
 
@@ -437,6 +440,7 @@ const STRING_OPTION_NAMES = new Set([
   "expect-owner",
   "expect-version",
   "lease-seconds",
+  "target",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -472,6 +476,7 @@ function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string)
 function parseRawArgs(argv: readonly string[]) {
   const detectedCommand = detectCommand(argv);
   const isBooleanStatusCommand = detectedCommand === "sleep" || detectedCommand === "connect";
+  const isUpgradeCommand = detectedCommand === "upgrade";
   try {
     return parseArgs({
       args: [...argv],
@@ -479,7 +484,12 @@ function parseRawArgs(argv: readonly string[]) {
       strict: true,
       options: {
         help: { type: "boolean", short: "h", default: false },
-        version: { type: "boolean", short: "v", default: false },
+        version: isUpgradeCommand
+          ? { type: "string" }
+          : { type: "boolean", short: "v", default: false },
+        check: { type: "boolean", default: false },
+        yes: { type: "boolean", short: "y", default: false },
+        target: { type: "string" },
         db: { type: "string" },
         port: { type: "string" },
         host: { type: "string" },
@@ -589,11 +599,14 @@ export function parseCliArgs(
 
   const command = positionals[0] ?? "serve";
   const restPositionals = positionals.length > 0 ? positionals.slice(1) : [];
+  const isVersionFlag = typeof values.version === "boolean" && values.version;
+  const targetVersionFlag =
+    values.target ?? (typeof values.version === "string" ? values.version : undefined);
   const explicitDb = values.db ?? env.LOREDESK_DB;
   if (
     explicitDb !== undefined &&
     !values.help &&
-    !values.version &&
+    !isVersionFlag &&
     command !== "help" &&
     explicitDb.startsWith("-") &&
     !explicitDb.includes("/") &&
@@ -663,7 +676,7 @@ export function parseCliArgs(
     config,
     flags: {
       help: values.help,
-      version: values.version,
+      version: isVersionFlag,
       json: values.json,
       printToken: values["print-token"],
       rotate: values.rotate,
@@ -737,6 +750,9 @@ export function parseCliArgs(
       expectOwner: values["expect-owner"],
       expectVersion: parseOptionalSleeperIntFlag("--expect-version", values["expect-version"]),
       leaseSeconds: parseOptionalSleeperIntFlag("--lease-seconds", values["lease-seconds"]),
+      check: values.check,
+      yes: values.yes,
+      target: targetVersionFlag,
     },
   };
 }

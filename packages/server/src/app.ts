@@ -1,4 +1,13 @@
-import { type Desk, isSleeperConfiguredFromEnv, LoredeskError, mapError } from "@loredesk/core";
+import {
+  type Desk,
+  hasReadRestrictions,
+  hasWriteRestrictions,
+  isSleeperConfiguredFromEnv,
+  LoredeskError,
+  mapError,
+  parseActorId,
+  SystemUpgradeInputSchema,
+} from "@loredesk/core";
 import { type Context, Hono, type Next } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
@@ -6,8 +15,10 @@ import {
   DEFAULT_LOCAL_ACTOR,
   type ResolveBearerToken,
   resolveHttpPrincipal,
+  resolvePrincipalAcl,
 } from "./actor.js";
 import { handleMcpHttpRequest } from "./mcp/http.js";
+import { MCP_SERVER_VERSION } from "./mcp/server.js";
 import {
   applyCorsResponseHeaders,
   type CorsConfig,
@@ -26,6 +37,7 @@ import { registerRestRoutes } from "./rest/routes.js";
 import type { SleepRunner } from "./rest/sleep-redact.js";
 import { registerSecurityMiddleware } from "./security.js";
 import { registerStaticUi } from "./static-ui.js";
+import { detectInstallMethod, SystemUpdateService } from "./system-update.js";
 import type { WebhookTestSender } from "./webhooks/index.js";
 
 export interface CreateAppOptions {
@@ -76,6 +88,13 @@ export interface CreateAppOptions {
   webhookTestSender?: WebhookTestSender;
   /** Optional environment map for sleeper configuration detection and secret redaction. */
   env?: Record<string, string | undefined>;
+  /**
+   * Enable local Web UI self-upgrade endpoints (`GET /api/system/update`, `POST /api/system/upgrade`).
+   * Defaults to `false`. Never enabled in `public-read`, hosted/Cloud, or Worker environments.
+   */
+  allowSelfUpgrade?: boolean;
+  /** Optional injected SystemUpdateService (created on demand when `allowSelfUpgrade: true`). */
+  systemUpdate?: SystemUpdateService;
 }
 
 /**
@@ -93,6 +112,16 @@ export function createApp(options: CreateAppOptions): Hono {
   const oauthEnabled = options.oauth !== undefined && options.oauth.enabled !== false;
   const headless = options.headless ?? false;
   const mcpEnabled = options.mcp ?? true;
+  const serverVersion = options.version ?? MCP_SERVER_VERSION;
+  const allowSelfUpgrade = options.allowSelfUpgrade === true && authMode !== "public-read";
+  const systemUpdateService =
+    options.systemUpdate ??
+    (allowSelfUpgrade
+      ? new SystemUpdateService({
+          currentVersion: serverVersion,
+          installMethod: detectInstallMethod(options.env !== undefined ? { env: options.env } : {}),
+        })
+      : undefined);
 
   let corsConfig: CorsConfig | undefined;
   if (options.corsOrigins !== undefined || oauthEnabled) {
@@ -178,8 +207,11 @@ export function createApp(options: CreateAppOptions): Hono {
     });
 
     const rateLimitMiddleware = async (c: Context, next: Next) => {
-      if ((c.req.method === "GET" || c.req.method === "HEAD") && c.req.path === "/api/v1/health") {
-        // /api/v1/health is exempt from anonymous rate limiting so UI boots and health probes succeed.
+      if (
+        (c.req.method === "GET" || c.req.method === "HEAD") &&
+        (c.req.path === "/api/v1/health" || c.req.path === "/api/health")
+      ) {
+        // /api/v1/health and /api/health are exempt from anonymous rate limiting so UI boots and health probes succeed.
         await next();
         return;
       }
@@ -258,13 +290,96 @@ export function createApp(options: CreateAppOptions): Hono {
     app.all("/oauth/revoke", handleOAuthEndpoint);
   }
 
-  app.get("/api/v1/health", async (c) => {
+  const handleHealth = async (c: Context) => {
     const deskId = await options.desk.getDeskId();
     return c.json({
       ok: true,
       desk_id: deskId,
       auth: authMode,
+      version: serverVersion,
     });
+  };
+  app.get("/api/v1/health", handleHealth);
+  app.get("/api/health", handleHealth);
+
+  const authorizeSystemUpdate = async (c: Context, requireWriteScope: boolean) => {
+    c.header("Cache-Control", "no-store");
+    if (!allowSelfUpgrade || systemUpdateService === undefined) {
+      throw new LoredeskError("FORBIDDEN", "Self-upgrade is disabled on this server instance.");
+    }
+    const principal = await resolveHttpPrincipal(c.req.raw, options.desk, {
+      authMode,
+      defaultActor,
+      ...(effectiveResolveBearerToken !== undefined
+        ? { resolveBearerToken: effectiveResolveBearerToken }
+        : {}),
+    });
+    if (principal.kind === "anonymous") {
+      throw new LoredeskError("FORBIDDEN", "Self-upgrade requires a local human administrator.");
+    }
+    if (parseActorId(principal.actor).kind !== "human") {
+      throw new LoredeskError("FORBIDDEN", "Self-upgrade is restricted to human administrators.");
+    }
+    const acl =
+      (await resolvePrincipalAcl(principal, options.desk)) ??
+      (await options.desk.acl.viewFor(principal.actor));
+    if (acl !== null && (hasReadRestrictions(acl) || hasWriteRestrictions(acl))) {
+      throw new LoredeskError(
+        "FORBIDDEN",
+        "Self-upgrade is not permitted for actors with restricted ACL rules.",
+      );
+    }
+    if (principal.scopes !== undefined) {
+      if (requireWriteScope && !principal.scopes.includes("mcp:write")) {
+        throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:write' scope");
+      }
+      if (
+        !requireWriteScope &&
+        !principal.scopes.includes("mcp:read") &&
+        !principal.scopes.includes("mcp:write")
+      ) {
+        throw new LoredeskError("FORBIDDEN", "OAuth token lacks required 'mcp:read' scope");
+      }
+    }
+    return systemUpdateService;
+  };
+
+  app.get("/api/system/update", async (c) => {
+    try {
+      const svc = await authorizeSystemUpdate(c, false);
+      const rawRefresh = c.req.query("refresh") ?? c.req.query("check");
+      const refresh = rawRefresh === "1" || rawRefresh === "true";
+      const info = await svc.getUpdateInfo({ refresh });
+      return c.json(info, 200);
+    } catch (error) {
+      c.header("Cache-Control", "no-store");
+      const mapped = mapError(error);
+      return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+    }
+  });
+
+  app.post("/api/system/upgrade", async (c) => {
+    try {
+      const svc = await authorizeSystemUpdate(c, true);
+      let rawBody: unknown = {};
+      const text = await c.req.raw.text();
+      if (text.trim() !== "") {
+        try {
+          rawBody = JSON.parse(text);
+        } catch {
+          throw new LoredeskError("INVALID_INPUT", "Invalid JSON body");
+        }
+      }
+      const parsed = SystemUpgradeInputSchema.parse(rawBody);
+      const result = await svc.triggerUpgrade(
+        parsed.target_version !== undefined ? { targetVersion: parsed.target_version } : {},
+      );
+      return c.json(result, 202);
+    } catch (error) {
+      c.header("Cache-Control", "no-store");
+      const mapped = mapError(error);
+      return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+    }
   });
 
   registerRestRoutes(app, {

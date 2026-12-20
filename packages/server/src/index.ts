@@ -135,6 +135,24 @@ export {
 } from "./security.js";
 export { registerStaticUi, resolveDefaultUiDir } from "./static-ui.js";
 export {
+  compareSemver,
+  DEFAULT_REGISTRY_URL,
+  DEFAULT_RESTART_DELAY_MS,
+  DEFAULT_UPDATE_CACHE_TTL_MS,
+  DEFAULT_UPDATE_TIMEOUT_MS,
+  DEFAULT_UPGRADE_EXEC_TIMEOUT_MS,
+  type DetectInstallMethodOptions,
+  detectInstallMethod,
+  type ExecFileLike,
+  type ExecFileOptions,
+  type ExecFileResult,
+  isValidSemver,
+  recommendedCommandFor,
+  STRICT_SEMVER_RE,
+  SystemUpdateService,
+  type SystemUpdateServiceOptions,
+} from "./system-update.js";
+export {
   createPinnedWebhookLookup,
   createPinnedWebhookTransport,
   DEFAULT_WEBHOOK_CONCURRENCY,

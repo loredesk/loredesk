@@ -14,6 +14,7 @@ import {
   GraphOutputSchema,
   type GraphQueryInput,
   InboxOutputSchema,
+  type InstallMethod,
   type ListActorsOutput,
   ListActorsOutputSchema,
   type ListChangesOutput,
@@ -73,6 +74,11 @@ import {
   type SleepReviewProposalKind,
   type SleepRunOutput,
   SleepRunOutputSchema,
+  type SystemUpdateInfo,
+  SystemUpdateInfoSchema,
+  type SystemUpgradeInput,
+  type SystemUpgradeResponse,
+  SystemUpgradeResponseSchema,
   type TagOutput,
   TagOutputSchema,
   TaskClaimOutputSchema,
@@ -84,6 +90,7 @@ import {
   TaskUpdateOutputSchema,
   type ToolInput,
   type ToolOutput,
+  type UpdateStatus,
   type WebhookCreateContractInput,
   type WebhookCreateContractOutput,
   WebhookCreateOutputSchema,
@@ -104,6 +111,7 @@ export type {
   AgentCoordinationOutput,
   ApproveProposalResult,
   ApproveSafeProposalsResult,
+  InstallMethod,
   OrientSleepBrief,
   ProjectRoadmapEpic,
   ProjectRoadmapOutput,
@@ -128,9 +136,13 @@ export type {
   SleepReviewProposal,
   SleepReviewProposalKind,
   SleepRunOutput,
+  SystemUpdateInfo,
+  SystemUpgradeInput,
+  SystemUpgradeResponse,
   TaskDerivedSchedule,
   TaskHandoffOutput,
   TaskStatusFilter,
+  UpdateStatus,
 };
 
 export interface LoredeskClientOptions {
@@ -162,6 +174,7 @@ export interface HealthResult {
   ok: boolean;
   desk_id?: string;
   auth?: "local" | "token" | "public-read";
+  version?: string;
 }
 
 function encodeConceptPath(id: string): string {
@@ -200,6 +213,17 @@ export class LoredeskClient {
   async health(): Promise<HealthResult> {
     const res = await this.#raw("GET", "/api/v1/health");
     return (await res.json()) as HealthResult;
+  }
+
+  getSystemUpdate(opts: { refresh?: boolean } = {}): Promise<SystemUpdateInfo> {
+    const path = opts.refresh ? "/api/system/update?refresh=1" : "/api/system/update";
+    return this.#json("GET", path, SystemUpdateInfoSchema);
+  }
+
+  triggerSystemUpgrade(opts: SystemUpgradeInput = {}): Promise<SystemUpgradeResponse> {
+    return this.#json("POST", "/api/system/upgrade", SystemUpgradeResponseSchema, {
+      body: opts,
+    });
   }
 
   orient(): Promise<ToolOutput<"orient">> {

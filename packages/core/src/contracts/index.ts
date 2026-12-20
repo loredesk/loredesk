@@ -216,6 +216,20 @@ export {
   WaitingChainSchema,
 } from "./rest.js";
 export {
+  INSTALL_METHODS,
+  type InstallMethod,
+  InstallMethodSchema,
+  type SystemUpdateInfo,
+  SystemUpdateInfoSchema,
+  type SystemUpgradeInput,
+  SystemUpgradeInputSchema,
+  type SystemUpgradeResponse,
+  SystemUpgradeResponseSchema,
+  UPDATE_STATUSES,
+  type UpdateStatus,
+  UpdateStatusSchema,
+} from "./system-update.js";
+export {
   parseTemplateManifest,
   TEMPLATE_MANIFEST_FILE,
   type TemplateActor,

@@ -23,6 +23,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ACTOR_HEADER, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
+import { MCP_SERVER_VERSION } from "./mcp/server.js";
 import { startNodeServer } from "./node-server.js";
 import {
   createRateLimiter,
@@ -250,7 +251,12 @@ describe("public-read auth mode contract tests", () => {
     });
     expect(anonHealthRes.status).toBe(200);
     const anonHealth = (await anonHealthRes.json()) as Record<string, unknown>;
-    expect(anonHealth).toEqual({ ok: true, desk_id: deskId, auth: "public-read" });
+    expect(anonHealth).toEqual({
+      ok: true,
+      desk_id: deskId,
+      auth: "public-read",
+      version: MCP_SERVER_VERSION,
+    });
     expect("db" in anonHealth).toBe(false);
     expect(JSON.stringify(anonHealth)).not.toContain("/var/private/company-lore.db");
 
@@ -263,6 +269,7 @@ describe("public-read auth mode contract tests", () => {
       ok: true,
       desk_id: deskId,
       auth: "public-read",
+      version: MCP_SERVER_VERSION,
     });
     expect("db" in authedHealth).toBe(false);
     expect(JSON.stringify(authedHealth)).not.toContain("/var/private/company-lore.db");
@@ -743,6 +750,7 @@ describe("public-read auth mode contract tests", () => {
         ok: true,
         desk_id: rateLimitDeskId,
         auth: "public-read",
+        version: MCP_SERVER_VERSION,
       });
     }
     expect((await app.request("/api/v1/health", { method: "HEAD" })).status).toBe(200);
@@ -774,6 +782,7 @@ describe("public-read auth mode contract tests", () => {
         ok: true,
         desk_id: rateLimitDeskId,
         auth: "public-read",
+        version: MCP_SERVER_VERSION,
       });
     }
     expect((await app.request("/")).status).toBe(200);
@@ -1302,6 +1311,7 @@ describe("public-read auth mode contract tests", () => {
       "webhooks",
       "webhooks/deliveries",
       "acl",
+      "system/update",
       "public-pages/index",
       "public-pages/concept",
       "public-pages/og-image",
@@ -1583,6 +1593,7 @@ describe("public-read auth mode contract tests", () => {
         expectedStatus: 403,
       },
       { route: "acl", path: "/api/v1/acl", expectedStatus: 403 },
+      { route: "system/update", path: "/api/system/update", expectedStatus: 403 },
       // public pages, og-image, sitemap, robots
       { route: "public-pages/index", path: "/p", expectedStatus: 200 },
       { route: "public-pages/index", path: "/p/", expectedStatus: 200 },
@@ -1619,6 +1630,7 @@ describe("public-read auth mode contract tests", () => {
           ok: true,
           desk_id: serverDeskId,
           auth: "public-read",
+          version: MCP_SERVER_VERSION,
         });
         expect("db" in parsedHealth).toBe(false);
         expect(bodyText).not.toContain(server.dbPath);

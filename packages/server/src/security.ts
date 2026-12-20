@@ -182,6 +182,7 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
       await next();
     };
     app.use("/api/v1/*", csrfGuard);
+    app.use("/api/system/*", csrfGuard);
     app.use("/mcp", csrfGuard);
   }
 
@@ -190,7 +191,7 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
   //    POST /api/v1/import accepts binary tar.gz media types and MUST NEVER call
   //    requestCarriesBody / request.clone().arrayBuffer() so >10 MiB chunked uploads are
   //    never buffered unbounded in middleware.
-  app.use("/api/v1/*", async (c, next) => {
+  const jsonContentTypeGuard = async (c: Context, next: Next) => {
     const method = c.req.method.toUpperCase();
     if (method === "POST" && c.req.path === "/api/v1/import") {
       const contentType = c.req.raw.headers.get("content-type");
@@ -236,5 +237,7 @@ export function registerSecurityMiddleware(app: Hono, authMode: AuthMode): void 
       }
     }
     await next();
-  });
+  };
+  app.use("/api/v1/*", jsonContentTypeGuard);
+  app.use("/api/system/*", jsonContentTypeGuard);
 }
