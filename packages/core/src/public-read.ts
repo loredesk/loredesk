@@ -1,9 +1,11 @@
 import { createTwoFilesPatch } from "diff";
 import {
+  ACL_SQL_MAX_RULES,
   type AclRule,
   type AclView,
   type AclVisibility,
   ANONYMOUS_ACL_ACTOR,
+  aclReadableConceptSql,
   canReadConceptState,
   canReadSectionPath,
   canReadTask,
@@ -90,6 +92,11 @@ import {
   redactHiddenIdTokens,
   redactMarkdownLinks,
 } from "./redaction.js";
+import {
+  DEFAULT_RANK_SALIENCE,
+  evaluateConceptRanking,
+  type PartialRankingWeights,
+} from "./search/ranking.js";
 import type {
   SearchDocSnapshot,
   SearchInput,
@@ -102,8 +109,13 @@ import {
   linksOrderColumn,
   stringPosition,
 } from "./storage/dialect.js";
-import type { Storage } from "./storage/types.js";
-import { type OrientResult, RECENT_CHANGES } from "./tasks/inbox-service.js";
+import type { SqlValue, Storage } from "./storage/types.js";
+import {
+  ORIENT_KEY_CONCEPTS_LIMIT,
+  type OrientKeyConcept,
+  type OrientResult,
+  RECENT_CHANGES,
+} from "./tasks/inbox-service.js";
 import { isFinished } from "./tasks/state.js";
 import type {
   ProjectStateName,
@@ -1076,12 +1088,51 @@ function historicalPublicTaskFields(
  * - Zero token / token-hash exposure; actors redacted to `{ id, name }`.
  * - Draft-only changes and events dropped; mixed changes never expose raw batch messages.
  */
+interface PublicKeyConceptRow {
+  id: string;
+  type: string;
+  title: string | null;
+  status: ConceptStatus;
+  author: string | null;
+  tags: string;
+  extra: string;
+  updated_at: string;
+  salience: number | null;
+  reads: number | null;
+  last_read_at: string | null;
+  inbound_links?: number | string | null;
+  outbound_links?: number | string | null;
+}
+
+function parsePublicTagsJson(raw: string | null | undefined): string[] {
+  if (!raw || raw === "[]") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parsePublicExtraJson(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 export class PublicReadService {
   readonly #storage: Storage;
   readonly #clock: Clock;
   readonly #changes: ChangeService;
   readonly #search: SearchService;
   readonly #graph: GraphService;
+  readonly #rankingWeights?: PartialRankingWeights;
 
   constructor(options: {
     storage: Storage;
@@ -1089,16 +1140,182 @@ export class PublicReadService {
     changes: ChangeService;
     search: SearchService;
     graph: GraphService;
+    rankingWeights?: PartialRankingWeights;
   }) {
     this.#storage = options.storage;
     this.#clock = options.clock;
     this.#changes = options.changes;
     this.#search = options.search;
     this.#graph = options.graph;
+    if (options.rankingWeights !== undefined) {
+      this.#rankingWeights = options.rankingWeights;
+    }
+  }
+
+  async #computePublicKeyConcepts(
+    db: Storage,
+    now: string,
+    acl: AclView | null,
+    ctx: RedactionContext,
+    visibility: AclVisibility | undefined,
+    fallbacks: readonly HistoricalConcept[],
+  ): Promise<OrientKeyConcept[]> {
+    const draftInboundClause =
+      " AND EXISTS (SELECT 1 FROM concepts lsrc WHERE lsrc.id = l.src AND lsrc.status <> 'draft')";
+    const draftOutboundClause =
+      " AND NOT EXISTS (SELECT 1 FROM concepts ldst WHERE ldst.id = l.dst AND ldst.status = 'draft')";
+    const useSqlAcl = acl === null || acl.rules.length <= ACL_SQL_MAX_RULES;
+
+    let rows: PublicKeyConceptRow[];
+    let jsLinkCounts: Map<string, number> | undefined;
+
+    if (acl === null) {
+      rows = await db.all<PublicKeyConceptRow>(
+        `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+                s.salience, s.reads, s.last_read_at,
+                (SELECT COUNT(*) FROM links l WHERE l.dst = c.id AND l.src <> c.id${draftInboundClause}) AS inbound_links,
+                (SELECT COUNT(*) FROM links l WHERE l.src = c.id AND l.dst <> c.id${draftOutboundClause}) AS outbound_links
+         FROM concepts c
+         LEFT JOIN concept_stats s ON s.concept_id = c.id
+         WHERE c.status = 'published' AND c.type NOT IN ('Task', 'Project')`,
+      );
+    } else if (useSqlAcl) {
+      const conceptAclSql = aclReadableConceptSql(acl, "c.id");
+      const srcAclSql = aclReadableConceptSql(acl, "l.src");
+      const dstAclSql = aclReadableConceptSql(acl, "l.dst");
+      const params: SqlValue[] = [
+        ...srcAclSql.params,
+        ...dstAclSql.params,
+        ...conceptAclSql.params,
+      ];
+      rows = await db.all<PublicKeyConceptRow>(
+        `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+                s.salience, s.reads, s.last_read_at,
+                (SELECT COUNT(*) FROM links l WHERE l.dst = c.id AND l.src <> c.id${draftInboundClause} AND (${srcAclSql.sql})) AS inbound_links,
+                (SELECT COUNT(*) FROM links l WHERE l.src = c.id AND l.dst <> c.id${draftOutboundClause} AND (${dstAclSql.sql})) AS outbound_links
+         FROM concepts c
+         LEFT JOIN concept_stats s ON s.concept_id = c.id
+         WHERE c.status = 'published' AND c.type NOT IN ('Task', 'Project')
+           AND (${conceptAclSql.sql})`,
+        params,
+      );
+    } else {
+      const [rawRows, linkRows] = await Promise.all([
+        db.all<PublicKeyConceptRow>(
+          `SELECT c.id, c.type, c.title, c.status, c.author, c.tags, c.extra, c.updated_at,
+                  s.salience, s.reads, s.last_read_at
+           FROM concepts c
+           LEFT JOIN concept_stats s ON s.concept_id = c.id
+           WHERE c.status = 'published' AND c.type NOT IN ('Task', 'Project')`,
+        ),
+        db.all<{ src: string; dst: string }>(
+          `SELECT l.src, l.dst FROM links l
+           WHERE l.src <> l.dst${draftInboundClause}${draftOutboundClause}`,
+        ),
+      ]);
+      rows = rawRows;
+      jsLinkCounts = new Map<string, number>();
+      const visibleIds = new Set<string>();
+      for (const row of rows) {
+        if (!visibility || visibility.canReadId(row.id)) {
+          visibleIds.add(row.id);
+        }
+      }
+      for (const link of linkRows) {
+        if (visibleIds.has(link.dst) && (!visibility || visibility.canReadId(link.src))) {
+          jsLinkCounts.set(link.dst, (jsLinkCounts.get(link.dst) ?? 0) + 1);
+        }
+        if (visibleIds.has(link.src) && (!visibility || visibility.canReadId(link.dst))) {
+          jsLinkCounts.set(link.src, (jsLinkCounts.get(link.src) ?? 0) + 1);
+        }
+      }
+    }
+
+    const scored: { item: OrientKeyConcept; signalScore: number }[] = [];
+    for (const row of rows) {
+      if (visibility && !visibility.canReadId(row.id)) continue;
+      const linkCount =
+        jsLinkCounts !== undefined
+          ? (jsLinkCounts.get(row.id) ?? 0)
+          : Number(row.inbound_links ?? 0) + Number(row.outbound_links ?? 0);
+      const evaluation = evaluateConceptRanking(
+        {
+          type: row.type,
+          status: row.status,
+          author: row.author,
+          tags: parsePublicTagsJson(row.tags),
+          extra: parsePublicExtraJson(row.extra),
+          updatedAt: row.updated_at,
+          salience: row.salience,
+          reads: row.reads,
+          lastReadAt: row.last_read_at,
+          linkCount,
+          now,
+        },
+        this.#rankingWeights,
+      );
+      const item: OrientKeyConcept = {
+        id: row.id,
+        type: row.type,
+        updated_at: row.updated_at,
+        score: Math.round(evaluation.signalScore * 1e6) / 1e6,
+        stale: evaluation.stale,
+        needs_confirmation: evaluation.needs_confirmation,
+      };
+      if (row.title !== null) item.title = ctx.redactText(row.title);
+      if (evaluation.verified_at !== undefined) item.verified_at = evaluation.verified_at;
+      scored.push({ item, signalScore: evaluation.signalScore });
+    }
+
+    // Readable published fallback revisions (live revision is a draft) use neutral stats
+    // and linkCount = 0 so private draft stats/links/extra never leak or shift public order.
+    for (const fb of fallbacks) {
+      if (fb.state.status !== "published") continue;
+      if (fb.state.type === "Task" || fb.state.type === "Project") continue;
+      if (acl !== null && !canReadConceptState(acl, fb.id, fb.state)) continue;
+      const evaluation = evaluateConceptRanking(
+        {
+          type: fb.state.type,
+          status: fb.state.status,
+          author: fb.author,
+          tags: fb.state.tags,
+          extra: fb.state.extra,
+          updatedAt: fb.at,
+          salience: DEFAULT_RANK_SALIENCE,
+          reads: 0,
+          linkCount: 0,
+          lastReadAt: null,
+          now,
+        },
+        this.#rankingWeights,
+      );
+      const item: OrientKeyConcept = {
+        id: fb.id,
+        type: fb.state.type,
+        updated_at: fb.at,
+        score: Math.round(evaluation.signalScore * 1e6) / 1e6,
+        stale: evaluation.stale,
+        needs_confirmation: evaluation.needs_confirmation,
+      };
+      if (fb.state.title !== undefined) item.title = ctx.redactText(fb.state.title);
+      if (evaluation.verified_at !== undefined) item.verified_at = evaluation.verified_at;
+      scored.push({ item, signalScore: evaluation.signalScore });
+    }
+
+    scored.sort((a, b) => {
+      if (b.signalScore !== a.signalScore) return b.signalScore - a.signalScore;
+      if (b.item.updated_at !== a.item.updated_at) {
+        return a.item.updated_at < b.item.updated_at ? 1 : -1;
+      }
+      return a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0;
+    });
+
+    return scored.slice(0, ORIENT_KEY_CONCEPTS_LIMIT).map((entry) => entry.item);
   }
 
   async orient(): Promise<OrientResult> {
     const db = this.#storage;
+    const now = this.#clock.now();
     const acl = await loadAnonymousAcl(db);
     const ctx = await loadRedactionContext(db, acl);
     const counts = new Map<string, number>();
@@ -1126,20 +1343,23 @@ export class PublicReadService {
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([path, concepts]) => ({ path, concepts }));
 
-      const changes = await db.all<{
-        id: number;
-        at: string;
-        actor: string | null;
-        message: string | null;
-        has_hidden: number;
-      }>(
-        `SELECT ch.id, ch.at, ch.actor, ch.message,
-                CASE WHEN ${hasHiddenRevisionSql(db.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden
-         FROM changes ch
-         WHERE ${publicChangeExistsSql(db.dialect, "ch")}
-         ORDER BY ch.id DESC LIMIT ?`,
-        [RECENT_CHANGES],
-      );
+      const [changes, key_concepts] = await Promise.all([
+        db.all<{
+          id: number;
+          at: string;
+          actor: string | null;
+          message: string | null;
+          has_hidden: number;
+        }>(
+          `SELECT ch.id, ch.at, ch.actor, ch.message,
+                  CASE WHEN ${hasHiddenRevisionSql(db.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden
+           FROM changes ch
+           WHERE ${publicChangeExistsSql(db.dialect, "ch")}
+           ORDER BY ch.id DESC LIMIT ?`,
+          [RECENT_CHANGES],
+        ),
+        this.#computePublicKeyConcepts(db, now, null, ctx, undefined, fallbacks),
+      ]);
       const recent_changes: OrientResult["recent_changes"] = [];
       for (const change of changes) {
         let title: string;
@@ -1163,6 +1383,7 @@ export class PublicReadService {
         waiting_on: [],
         inbox_cursor: 0,
         recent_changes,
+        key_concepts,
       };
     }
 
@@ -1192,6 +1413,15 @@ export class PublicReadService {
     const sections = [...counts.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([path, concepts]) => ({ path, concepts }));
+
+    const key_concepts = await this.#computePublicKeyConcepts(
+      db,
+      now,
+      acl,
+      ctx,
+      visibility,
+      fallbacks,
+    );
 
     const batchSize = Math.max(RECENT_CHANGES * 2, 50);
     let cursorId: number | undefined;
@@ -1253,6 +1483,7 @@ export class PublicReadService {
       waiting_on: [],
       inbox_cursor: 0,
       recent_changes,
+      key_concepts,
     };
   }
 

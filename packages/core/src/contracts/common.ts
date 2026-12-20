@@ -159,6 +159,17 @@ export const OrientGettingStartedSchema = z.object({
   next_step: OrientGettingStartedNextStepSchema,
 });
 
+export const OrientKeyConceptSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  title: z.string().optional(),
+  updated_at: z.string(),
+  score: z.number(),
+  stale: z.boolean(),
+  needs_confirmation: z.boolean(),
+  verified_at: z.string().optional(),
+});
+
 export const RecentChangeSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -173,6 +184,9 @@ export const SearchHitSchema = z.object({
   description: z.string().optional(),
   snippet: z.string(),
   score: z.number(),
+  stale: z.boolean().optional(),
+  needs_confirmation: z.boolean().optional(),
+  verified_at: z.string().optional(),
 });
 
 export const InboxEventSchema = z.object({

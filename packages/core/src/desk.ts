@@ -9,6 +9,7 @@ import { RetentionService } from "./retention/index.js";
 import { Scheduler, type SleepConfig } from "./scheduler/index.js";
 import { ScratchService, type ScratchServiceOptions } from "./scratch/scratch-service.js";
 import type { EmbeddingProvider } from "./search/embeddings.js";
+import type { PartialRankingWeights } from "./search/ranking.js";
 import { SearchService } from "./search/search-service.js";
 import {
   VectorEmbeddingService,
@@ -50,6 +51,8 @@ export interface DeskOptions {
   embeddings?: EmbeddingsDeskOptions;
   /** Shorthand for `embeddings: { provider }` (off by default). */
   embeddingProvider?: EmbeddingProvider;
+  /** Optional ranking weight overrides for search and orient key concepts. */
+  ranking?: PartialRankingWeights;
 }
 
 export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
@@ -115,6 +118,7 @@ export function createDesk(options: DeskOptions): Desk {
     storage: options.storage,
     clock,
     ...(embeddings.enabled ? { extraRetrievers: [embeddings.createRetriever()] } : {}),
+    ...(options.ranking !== undefined ? { rankingWeights: options.ranking } : {}),
   });
   const projects = new ProjectService({ changes });
   const tasks = new TaskService(
@@ -122,7 +126,12 @@ export function createDesk(options: DeskOptions): Desk {
       ? { changes, storage: options.storage }
       : { changes, random: options.random, storage: options.storage },
   );
-  const inbox = new InboxService({ storage: options.storage, clock, changes });
+  const inbox = new InboxService({
+    storage: options.storage,
+    clock,
+    changes,
+    ...(options.ranking !== undefined ? { rankingWeights: options.ranking } : {}),
+  });
   const scratch = new ScratchService({
     storage: options.storage,
     clock,
@@ -164,6 +173,7 @@ export function createDesk(options: DeskOptions): Desk {
     changes,
     search,
     graph,
+    ...(options.ranking !== undefined ? { rankingWeights: options.ranking } : {}),
   });
   const retention = new RetentionService({
     storage: options.storage,
@@ -226,5 +236,6 @@ export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
   if (options.embeddingProvider !== undefined) {
     deskOptions.embeddingProvider = options.embeddingProvider;
   }
+  if (options.ranking !== undefined) deskOptions.ranking = options.ranking;
   return createDesk(deskOptions);
 }

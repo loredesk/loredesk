@@ -36,7 +36,15 @@ import {
   trigramsOf,
   wordMatchExpression,
 } from "./query.js";
-import { DEFAULT_RANK_SALIENCE, type RankedEntry, rankBoost, sortRanked } from "./ranking.js";
+import {
+  type BlendedRankedEntry,
+  blendSearchScore,
+  type ConceptRankingEvaluation,
+  DEFAULT_RANK_SALIENCE,
+  evaluateConceptRanking,
+  type PartialRankingWeights,
+  sortBlendedRanked,
+} from "./ranking.js";
 
 export const DEFAULT_SEARCH_LIMIT = 10;
 export const MAX_SEARCH_LIMIT = 50;
@@ -77,6 +85,9 @@ export interface SearchHit {
   description?: string;
   snippet: string;
   score: number;
+  stale?: boolean;
+  needs_confirmation?: boolean;
+  verified_at?: string;
 }
 
 export interface SearchResult {
@@ -467,20 +478,56 @@ export interface SearchOptions {
    */
   sanitizeDoc?: (id: string, doc: SearchDocSnapshot) => SearchDocSnapshot;
   /**
-   * Apply salience × recency × usage tie-breaker between equal base RRF scores (default `true`).
-   * Always ignored for `as_of` searches, which use neutral ordering (`boost = 1.0`).
+   * Apply blended freshness, salience, confidence, and staleness ranking (default `true`).
+   * Always ignored for `as_of` searches, which use neutral base RRF ordering.
    */
   applyRankingBoost?: boolean;
+  /** Optional per-query ranking weight overrides (merged over service defaults). */
+  rankingWeights?: PartialRankingWeights;
   /** Optional ACL view; when present with read restrictions, hidden concepts are excluded before top-k. */
   acl?: AclView | null;
 }
 
 interface RankingSignalRow {
   id: string;
+  type: string;
+  status: ConceptStatus;
+  author: string | null;
+  tags: string;
+  extra: string;
   updated_at: string;
   salience: number | null;
   reads: number | null;
   last_read_at: string | null;
+  inbound_links?: number | string | null;
+  outbound_links?: number | string | null;
+}
+
+interface LoadedRankingSignal {
+  row: RankingSignalRow;
+  linkCount: number;
+}
+
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw || raw === "[]") return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseExtraJson(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly string[]): boolean {
@@ -510,17 +557,26 @@ function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly str
 
 /**
  * Lexical search over two indexes (whole words and trigrams) fused with
- * Reciprocal Rank Fusion, using salience × recency × usage strictly as a
- * tie-breaker among equal base RRF scores. Read-only, so it is not part of ChangeService.
+ * Reciprocal Rank Fusion and blended with freshness, salience, confidence,
+ * and staleness ranking signals. Read-only, so it is not part of ChangeService.
  */
 export class SearchService {
   readonly #storage: Storage;
   readonly #clock: Clock;
   readonly #retrievers: Retriever[];
+  readonly #rankingWeights?: PartialRankingWeights;
 
-  constructor(options: { storage: Storage; clock?: Clock; extraRetrievers?: Retriever[] }) {
+  constructor(options: {
+    storage: Storage;
+    clock?: Clock;
+    extraRetrievers?: Retriever[];
+    rankingWeights?: PartialRankingWeights;
+  }) {
     this.#storage = options.storage;
     this.#clock = options.clock ?? systemClock;
+    if (options.rankingWeights !== undefined) {
+      this.#rankingWeights = options.rankingWeights;
+    }
     this.#retrievers = [
       ftsWordRetriever(options.storage),
       ftsTrigramRetriever(options.storage),
@@ -532,6 +588,10 @@ export class SearchService {
     const excludeDrafts = options.excludeDrafts ?? false;
     const sanitizeDoc = options.sanitizeDoc;
     const applyRankingBoost = options.applyRankingBoost ?? true;
+    const effectiveWeights: PartialRankingWeights | undefined =
+      this.#rankingWeights !== undefined || options.rankingWeights !== undefined
+        ? { ...this.#rankingWeights, ...options.rankingWeights }
+        : undefined;
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     const terms = parseQuery(input.query);
     if (terms.length === 0) return { hits: [] };
@@ -553,7 +613,7 @@ export class SearchService {
 
     let retrievers = this.#retrievers;
     let lookup: (ids: string[]) => Promise<Map<string, SearchDocSnapshot>>;
-    let fallbackUpdatedAt: Map<string, string> | undefined;
+    let fallbackConcepts: Map<string, HistoricalConcept> | undefined;
     let isVisible: ((id: string) => boolean) | undefined;
     let aclBodyRedactor: AclBodyRedactor | undefined;
     if (input.as_of !== undefined) {
@@ -601,7 +661,7 @@ export class SearchService {
             const baseVisible = isVisible;
             isVisible = (id) => fallbackById.has(id) || baseVisible(id);
           }
-          fallbackUpdatedAt = new Map(fallbacks.map((c) => [c.id, c.at]));
+          fallbackConcepts = new Map(fallbacks.map((c) => [c.id, c]));
           lookup = async (ids) => {
             const currentIds = ids.filter((id) => !fallbackById.has(id));
             const map = await this.#currentDocs(currentIds);
@@ -622,58 +682,84 @@ export class SearchService {
     const rawLists = await Promise.all(retrievers.map((r) => r.retrieve(request)));
     const lists = isVisible ? rawLists.map((list) => list.filter((id) => isVisible(id))) : rawLists;
     const fusedMap = reciprocalRankFusion(lists);
-    let rankedEntries: RankedEntry[];
-    // Historical `as_of` searches use neutral boost (1.0) because `concept_stats` are not versioned.
-    if (input.as_of === undefined && applyRankingBoost && fusedMap.size > 0) {
+
+    interface CandidateEntry extends BlendedRankedEntry {
+      evaluation?: ConceptRankingEvaluation;
+    }
+
+    let allFused: CandidateEntry[];
+    // Historical `as_of` searches keep neutral base RRF ordering and omit current-state cues.
+    if (input.as_of === undefined && fusedMap.size > 0) {
       const now = this.#clock.now();
-      const signalIds = fallbackUpdatedAt
-        ? [...fusedMap.keys()].filter((id) => !fallbackUpdatedAt.has(id))
+      const signalIds = fallbackConcepts
+        ? [...fusedMap.keys()].filter((id) => !fallbackConcepts.has(id))
         : [...fusedMap.keys()];
-      const signals = await this.#loadRankingSignals(signalIds);
-      rankedEntries = [...fusedMap.entries()].map(([id, baseScore]) => {
-        const fallbackAt = fallbackUpdatedAt?.get(id);
-        if (fallbackAt !== undefined) {
+      const signals = await this.#loadRankingSignals(signalIds, acl, isVisible, excludeDrafts);
+      const entries: CandidateEntry[] = [...fusedMap.entries()].map(([id, baseScore]) => {
+        const fb = fallbackConcepts?.get(id);
+        let evaluation: ConceptRankingEvaluation;
+        if (fb !== undefined) {
           // Public-read fallback concepts (live revision is a draft) never read current
-          // `concept_stats`: private draft reads and unversioned salience must not shift
-          // public order. Use neutral salience (0.5), neutral usage (reads 0, no last_read_at),
-          // and recency from the published revision's timestamp (`fallbackAt`).
-          return {
-            id,
-            baseScore,
-            boost: rankBoost({
+          // `concept_stats`, live `links`, or live draft `extra`: evaluate strictly from
+          // the published fallback revision's state with neutral stats and linkCount = 0.
+          evaluation = evaluateConceptRanking(
+            {
+              type: fb.state.type,
+              status: fb.state.status,
+              author: fb.author,
+              tags: fb.state.tags,
+              extra: fb.state.extra,
+              updatedAt: fb.at,
               salience: DEFAULT_RANK_SALIENCE,
               reads: 0,
+              linkCount: 0,
               lastReadAt: null,
-              updatedAt: fallbackAt,
               now,
-            }),
-          };
+            },
+            effectiveWeights,
+          );
+        } else {
+          const loaded = signals.get(id);
+          const row = loaded?.row;
+          evaluation = evaluateConceptRanking(
+            {
+              type: row?.type ?? null,
+              status: row?.status ?? null,
+              author: row?.author ?? null,
+              tags: row ? parseTagsJson(row.tags) : null,
+              extra: row ? parseExtraJson(row.extra) : null,
+              updatedAt: row?.updated_at ?? null,
+              salience: row?.salience ?? null,
+              reads: row?.reads ?? null,
+              linkCount: loaded?.linkCount ?? 0,
+              lastReadAt: row?.last_read_at ?? null,
+              now,
+            },
+            effectiveWeights,
+          );
         }
-        const signal = signals.get(id);
-        return {
+        const blendedScore = applyRankingBoost
+          ? blendSearchScore(baseScore, evaluation)
+          : baseScore;
+        return { id, baseScore, blendedScore, evaluation };
+      });
+      allFused = applyRankingBoost
+        ? sortBlendedRanked(entries)
+        : entries.sort((a, b) => b.baseScore - a.baseScore || a.id.localeCompare(b.id));
+    } else {
+      allFused = [...fusedMap.entries()]
+        .map(([id, baseScore]) => ({
           id,
           baseScore,
-          boost: rankBoost({
-            salience: signal?.salience ?? null,
-            reads: signal?.reads ?? null,
-            lastReadAt: signal?.last_read_at ?? null,
-            updatedAt: signal?.updated_at ?? null,
-            now,
-          }),
-        };
-      });
-    } else {
-      rankedEntries = [...fusedMap.entries()].map(([id, baseScore]) => ({
-        id,
-        baseScore,
-        boost: 1,
-      }));
+          blendedScore: baseScore,
+        }))
+        .sort((a, b) => b.baseScore - a.baseScore || a.id.localeCompare(b.id));
     }
-    const allFused = sortRanked(rankedEntries);
+
     const candidates = sanitizeDoc || aclBodyRedactor ? allFused : allFused.slice(0, limit);
     const docs = await lookup(candidates.map((entry) => entry.id));
     const hits: SearchHit[] = [];
-    for (const { id, baseScore } of candidates) {
+    for (const { id, blendedScore, evaluation } of candidates) {
       if (hits.length >= limit) break;
       const rawDoc = docs.get(id);
       if (!rawDoc) continue;
@@ -714,30 +800,96 @@ export class SearchService {
         id,
         type: doc.type,
         snippet: makeSnippet(terms, doc.body, doc.description),
-        score: Math.round(baseScore * 1e6) / 1e6,
+        score: Math.round(blendedScore * 1e6) / 1e6,
       };
       if (doc.title !== undefined) hit.title = doc.title;
       if (doc.description !== undefined) hit.description = doc.description;
+      if (evaluation !== undefined) {
+        hit.stale = evaluation.stale;
+        hit.needs_confirmation = evaluation.needs_confirmation;
+        if (evaluation.verified_at !== undefined) {
+          hit.verified_at = evaluation.verified_at;
+        }
+      }
       hits.push(hit);
     }
     return { hits };
   }
 
-  async #loadRankingSignals(ids: readonly string[]): Promise<Map<string, RankingSignalRow>> {
-    const out = new Map<string, RankingSignalRow>();
+  async #loadRankingSignals(
+    ids: readonly string[],
+    acl: AclView | null,
+    isVisible: ((id: string) => boolean) | undefined,
+    excludeDrafts: boolean,
+  ): Promise<Map<string, LoadedRankingSignal>> {
+    const out = new Map<string, LoadedRankingSignal>();
     if (ids.length === 0) return out;
+    const useSqlLinkCounts = acl === null || acl.rules.length <= ACL_SQL_MAX_RULES;
+    const srcAclSql =
+      acl !== null && useSqlLinkCounts ? aclReadableConceptSql(acl, "l.src") : undefined;
+    const dstAclSql =
+      acl !== null && useSqlLinkCounts ? aclReadableConceptSql(acl, "l.dst") : undefined;
+    const draftInboundClause = excludeDrafts
+      ? " AND EXISTS (SELECT 1 FROM concepts lsrc WHERE lsrc.id = l.src AND lsrc.status <> 'draft')"
+      : "";
+    const draftOutboundClause = excludeDrafts
+      ? " AND NOT EXISTS (SELECT 1 FROM concepts ldst WHERE ldst.id = l.dst AND ldst.status = 'draft')"
+      : "";
     for (let i = 0; i < ids.length; i += SIGNAL_QUERY_CHUNK_SIZE) {
       const chunk = ids.slice(i, i + SIGNAL_QUERY_CHUNK_SIZE);
       const placeholders = chunk.map(() => "?").join(", ");
-      const rows = await this.#storage.all<RankingSignalRow>(
-        `SELECT c.id, c.updated_at, s.salience, s.reads, s.last_read_at
-         FROM concepts c
-         LEFT JOIN concept_stats s ON s.concept_id = c.id
-         WHERE c.id IN (${placeholders})`,
-        chunk,
-      );
-      for (const row of rows) {
-        out.set(row.id, row);
+      if (useSqlLinkCounts) {
+        const srcAclClause = srcAclSql ? ` AND (${srcAclSql.sql})` : "";
+        const dstAclClause = dstAclSql ? ` AND (${dstAclSql.sql})` : "";
+        const params: SqlValue[] = [
+          ...(srcAclSql ? srcAclSql.params : []),
+          ...(dstAclSql ? dstAclSql.params : []),
+          ...chunk,
+        ];
+        const rows = await this.#storage.all<RankingSignalRow>(
+          `SELECT c.id, c.type, c.status, c.author, c.tags, c.extra, c.updated_at,
+                  s.salience, s.reads, s.last_read_at,
+                  (SELECT COUNT(*) FROM links l WHERE l.dst = c.id AND l.src <> c.id${draftInboundClause}${srcAclClause}) AS inbound_links,
+                  (SELECT COUNT(*) FROM links l WHERE l.src = c.id AND l.dst <> c.id${draftOutboundClause}${dstAclClause}) AS outbound_links
+           FROM concepts c
+           LEFT JOIN concept_stats s ON s.concept_id = c.id
+           WHERE c.id IN (${placeholders})`,
+          params,
+        );
+        for (const row of rows) {
+          const linkCount = Number(row.inbound_links ?? 0) + Number(row.outbound_links ?? 0);
+          out.set(row.id, { row, linkCount });
+        }
+      } else {
+        const [rows, linkRows] = await Promise.all([
+          this.#storage.all<RankingSignalRow>(
+            `SELECT c.id, c.type, c.status, c.author, c.tags, c.extra, c.updated_at,
+                    s.salience, s.reads, s.last_read_at
+             FROM concepts c
+             LEFT JOIN concept_stats s ON s.concept_id = c.id
+             WHERE c.id IN (${placeholders})`,
+            chunk,
+          ),
+          this.#storage.all<{ src: string; dst: string }>(
+            `SELECT l.src, l.dst FROM links l
+             WHERE (l.dst IN (${placeholders}) OR l.src IN (${placeholders}))
+               AND l.src <> l.dst${draftInboundClause}${draftOutboundClause}`,
+            [...chunk, ...chunk],
+          ),
+        ]);
+        const chunkSet = new Set(chunk);
+        const linkCounts = new Map<string, number>();
+        for (const link of linkRows) {
+          if (chunkSet.has(link.dst) && (!isVisible || isVisible(link.src))) {
+            linkCounts.set(link.dst, (linkCounts.get(link.dst) ?? 0) + 1);
+          }
+          if (chunkSet.has(link.src) && (!isVisible || isVisible(link.dst))) {
+            linkCounts.set(link.src, (linkCounts.get(link.src) ?? 0) + 1);
+          }
+        }
+        for (const row of rows) {
+          out.set(row.id, { row, linkCount: linkCounts.get(row.id) ?? 0 });
+        }
       }
     }
     return out;
