@@ -3,6 +3,7 @@ import { LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import type { Storage } from "../storage/types.js";
 import { syncTaskTimeMarkers } from "../tasks/reminder-markers.js";
+import { extractCalendarDate } from "../tasks/schedule.js";
 import { isFinished } from "../tasks/state.js";
 import type {
   ProjectState,
@@ -27,6 +28,7 @@ export interface TaskRow {
   parent_id: string | null;
   blocks: string | null;
   priority: number;
+  start_date: string | null;
   due_at: string | null;
   remind_at: string | null;
   recur: string | null;
@@ -153,7 +155,12 @@ export function taskStateFromRow(row: TaskRow, dependsOn: string[]): TaskState {
   if (row.project_id !== null) task.project = row.project_id;
   if (row.parent_id !== null) task.parent = row.parent_id;
   if (row.blocks !== null) task.blocks = row.blocks;
-  if (row.due_at !== null) task.due = row.due_at;
+  if (row.start_date !== null) task.start_date = row.start_date;
+  if (row.due_at !== null) {
+    task.due = row.due_at;
+    const dueDate = extractCalendarDate(row.due_at);
+    if (dueDate !== undefined) task.due_date = dueDate;
+  }
   if (row.remind_at !== null) task.remind_at = row.remind_at;
   if (row.recur !== null) task.recur = row.recur;
   if (row.result !== null) task.result = row.result;
@@ -209,6 +216,10 @@ export async function currentTaskFields(
   const row = await loadTaskRow(db, id);
   if (!visibility) {
     const fields: TaskFields = { ...task, ready: row ? row.ready === 1 : true };
+    if (fields.due_date === undefined && fields.due !== undefined) {
+      const dueDate = extractCalendarDate(fields.due);
+      if (dueDate !== undefined) fields.due_date = dueDate;
+    }
     if (row && row.state === "claimed") {
       if (leaseLive(row, now) && row.lease_owner !== null && row.lease_until !== null) {
         fields.lease_owner = row.lease_owner;
@@ -248,7 +259,14 @@ export async function currentTaskFields(
   if (task.blocks !== undefined && visibility.canReadId(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
+  if (task.due_date !== undefined) {
+    fields.due_date = task.due_date;
+  } else if (task.due !== undefined) {
+    const dueDate = extractCalendarDate(task.due);
+    if (dueDate !== undefined) fields.due_date = dueDate;
+  }
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
   if (task.result !== undefined) fields.result = task.result;
@@ -325,14 +343,14 @@ export async function syncTask(
   if (owner !== null) await ensureActor(tx, owner, at);
   await tx.run(
     `INSERT INTO tasks (concept_id, project_id, state, assignee, created_by, kind, parent_id, blocks,
-       priority, due_at, remind_at, recur, refs, lease_owner, lease_until, result)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       priority, start_date, due_at, remind_at, recur, refs, lease_owner, lease_until, result)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(concept_id) DO UPDATE SET project_id = excluded.project_id, state = excluded.state,
        assignee = excluded.assignee, created_by = excluded.created_by, kind = excluded.kind,
        parent_id = excluded.parent_id, blocks = excluded.blocks, priority = excluded.priority,
-       due_at = excluded.due_at, remind_at = excluded.remind_at, recur = excluded.recur,
-       refs = excluded.refs, lease_owner = excluded.lease_owner, lease_until = excluded.lease_until,
-       result = excluded.result`,
+       start_date = excluded.start_date, due_at = excluded.due_at, remind_at = excluded.remind_at,
+       recur = excluded.recur, refs = excluded.refs, lease_owner = excluded.lease_owner,
+       lease_until = excluded.lease_until, result = excluded.result`,
     [
       id,
       task.project ?? null,
@@ -343,7 +361,8 @@ export async function syncTask(
       task.parent ?? null,
       task.blocks ?? null,
       task.priority,
-      task.due ?? null,
+      task.start_date ?? null,
+      task.due ?? task.due_date ?? null,
       task.remind_at ?? null,
       task.recur ?? null,
       JSON.stringify(task.refs),

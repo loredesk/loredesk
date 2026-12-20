@@ -1,12 +1,24 @@
 import { z } from "zod";
 import { CONCEPT_STATUSES } from "../frontmatter.js";
 import { SCRATCH_OPS } from "../scratch/scratch-service.js";
+import { TASK_STATUS_FILTERS } from "../tasks/schedule.js";
 import { PROJECT_STATES, TASK_STATES } from "../tasks/types.js";
 
 export const ConceptStatusSchema = z.enum(CONCEPT_STATUSES);
 export const TaskStateNameSchema = z.enum(TASK_STATES);
 export const ProjectStateNameSchema = z.enum(PROJECT_STATES);
 export const ScratchOpSchema = z.enum(SCRATCH_OPS);
+export const ScheduleSourceSchema = z.enum(["explicit", "derived", "none"]);
+export const TaskStatusFilterSchema = z.enum(TASK_STATUS_FILTERS);
+
+export const TaskDerivedScheduleSchema = z.object({
+  effective_start_date: z.string().optional(),
+  effective_due_date: z.string().optional(),
+  schedule_source: ScheduleSourceSchema,
+  is_overdue: z.boolean(),
+  is_due_today: z.boolean(),
+  days_overdue: z.number().int().positive().optional(),
+});
 
 /** Documented desk event kinds (docs/spec.md "Events"). */
 export const EVENT_KINDS = [
@@ -75,7 +87,9 @@ export const TaskFieldsSchema = z.object({
   blocks: z.string().optional(),
   depends_on: z.array(z.string()),
   priority: z.number().int().min(0).max(3),
+  start_date: z.string().optional(),
   due: z.string().optional(),
+  due_date: z.string().optional(),
   remind_at: z.string().optional(),
   recur: z.string().optional(),
   refs: z.array(TaskRefSchema),

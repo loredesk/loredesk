@@ -1,6 +1,26 @@
 export type ConceptStatus = "draft" | "published" | "archived";
 export type TaskStateName = "open" | "claimed" | "blocked" | "done" | "cancelled";
 export type ProjectStateName = "active" | "done" | "archived";
+export type ScheduleSource = "explicit" | "derived" | "none";
+export type TaskStatusFilter =
+  | "ready"
+  | "in_progress"
+  | "blocked_human"
+  | "waiting"
+  | "done"
+  | "open"
+  | "claimed"
+  | "blocked"
+  | "cancelled";
+
+export interface TaskDerivedSchedule {
+  effective_start_date?: string;
+  effective_due_date?: string;
+  schedule_source: ScheduleSource;
+  is_overdue: boolean;
+  is_due_today: boolean;
+  days_overdue?: number;
+}
 
 export interface TaskRef {
   type: string;
@@ -24,7 +44,9 @@ export interface TaskFields {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  start_date?: string;
   due?: string;
+  due_date?: string;
   remind_at?: string;
   recur?: string;
   refs: TaskRef[];
@@ -342,13 +364,80 @@ export interface TaskListItem {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  start_date?: string;
   due?: string;
+  due_date?: string;
+  tags?: string[];
+  schedule?: TaskDerivedSchedule;
   ready: boolean;
   lease_owner?: string;
   lease_until?: string;
   result?: string;
   updated_at: string;
   children?: TaskRollup;
+}
+
+export interface RoadmapItem {
+  id: string;
+  title: string;
+  kind: string;
+  state: TaskStateName;
+  ready: boolean;
+  assignee?: string;
+  lease_owner?: string;
+  lease_until?: string;
+  parent?: string;
+  priority: number;
+  tags: string[];
+  blocked_on_human: boolean;
+  is_milestone: boolean;
+  start_date?: string;
+  due_date?: string;
+  effective_start_date?: string;
+  effective_due_date?: string;
+  schedule_source: ScheduleSource;
+  is_overdue: boolean;
+  is_due_today: boolean;
+  days_overdue?: number;
+}
+
+export interface RoadmapEpic {
+  id: string;
+  title: string;
+  kind: string;
+  state: TaskStateName;
+  assignee?: string;
+  priority: number;
+  tags: string[];
+  percent_done: number;
+  blocked_on_human_count: number;
+  overdue_count: number;
+  start_date?: string;
+  due_date?: string;
+  effective_start_date?: string;
+  effective_due_date?: string;
+  schedule_source: ScheduleSource;
+  children: RoadmapItem[];
+}
+
+export interface ProjectRoadmapOutput {
+  project_id: string;
+  title: string;
+  today: string;
+  window: {
+    start_date: string | null;
+    end_date: string | null;
+  };
+  summary: {
+    total_tasks: number;
+    scheduled_count: number;
+    unscheduled_count: number;
+    overdue_count: number;
+    due_today_count: number;
+    blocked_on_human_count: number;
+  };
+  epics: RoadmapEpic[];
+  unscheduled: RoadmapItem[];
 }
 
 export interface EventItem {
@@ -632,6 +721,11 @@ export interface TaskUpdateInput {
   depends_on_add?: string[];
   depends_on_remove?: string[];
   extend_lease_seconds?: number;
+  start_date?: string | null;
+  due_date?: string | null;
+  priority?: number;
+  tags_add?: string[];
+  tags_remove?: string[];
 }
 
 export interface TaskUpdateOutput {
@@ -656,7 +750,9 @@ export interface TaskCreateInput {
   depends_on?: string[];
   blocks?: string;
   priority?: 0 | 1 | 2 | 3;
+  start_date?: string;
   due?: string;
+  due_date?: string;
   tags?: string[];
 }
 

@@ -15,7 +15,7 @@ import {
 } from "../concepts/change-service.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import type { Concept, ConceptState } from "../concepts/types.js";
-import type { ListTasksQuery, TaskListItem } from "../contracts/rest.js";
+import type { ListTasksQuery, ProjectRoadmapInput, TaskListItem } from "../contracts/rest.js";
 import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
 import { LoredeskError } from "../errors.js";
 import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
@@ -31,6 +31,21 @@ import {
 } from "./lifecycle.js";
 import { taskRemindMarkerKey, upsertTaskTimeMarker } from "./reminder-markers.js";
 import { nextLocalOccurrence, nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
+import {
+  buildProjectRoadmap,
+  collectDescendantScheduleDates,
+  computeDerivedSchedule,
+  diffCalendarDays,
+  extractCalendarDate,
+  isTaskBlockedOnHuman,
+  matchesTaskFilter,
+  type ProjectRoadmapOutput,
+  parseIsoCalendarDate,
+  type RoadmapTaskInput,
+  todayCalendarDate,
+  validateScheduleRange,
+  validateTaskFilterDates,
+} from "./schedule.js";
 import { isFinished, type TaskAction, transition } from "./state.js";
 import {
   formatTaskTime,
@@ -41,6 +56,7 @@ import {
   parseTaskTime,
   parseZonelessWallMs,
   sameTaskTime,
+  shiftTaskTime,
 } from "./time.js";
 import { floatingMsToUtcMs, loadDeskTimezone, utcMsToFloatingMs } from "./timezone.js";
 import {
@@ -196,6 +212,33 @@ export class TaskService {
   ): Promise<TaskCreateResult> {
     parseActorId(actor);
     if (input.assignee !== undefined) parseActorId(input.assignee);
+    const startDate =
+      input.start_date !== undefined
+        ? parseIsoCalendarDate(input.start_date, "start_date")
+        : undefined;
+    const explicitDueDate =
+      input.due_date !== undefined ? parseIsoCalendarDate(input.due_date, "due_date") : undefined;
+    let resolvedDue: string | undefined;
+    let resolvedDueDate: string | undefined;
+    if (explicitDueDate !== undefined && input.due !== undefined) {
+      const extracted = extractCalendarDate(input.due);
+      if (extracted !== explicitDueDate) {
+        throw new LoredeskError("INVALID_SCHEDULE", "due_date does not match due", {
+          due: input.due,
+          due_date: explicitDueDate,
+        });
+      }
+      resolvedDue = input.due;
+      resolvedDueDate = explicitDueDate;
+    } else if (explicitDueDate !== undefined) {
+      resolvedDue = explicitDueDate;
+      resolvedDueDate = explicitDueDate;
+    } else if (input.due !== undefined) {
+      resolvedDue = input.due;
+      resolvedDueDate = extractCalendarDate(input.due);
+    }
+    validateScheduleRange(startDate, resolvedDueDate);
+
     const remindMs = input.remind_at !== undefined ? parseTaskTime(input.remind_at) : undefined;
     if (input.remind_at !== undefined && remindMs === undefined) {
       throw new LoredeskError(
@@ -206,7 +249,7 @@ export class TaskService {
     }
     if (input.recur !== undefined) {
       parseRrule(input.recur, await this.#validationTimeZone());
-      const dueMs = input.due !== undefined ? parseTaskTime(input.due) : undefined;
+      const dueMs = resolvedDue !== undefined ? parseTaskTime(resolvedDue) : undefined;
       // ASSUMPTION: recurring tasks require a valid ISO 8601 due or remind_at anchor so completion can schedule the next occurrence.
       if (dueMs === undefined && remindMs === undefined) {
         throw new LoredeskError(
@@ -310,7 +353,9 @@ export class TaskService {
       if (projectId !== undefined) task.project = projectId;
       if (input.parent !== undefined) task.parent = input.parent;
       if (input.blocks !== undefined) task.blocks = input.blocks;
-      if (input.due !== undefined) task.due = input.due;
+      if (startDate !== undefined) task.start_date = startDate;
+      if (resolvedDue !== undefined) task.due = resolvedDue;
+      if (resolvedDueDate !== undefined) task.due_date = resolvedDueDate;
       if (input.remind_at !== undefined) task.remind_at = input.remind_at;
       if (input.recur !== undefined) task.recur = input.recur;
 
@@ -456,6 +501,12 @@ export class TaskService {
     parseActorId(actor);
     assertNoDueInTaskUpdate(input);
     if (input.reassign !== undefined) parseActorId(input.reassign);
+    if (typeof input.start_date === "string") {
+      parseIsoCalendarDate(input.start_date, "start_date");
+    }
+    if (typeof input.due_date === "string") {
+      parseIsoCalendarDate(input.due_date, "due_date");
+    }
     const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
     const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
     await this.expireLeases();
@@ -642,6 +693,61 @@ export class TaskService {
         next.refs = mergeRefs(loaded.task.refs, input.refs_add);
       }
 
+      if (input.start_date !== undefined || input.due_date !== undefined) {
+        const nextStartDate =
+          input.start_date === null
+            ? undefined
+            : input.start_date !== undefined
+              ? input.start_date
+              : loaded.task.start_date;
+        const existingDueDate = loaded.task.due_date ?? extractCalendarDate(loaded.task.due);
+        const nextDueDate =
+          input.due_date === null
+            ? undefined
+            : input.due_date !== undefined
+              ? input.due_date
+              : existingDueDate;
+        validateScheduleRange(nextStartDate, nextDueDate);
+        if (input.start_date === null) {
+          delete next.start_date;
+        } else if (input.start_date !== undefined) {
+          next.start_date = input.start_date;
+        }
+        if (input.due_date === null) {
+          delete next.due_date;
+          delete next.due;
+        } else if (input.due_date !== undefined) {
+          next.due_date = input.due_date;
+          next.due = input.due_date;
+        }
+      }
+
+      if (input.priority !== undefined) {
+        if (!Number.isInteger(input.priority) || input.priority < 0 || input.priority > 3) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Invalid priority '${String(input.priority)}' (expected integer 0..3)`,
+            { field: "priority" },
+          );
+        }
+        next.priority = input.priority;
+      }
+
+      let nextTags = [...loaded.current.state.tags];
+      if (input.tags_remove !== undefined || input.tags_add !== undefined) {
+        const toRemove = new Set(input.tags_remove ?? []);
+        nextTags = nextTags.filter((tag) => !toRemove.has(tag));
+        const seen = new Set(nextTags);
+        for (const tag of input.tags_add ?? []) {
+          const trimmed = tag.trim();
+          if (trimmed !== "" && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            nextTags.push(trimmed);
+          }
+        }
+      }
+      const tagsChanged = JSON.stringify(nextTags) !== JSON.stringify(loaded.current.state.tags);
+
       if (input.remind_at !== undefined || input.recur !== undefined) {
         const clearingRecurOnFinish =
           !isFinished(effective) &&
@@ -696,16 +802,20 @@ export class TaskService {
           parseRrule(input.recur, await loadDeskTimezone(scope.tx));
           next.recur = input.recur;
         }
-        if (next.recur !== undefined) {
-          const dueMs = next.due !== undefined ? parseTaskTime(next.due) : undefined;
-          const remindMs = next.remind_at !== undefined ? parseTaskTime(next.remind_at) : undefined;
-          if (dueMs === undefined && remindMs === undefined) {
-            throw new LoredeskError(
-              "INVALID_INPUT",
-              "Recurring tasks require a valid ISO 8601 due or remind_at anchor",
-              { field: "recur" },
-            );
-          }
+      }
+
+      if (
+        next.recur !== undefined &&
+        (input.remind_at !== undefined || input.recur !== undefined || input.due_date === null)
+      ) {
+        const dueMs = next.due !== undefined ? parseTaskTime(next.due) : undefined;
+        const remindMs = next.remind_at !== undefined ? parseTaskTime(next.remind_at) : undefined;
+        if (dueMs === undefined && remindMs === undefined) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            "Recurring tasks require a valid ISO 8601 due or remind_at anchor",
+            { field: "recur" },
+          );
         }
       }
 
@@ -730,8 +840,12 @@ export class TaskService {
         extendedUntil = [wanted, cap].sort()[0];
       }
 
-      if (!sameTask(loaded.task, next)) {
-        await putTask(scope, loaded.current, next, next.state === "claimed" ? undefined : null);
+      if (!sameTask(loaded.task, next) || tagsChanged) {
+        await scope.put(
+          loaded.current.row.id,
+          { ...loaded.current.state, tags: nextTags, task: next },
+          next.state === "claimed" ? {} : { lease: null },
+        );
       }
       if (extendedUntil !== undefined && next.state === "claimed") {
         await scope.setLease(id, { owner: actor, until: extendedUntil });
@@ -767,6 +881,7 @@ export class TaskService {
     query: ListTasksQuery = {},
     options: { acl?: AclView | null } = {},
   ): Promise<TaskListItem[]> {
+    validateTaskFilterDates(query);
     await expireExpiredLeases(this.#changes);
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#changes.readOnly(async (db, now) => {
@@ -780,62 +895,146 @@ export class TaskService {
         return [];
       }
 
-      const clauses: string[] = [];
-      const params: SqlValue[] = [];
-      if (query.project !== undefined) {
-        clauses.push("t.project_id = ?");
-        params.push(query.project);
-      }
-      if (query.assignee !== undefined) {
-        clauses.push("t.assignee = ?");
-        params.push(query.assignee);
-      }
-      if (query.kind !== undefined) {
-        clauses.push("t.kind = ?");
-        params.push(query.kind);
-      }
-      if (query.parent !== undefined) {
-        clauses.push("t.parent_id = ?");
-        params.push(query.parent);
-      }
-      if (query.blocks !== undefined) {
-        clauses.push("t.blocks = ?");
-        params.push(query.blocks);
-      }
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+      const [timeZone, bodyRedactor, allRows] = await Promise.all([
+        loadDeskTimezone(db),
+        acl ? loadCurrentAclBodyRedactor(db, acl, visibility) : Promise.resolve(undefined),
+        db.all<
+          TaskRow & {
+            title: string | null;
+            body: string;
+            tags: string;
+            updated_at: string;
+          }
+        >(
+          `SELECT t.*, c.title, c.body, c.tags, c.updated_at
+           FROM tasks t
+           JOIN concepts c ON c.id = t.concept_id
+           ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
+        ),
+      ]);
+      const today = todayCalendarDate(now, timeZone);
 
-      const rows = await db.all<
-        TaskRow & {
-          title: string | null;
-          body: string;
-          updated_at: string;
-        }
-      >(
-        `SELECT t.*, c.title, c.body, c.updated_at
-         FROM tasks t
-         JOIN concepts c ON c.id = t.concept_id
-         ${where}
-         ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
-        params,
-      );
-
-      const effectiveRows = rows
+      const visibleEntries = allRows
         .filter((row) => !acl || canReadTask(acl, row.concept_id, row.project_id))
         .map((row) => {
           const live = leaseLive(row, now);
           const effectiveState: TaskStateName =
             row.state === "claimed" && !live ? "open" : row.state;
-          return { row, live, effectiveState };
-        })
-        .filter((item) => query.state === undefined || item.effectiveState === query.state)
-        .slice(0, limit);
+          const isReadOnlyTask =
+            bodyRedactor !== undefined &&
+            effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
+          const rawTags = JSON.parse(row.tags) as string[];
+          const tags = isReadOnlyTask
+            ? rawTags.map((tag) => bodyRedactor.redactText(tag))
+            : rawTags;
+          const title =
+            row.title !== null
+              ? isReadOnlyTask
+                ? bodyRedactor.redactText(row.title)
+                : row.title
+              : undefined;
+          const body = isReadOnlyTask
+            ? bodyRedactor.redactBody(row.body, row.concept_id)
+            : row.body;
+          const startDate = row.start_date ?? undefined;
+          const dueDate = row.due_at !== null ? extractCalendarDate(row.due_at) : undefined;
+          return {
+            id: row.concept_id,
+            row,
+            live,
+            effectiveState,
+            title,
+            body,
+            tags,
+            start_date: startDate,
+            due_date: dueDate,
+          };
+        });
 
-      if (effectiveRows.length === 0) return [];
+      const visibleById = new Map(visibleEntries.map((entry) => [entry.id, entry]));
+      const childrenByParent = new Map<string, (typeof visibleEntries)[number][]>();
+      const childStatesByParent = new Map<string, TaskStateName[]>();
+      const activeBlockersByTarget = new Map<string, { assignee?: string }[]>();
 
-      const ids = effectiveRows.map((item) => item.row.concept_id);
+      for (const entry of visibleEntries) {
+        if (entry.row.parent_id !== null && visibleById.has(entry.row.parent_id)) {
+          let kids = childrenByParent.get(entry.row.parent_id);
+          if (!kids) {
+            kids = [];
+            childrenByParent.set(entry.row.parent_id, kids);
+          }
+          kids.push(entry);
+
+          let states = childStatesByParent.get(entry.row.parent_id);
+          if (!states) {
+            states = [];
+            childStatesByParent.set(entry.row.parent_id, states);
+          }
+          states.push(entry.effectiveState);
+        }
+        if (entry.row.blocks !== null && !isFinished(entry.effectiveState)) {
+          let blockers = activeBlockersByTarget.get(entry.row.blocks);
+          if (!blockers) {
+            blockers = [];
+            activeBlockersByTarget.set(entry.row.blocks, blockers);
+          }
+          blockers.push(entry.row.assignee !== null ? { assignee: entry.row.assignee } : {});
+        }
+      }
+
+      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+      const matched: Array<{
+        entry: (typeof visibleEntries)[number];
+        schedule: ReturnType<typeof computeDerivedSchedule>;
+      }> = [];
+
+      for (const entry of visibleEntries) {
+        const { row, effectiveState } = entry;
+        if (query.project !== undefined && row.project_id !== query.project) continue;
+        if (query.kind !== undefined && row.kind !== query.kind) continue;
+        if (query.parent !== undefined && row.parent_id !== query.parent) continue;
+        if (query.blocks !== undefined && row.blocks !== query.blocks) continue;
+        if (query.state !== undefined && effectiveState !== query.state) continue;
+
+        const descendantDates = collectDescendantScheduleDates(entry.id, childrenByParent);
+        const schedule = computeDerivedSchedule({
+          ...(entry.start_date !== undefined ? { start_date: entry.start_date } : {}),
+          ...(entry.due_date !== undefined ? { due_date: entry.due_date } : {}),
+          state: effectiveState,
+          today,
+          descendantDates,
+        });
+        const blockedOnHuman = isTaskBlockedOnHuman(
+          {
+            state: effectiveState,
+            ...(row.assignee !== null ? { assignee: row.assignee } : {}),
+          },
+          activeBlockersByTarget.get(entry.id),
+        );
+        const matches = matchesTaskFilter(
+          {
+            id: entry.id,
+            ...(entry.title !== undefined ? { title: entry.title } : {}),
+            state: effectiveState,
+            ready: row.ready === 1,
+            ...(row.assignee !== null ? { assignee: row.assignee } : {}),
+            priority: row.priority,
+            tags: entry.tags,
+            ...(entry.due_date !== undefined ? { due_date: entry.due_date } : {}),
+            schedule,
+            blocked_on_human: blockedOnHuman,
+          },
+          query,
+        );
+        if (!matches) continue;
+        matched.push({ entry, schedule });
+        if (matched.length >= limit) break;
+      }
+
+      if (matched.length === 0) return [];
+
+      const ids = matched.map((m) => m.entry.id);
       const placeholders = ids.map(() => "?").join(", ");
-
       const depRows = await db.all<{ task_id: string; depends_on: string }>(
         `SELECT task_id, depends_on FROM task_deps WHERE task_id IN (${placeholders}) ORDER BY depends_on`,
         ids,
@@ -851,50 +1050,22 @@ export class TaskService {
         list.push(d.depends_on);
       }
 
-      const childRows = await db.all<{
-        concept_id: string;
-        project_id: string | null;
-        parent_id: string;
-        state: TaskStateName;
-        lease_until: string | null;
-      }>(
-        `SELECT concept_id, project_id, parent_id, state, lease_until FROM tasks WHERE parent_id IN (${placeholders})`,
-        ids,
-      );
-      const childStatesByParent = new Map<string, TaskStateName[]>();
-      for (const c of childRows) {
-        if (acl && !canReadTask(acl, c.concept_id, c.project_id)) continue;
-        let list = childStatesByParent.get(c.parent_id);
-        if (!list) {
-          list = [];
-          childStatesByParent.set(c.parent_id, list);
-        }
-        list.push(c.state === "claimed" && !leaseLive(c, now) ? "open" : c.state);
-      }
-
-      const bodyRedactor = acl ? await loadCurrentAclBodyRedactor(db, acl, visibility) : undefined;
-
-      return effectiveRows.map(({ row, live, effectiveState }) => {
-        const dependsOn = depsByTask.get(row.concept_id) ?? [];
-        const ready = row.ready === 1;
-        const isReadOnlyTask =
-          bodyRedactor !== undefined &&
-          effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
-        const body = isReadOnlyTask ? bodyRedactor.redactBody(row.body, row.concept_id) : row.body;
+      return matched.map(({ entry, schedule }) => {
+        const { row, live, effectiveState } = entry;
         const item: TaskListItem = {
-          id: row.concept_id,
-          body,
+          id: entry.id,
+          body: entry.body,
           state: effectiveState,
           kind: row.kind,
           created_by: row.created_by,
-          depends_on: dependsOn,
+          depends_on: depsByTask.get(entry.id) ?? [],
           priority: row.priority,
-          ready,
+          tags: entry.tags,
+          schedule,
+          ready: row.ready === 1,
           updated_at: row.updated_at,
         };
-        if (row.title !== null) {
-          item.title = isReadOnlyTask ? bodyRedactor.redactText(row.title) : row.title;
-        }
+        if (entry.title !== undefined) item.title = entry.title;
         if (row.assignee !== null) item.assignee = row.assignee;
         if (row.project_id !== null && (!visibility || visibility.canReadId(row.project_id))) {
           item.project = row.project_id;
@@ -905,16 +1076,148 @@ export class TaskService {
         if (row.blocks !== null && (!visibility || visibility.canReadId(row.blocks))) {
           item.blocks = row.blocks;
         }
+        if (entry.start_date !== undefined) item.start_date = entry.start_date;
         if (row.due_at !== null) item.due = row.due_at;
+        if (entry.due_date !== undefined) item.due_date = entry.due_date;
         if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
         if (live && row.lease_until !== null) item.lease_until = row.lease_until;
         if (row.result !== null) item.result = row.result;
-        const childStates = childStatesByParent.get(row.concept_id);
+        const childStates = childStatesByParent.get(entry.id);
         if (childStates) {
           const rollup = computeTaskRollup(childStates);
           if (rollup) item.children = rollup;
         }
         return item;
+      });
+    });
+  }
+
+  /** Builds a project planning roadmap strictly over ACL-visible tasks. */
+  async projectRoadmap(
+    input: ProjectRoadmapInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<ProjectRoadmapOutput> {
+    validateTaskFilterDates(input);
+    await expireExpiredLeases(this.#changes);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    return this.#changes.readOnly(async (db, now) => {
+      if (acl && !acl.canRead(input.project)) {
+        throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
+          id: input.project,
+        });
+      }
+      const projectRow = await db.get<{ concept_id: string; title: string | null }>(
+        `SELECT p.concept_id, c.title
+         FROM projects p
+         JOIN concepts c ON c.id = p.concept_id
+         WHERE p.concept_id = ?`,
+        [input.project],
+      );
+      if (!projectRow) {
+        throw new LoredeskError("NOT_FOUND", `Project ${input.project} does not exist`, {
+          id: input.project,
+        });
+      }
+
+      const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
+      const [timeZone, bodyRedactor, allRows] = await Promise.all([
+        loadDeskTimezone(db),
+        acl ? loadCurrentAclBodyRedactor(db, acl, visibility) : Promise.resolve(undefined),
+        db.all<
+          TaskRow & {
+            title: string | null;
+            tags: string;
+            updated_at: string;
+          }
+        >(
+          `SELECT t.*, c.title, c.tags, c.updated_at
+           FROM tasks t
+           JOIN concepts c ON c.id = t.concept_id
+           ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
+        ),
+      ]);
+      const today = todayCalendarDate(now, timeZone);
+
+      const isReadOnlyProject =
+        bodyRedactor !== undefined && acl !== null && acl.accessFor(input.project) === "read";
+      const projectTitle =
+        projectRow.title !== null
+          ? isReadOnlyProject
+            ? bodyRedactor.redactText(projectRow.title)
+            : projectRow.title
+          : input.project;
+
+      const visibleRows = allRows
+        .filter((row) => !acl || canReadTask(acl, row.concept_id, row.project_id))
+        .map((row) => {
+          const live = leaseLive(row, now);
+          const effectiveState: TaskStateName =
+            row.state === "claimed" && !live ? "open" : row.state;
+          return { row, live, effectiveState };
+        });
+
+      const activeBlockersByTarget = new Map<string, { assignee?: string }[]>();
+      for (const { row, effectiveState } of visibleRows) {
+        if (row.blocks !== null && !isFinished(effectiveState)) {
+          let list = activeBlockersByTarget.get(row.blocks);
+          if (!list) {
+            list = [];
+            activeBlockersByTarget.set(row.blocks, list);
+          }
+          list.push(row.assignee !== null ? { assignee: row.assignee } : {});
+        }
+      }
+
+      const projectTasks: RoadmapTaskInput[] = [];
+      for (const { row, live, effectiveState } of visibleRows) {
+        if (row.project_id !== input.project) continue;
+        const isReadOnlyTask =
+          bodyRedactor !== undefined &&
+          effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
+        const rawTags = JSON.parse(row.tags) as string[];
+        const tags = isReadOnlyTask ? rawTags.map((tag) => bodyRedactor.redactText(tag)) : rawTags;
+        const title =
+          row.title !== null
+            ? isReadOnlyTask
+              ? bodyRedactor.redactText(row.title)
+              : row.title
+            : undefined;
+        const startDate = row.start_date ?? undefined;
+        const dueDate = row.due_at !== null ? extractCalendarDate(row.due_at) : undefined;
+        const blockedOnHuman = isTaskBlockedOnHuman(
+          {
+            state: effectiveState,
+            ...(row.assignee !== null ? { assignee: row.assignee } : {}),
+          },
+          activeBlockersByTarget.get(row.concept_id),
+        );
+        const node: RoadmapTaskInput = {
+          id: row.concept_id,
+          kind: row.kind,
+          state: effectiveState,
+          ready: row.ready === 1,
+          priority: row.priority,
+          tags,
+          blocked_on_human: blockedOnHuman,
+        };
+        if (title !== undefined) node.title = title;
+        if (row.assignee !== null) node.assignee = row.assignee;
+        if (live && row.lease_owner !== null) node.lease_owner = row.lease_owner;
+        if (live && row.lease_until !== null) node.lease_until = row.lease_until;
+        if (row.parent_id !== null && (!visibility || visibility.canReadId(row.parent_id))) {
+          node.parent = row.parent_id;
+        }
+        if (startDate !== undefined) node.start_date = startDate;
+        if (dueDate !== undefined) node.due_date = dueDate;
+        projectTasks.push(node);
+      }
+
+      return buildProjectRoadmap({
+        projectId: input.project,
+        projectTitle,
+        today,
+        tasks: projectTasks,
+        filters: input,
       });
     });
   }
@@ -1114,7 +1417,19 @@ export class TaskService {
     };
     if (completedTask.assignee !== undefined) nextTask.assignee = completedTask.assignee;
     if (completedTask.project !== undefined) nextTask.project = completedTask.project;
+    const nextDueDate = nextDue !== undefined ? extractCalendarDate(nextDue) : undefined;
     if (nextDue !== undefined) nextTask.due = nextDue;
+    if (nextDueDate !== undefined) nextTask.due_date = nextDueDate;
+    if (completedTask.start_date !== undefined) {
+      const prevDueDate = completedTask.due_date ?? extractCalendarDate(completedTask.due);
+      if (prevDueDate !== undefined && nextDueDate !== undefined) {
+        const dayDeltaMs = diffCalendarDays(prevDueDate, nextDueDate) * 86_400_000;
+        const shiftedStart = shiftTaskTime(completedTask.start_date, dayDeltaMs);
+        if (shiftedStart !== undefined) nextTask.start_date = shiftedStart;
+      } else if (nextDueDate === undefined || completedTask.start_date <= nextDueDate) {
+        nextTask.start_date = completedTask.start_date;
+      }
+    }
     if (nextRemindAt !== undefined) nextTask.remind_at = nextRemindAt;
 
     const nextState: ConceptState = {

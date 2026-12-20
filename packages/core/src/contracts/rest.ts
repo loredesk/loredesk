@@ -32,10 +32,14 @@ import {
   FieldChangeSchema,
   HistoryEntrySchema,
   ProjectListOutputSchema,
+  ProjectRoadmapEpicSchema,
+  ProjectRoadmapInputSchema,
+  ProjectRoadmapOutputSchema,
   ProjectSummarySchema,
   ProjectTaskCountsSchema,
   RevertOutputSchema,
   RevertToolInputSchema,
+  RoadmapItemSchema,
   SleepApproveOutputSchema,
   SleepApproveSafeOutputSchema,
   SleepBriefOutputSchema,
@@ -57,6 +61,9 @@ export const RestWriteBodySchema = WriteInputSchema.omit({ id: true });
 
 /** PATCH /api/v1/tasks/{id} request body (id comes from URL path). */
 export const RestTaskUpdateBodySchema = TaskUpdateInputSchema.omit({ id: true });
+
+/** GET /api/v1/projects/{id}/roadmap query params (project id comes from URL path). */
+export const RestProjectRoadmapQuerySchema = ProjectRoadmapInputSchema.omit({ project: true });
 
 /** POST /api/v1/changes/{target}/revert request body (target comes from URL path). */
 export const RevertInputSchema = RevertToolInputSchema.omit({ target: true });
@@ -149,9 +156,13 @@ export {
   EventItemSchema,
   FieldChangeSchema,
   HistoryEntrySchema,
+  ProjectRoadmapEpicSchema,
+  ProjectRoadmapInputSchema,
+  ProjectRoadmapOutputSchema,
   ProjectSummarySchema,
   ProjectTaskCountsSchema,
   RevertOutputSchema,
+  RoadmapItemSchema,
   SleepApproveOutputSchema,
   SleepApproveSafeOutputSchema,
   SleepBriefOutputSchema,
@@ -500,6 +511,9 @@ export type GraphHeatOutput = z.infer<typeof GraphHeatOutputSchema>;
 
 export type RestWriteBody = z.infer<typeof RestWriteBodySchema>;
 export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;
+export type RestProjectRoadmapQuery = z.infer<typeof RestProjectRoadmapQuerySchema>;
+export type ProjectRoadmapInput = z.infer<typeof ProjectRoadmapInputSchema>;
+export type ProjectRoadmapOutputContract = z.infer<typeof ProjectRoadmapOutputSchema>;
 export type RestSleepApplyBody = z.infer<typeof RestSleepApplyBodySchema>;
 export type RestSleepEndBody = z.infer<typeof RestSleepEndBodySchema>;
 export type RestSleepPatchBody = z.infer<typeof RestSleepPatchBodySchema>;

@@ -463,6 +463,33 @@ export function IconClose({ size = 16, class: cls }: IconProps) {
   );
 }
 
+export function IconChevronsVertical({
+  size = 16,
+  collapsed = false,
+  class: cls,
+}: IconProps & { collapsed?: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      {collapsed ? (
+        <path d="M5 6.5L8 3.5l3 3M5 9.5L8 12.5l3-3" />
+      ) : (
+        <path d="M5 3.8L8 6.8l3-3M5 12.2L8 9.2l3 3" />
+      )}
+    </svg>
+  );
+}
+
 export function IconCheck({ size = 16, class: cls }: IconProps) {
   return (
     <svg

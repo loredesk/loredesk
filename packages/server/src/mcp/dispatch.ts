@@ -60,6 +60,10 @@ export async function callPublicReadTool(
       const projects = await desk.publicRead.listProjects();
       return { projects };
     }
+    case "project_roadmap": {
+      const input = TOOL_CONTRACTS.project_roadmap.input.parse(args);
+      return desk.publicRead.projectRoadmap(stripUndefined(input));
+    }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
       const tasks = await desk.publicRead.listTasks(stripUndefined(input));
@@ -97,6 +101,7 @@ const READ_ONLY_MCP_TOOLS: ReadonlySet<ToolName> = new Set([
   "read",
   "concept_list",
   "project_list",
+  "project_roadmap",
   "task_list",
   "inbox",
   "history",
@@ -221,6 +226,10 @@ export async function callTool(
     case "project_create": {
       const input = TOOL_CONTRACTS.project_create.input.parse(args);
       return desk.projects.projectCreate(actor, stripUndefined(input), { acl });
+    }
+    case "project_roadmap": {
+      const input = TOOL_CONTRACTS.project_roadmap.input.parse(args);
+      return desk.tasks.projectRoadmap(stripUndefined(input), { acl });
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);

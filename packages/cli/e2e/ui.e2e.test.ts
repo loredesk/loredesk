@@ -868,6 +868,272 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
   }, 60_000);
 
+  it("supports Projects planning: collapse all + persistence, filters, inline date editor, Roadmap view, and mobile/desktop visual invariants", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-planning-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "planning.db");
+
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const postJson = async <T>(path: string, body: unknown): Promise<T> => {
+      const res = await fetch(`${server.url}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-loredesk-actor": "human:patryk",
+        },
+        body: JSON.stringify(body),
+      });
+      expect(res.ok, `POST ${path} failed (${res.status})`).toBe(true);
+      return (await res.json()) as T;
+    };
+
+    await postJson("/api/v1/projects", {
+      slug: "om-data-plane",
+      title: "OM Data Plane",
+      goal: "Unified data plane planning project.",
+      kinds: ["epic", "story", "task"],
+    });
+
+    const ep1 = await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Ingestion & Connector Pipeline",
+      body: "Explicit epic range",
+      project: "projects/om-data-plane",
+      kind: "epic",
+      priority: 0,
+      tags: ["ingestion"],
+      start_date: "2026-12-08",
+      due_date: "2026-12-28",
+    });
+    const ep2 = await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Tenant Isolation & ACL",
+      body: "Derived epic range from child tasks",
+      project: "projects/om-data-plane",
+      kind: "epic",
+      priority: 1,
+      tags: ["security"],
+    });
+
+    const overdueTask = await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Approve Shopify OAuth scopes",
+      body: "Needs human approval",
+      project: "projects/om-data-plane",
+      kind: "task",
+      parent: ep1.id,
+      assignee: "human:patryk",
+      priority: 0,
+      tags: ["security", "ingestion"],
+      due_date: "2025-01-15",
+    });
+    await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Backfill worker checkpointing",
+      body: "Scheduled range task",
+      project: "projects/om-data-plane",
+      kind: "task",
+      parent: ep1.id,
+      assignee: "agent:kowal",
+      priority: 1,
+      tags: ["ingestion"],
+      start_date: "2026-12-15",
+      due_date: "2026-12-26",
+    });
+    await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Row-level tenant migration",
+      body: "Derived child schedule",
+      project: "projects/om-data-plane",
+      kind: "task",
+      parent: ep2.id,
+      assignee: "agent:kowal",
+      priority: 1,
+      tags: ["security"],
+      start_date: "2026-12-14",
+      due_date: "2027-01-05",
+    });
+    const unscheduledTask = await postJson<{ id: string }>("/api/v1/tasks", {
+      title: "Cold-storage archival retention policy",
+      body: "No dates yet",
+      project: "projects/om-data-plane",
+      kind: "task",
+      parent: ep2.id,
+      assignee: "agent:probierz",
+      priority: 3,
+      tags: ["ops"],
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/projects/om-data-plane`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("project-filter-bar").waitFor({ state: "visible" });
+    await page.getByTestId(`tree-task-${overdueTask.id}`).waitFor({ state: "visible" });
+
+    // 1. Collapse all / Expand all + localStorage persistence + [ / ] shortcuts
+    await page.getByTestId("project-collapse-all-btn").click();
+    expect(await page.getByTestId("project-collapse-all-btn").innerText()).toContain("Expand all");
+    expect(await page.getByTestId(`tree-task-${overdueTask.id}`).isVisible()).toBe(false);
+    const storedCollapse = await getBrowserStorageItem(
+      page,
+      "localStorage",
+      "loredesk:project-collapse:projects/om-data-plane",
+    );
+    expect(storedCollapse).toContain(ep1.id);
+
+    // 2. Active filter temporarily auto-expands matching epics and restores collapsed state on Clear filters
+    await page.getByTestId("project-filter-overdue").click();
+    await page.getByTestId(`tree-task-${overdueTask.id}`).waitFor({ state: "visible" });
+    expect(await page.getByTestId("project-filter-summary").innerText()).toContain(
+      "Showing 1 of 4 tasks across 1 epic",
+    );
+    await page.getByTestId("project-filter-clear").click();
+    expect(await page.getByTestId(`tree-task-${overdueTask.id}`).isVisible()).toBe(false);
+
+    // Keyboard shortcut ']' expands all
+    await page.keyboard.press("]");
+    await page.getByTestId(`tree-task-${unscheduledTask.id}`).waitFor({ state: "visible" });
+
+    // 3. Inline date editor validation + PATCH save
+    await page.getByTestId(`date-chip-${unscheduledTask.id}`).click();
+    await page.getByTestId(`date-popover-${unscheduledTask.id}`).waitFor({ state: "visible" });
+    await page.getByTestId("date-editor-start").fill("2026-12-28");
+    await page.getByTestId("date-editor-due").fill("2026-12-20");
+    await page.getByTestId("date-editor-save").click();
+    await page.getByTestId("date-editor-error").waitFor({ state: "visible" });
+    expect(await page.getByTestId("date-editor-error").innerText()).toContain(
+      "Start date must be on or before due date",
+    );
+
+    const patchPromise = page.waitForResponse(
+      (res) => res.request().method() === "PATCH" && res.url().includes("/api/v1/tasks/"),
+    );
+    await page.getByTestId("date-editor-start").fill("2026-12-22");
+    await page.getByTestId("date-editor-due").fill("2026-12-30");
+    await page.getByTestId("date-editor-save").click();
+    const patchRes = await patchPromise;
+    expect(patchRes.ok()).toBe(true);
+    await page
+      .getByTestId(`date-chip-${unscheduledTask.id}`)
+      .filter({ hasText: "Dec 22 → Dec 30" })
+      .waitFor({ state: "visible" });
+
+    // Clear dates back so Unscheduled tray is exercised in Roadmap view
+    await page.getByTestId(`date-chip-${unscheduledTask.id}`).click();
+    await page.getByTestId("date-editor-clear").click();
+    await page
+      .getByTestId(`date-chip-${unscheduledTask.id}`)
+      .filter({ hasText: "+ Date" })
+      .waitFor({ state: "visible" });
+
+    // 4. Switch to Roadmap view (?view=roadmap), verify zoom, Today, and Unscheduled tray
+    await page.getByTestId("project-view-roadmap").click();
+    await page.getByTestId("project-roadmap-view").waitFor({ state: "visible" });
+    expect(page.url()).toContain("view=roadmap");
+    await page.getByTestId("roadmap-desktop-shell").waitFor({ state: "visible" });
+    await page.getByTestId("roadmap-summary-strip").waitFor({ state: "visible" });
+    await page.getByTestId("roadmap-unscheduled-card").waitFor({ state: "visible" });
+    expect(await page.getByTestId("roadmap-unscheduled-card").innerText()).toContain(
+      "Cold-storage archival retention policy",
+    );
+    await page.getByTestId("roadmap-zoom-months").click();
+    await page.getByTestId("roadmap-zoom-quarters").click();
+    await page.getByTestId("roadmap-zoom-weeks").click();
+
+    // Verify 0 box-shadow & 0 gradients across the project detail page
+    const visualAudit = await page.evaluate(() => {
+      type DomEl = {
+        querySelector: (s: string) => DomEl | null;
+        querySelectorAll: (s: string) => Iterable<DomEl>;
+      };
+      const g = globalThis as unknown as {
+        document: DomEl;
+        getComputedStyle: (el: DomEl) => { boxShadow: string; backgroundImage: string };
+      };
+      const root = g.document.querySelector(".project-detail-page");
+      if (!root) return { shadowCount: -1, gradientCount: -1 };
+      let shadowCount = 0;
+      let gradientCount = 0;
+      for (const el of [root, ...root.querySelectorAll("*")]) {
+        const cs = g.getComputedStyle(el);
+        if (cs.boxShadow && cs.boxShadow !== "none") shadowCount += 1;
+        if (cs.backgroundImage && /gradient\(/i.test(cs.backgroundImage)) gradientCount += 1;
+      }
+      return { shadowCount, gradientCount };
+    });
+    expect(visualAudit).toEqual({ shadowCount: 0, gradientCount: 0 });
+
+    // 5. Mobile 390x844 check (Roadmap + Tree): zero horizontal overflow and >= 44px touch targets
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByTestId("roadmap-mobile-list").waitFor({ state: "visible" });
+    const mobileRoadmapOverflow = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { documentElement: { scrollWidth: number } };
+        innerWidth: number;
+      };
+      return g.document.documentElement.scrollWidth <= g.innerWidth;
+    });
+    expect(mobileRoadmapOverflow).toBe(true);
+
+    await page.getByTestId("project-view-tree").click();
+    await page.getByTestId(`tree-epic-${ep1.id}`).waitFor({ state: "visible" });
+    const mobileTreeAudit = await page.evaluate(() => {
+      type DomRectEl = {
+        tagName: string;
+        className: string;
+        getBoundingClientRect: () => { width: number; height: number };
+      };
+      const g = globalThis as unknown as {
+        document: {
+          documentElement: { scrollWidth: number };
+          querySelectorAll: (s: string) => Iterable<DomRectEl>;
+        };
+        innerWidth: number;
+      };
+      const noOverflow = g.document.documentElement.scrollWidth <= g.innerWidth;
+      const smallControls: string[] = [];
+      const selectors = [
+        ".project-detail-page .btn",
+        ".project-detail-page .segmented-item",
+        ".project-detail-page .filter-input",
+        ".project-detail-page .filter-select",
+        ".project-detail-page .filter-pill",
+        ".project-detail-page .tree-toggle",
+        ".project-detail-page button.date-chip",
+      ];
+      for (const el of g.document.querySelectorAll(selectors.join(", "))) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (rect.height < 43.5) {
+          smallControls.push(`${el.tagName}.${el.className}: ${rect.height.toFixed(1)}px`);
+        }
+      }
+      return { noOverflow, smallControls };
+    });
+    expect(mobileTreeAudit).toEqual({ noOverflow: true, smallControls: [] });
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 60_000);
+
   it("delivers Fast Mobile Inbox (390x844) with 1-tap Approve+Undo, inline Answer, /inbox deep-link hoisting, and 1440x900 desktop rail", async () => {
     if (!packed || !browser) {
       throw new Error("Expected packed CLI and browser to be initialized in beforeAll");

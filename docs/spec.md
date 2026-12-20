@@ -170,8 +170,8 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 - **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
-  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
-  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - scratchpad content (`scratch` table);
     - inbox items and private task chatter (`GET /api/v1/inbox`, MCP `inbox`, `task.commented`, `lease.expired`, `task.due`, `task.remind`, `task.recurred`, `scratch.*`, `inbox.*`, `sleep.*`, and any non-allow-listed event kinds are excluded);
@@ -187,7 +187,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
     - host config or paths: `GET /api/v1/health` never returns a filesystem `db` path in any mode (`local`, `token`, or `public-read`, anonymous or authenticated), returning `{ ok: true, desk_id, auth }` with an opaque random `desk_id` instead.
   - **Side-effect free anonymous reads:** anonymous REST and MCP requests in `public-read` mode never write to SQLite (no lease-expiry persistence, no actor auto-creation, no write transactions). Expired task leases are computed on read as `open` without mutating stored state; token-authenticated requests continue to persist lease expiry as usual.
   - **Anonymous rate limiting:** in-memory fixed-window limit per client IP on `/api/v1/*` (excluding `GET /api/v1/health`), `/mcp`, `/p/*` (including `/p`, `/p/`, and `/p/og-image.png`), `/sitemap.xml`, and `/robots.txt` for anonymous requests only. Defaults to `600` requests/minute (`--public-rate-limit` / `LOREDESK_PUBLIC_RATE_LIMIT`; `0` disables). Exceeding the limit returns HTTP `429` `{ "error": { "code": "RATE_LIMITED", "message": "..." } }` with a `Retry-After` header. Requests with a valid Bearer token, `GET /api/v1/health`, and static UI assets are never rate-limited. By default, forwarding headers are ignored and buckets are keyed by the direct socket IP. Passing `--trust-proxy` (`LOREDESK_TRUST_PROXY=1`, off by default) keys anonymous rate-limit buckets using `CF-Connecting-IP` first (if a valid IPv4/IPv6), then the left-most valid IP entry of `X-Forwarded-For`, falling back to the socket IP (invalid entries are skipped). **Warning:** enable `--trust-proxy` only behind a trusted reverse proxy or tunnel that sets or overwrites `CF-Connecting-IP` / `X-Forwarded-For`; otherwise clients can spoof IPs to bypass the rate limit. In `local` mode, proxy headers remain rejected regardless of `--trust-proxy`.
-  - **Path-prefix ACL for anonymous visitors:** anonymous `public-read` visitors can optionally be restricted via path-prefix ACL rules on the reserved principal `agent:anonymous` (`loredesk acl set agent:anonymous '' none`, `loredesk acl set agent:anonymous docs/ read`, etc.). Anonymous ACL activates only when `agent:anonymous` has at least one `none` rule (fast path when absent or without `none` rules, keeping behaviour byte-for-byte unchanged) and is loaded read-only per request. Hidden concepts (including tasks hidden via D3 task-project inheritance evaluated on the exposed published fallback revision when a pending draft exists) behave identically to draft-only / nonexistent concepts across every anonymous read path (`orient`, `search`, `read`, `concept_list`, `project_list`, `task_list`, `changes`, `events`, `history`, `diff`, `graph`, `/p`, `/p/<id>`, and `/sitemap.xml`), with filter-before-limit/pagination, prefix-only target visibility on outgoing `links`, `task.refs`, and full text/Markdown content redaction (links, wiki-links, autolinks, images, reference definitions, code, and plain full ids). On visible tasks, `ready` stays derived from visible `depends_on` so hidden dependencies never leak. `agent:anonymous` is auto-created (with `token_hash = NULL`) on `loredesk acl set`, can never hold a token or role (token issuance and role grants fail with `INVALID_INPUT`, and token lookup never resolves to it), and is hidden from `actors` listings (`loredesk actor list`, `GET /api/v1/actors`, MCP `actors`) while its rules remain visible via `loredesk acl list` and `GET /api/v1/acl` for `human:*` callers. At server start in `public-read` mode, if `agent:anonymous` has read-restrictive (`none`) rules Loredesk prints an informational line on stderr; if other actors have restrictive (`none`/`read`) ACL rules while `agent:anonymous` has no `none` rules, Loredesk prints a warning on stderr noting that anonymous visitors bypass ACL and can be restricted with `loredesk acl set agent:anonymous ...`.
+  - **Path-prefix ACL for anonymous visitors:** anonymous `public-read` visitors can optionally be restricted via path-prefix ACL rules on the reserved principal `agent:anonymous` (`loredesk acl set agent:anonymous '' none`, `loredesk acl set agent:anonymous docs/ read`, etc.). Anonymous ACL activates only when `agent:anonymous` has at least one `none` rule (fast path when absent or without `none` rules, keeping behaviour byte-for-byte unchanged) and is loaded read-only per request. Hidden concepts (including tasks hidden via D3 task-project inheritance evaluated on the exposed published fallback revision when a pending draft exists) behave identically to draft-only / nonexistent concepts across every anonymous read path (`orient`, `search`, `read`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `changes`, `events`, `history`, `diff`, `graph`, `/p`, `/p/<id>`, and `/sitemap.xml`), with filter-before-limit/pagination, prefix-only target visibility on outgoing `links`, `task.refs`, and full text/Markdown content redaction (links, wiki-links, autolinks, images, reference definitions, code, and plain full ids). On visible tasks, `ready` stays derived from visible `depends_on` so hidden dependencies never leak. `agent:anonymous` is auto-created (with `token_hash = NULL`) on `loredesk acl set`, can never hold a token or role (token issuance and role grants fail with `INVALID_INPUT`, and token lookup never resolves to it), and is hidden from `actors` listings (`loredesk actor list`, `GET /api/v1/actors`, MCP `actors`) while its rules remain visible via `loredesk acl list` and `GET /api/v1/acl` for `human:*` callers. At server start in `public-read` mode, if `agent:anonymous` has read-restrictive (`none`) rules Loredesk prints an informational line on stderr; if other actors have restrictive (`none`/`read`) ACL rules while `agent:anonymous` has no `none` rules, Loredesk prints a warning on stderr noting that anonymous visitors bypass ACL and can be restricted with `loredesk acl set agent:anonymous ...`.
   - **Web UI:** when `/api/v1/health` reports `auth: "public-read"` and no token is stored in `sessionStorage`, the web UI renders the desk read-only without forcing a login screen, hides all write controls and draft toggles, and shows a discreet `"Read-only public desk"` banner with a `"Sign in"` action to enter an actor token. Once signed in with a Bearer token, the UI works identically to `token` mode.
 
 #### Public pages
@@ -788,13 +788,13 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Twenty-two tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+Twenty-three tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
 
 During MCP initialization, the server returns `instructions` in the `initialize` result for both Streamable HTTP (`/mcp`) and stdio (including embedded and proxy modes), telling agents to start every session with `orient` (workspace context, open tasks, inbox cursor), call `task_claim` before working on a task and keep it updated with `task_update`, and ask a human a question by creating a blocking task with `task_create` assigned to the human and picking up the answer from `inbox`.
 
 `read`, `search`, and `export` also accept `as_of?: string` (change id like `c-193`, a tag, or an ISO date) to read history.
 
-All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_IN_PROGRESS` (HTTP `409`), `SLEEP_NOT_RUNNING`, `SLEEPER_NOT_CONFIGURED` (HTTP `422`), `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `PAYLOAD_TOO_LARGE` (HTTP `413`), `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
+All tools return JSON. Errors are returned as `{ "error": { "code": "...", "message": "..." } }`. Documented domain error codes: `NOT_FOUND`, `VERSION_CONFLICT`, `CONFLICT`, `LAST_ADMIN`, `EMBEDDINGS_NOT_CONFIGURED`, `LEASE_HELD`, `INVALID_TRANSITION`, `RESERVED_ID`, `INVALID_ID`, `INVALID_ARGUMENT`, `INVALID_INPUT`, `UNAUTHORIZED`, `FORBIDDEN`, `PUBLIC_READ_ONLY`, `RATE_LIMITED`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `SLEEP_RUNNING`, `SLEEP_IN_PROGRESS` (HTTP `409`), `SLEEP_NOT_RUNNING`, `SLEEPER_NOT_CONFIGURED` (HTTP `422`), `NOT_SLEEPER`, `NOTHING_TO_DO`, `SCRATCH_QUOTA`, `SCRATCH_NOT_ENABLED`, `PAYLOAD_TOO_LARGE` (HTTP `413`), `INVALID_KIND`, `INVALID_SCHEDULE` (HTTP `400`), `CYCLE_DETECTED`, `NOT_READY`. Per-op rejection codes inside `sleep_apply` responses: `OP_LIMIT`, `DRAFT_PROTECTED`, `HUMAN_PROTECTED`, `SCRATCH_NOT_ENABLED`, `NOT_FOUND`, `FORBIDDEN`, `INVALID_INPUT`, `VERSION_CONFLICT`.
 
 ### `orient`
 
@@ -984,24 +984,81 @@ List all projects with live task counts by state (finalising expired leases firs
 { id: "projects/<slug>"; version: 1 }
 ```
 
+### `project_roadmap`
+
+Return a project planning roadmap with epic schedules (`explicit` vs `derived` rollup from visible descendants), progress (`percent_done`), blockers, overdue counts, timeline window, and unscheduled tasks. Supports the same planning filters as `task_list`.
+
+```ts
+// input
+{ project: string;                            // projects/<slug>
+  status?: "ready" | "in_progress" | "blocked_human" | "waiting" | "done"
+         | "open" | "claimed" | "blocked" | "cancelled";
+  assignee?: string;                          // exact actor id or prefix 'human:' | 'agent:'
+  priority?: 0 | 1 | 2 | 3;
+  tag?: string;
+  q?: string;                                 // case-insensitive match on id, title, assignee, tags
+  overdue?: boolean;
+  has_due_date?: boolean;
+  due_before?: string;                        // YYYY-MM-DD (inclusive)
+  due_after?: string }                        // YYYY-MM-DD (inclusive)
+// output
+{ project_id: string; title: string; today: string;
+  window: { start_date: string | null; end_date: string | null };
+  summary: { total_tasks: number; scheduled_count: number; unscheduled_count: number;
+             overdue_count: number; due_today_count: number; blocked_on_human_count: number };
+  epics: { id: string; title: string; kind: string; state: TaskStateName;
+           assignee?: string; priority: 0 | 1 | 2 | 3; tags: string[];
+           percent_done: number; blocked_on_human_count: number; overdue_count: number;
+           start_date?: string; due_date?: string;
+           effective_start_date?: string; effective_due_date?: string;
+           schedule_source: "explicit" | "derived" | "none";
+           children: RoadmapItem[] }[];
+  unscheduled: RoadmapItem[] }
+```
+
+ACL & `public-read` isolation: hidden, restricted, or draft-only subtasks are excluded before computing derived epic ranges (`effective_start_date` / `effective_due_date`), `window`, `summary`, `percent_done`, `overdue_count`, and `blocked_on_human_count`. `is_milestone` is `true` on items with a `due_date` and no `start_date`.
+
+Errors: `NOT_FOUND`, `INVALID_SCHEDULE`, `INVALID_INPUT`.
+
 ### `task_list`
 
 List tasks with optional filters (finalising expired leases first) so a human's agent or coordinator can inspect tasks beyond its own `inbox`.
 
 ```ts
 // input
-{ project?: string; assignee?: string;
+{ project?: string;
+  assignee?: string;                          // exact actor id or prefix 'human:' | 'agent:'
   state?: "open" | "claimed" | "blocked" | "done" | "cancelled";
+  status?: "ready" | "in_progress" | "blocked_human" | "waiting" | "done"
+         | "open" | "claimed" | "blocked" | "cancelled";
+  priority?: 0 | 1 | 2 | 3;
+  tag?: string;
+  q?: string;                                 // case-insensitive match on id, title, assignee, tags
+  overdue?: boolean;
+  has_due_date?: boolean;
+  due_before?: string;                        // YYYY-MM-DD (inclusive)
+  due_after?: string;                         // YYYY-MM-DD (inclusive)
   kind?: string; parent?: string; blocks?: string;
   limit?: number /* default 100, max 500 */ }
 // output
 { tasks: { id: string; title?: string; body: string; state: TaskStateName;
            kind: string; assignee?: string; created_by: string;
            project?: string; parent?: string; blocks?: string;
-           depends_on: string[]; priority: 0 | 1 | 2 | 3; due?: string;
+           depends_on: string[]; priority: 0 | 1 | 2 | 3;
+           start_date?: string; due?: string; due_date?: string;
+           tags: string[];
+           schedule?: { effective_start_date?: string; effective_due_date?: string;
+                        schedule_source: "explicit" | "derived" | "none";
+                        is_overdue: boolean; is_due_today: boolean; days_overdue?: number };
            ready: boolean; lease_owner?: string; lease_until?: string;
            result?: string; updated_at: string; children?: TaskRollup }[] }
 ```
+
+**Task schedules (`start_date` / `due_date`) & rollup:**
+- Both `start_date` and `due_date` are strict ISO calendar dates (`YYYY-MM-DD`, validated against real calendar dates). When both are set, `start_date <= due_date` is enforced (`400 INVALID_SCHEDULE` otherwise).
+- Backward compatibility with `due`: setting `due_date` stores `due_date` and keeps `due` in sync (`due = due_date`); setting `due` (date-only or ISO timestamp) derives `due_date = YYYY-MM-DD` when valid. Providing both `due` and `due_date` with mismatched calendar dates fails with `INVALID_SCHEDULE`.
+- Overdue & due-today: evaluated against `today` in the desk timezone (`desk.timezone`, UTC fallback). `done` and `cancelled` tasks are never overdue or due today; `days_overdue` is present (`> 0`) only when `is_overdue` is `true`.
+- Derived rollup: when a parent task/epic has no own `start_date`/`due_date` and at least one **ACL-visible** descendant has dates, `schedule.schedule_source` is `"derived"` with `effective_start_date = min(descendant dates)` and `effective_due_date = max(descendant dates)`. Own dates always take precedence (`schedule_source: "explicit"`).
 
 ### `task_create`
 
@@ -1015,14 +1072,18 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   depends_on?: string[];                  // must be done before this one is ready
   blocks?: string;                        // my task that waits for this one
   refs?: { type: string; url?: string; name?: string }[];  // PR, branch, commit, doc…
-  priority?: 0 | 1 | 2 | 3; due?: string; tags?: string[];
+  priority?: 0 | 1 | 2 | 3;
+  start_date?: string;                    // ISO calendar date YYYY-MM-DD
+  due?: string;                           // ISO 8601 date or timestamp (legacy alias)
+  due_date?: string;                      // ISO calendar date YYYY-MM-DD (synced with due)
+  tags?: string[];
   remind_at?: string;                     // ISO 8601 date (00:00 UTC) or timestamp
   recur?: string }                        // RRULE subset; requires valid due or remind_at
 // output
 { id: string; state: "open"; ready: boolean; blocked_parent?: string }
 ```
 
-Errors: `INVALID_INPUT`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
+Errors: `INVALID_INPUT`, `INVALID_KIND`, `INVALID_SCHEDULE`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 **Hierarchy vs dependencies vs blocking** – three different relations, on purpose:
 
@@ -1061,15 +1122,19 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
   depends_on_add?: string[]; depends_on_remove?: string[];
   refs_add?: { type: string; url?: string; name?: string }[];
   extend_lease_seconds?: number;
+  start_date?: string | null;              // ISO calendar date YYYY-MM-DD, or null to clear
+  due_date?: string | null;                // ISO calendar date YYYY-MM-DD (synced with due), or null to clear
+  priority?: 0 | 1 | 2 | 3;
+  tags_add?: string[]; tags_remove?: string[];
   remind_at?: string | null;               // ISO 8601 date (00:00 UTC) or timestamp, or null to clear
   recur?: string | null }                  // RRULE subset (requires valid due or remind_at), or null to turn off
 // output
 { id: string; state: string; unblocked_parent?: string }
 ```
 
-Transitioning to `done` requires the task to be `claimed` (`open` parents still auto-complete when all their children finish; a `claimed` parent with a live lease stays `claimed` until the lease holder finishes it, explicitly releases or reassigns it back to `open`, or its lease expires and triggers auto-completion). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done`, `cancelled`, reassigned, or have `remind_at`/`recur` edited (`NOT_ASSIGNED_TO_YOU`). Reassignment and `remind_at`/`recur` edits are allowed by the current assignee or by any actor on an unassigned task, are rejected on `done`/`cancelled` tasks (`INVALID_TRANSITION`) and while another actor holds a live lease (`LEASE_HELD`), and reassignment releases the caller's own live lease back to `open` when reassigning a claimed task to another actor. `due` cannot be changed via `task_update` (passing `due` to MCP `task_update` or `PATCH /api/v1/tasks/{id}` fails with `INVALID_INPUT`). Changing `remind_at` clears `task_time:remind:<id>` in the same transaction so the reminder fires again when the new time is reached (or on the next scheduler tick if already in the past).
+Transitioning to `done` requires the task to be `claimed` (`open` parents still auto-complete when all their children finish; a `claimed` parent with a live lease stays `claimed` until the lease holder finishes it, explicitly releases or reassigns it back to `open`, or its lease expires and triggers auto-completion). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done`, `cancelled`, reassigned, or have `remind_at`/`recur` edited (`NOT_ASSIGNED_TO_YOU`). Reassignment and `remind_at`/`recur` edits are allowed by the current assignee or by any actor on an unassigned task, are rejected on `done`/`cancelled` tasks (`INVALID_TRANSITION`) and while another actor holds a live lease (`LEASE_HELD`), and reassignment releases the caller's own live lease back to `open` when reassigning a claimed task to another actor. Schedule dates (`start_date` and `due_date`), `priority`, `tags_add`, and `tags_remove` can be updated via `task_update`; setting `due_date` updates `due` and resets `task_time:due:<id>`, passing `null` clears the date (clearing `due_date` on a recurring task without `remind_at` fails with `INVALID_INPUT`), and `start_date > due_date` fails with `INVALID_SCHEDULE`. Raw `due` cannot be changed via `task_update` (passing `due` to MCP `task_update` or `PATCH /api/v1/tasks/{id}` fails with `INVALID_INPUT`). Changing `remind_at` clears `task_time:remind:<id>` in the same transaction so the reminder fires again when the new time is reached (or on the next scheduler tick if already in the past).
 
-Errors: `INVALID_INPUT`, `INVALID_TRANSITION`, `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
+Errors: `INVALID_INPUT`, `INVALID_SCHEDULE`, `INVALID_TRANSITION`, `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `INVALID_KIND`, `CYCLE_DETECTED`, `NOT_FOUND`.
 
 ### `inbox`
 
@@ -1496,10 +1561,11 @@ The same operations over HTTP for your own runtime or scripts.
 | `PUT` | `/api/v1/concepts/{id}` | `write` (`If-Match: <version>`) |
 | `GET` | `/api/v1/projects` | `project_list` (with task counts by state) |
 | `POST` | `/api/v1/projects` | `project_create` |
-| `GET` | `/api/v1/tasks?project=&assignee=&state=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry) |
-| `POST` | `/api/v1/tasks` | `task_create` |
+| `GET` | `/api/v1/projects/{id}/roadmap?status=&assignee=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=` | `project_roadmap` (`{id}` accepts `projects/<slug>`, URL-encoded `projects%2F<slug>`, or `<slug>`) |
+| `GET` | `/api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry, schedules, and planning filters) |
+| `POST` | `/api/v1/tasks` | `task_create` (supports `start_date`, `due_date`, `due`) |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
-| `PATCH` | `/api/v1/tasks/{id}` | `task_update` |
+| `PATCH` | `/api/v1/tasks/{id}` | `task_update` (supports `start_date`, `due_date`, `priority`, `tags_add`, `tags_remove`) |
 | `GET` | `/api/v1/inbox?since=` | `inbox` |
 | `POST` | `/api/v1/scratch` | `scratch` |
 | `GET` | `/api/v1/concepts/{id}/history` | `history` (revisions of one concept) |
@@ -1554,6 +1620,13 @@ MCP over HTTP is served at `/mcp` using the same auth resolver as REST (unless d
 1. **Pending proposals (`pending > 0`):** summary bar with real `last_run` stats + Dream journal & Graph · Last night links, segmented kind filters, 1-click `Approve` / inline `Edit` (`Save & approve`) / `Reject`, expandable inline diff & evidence (no modals), 1-click `Approve safe (N)`, immediate `Revert` toast, and `j`/`k`/`a`/`r`/`e`/`Space` keyboard shortcuts (ignored while typing in inputs).
 2. **Clean morning (`pending === 0 && sleeper_configured`):** calm state card with last sleep stats, Dream journal link, recent decisions with 1-click `Revert`, `View in Graph (Last night)`, and `Run sleep now`.
 3. **Unconfigured sleeper (`sleeper_configured === false && pending === 0`):** calm setup card with 2 copyable local CLI setup steps (`LOREDESK_SLEEP_BASE_URL` + `npx loredesk sleep run`), `Check sleeper status`, and `Read Sleep Mode docs`.
+
+**Projects planning Web UI (`/projects/<slug>`):** extends the project detail page with flat hairline planning controls (zero `box-shadow`, zero CSS gradients, Light + Dark themes, desktop `1440px` and mobile `390px` responsive with `>= 44px` touch targets):
+1. **TopBar view switcher (`[ Tree | Roadmap | Graph ]`):** switches between `Tree` (`?view=tree`, default) and `Roadmap` (`?view=roadmap`) synchronized with the URL via `history.replaceState`, alongside the existing `Graph` link (`/graph?center=projects/<slug>&depth=2`). `Tree` keeps the two-column layout with `Project stats` (including `Overdue`), `Agents on this project`, and `Project knowledge`; `Roadmap` switches to a full-width single column with a compact summary strip (`Scheduled`, `Overdue`, `Blocked on human`, `Unscheduled`).
+2. **`Collapse all` / `Expand all` & persistence:** toggles all epic/story containers in one click or via `[` (collapse all) and `]` (expand all) keyboard shortcuts (ignored while typing in form inputs), persisting per-project collapse state in `localStorage["loredesk:project-collapse:projects/<slug>"]`. Active filters temporarily auto-expand matching branches without overwriting saved state, restoring it on `Clear filters`.
+3. **Shared compact filter bar:** consistent across `Tree` and `Roadmap` with quick search (`title`, `id`, `assignee`, `tags`), `Status` (`Ready`, `In progress`, `Blocked on human`, `Waiting`, `Done`), `Owner / Agent` (`Humans only`, `Agents only`, plus dynamic unique owners), `Priority` (`P0`–`P3`), `Label` (hidden when project has no tags), `Overdue · N` and `Has due date` toggle pills, live match summary (`Showing X of Y tasks across Z epics`), active filter badge with 1-click `Clear filters`, and a calm empty state card when zero tasks match.
+4. **Schedule date chips & flat inline date editor:** displays `JetBrains Mono` dates (`Overdue · Nd`, `Due today`, `MMM DD → MMM DD`, `Due MMM DD`, dashed derived epic/story rollups, or `+ Date` ghost button; static spans and no `+ Date` in read-only mode). Clicking opens a flat anchored inline popover (no modal) with native `<input type="date">` for `Start date` and `Due date`, quick due buttons (`Today`, `+3d`, `+1w`), inline `start_date <= due_date` validation, `Clear`, and `Save` (`PATCH /api/v1/tasks/{id}`). The `Add task` form also includes optional `Start date` and `Due date` fields.
+5. **`Roadmap` timeline & `Unscheduled` tray:** backed by `GET /api/v1/projects/{id}/roadmap`, offering `Weeks | Months | Quarters` zoom, a `Today` jump button, vertical `Today` marker, sticky `280px` left hierarchy column (`> 640px`), explicit (solid) vs derived (dashed `(auto)`) epic bars with flat bottom progress fills, status-colored task bars, rotated diamond milestone markers (`due_date` without `start_date`), a collapsible `Unscheduled (N)` card with inline date editing, and an automatic stacked card mini-timeline on mobile (`<= 640px`) with zero horizontal page overflow.
 
 ### Headless API sidecar mode, env bootstrap, and admin REST CRUD
 
