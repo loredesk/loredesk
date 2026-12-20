@@ -1,0 +1,71 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const stylesCss = readFileSync(resolve(here, "styles.css"), "utf8");
+
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+describe("styles.css design invariants & dark mode palette", () => {
+  it("enforces flat design with zero non-none box-shadow declarations", () => {
+    const clean = stripCssComments(stylesCss);
+    const boxShadowDecls = [...clean.matchAll(/box-shadow\s*:\s*([^;]+);/gi)].map((m) =>
+      (m[1] ?? "").trim().toLowerCase(),
+    );
+    const nonNone = boxShadowDecls.filter((value) => value !== "none");
+    expect(nonNone).toEqual([]);
+
+    const modeTabActive = clean.match(/\.mode-tab\.active\s*\{([^}]*)\}/);
+    expect(modeTabActive).not.toBeNull();
+    expect(modeTabActive?.[1]).toContain("border: 1px solid var(--border-control)");
+    expect(modeTabActive?.[1]).toContain("box-shadow: none");
+  });
+
+  it("defines the redesigned dark mode palette tokens and light mode helper borders", () => {
+    const clean = stripCssComments(stylesCss);
+    const rootBlock = clean.match(/:root\s*\{([^}]*)\}/)?.[1] ?? "";
+    const darkBlock = clean.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    // Light mode helper variables added without altering existing light tokens
+    expect(rootBlock).toContain("--bg-page: #fbfbfc;");
+    expect(rootBlock).toContain("--bg-surface: #ffffff;");
+    expect(rootBlock).toContain("--status-urgent-border: #f3c4b5;");
+    expect(rootBlock).toContain("--status-high-border: #f2d59b;");
+    expect(rootBlock).toContain("--status-review-border: #dcdbf8;");
+    expect(rootBlock).toContain("--status-story-border: #bfd6f8;");
+    expect(rootBlock).toContain("--status-epic-border: #d8c2f5;");
+    expect(rootBlock).toContain("--roadmap-today-line: var(--accent);");
+    expect(rootBlock).toContain("--graph-link-cross: #e6e6eb;");
+
+    // Dark mode core surfaces, translucent borders, text ladder, status & graph tokens
+    expect(darkBlock).toContain("--bg-page: #0e0e12;");
+    expect(darkBlock).toContain("--bg-sidebar: #111218;");
+    expect(darkBlock).toContain("--bg-surface: #15161e;");
+    expect(darkBlock).toContain("--bg-subtle: #1c1d28;");
+    expect(darkBlock).toContain("--bg-hover: #1e202c;");
+    expect(darkBlock).toContain("--bg-active: #252736;");
+    expect(darkBlock).toContain("--bg-selected: rgba(91, 91, 214, 0.14);");
+    expect(darkBlock).toContain("--border-soft: rgba(255, 255, 255, 0.06);");
+    expect(darkBlock).toContain("--border: rgba(255, 255, 255, 0.09);");
+    expect(darkBlock).toContain("--border-control: rgba(255, 255, 255, 0.14);");
+    expect(darkBlock).toContain("--border-selected: rgba(124, 124, 245, 0.42);");
+    expect(darkBlock).toContain("--text: #f2f3f7;");
+    expect(darkBlock).toContain("--text-muted: #8b90a6;");
+    expect(darkBlock).toContain("--accent: #5b5bd6;");
+    expect(darkBlock).toContain("--accent-text: #b4b3ff;");
+    expect(darkBlock).toContain("--status-urgent-text: #fda4af;");
+    expect(darkBlock).toContain("--status-waiting-text: #fcd34d;");
+    expect(darkBlock).toContain("--status-epic-border: rgba(192, 132, 252, 0.32);");
+    expect(darkBlock).toContain("--status-story-border: rgba(56, 189, 248, 0.28);");
+    expect(darkBlock).toContain("--roadmap-today-line: rgba(124, 124, 245, 0.55);");
+    expect(darkBlock).toContain("--graph-folder-1: #818cf8;");
+    expect(darkBlock).toContain("--graph-folder-6: #eab354;");
+    expect(darkBlock).toContain("--graph-link: #2e3142;");
+    expect(darkBlock).toContain("--graph-link-cross: #212330;");
+    expect(darkBlock).toContain("--graph-link-highlight: #818cf8;");
+  });
+});

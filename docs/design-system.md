@@ -44,51 +44,52 @@ The crescent (moon) is reserved for sleep mode: the Dream journal nav item, the 
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--bg-page` | `#FBFBFC` | `#0E0E12` | Page canvas |
-| `--bg-surface` | `#FFFFFF` | `#16161C` | Cards, detail panes, inputs |
-| `--bg-sidebar` | `#F5F5F8` | `#111116` | Sidebar, filter rails |
-| `--bg-subtle` | `#F0F0F4` | `#1E1E25` | Segmented control active, chips |
-| `--bg-hover` | `#F4F4F7` | `#1C1C23` | Row hover |
-| `--bg-active` | `#E9E9EF` | `#24242D` | Active nav item |
-| `--bg-selected` | `#F0F0FD` | `#1D1C38` | Selected row, selected option |
-| `--border` | `#E6E6EB` | `#26262E` | Default 1 px hairline |
-| `--border-control` | `#E2E2E8` | `#2E2E37` | Buttons, inputs, chips |
-| `--border-soft` | `#EFEFF3` | `#22222A` | Dividers inside cards |
-| `--border-selected` | `#DCDBF8` | `#36347A` | Selected row outline |
-| `--text` | `#16161D` | `#EDEDF2` | Primary text, headings |
-| `--text-body` | `#26262E` | `#D6D6DE` | Long-form body |
-| `--text-strong-2` | `#3A3A44` | `#C4C4CC` | Nav labels, list items |
-| `--text-secondary` | `#4A4A55` | `#B4B4BE` | Descriptions |
-| `--text-muted` | `#62626C` | `#9A9AA6` | Meta, timestamps, labels (passes 4.5:1 on surface) |
-| `--text-faint` | `#9A9AA5` | `#6E6E78` | Decorative only, never for readable text |
+| `--bg-surface` | `#FFFFFF` | `#15161E` | Cards, detail panes, inputs |
+| `--bg-sidebar` | `#F5F5F8` | `#111218` | Sidebar, filter rails |
+| `--bg-subtle` | `#F0F0F4` | `#1C1D28` | Segmented control active, chips |
+| `--bg-hover` | `#F4F4F7` | `#1E202C` | Row hover |
+| `--bg-active` | `#E9E9EF` | `#252736` | Active nav item |
+| `--bg-selected` | `#F0F0FD` | `rgba(91, 91, 214, 0.14)` | Selected row, selected option |
+| `--border` | `#E6E6EB` | `rgba(255, 255, 255, 0.09)` | Default 1 px hairline |
+| `--border-control` | `#E2E2E8` | `rgba(255, 255, 255, 0.14)` | Buttons, inputs, chips |
+| `--border-soft` | `#EFEFF3` | `rgba(255, 255, 255, 0.06)` | Dividers inside cards |
+| `--border-selected` | `#DCDBF8` | `rgba(124, 124, 245, 0.42)` | Selected row outline |
+| `--text` | `#16161D` | `#F2F3F7` | Primary text, headings |
+| `--text-body` | `#26262E` | `#D8DAE5` | Long-form body |
+| `--text-strong-2` | `#3A3A44` | `#C2C5D4` | Nav labels, list items |
+| `--text-secondary` | `#4A4A55` | `#A6AABF` | Descriptions |
+| `--text-muted` | `#62626C` | `#8B90A6` | Meta, timestamps, labels (passes 4.5:1 on surface) |
+| `--text-faint` | `#9A9AA5` | `#5C6073` | Decorative only, never for readable text |
 | `--accent` | `#5B5BD6` | `#5B5BD6` | Primary buttons, selection, focus, counts |
-| `--accent-text` | `#3B39B5` | `#A9A8FF` | Agent ids, accent labels |
+| `--accent-text` | `#3B39B5` | `#B4B3FF` | Agent ids, accent labels |
 | `--link` | `#4F4DD1` | `#A9A8FF` | Links |
 | `--on-accent` | `#FFFFFF` | `#FFFFFF` | Text on accent |
 | `--ink` | `#16161D` | `#16161D` | Logo tile |
 
 ### Status
 
-| Meaning | Text | Background | Border | Dark text | Dark background |
-|---|---|---|---|---|---|
-| Urgent / danger | `#A3360F` | `#FDEDE6` | – | `#FF9F80` | `#3A1D13` |
-| High / waiting on a human | `#8A5300` | `#FFF4DE` | – | `#F2B755` | `#3A2B0F` |
-| Waiting banner | `#7A4A00` | `#FFF7E8` | `#F5DDB0` | `#F5C46B` | `#261D0D` |
-| Done / published / ready | `#176B40` | `#E6F5EC` | – | `#6FD49B` | `#0F2A1C` |
-| Review / accent badge | `#3B39B5` | `#ECEBFC` | – | `#A9A8FF` | `#25244A` |
-| Story / info | `#1F5FB8` | `#E8F1FD` | – | `#8DB8F5` | `#132339` |
-| Epic | `#6B2FBF` | `#F2EAFD` | – | `#C8A6F5` | `#2A1A40` |
-| Diff removed | `#9B1C1C` | `#FDECEC` | – | `#FF9C9C` | `#3A1515` |
-| Diff added | `#176B40` | `#E8F6EE` | – | `#6FD49B` | `#0F2A1C` |
+| Meaning | Text | Background | Border | Dark text | Dark background | Dark border |
+|---|---|---|---|---|---|---|
+| Urgent / danger | `#A3360F` | `#FDEDE6` | `#F3C4B5` | `#FDA4AF` | `rgba(244, 63, 94, 0.13)` | `rgba(244, 63, 94, 0.30)` |
+| High / waiting on a human | `#8A5300` | `#FFF4DE` | `#F2D59B` | `#FDBA74` | `rgba(251, 146, 60, 0.12)` | `rgba(251, 146, 60, 0.28)` |
+| Waiting banner | `#7A4A00` | `#FFF7E8` | `#F5DDB0` | `#FCD34D` | `rgba(245, 158, 11, 0.10)` | `rgba(245, 158, 11, 0.28)` |
+| Done / published / ready | `#176B40` | `#E6F5EC` | `#BFE5CE` | `#6EE7B7` | `rgba(16, 185, 129, 0.12)` | `rgba(16, 185, 129, 0.28)` |
+| Review / accent badge | `#3B39B5` | `#ECEBFC` | `#DCDBF8` | `#B4B3FF` | `rgba(91, 91, 214, 0.18)` | `rgba(124, 124, 245, 0.32)` |
+| Story / info | `#1F5FB8` | `#E8F1FD` | `#BFD6F8` | `#7DD3FC` | `rgba(56, 189, 248, 0.12)` | `rgba(56, 189, 248, 0.28)` |
+| Epic | `#6B2FBF` | `#F2EAFD` | `#D8C2F5` | `#D8B4FE` | `rgba(168, 85, 247, 0.14)` | `rgba(192, 132, 252, 0.32)` |
+| Diff removed | `#9B1C1C` | `#FDECEC` | `#F0C4C4` | `#FDA4AF` | `rgba(244, 63, 94, 0.12)` | `rgba(244, 63, 94, 0.32)` |
+| Diff added | `#176B40` | `#E8F6EE` | – | `#6EE7B7` | `rgba(16, 185, 129, 0.12)` | – |
 
-Status dots (8 px): working `#1F9D5C`, claimed or in progress `#2F7BE5`, asleep or sleeper `#5B5BD6`, idle = 1.5 px ring `#9A9AA5`, blocked `#F5A524`.
+Status dots (8 px): working `#1F9D5C` (dark `#34D399`), claimed or in progress `#2F7BE5` (dark `#38BDF8`), asleep or sleeper `#5B5BD6`, idle = 1.5 px ring `#9A9AA5` (dark `#6B7085`), blocked `#F5A524` (dark `#FBBF24`), stale `#A3360F` (dark `#FB7185`).
 
 ### Graph palette (folders)
 
-Six categorical colors, distinct in both hue and lightness, readable on white and on `#0E0E12`:
+Six categorical colors, distinct in both hue and lightness:
 
-`#5B5BD6` indigo · `#E5743B` orange · `#1F9D5C` green · `#C2398F` magenta · `#2F7BE5` blue · `#B08918` ochre
+- **Light (on `#FFFFFF`):** `#5B5BD6` indigo · `#E5743B` orange · `#1F9D5C` green · `#C2398F` magenta · `#2F7BE5` blue · `#B08918` ochre (root `#64748B`)
+- **Dark (on `#0E0E12`):** `#818CF8` luminous indigo · `#F59E6B` apricot-coral · `#34D399` mint emerald · `#E879A8` orchid-rose · `#56B4F9` sky-azure · `#EAB354` champagne-gold (root `#8B90A6`)
 
-Unselected nodes drop to 60% opacity; links are `#D5D5DD` (dark `#33333D`), highlighted links `#5B5BD6`.
+Unselected nodes drop to 60% opacity; links are `#D5D5DD` (cross-folder `#E6E6EB`; dark `#2E3142`, cross-folder `#212330`), highlighted links `#5B5BD6` (dark `#818CF8`).
 
 ---
 
@@ -215,12 +216,13 @@ Inline SVG, outline, `stroke-width: 1.4`, round caps and joins, `currentColor`. 
   --r-xs:4px; --r-sm:6px; --r-md:8px; --r-lg:10px; --r-xl:12px; --r-2xl:16px;
 }
 [data-theme="dark"] {
-  --bg-page:#0E0E12; --bg-surface:#16161C; --bg-sidebar:#111116; --bg-subtle:#1E1E25;
-  --bg-hover:#1C1C23; --bg-active:#24242D; --bg-selected:#1D1C38;
-  --border:#26262E; --border-control:#2E2E37; --border-soft:#22222A; --border-selected:#36347A;
-  --text:#EDEDF2; --text-body:#D6D6DE; --text-strong-2:#C4C4CC; --text-secondary:#B4B4BE;
-  --text-muted:#9A9AA6; --text-faint:#6E6E78;
-  --accent-text:#A9A8FF; --link:#A9A8FF;
+  --bg-page:#0E0E12; --bg-surface:#15161E; --bg-sidebar:#111218; --bg-subtle:#1C1D28;
+  --bg-hover:#1E202C; --bg-active:#252736; --bg-selected:rgba(91, 91, 214, 0.14);
+  --border:rgba(255, 255, 255, 0.09); --border-control:rgba(255, 255, 255, 0.14);
+  --border-soft:rgba(255, 255, 255, 0.06); --border-selected:rgba(124, 124, 245, 0.42);
+  --text:#F2F3F7; --text-body:#D8DAE5; --text-strong-2:#C2C5D4; --text-secondary:#A6AABF;
+  --text-muted:#8B90A6; --text-faint:#5C6073;
+  --accent-text:#B4B3FF; --link:#A9A8FF;
   color-scheme: dark;
 }
 ```

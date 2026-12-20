@@ -41,8 +41,10 @@
   /* Status tokens (docs/design-system.md §2) */
   --status-urgent-text: #a3360f;
   --status-urgent-bg: #fdede6;
+  --status-urgent-border: #f3c4b5;
   --status-high-text: #8a5300;
   --status-high-bg: #fff4de;
+  --status-high-border: #f2d59b;
   --status-waiting-text: #7a4a00;
   --status-waiting-bg: #fff7e8;
   --status-waiting-border: #f5ddb0;
@@ -50,10 +52,13 @@
   --status-done-bg: #e6f5ec;
   --status-review-text: #3b39b5;
   --status-review-bg: #ecebfc;
+  --status-review-border: #dcdbf8;
   --status-story-text: #1f5fb8;
   --status-story-bg: #e8f1fd;
+  --status-story-border: #bfd6f8;
   --status-epic-text: #6b2fbf;
   --status-epic-bg: #f2eafd;
+  --status-epic-border: #d8c2f5;
   --status-diff-del-text: #9b1c1c;
   --status-diff-del-bg: #fdecec;
   --status-diff-add-text: #176b40;
@@ -67,6 +72,9 @@
   --dot-stale: #a3360f;
   --dot-idle: #9a9aa5;
 
+  /* Roadmap timeline */
+  --roadmap-today-line: var(--accent);
+
   /* Graph palette (folders & links) */
   --graph-folder-1: #5b5bd6;
   --graph-folder-2: #e5743b;
@@ -75,6 +83,7 @@
   --graph-folder-5: #2f7be5;
   --graph-folder-6: #b08918;
   --graph-link: #d5d5dd;
+  --graph-link-cross: #e6e6eb;
   --graph-link-highlight: #5b5bd6;
   --graph-canvas-bg: var(--bg-surface);
 
@@ -170,75 +179,101 @@
 }
 
 [data-theme="dark"] {
-  /* Design system core tokens — dark */
+  /* Core identity — PRESERVED (--bg-page & --accent) */
   --bg-page: #0e0e12;
-  --bg-surface: #16161c;
-  --bg-sidebar: #111116;
-  --bg-subtle: #1e1e25;
-  --bg-hover: #1c1c23;
-  --bg-active: #24242d;
-  --bg-selected: #1d1c38;
+  --bg-sidebar: #111218;
+  --bg-surface: #15161e;
+  --bg-subtle: #1c1d28;
+  --bg-hover: #1e202c;
+  --bg-active: #252736;
+  --bg-selected: rgba(91, 91, 214, 0.14);
 
-  --border: #26262e;
-  --border-control: #2e2e37;
-  --border-soft: #22222a;
-  --border-selected: #36347a;
+  /* Crisp translucent hairline borders (zero muddy greys) */
+  --border-soft: rgba(255, 255, 255, 0.06);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-control: rgba(255, 255, 255, 0.14);
+  --border-selected: rgba(124, 124, 245, 0.42);
 
-  --text: #ededf2;
-  --text-body: #d6d6de;
-  --text-strong-2: #c4c4cc;
-  --text-secondary: #b4b4be;
-  --text-muted: #9a9aa6;
-  --text-faint: #6e6e78;
+  /* Cool-tinted neutral text ladder (WCAG AA verified on #15161E & #1C1D28) */
+  --text: #f2f3f7;
+  --text-body: #d8dae5;
+  --text-strong-2: #c2c5d4;
+  --text-secondary: #a6aabf;
+  --text-muted: #8b90a6;
+  --text-faint: #5c6073;
 
+  /* Primary indigo accent */
   --accent: #5b5bd6;
-  --accent-text: #a9a8ff;
+  --accent-hover: #6b6be2;
+  --accent-text: #b4b3ff;
   --link: #a9a8ff;
   --on-accent: #ffffff;
   --logo-ink: #16161d;
 
-  /* Status tokens — dark */
-  --status-urgent-text: #ff9f80;
-  --status-urgent-bg: #3a1d13;
-  --status-high-text: #f2b755;
-  --status-high-bg: #3a2b0f;
-  --status-waiting-text: #f5c46b;
-  --status-waiting-bg: #261d0d;
-  --status-waiting-border: #523b14;
-  --status-done-text: #6fd49b;
-  --status-done-bg: #0f2a1c;
-  --status-review-text: #a9a8ff;
-  --status-review-bg: #25244a;
-  --status-story-text: #8db8f5;
-  --status-story-bg: #132339;
-  --status-epic-text: #c8a6f5;
-  --status-epic-bg: #2a1a40;
-  --status-diff-del-text: #ff9c9c;
-  --status-diff-del-bg: #3a1515;
-  --status-diff-add-text: #6fd49b;
-  --status-diff-add-bg: #0f2a1c;
-  --destructive-border: #6e2828;
+  /* Semantic & status tokens — translucent low-sat tints + luminous clean fg */
+  --status-urgent-text: #fda4af;
+  --status-urgent-bg: rgba(244, 63, 94, 0.13);
+  --status-urgent-border: rgba(244, 63, 94, 0.3);
 
-  /* Status dots — dark */
-  --dot-working: #44c47d;
-  --dot-claimed: #5c9cf5;
-  --dot-blocked: #f5b342;
-  --dot-stale: #ff9f80;
-  --dot-idle: #6e6e78;
+  --status-high-text: #fdba74;
+  --status-high-bg: rgba(251, 146, 60, 0.12);
+  --status-high-border: rgba(251, 146, 60, 0.28);
 
-  /* Graph — dark */
-  --graph-link: #33333d;
+  --status-waiting-text: #fcd34d;
+  --status-waiting-bg: rgba(245, 158, 11, 0.1);
+  --status-waiting-border: rgba(245, 158, 11, 0.28);
+
+  --status-done-text: #6ee7b7;
+  --status-done-bg: rgba(16, 185, 129, 0.12);
+  --success-border: rgba(16, 185, 129, 0.28);
+
+  --status-review-text: #b4b3ff;
+  --status-review-bg: rgba(91, 91, 214, 0.18);
+  --status-review-border: rgba(124, 124, 245, 0.32);
+
+  --status-story-text: #7dd3fc;
+  --status-story-bg: rgba(56, 189, 248, 0.12);
+  --status-story-border: rgba(56, 189, 248, 0.28);
+
+  --status-epic-text: #d8b4fe;
+  --status-epic-bg: rgba(168, 85, 247, 0.14);
+  --status-epic-border: rgba(192, 132, 252, 0.32);
+
+  --status-diff-del-text: #fda4af;
+  --status-diff-del-bg: rgba(244, 63, 94, 0.12);
+  --status-diff-add-text: #6ee7b7;
+  --status-diff-add-bg: rgba(16, 185, 129, 0.12);
+  --destructive-border: rgba(244, 63, 94, 0.32);
+
+  /* Status dots */
+  --dot-working: #34d399;
+  --dot-claimed: #38bdf8;
+  --dot-blocked: #fbbf24;
+  --dot-stale: #fb7185;
+  --dot-idle: #6b7085;
+
+  /* Roadmap timeline */
+  --roadmap-today-line: rgba(124, 124, 245, 0.55);
+
+  /* Knowledge Graph — harmonious 6-folder dark palette */
+  --graph-folder-1: #818cf8; /* architecture — luminous indigo */
+  --graph-folder-2: #f59e6b; /* decisions — warm apricot-coral */
+  --graph-folder-3: #34d399; /* projects — mint emerald */
+  --graph-folder-4: #e879a8; /* runbooks — soft orchid-rose */
+  --graph-folder-5: #56b4f9; /* specs — clear sky-azure */
+  --graph-folder-6: #eab354; /* tasks — warm champagne-gold */
+  --graph-link: #2e3142;
+  --graph-link-cross: #212330;
+  --graph-link-highlight: #818cf8;
   --graph-canvas-bg: var(--bg-page);
 
-  /* Surfaces & identity — dark */
-  --code-block-bg: #0b0b0f;
-  --code-block-ink: #ededf2;
-  --avatar-bg: #25244a;
-  --avatar-ink: #a9a8ff;
+  /* Surfaces & identity */
+  --code-block-bg: #0a0b0f;
+  --code-block-ink: #f2f3f7;
+  --avatar-bg: rgba(91, 91, 214, 0.18);
+  --avatar-ink: #b4b3ff;
 
-  /* Legacy aliases (kept for in-flight branches) */
-  --accent-hover: #6d6de0;
-  --success-border: #1d4d34;
+  /* Flat design invariants */
   --shadow: none;
   --shadow-popover: none;
 
@@ -2546,7 +2581,7 @@ form .btn:not(.btn-sm) {
 }
 
 .mode-tab {
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -2560,6 +2595,7 @@ form .btn:not(.btn-sm) {
   gap: 4px;
   transition:
     background var(--motion-fast),
+    border-color var(--motion-fast),
     color var(--motion-fast);
 }
 
@@ -2570,7 +2606,8 @@ form .btn:not(.btn-sm) {
 .mode-tab.active {
   background: var(--bg-surface);
   color: var(--text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  border: 1px solid var(--border-control);
+  box-shadow: none;
 }
 
 .mode-item-list {
@@ -5255,6 +5292,16 @@ form .btn:not(.btn-sm) {
   color: #ffffff;
 }
 
+[data-theme="dark"] .brief-copy-btn {
+  border-color: var(--border-control);
+  color: var(--text);
+}
+
+[data-theme="dark"] .brief-copy-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
 .brief-setup-hint {
   margin: 0;
   font-size: 12px;
@@ -5879,7 +5926,7 @@ button.date-chip:hover {
   top: 0;
   bottom: 0;
   width: 1px;
-  background: var(--accent);
+  background: var(--roadmap-today-line);
   z-index: 4;
   pointer-events: none;
 }
@@ -5929,7 +5976,7 @@ button.date-chip:hover {
   height: 24px;
   border-radius: var(--r-sm);
   background: var(--status-epic-bg);
-  border: 1px solid var(--status-epic-text);
+  border: 1px solid var(--status-epic-border);
   color: var(--status-epic-text);
 }
 
@@ -5964,7 +6011,7 @@ button.date-chip:hover {
 
 .rm-bar.is-claimed {
   background: var(--status-story-bg);
-  border-color: var(--status-story-text);
+  border-color: var(--status-story-border);
   color: var(--status-story-text);
 }
 

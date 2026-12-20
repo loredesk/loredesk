@@ -10,12 +10,21 @@ import {
   buildLocalGraph,
   computeEdgeSize,
   computeNodeSize,
+  dimEdgeColor,
+  dimNodeColor,
+  FOLDER_PALETTE,
+  FOLDER_PALETTE_DARK,
   folderColor,
   HEALTH_OVERLAY_COLORS,
+  HEALTH_OVERLAY_COLORS_DARK,
+  healthOverlayColors,
   heatColor,
   LAST_NIGHT_EDGE_COLORS,
   LAST_NIGHT_NODE_COLORS,
+  LAST_NIGHT_NODE_COLORS_DARK,
+  lastNightNodeColor,
   placeGraphLabels,
+  ROOT_FOLDER_COLOR_DARK,
   wrapLabelText,
 } from "./graph-layout.js";
 import type {
@@ -1293,5 +1302,263 @@ describe("graph-layout", () => {
     expect(heatGraph.getNodeAttribute("company/a", "size")).toBeGreaterThan(
       heatGraph.getNodeAttribute("ops/orphan", "size"),
     );
+  });
+
+  it("provides dark-mode folder palette, overlay colors, dim colors, and accessible agent ACL none color", () => {
+    expect(FOLDER_PALETTE).toEqual([
+      "#5b5bd6",
+      "#e5743b",
+      "#1f9d5c",
+      "#c2398f",
+      "#2f7be5",
+      "#b08918",
+    ]);
+    expect(FOLDER_PALETTE_DARK).toEqual([
+      "#818cf8",
+      "#f59e6b",
+      "#34d399",
+      "#e879a8",
+      "#56b4f9",
+      "#eab354",
+    ]);
+    expect(ROOT_FOLDER_COLOR_DARK).toBe("#8b90a6");
+    expect(AGENT_ACCESS_COLORS.none.dark).toBe("#fb7185");
+    expect(dimNodeColor(true)).toBe("#2a2d3d");
+    expect(dimNodeColor(false)).toBe("#d4d4dc");
+    expect(dimEdgeColor(true)).toBe("#181a24");
+    expect(dimEdgeColor(false)).toBe("#ebebf0");
+
+    // Dark folder color map covers root, preset 6, and golden-angle overflow (> 6 folders)
+    const folders = [
+      "architecture",
+      "decisions",
+      "projects",
+      "runbooks",
+      "specs",
+      "tasks",
+      "z-overflow-1",
+      "z-overflow-2",
+    ];
+    const darkMap = buildFolderColorMap(["", ...folders], true);
+    const lightMap = buildFolderColorMap(["", ...folders], false);
+    expect(darkMap.get("")).toBe(ROOT_FOLDER_COLOR_DARK);
+    expect(lightMap.get("")).toBe("#64748b");
+    expect(darkMap.get("architecture")).toBe("#818cf8");
+    expect(darkMap.get("decisions")).toBe("#f59e6b");
+    expect(darkMap.get("projects")).toBe("#34d399");
+    expect(darkMap.get("runbooks")).toBe("#e879a8");
+    expect(darkMap.get("specs")).toBe("#56b4f9");
+    expect(darkMap.get("tasks")).toBe("#eab354");
+    expect(darkMap.get("z-overflow-1")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(darkMap.get("z-overflow-1")).not.toBe(lightMap.get("z-overflow-1"));
+    expect(darkMap.get("z-overflow-1")).not.toBe(darkMap.get("z-overflow-2"));
+
+    // folderColor respects isDark both with and without allFolders
+    expect(folderColor("", undefined, true)).toBe("#8b90a6");
+    expect(folderColor("architecture", folders, true)).toBe("#818cf8");
+    expect(folderColor("architecture", folders, false)).toBe("#5b5bd6");
+    expect(FOLDER_PALETTE_DARK).toContain(folderColor("architecture", undefined, true));
+
+    // buildLocalGraph & buildExploreGraph apply dark colors when isDark is true
+    const data: GraphOutput = {
+      nodes: [
+        {
+          id: "architecture/core",
+          title: "Core",
+          type: "Concept",
+          folder: "architecture",
+          status: "published",
+          salience: 0.8,
+          reads: 5,
+          degree: 1,
+          orphan: false,
+        },
+        {
+          id: "decisions/adr-1",
+          title: "ADR 1",
+          type: "Decision",
+          folder: "decisions",
+          status: "published",
+          salience: 0.6,
+          reads: 2,
+          degree: 1,
+          orphan: false,
+        },
+        {
+          id: "decisions/adr-2",
+          title: "ADR 2",
+          type: "Decision",
+          folder: "decisions",
+          status: "published",
+          salience: 0.5,
+          reads: 1,
+          degree: 1,
+          orphan: false,
+        },
+        {
+          id: "ops/orphan",
+          title: "Orphan",
+          type: "Note",
+          folder: "ops",
+          status: "published",
+          salience: 0.3,
+          reads: 0,
+          degree: 0,
+          orphan: true,
+        },
+      ],
+      edges: [
+        { source: "architecture/core", target: "decisions/adr-1", weight: 0.7 },
+        { source: "decisions/adr-1", target: "decisions/adr-2", weight: 0.5 },
+      ],
+      truncated: false,
+      total_nodes: 4,
+      folders: ["architecture", "decisions", "ops"],
+      types: ["Concept", "Decision", "Note"],
+      salience_ready: false,
+    };
+
+    const localDark = buildLocalGraph(data, "architecture/core", { isDark: true });
+    expect(localDark.getNodeAttribute("architecture/core", "color")).toBe("#818cf8");
+    expect(localDark.getNodeAttribute("decisions/adr-1", "color")).toBe("#f59e6b");
+    const localLight = buildLocalGraph(data, "architecture/core", { isDark: false });
+    expect(localLight.getNodeAttribute("architecture/core", "color")).toBe("#16161d");
+    expect(localLight.getNodeAttribute("decisions/adr-1", "color")).toBe("#e5743b");
+
+    const exploreDark = buildExploreGraph(data, { isDark: true });
+    expect(exploreDark.getNodeAttribute("architecture/core", "color")).toBe("#818cf8");
+    expect(exploreDark.getNodeAttribute("decisions/adr-1", "color")).toBe("#f59e6b");
+    expect(exploreDark.getEdgeAttribute("architecture/core", "decisions/adr-1", "color")).toBe(
+      "#212330",
+    );
+    expect(exploreDark.getEdgeAttribute("decisions/adr-1", "decisions/adr-2", "color")).toBe(
+      "#2e3142",
+    );
+
+    // Dark Last Night overlay colors and dimmed untouched items
+    expect(lastNightNodeColor("added", true)).toBe(LAST_NIGHT_NODE_COLORS_DARK.added);
+    expect(lastNightNodeColor("updated", true)).toBe("#56b4f9");
+    expect(lastNightNodeColor("archived", true)).toBe("#8b90a6");
+    expect(lastNightNodeColor("salience_up", true)).toBe("#fbbf24");
+    expect(lastNightNodeColor("salience_down", true)).toBe("#fb7185");
+    expect(lastNightNodeColor("added", false)).toBe(LAST_NIGHT_NODE_COLORS.added);
+
+    const lnDark = applyLastNightOverlay(
+      exploreDark,
+      {
+        sleep: {
+          id: 1,
+          change_id: "c-2",
+          started_at: "2026-12-20T00:00:00Z",
+          ended_at: "2026-12-20T00:05:00Z",
+        },
+        nodes: [
+          {
+            id: "architecture/core",
+            type: "Concept",
+            folder: "architecture",
+            status: "published",
+            action: "updated",
+            version: 2,
+          },
+        ],
+        edges: [],
+        truncated: false,
+        total_nodes: 1,
+        summary: {
+          added: 0,
+          updated: 1,
+          archived: 0,
+          salience_up: 0,
+          salience_down: 0,
+          links_changed: 0,
+        },
+      },
+      true,
+    );
+    expect(lnDark.getNodeAttribute("architecture/core", "color")).toBe("#56b4f9");
+    expect(lnDark.getNodeAttribute("decisions/adr-1", "color")).toBe("#2a2d3d");
+    expect(lnDark.getEdgeAttribute("architecture/core", "decisions/adr-1", "color")).toBe(
+      "#181a24",
+    );
+
+    // Dark Health overlay colors
+    expect(healthOverlayColors(true)).toEqual(HEALTH_OVERLAY_COLORS_DARK);
+    expect(healthOverlayColors(false)).toEqual(HEALTH_OVERLAY_COLORS);
+    const healthDark = applyHealthOverlay(
+      exploreDark,
+      {
+        orphans: [{ id: "ops/orphan", type: "Note", folder: "ops", status: "published", reads: 0 }],
+        islands: [
+          {
+            id: "decisions/adr-1",
+            size: 2,
+            nodes: [
+              { id: "decisions/adr-1", type: "Decision", folder: "decisions", status: "published" },
+              { id: "decisions/adr-2", type: "Decision", folder: "decisions", status: "published" },
+            ],
+          },
+        ],
+        duplicates: [
+          { a: "architecture/core", b: "ops/orphan", similarity: 0.95, reason: "same_title" },
+        ],
+        summary: {
+          total_nodes: 4,
+          orphan_count: 1,
+          island_count: 1,
+          island_node_count: 2,
+          duplicate_count: 1,
+        },
+      },
+      true,
+    );
+    expect(healthDark.getNodeAttribute("architecture/core", "color")).toBe("#fb7185");
+    expect(healthDark.getNodeAttribute("decisions/adr-1", "color")).toBe("#c084fc");
+    expect(healthDark.getEdgeAttribute("decisions/adr-1", "decisions/adr-2", "color")).toBe(
+      "#d8b4fe",
+    );
+
+    // Dark Agent View overlay uses coral-rose for none and cool slate liveEdge
+    const avDark = applyAgentViewOverlay(
+      exploreDark,
+      {
+        actor: "agent:coder",
+        rules: [],
+        nodes: [
+          {
+            id: "architecture/core",
+            type: "Concept",
+            folder: "architecture",
+            status: "published",
+            access: "write",
+            matched_prefix: "architecture/",
+          },
+          {
+            id: "decisions/adr-1",
+            type: "Decision",
+            folder: "decisions",
+            status: "published",
+            access: "read",
+            matched_prefix: "decisions/",
+          },
+          {
+            id: "decisions/adr-2",
+            type: "Decision",
+            folder: "decisions",
+            status: "published",
+            access: "none",
+            matched_prefix: null,
+          },
+        ],
+        summary: { total_nodes: 3, write_count: 1, read_count: 1, none_count: 1 },
+        truncated: false,
+      },
+      true,
+    );
+    expect(avDark.getNodeAttribute("decisions/adr-2", "color")).toBe("#fb7185");
+    expect(avDark.getEdgeAttribute("architecture/core", "decisions/adr-1", "color")).toBe(
+      "#3a3e54",
+    );
+    expect(avDark.getEdgeAttribute("decisions/adr-1", "decisions/adr-2", "color")).toBe("#181a24");
   });
 });
