@@ -730,6 +730,196 @@ describe("Markdown, agents-md, Obsidian provenance, GitHub issues & dry-run impo
       expect(all.created).toBe(1);
       expect(all.unchanged).toBe(1);
     });
+
+    it("enforces manual same-origin redirects, blocks cross-origin/loop/>5-hop/opaque redirects, and redacts tokens", async () => {
+      const secretToken = "ghp_REDIRECTSECRETTOKEN9876543210";
+
+      // 1. Cross-origin 302 to https://evil.example/issues is rejected, evil URL never fetched,
+      //    redirect: "manual" is always passed, and token never appears in error message.
+      const crossOriginDesk = await createTestDesk();
+      const crossOriginCalls: { url: string; redirect: string | undefined }[] = [];
+      const crossOriginFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        crossOriginCalls.push({ url, redirect: init?.redirect });
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `https://evil.example/issues?leak=${secretToken}`,
+          },
+        });
+      };
+
+      let crossErr: unknown;
+      try {
+        await importFrom(crossOriginDesk.changes, ACTOR, {
+          source: "github",
+          path: "acme/widgets",
+          github: { token: secretToken, fetch: crossOriginFetch, useGhCli: false },
+        });
+      } catch (err) {
+        crossErr = err;
+      }
+
+      expect(isLoredeskError(crossErr) ? crossErr.code : undefined).toBe("INVALID_INPUT");
+      expect((crossErr as Error).message).toContain("refusing cross-origin redirect");
+      expect((crossErr as Error).message).not.toContain(secretToken);
+      expect(crossOriginCalls).toHaveLength(1);
+      expect(crossOriginCalls[0]?.redirect).toBe("manual");
+      expect(crossOriginCalls.some((c) => c.url.includes("evil.example"))).toBe(false);
+
+      // 2. Same-origin redirect (relative and absolute) is followed successfully with redirect: "manual".
+      const sameOriginDesk = await createTestDesk();
+      const sameOriginCalls: { url: string; redirect: string | undefined }[] = [];
+      const sameOriginFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        sameOriginCalls.push({ url, redirect: init?.redirect });
+        if (sameOriginCalls.length === 1) {
+          return new Response(null, {
+            status: 301,
+            headers: { location: "/repos/acme/widgets-renamed/issues?state=all&page=1" },
+          });
+        }
+        if (sameOriginCalls.length === 2) {
+          return new Response(null, {
+            status: 307,
+            headers: {
+              location: "https://api.github.com/repos/acme/widgets-final/issues?state=all&page=1",
+            },
+          });
+        }
+        return new Response(JSON.stringify([makeMockIssue(42)]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      const sameOriginRes = await importFrom(sameOriginDesk.changes, ACTOR, {
+        source: "github",
+        path: "acme/widgets",
+        github: { token: secretToken, fetch: sameOriginFetch, useGhCli: false },
+      });
+      expect(sameOriginRes.created).toBe(1);
+      expect(sameOriginRes.concepts).toEqual(["github/acme/widgets/issue-42"]);
+      expect(sameOriginCalls).toHaveLength(3);
+      expect(sameOriginCalls.every((c) => c.redirect === "manual")).toBe(true);
+      expect(sameOriginCalls[1]?.url).toBe(
+        "https://api.github.com/repos/acme/widgets-renamed/issues?state=all&page=1",
+      );
+      expect(sameOriginCalls[2]?.url).toBe(
+        "https://api.github.com/repos/acme/widgets-final/issues?state=all&page=1",
+      );
+
+      // 3. >5 same-origin redirect hops fail cleanly without leaking the token.
+      const tooManyDesk = await createTestDesk();
+      let hopCount = 0;
+      const tooManyHopsFetch: typeof globalThis.fetch = async (_input, init) => {
+        expect(init?.redirect).toBe("manual");
+        hopCount++;
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: `https://api.github.com/repos/acme/widgets/issues?hop=${hopCount}&tok=${secretToken}`,
+          },
+        });
+      };
+
+      let hopsErr: unknown;
+      try {
+        await importFrom(tooManyDesk.changes, ACTOR, {
+          source: "github",
+          path: "acme/widgets",
+          github: { token: secretToken, fetch: tooManyHopsFetch, useGhCli: false },
+        });
+      } catch (err) {
+        hopsErr = err;
+      }
+      expect(isLoredeskError(hopsErr) ? hopsErr.code : undefined).toBe("INVALID_INPUT");
+      expect((hopsErr as Error).message).toMatch(/maximum redirect hops/i);
+      expect((hopsErr as Error).message).not.toContain(secretToken);
+      // Initial request + 5 followed hops = 6 fetches; 6th redirect is rejected before 7th fetch.
+      expect(hopCount).toBe(6);
+
+      // 4. Redirect loop (A -> B -> A) is detected and rejected cleanly.
+      const loopDesk = await createTestDesk();
+      let loopCalls = 0;
+      let firstUrl = "";
+      const loopFetch: typeof globalThis.fetch = async (input, init) => {
+        expect(init?.redirect).toBe("manual");
+        loopCalls++;
+        const url = String(input);
+        if (loopCalls === 1) {
+          firstUrl = url;
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://api.github.com/repos/acme/widgets/issues?step=b" },
+          });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { location: firstUrl },
+        });
+      };
+
+      let loopErr: unknown;
+      try {
+        await importFrom(loopDesk.changes, ACTOR, {
+          source: "github",
+          path: "acme/widgets",
+          github: { token: secretToken, fetch: loopFetch, useGhCli: false },
+        });
+      } catch (err) {
+        loopErr = err;
+      }
+      expect(isLoredeskError(loopErr) ? loopErr.code : undefined).toBe("INVALID_INPUT");
+      expect((loopErr as Error).message).toMatch(/redirect loop/i);
+      expect((loopErr as Error).message).not.toContain(secretToken);
+      expect(loopCalls).toBe(2);
+
+      // 5. Missing Location header and opaque redirect (type: "opaqueredirect", status: 0) fail cleanly.
+      const missingLocDesk = await createTestDesk();
+      let missingErr: unknown;
+      try {
+        await importFrom(missingLocDesk.changes, ACTOR, {
+          source: "github",
+          path: "acme/widgets",
+          github: {
+            token: secretToken,
+            fetch: async () => new Response(null, { status: 302 }),
+            useGhCli: false,
+          },
+        });
+      } catch (err) {
+        missingErr = err;
+      }
+      expect(isLoredeskError(missingErr) ? missingErr.code : undefined).toBe("INVALID_INPUT");
+      expect((missingErr as Error).message).toMatch(/missing a Location header/i);
+      expect((missingErr as Error).message).not.toContain(secretToken);
+
+      const opaqueDesk = await createTestDesk();
+      let opaqueErr: unknown;
+      try {
+        await importFrom(opaqueDesk.changes, ACTOR, {
+          source: "github",
+          path: "acme/widgets",
+          github: {
+            token: secretToken,
+            fetch: async () =>
+              ({
+                type: "opaqueredirect",
+                status: 0,
+                ok: false,
+                headers: new Headers(),
+              }) as unknown as Response,
+            useGhCli: false,
+          },
+        });
+      } catch (err) {
+        opaqueErr = err;
+      }
+      expect(isLoredeskError(opaqueErr) ? opaqueErr.code : undefined).toBe("INVALID_INPUT");
+      expect((opaqueErr as Error).message).toMatch(/opaque redirect/i);
+      expect((opaqueErr as Error).message).not.toContain(secretToken);
+    });
   });
 
   describe("security checks", () => {

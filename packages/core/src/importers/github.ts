@@ -31,6 +31,8 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_API_BASE_URL = "https://api.github.com";
 const DEFAULT_MAX_ISSUES = 2000;
 const PAGE_SIZE = 100;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECT_HOPS = 5;
 const SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 const GITHUB_HTML_URL_RE = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\//i;
 const LINK_NEXT_RE = /<([^>]+)>;\s*rel="next"/i;
@@ -313,6 +315,101 @@ async function readLocalGitHubJson(
   return { repo: detectedRepo ?? fallbackRepo, issues };
 }
 
+async function fetchWithSameOriginRedirects(
+  fetchImpl: typeof globalThis.fetch,
+  initialUrl: string,
+  headers: Record<string, string>,
+  allowedOrigin: string,
+  repo: string,
+  secrets: readonly string[],
+): Promise<Response> {
+  let url = initialUrl;
+  const visited = new Set<string>([url]);
+  let hops = 0;
+
+  for (;;) {
+    let res: Response;
+    try {
+      res = await fetchImpl(url, { headers, redirect: "manual" });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(`Failed to fetch GitHub issues for ${repo}: ${msg}`, secrets),
+      );
+    }
+
+    if (res.type === "opaqueredirect" || res.status === 0) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(`GitHub API redirect for ${repo} was rejected (opaque redirect)`, secrets),
+      );
+    }
+
+    if (!REDIRECT_STATUSES.has(res.status)) {
+      return res;
+    }
+
+    await res.body?.cancel().catch(() => undefined);
+
+    const location = res.headers.get("location")?.trim();
+    if (!location) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(
+          `GitHub API redirect for ${repo} (HTTP ${res.status}) is missing a Location header`,
+          secrets,
+        ),
+      );
+    }
+
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(location, url);
+    } catch {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(
+          `GitHub API redirect for ${repo} has invalid Location '${location}'`,
+          secrets,
+        ),
+      );
+    }
+
+    if (nextUrl.origin !== allowedOrigin) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(
+          `GitHub API redirect for ${repo}: refusing cross-origin redirect to ${nextUrl.origin}`,
+          secrets,
+        ),
+      );
+    }
+
+    const resolved = nextUrl.toString();
+    if (visited.has(resolved)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(`GitHub API redirect loop detected for ${repo}`, secrets),
+      );
+    }
+
+    if (hops >= MAX_REDIRECT_HOPS) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        redactSecrets(
+          `GitHub API exceeded maximum redirect hops (${MAX_REDIRECT_HOPS}) for ${repo}`,
+          secrets,
+        ),
+      );
+    }
+
+    visited.add(resolved);
+    url = resolved;
+    hops++;
+  }
+}
+
 /**
  * Fetches GitHub issues either from a local `.json` file or via the GitHub REST API
  * with automatic pagination (`Link: rel="next"` / page increment), PR filtering,
@@ -362,6 +459,16 @@ export async function fetchGitHubIssues(
     secrets.push(process.env.GITHUB_TOKEN.trim());
   }
 
+  let apiOrigin: string;
+  try {
+    apiOrigin = new URL(apiBaseUrl).origin;
+  } catch {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      redactSecrets(`Invalid GitHub API base URL '${apiBaseUrl}'`, secrets),
+    );
+  }
+
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
     "User-Agent": "loredesk",
@@ -397,16 +504,14 @@ export async function fetchGitHubIssues(
     if (seenUrls.has(currentUrl)) break;
     seenUrls.add(currentUrl);
 
-    let res: Response;
-    try {
-      res = await fetchImpl(currentUrl, { headers });
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      throw new LoredeskError(
-        "INVALID_INPUT",
-        redactSecrets(`Failed to fetch GitHub issues for ${repo}: ${msg}`, secrets),
-      );
-    }
+    const res = await fetchWithSameOriginRedirects(
+      fetchImpl,
+      currentUrl,
+      headers,
+      apiOrigin,
+      repo,
+      secrets,
+    );
 
     if (!res.ok) {
       let bodySnippet = "";

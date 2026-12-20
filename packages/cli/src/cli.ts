@@ -88,6 +88,8 @@ export interface CliIo {
   env?: Record<string, string | undefined>;
   /** Optional signal hook for tests to stop long-running commands (`serve`, `mcp`). */
   signal?: AbortSignal;
+  /** Optional custom fetch implementation (for tests). */
+  fetch?: typeof globalThis.fetch;
 }
 
 const defaultIo: CliIo = {
@@ -195,7 +197,7 @@ export function formatHelp(): string {
     "  --from <source>               Import source format: okf (default) | markdown | agents-md | obsidian | notion | confluence | github",
     "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
     "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
-    "  --github-token <token>        GitHub token for `--from github` (or set GITHUB_TOKEN; never uses LOREDESK_TOKEN)",
+    "  --github-token <token>        GitHub token for `--from github` (or set GITHUB_TOKEN; never uses --token or LOREDESK_TOKEN)",
     "  --dry-run                     Preview `import`, `connect`, or `retention run` without writing files or modifying DB",
     "  --apply                       Execute `retention run` (requires retention to be enabled)",
     "  --version-days <n>            Revision squash cutoff in days (1-36500, default 30)",
@@ -1690,11 +1692,9 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
               return;
             }
 
-            // SECURITY: never forward config.token / LOREDESK_TOKEN to GitHub.
+            // SECURITY: never forward --token / config.token / LOREDESK_TOKEN to GitHub.
             const githubToken =
-              from === "github"
-                ? (flags.githubToken ?? flags.explicitToken ?? env.GITHUB_TOKEN)
-                : undefined;
+              from === "github" ? (flags.githubToken ?? env.GITHUB_TOKEN) : undefined;
             const githubOptions =
               from === "github"
                 ? {
@@ -1702,6 +1702,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
                     ...(githubToken !== undefined && githubToken.trim() !== ""
                       ? { token: githubToken.trim() }
                       : {}),
+                    ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
                   }
                 : undefined;
 

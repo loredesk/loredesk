@@ -5,7 +5,13 @@ import { openDesk } from "@loredesk/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseCliArgs, runCli } from "./index.js";
 
-function captureCli(argv: string[], options: { env?: Record<string, string | undefined> } = {}) {
+function captureCli(
+  argv: string[],
+  options: {
+    env?: Record<string, string | undefined>;
+    fetch?: typeof globalThis.fetch;
+  } = {},
+) {
   let stdout = "";
   let stderr = "";
   const promise = runCli(argv, {
@@ -16,6 +22,7 @@ function captureCli(argv: string[], options: { env?: Record<string, string | und
       stderr += chunk;
     },
     ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
   });
   return promise.then((code) => ({ code, stdout, stderr }));
 }
@@ -258,5 +265,105 @@ describe("loredesk CLI import (--from markdown, agents-md, github, --prefix, --d
     ]);
     expect(badState.code).toBe(1);
     expect(badState.stderr).toContain("Invalid --state value");
+  });
+
+  it("never forwards CLI --token (Loredesk bearer) to GitHub API requests", async () => {
+    const base = await makeTempDir("loredesk-cli-gh-token-");
+    const dbPath = join(base, "lore.db");
+    const loredeskToken = "ld_secret_bearer_token_must_never_reach_github";
+    const ghToken = "ghp_explicit_github_token_1234567890";
+
+    const recordedHeaders: Headers[] = [];
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      recordedHeaders.push(new Headers(init?.headers));
+      return new Response(
+        JSON.stringify([
+          {
+            number: 7,
+            title: "Public Issue",
+            body: "No Loredesk token allowed.",
+            state: "open",
+            html_url: "https://github.com/acme/demo/issues/7",
+            labels: [{ name: "security" }],
+          },
+        ]),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    };
+
+    const prevGithubToken = process.env.GITHUB_TOKEN;
+    delete process.env.GITHUB_TOKEN;
+    const envWithoutGithubToken: Record<string, string | undefined> = { ...process.env };
+    delete envWithoutGithubToken.GITHUB_TOKEN;
+
+    try {
+      // 1. Passing --token ld_secret... with GITHUB_TOKEN unset sends NO Authorization header at all.
+      const res = await captureCli(
+        [
+          "import",
+          "acme/demo",
+          "--from",
+          "github",
+          "--token",
+          loredeskToken,
+          "--json",
+          "--db",
+          dbPath,
+        ],
+        {
+          env: envWithoutGithubToken,
+          fetch: mockFetch,
+        },
+      );
+
+      expect(res.code).toBe(0);
+      expect(res.stdout).not.toContain(loredeskToken);
+      expect(res.stderr).not.toContain(loredeskToken);
+      expect(recordedHeaders.length).toBeGreaterThan(0);
+      for (const headers of recordedHeaders) {
+        const auth = headers.get("authorization");
+        expect(auth).toBeNull();
+        expect(auth ?? "").not.toContain("ld_");
+      }
+
+      // 2. Passing --github-token alongside --token forwards ONLY --github-token.
+      recordedHeaders.length = 0;
+      const resWithGhToken = await captureCli(
+        [
+          "import",
+          "acme/demo",
+          "--from",
+          "github",
+          "--token",
+          loredeskToken,
+          "--github-token",
+          ghToken,
+          "--json",
+          "--db",
+          dbPath,
+        ],
+        {
+          env: envWithoutGithubToken,
+          fetch: mockFetch,
+        },
+      );
+
+      expect(resWithGhToken.code).toBe(0);
+      expect(recordedHeaders.length).toBeGreaterThan(0);
+      for (const headers of recordedHeaders) {
+        const auth = headers.get("authorization");
+        expect(auth).toBe(`Bearer ${ghToken}`);
+        expect(auth).not.toContain("ld_");
+      }
+    } finally {
+      if (prevGithubToken === undefined) {
+        delete process.env.GITHUB_TOKEN;
+      } else {
+        process.env.GITHUB_TOKEN = prevGithubToken;
+      }
+    }
   });
 });
