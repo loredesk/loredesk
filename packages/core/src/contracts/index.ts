@@ -248,6 +248,8 @@ export {
   SleepOpRejectionCodeSchema,
   SleepOpSchema,
   SleepPromoteOpSchema,
+  SleepProposalKindSchema,
+  SleepProposeOpSchema,
   SleepRejectedOpSchema,
   SleepRetagOpSchema,
   SleepRewriteOpSchema,

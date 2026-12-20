@@ -41,6 +41,9 @@ importers:
       esbuild:
         specifier: ^0.28.2
         version: 0.28.2
+      loredesk-sleeper:
+        specifier: workspace:*
+        version: link:../sleeper
 
   packages/client:
     dependencies:
@@ -98,7 +101,14 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
 
-  packages/sleeper: {}
+  packages/sleeper:
+    dependencies:
+      '@loredesk/client':
+        specifier: workspace:*
+        version: link:../client
+      '@loredesk/core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/ui:
     dependencies:

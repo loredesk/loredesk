@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { createAclView } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
 import { contentAuthorOf } from "../concepts/change-service.js";
 import { createDesk, type Desk } from "../desk.js";
@@ -3407,5 +3408,440 @@ describe("scratchpad promotion (--sleep-reads-scratch)", () => {
       summary: "Third sleep after second revert",
     });
     expect(e3.report_id).toBe("sleep/2026-12-16-3");
+  });
+});
+
+describe("sleep propose op (SleepProposeOp)", () => {
+  const desks: Desk[] = [];
+
+  afterEach(async () => {
+    while (desks.length > 0) {
+      await desks.pop()?.close();
+    }
+  });
+
+  async function openProposeDesk(startIso = "2026-12-16T09:00:00.000Z") {
+    const clock = createFakeClock(startIso);
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:sleeper", "sleeper");
+    return { desk, storage, clock };
+  }
+
+  it("validates staging rules, ACL, and duplicate ids, then commits draft SleepProposal concepts without touching human-verified targets", async () => {
+    const { desk } = await openProposeDesk();
+
+    // Seed human-authored published concepts + an archived concept
+    await desk.changes.write("human:alice", {
+      id: "guides/deploy-a",
+      type: "Guide",
+      title: "Deploy Guide A",
+      tags: ["ops"],
+      body: "Original human-verified deploy guide A.",
+      status: "published",
+    });
+    await desk.changes.write("human:alice", {
+      id: "guides/deploy-b",
+      type: "Guide",
+      title: "Deploy Guide B",
+      tags: ["ops"],
+      body: "Original human-verified deploy guide B.",
+      status: "published",
+    });
+    await desk.changes.write("human:alice", {
+      id: "decisions/db-choice",
+      type: "Decision",
+      title: "Database Decision",
+      tags: ["arch"],
+      body: "We use SQLite for local desks.",
+      status: "published",
+    });
+    await desk.changes.write("human:alice", {
+      id: "guides/archived-doc",
+      type: "Guide",
+      title: "Archived Guide",
+      body: "Archived body.",
+      status: "archived",
+    });
+
+    const begun = await desk.sleep.begin("agent:sleeper");
+
+    // 1. Validation rejections
+    const invalidApply = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      ops: [
+        // Wrong prefix
+        {
+          op: "propose",
+          id: "guides/not-a-proposal",
+          proposal_kind: "stale",
+          targets: ["guides/deploy-a"],
+          title: "Bad prefix",
+          body: "Body",
+          why: "Why",
+        },
+        // Dedupe with < 2 targets
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-too-few",
+          proposal_kind: "dedupe",
+          targets: ["guides/deploy-a"],
+          title: "Too few",
+          body: "Body",
+          why: "Why",
+        },
+        // Contradiction with duplicate targets
+        {
+          op: "propose",
+          id: "sleep/proposals/contradiction-dup",
+          proposal_kind: "contradiction",
+          targets: ["guides/deploy-a", "guides/deploy-a"],
+          title: "Dup targets",
+          body: "Body",
+          why: "Why",
+        },
+        // merge_from === merge_into
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-same-merge",
+          proposal_kind: "dedupe",
+          targets: ["guides/deploy-a", "guides/deploy-b"],
+          merge_from: "guides/deploy-a",
+          merge_into: "guides/deploy-a",
+          title: "Same merge",
+          body: "Body",
+          why: "Why",
+        },
+        // Missing target
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-missing",
+          proposal_kind: "stale",
+          targets: ["guides/does-not-exist"],
+          title: "Missing",
+          body: "Body",
+          why: "Why",
+        },
+        // Archived target
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-archived",
+          proposal_kind: "stale",
+          targets: ["guides/archived-doc"],
+          title: "Archived",
+          body: "Body",
+          why: "Why",
+        },
+        // Empty why
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-empty-why",
+          proposal_kind: "stale",
+          targets: ["guides/deploy-a"],
+          title: "Empty why",
+          body: "Body",
+          why: "   ",
+        },
+      ],
+    });
+    expect(invalidApply.staged).toBe(0);
+    expect(invalidApply.rejected.map((r) => r.code)).toEqual([
+      "INVALID_INPUT",
+      "INVALID_INPUT",
+      "INVALID_INPUT",
+      "INVALID_INPUT",
+      "NOT_FOUND",
+      "NOT_FOUND",
+      "INVALID_INPUT",
+    ]);
+
+    // 2. Stage valid dedupe, contradiction, stale proposals + duplicate id in same batch
+    const validApply = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-111111111111",
+          proposal_kind: "dedupe",
+          targets: ["guides/deploy-a", "guides/deploy-b"],
+          merge_from: "guides/deploy-b",
+          merge_into: "guides/deploy-a",
+          title: "Merge Deploy Guide B into A",
+          body: "Proposed consolidation rationale.",
+          proposed_body: "Consolidated deploy guide A+B.",
+          why: "Both guides cover the same deploy steps",
+        },
+        {
+          op: "propose",
+          id: "sleep/proposals/contradiction-222222222222",
+          proposal_kind: "contradiction",
+          targets: ["guides/deploy-a", "decisions/db-choice"],
+          title: "Contradiction check",
+          body: "Summary of conflict.",
+          why: "Conflicting statements detected",
+        },
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-333333333333",
+          proposal_kind: "stale",
+          targets: ["guides/deploy-a"],
+          title: "Stale Deploy Guide A",
+          body: "Needs freshness review.",
+          proposed_tags: ["ops", "stale", "needs-review"],
+          why: "Frequently read but outdated",
+        },
+        // Duplicate proposal id within same sleep
+        {
+          op: "propose",
+          id: "sleep/proposals/stale-333333333333",
+          proposal_kind: "stale",
+          targets: ["guides/deploy-a"],
+          title: "Duplicate id",
+          body: "Should be rejected.",
+          why: "Duplicate",
+        },
+      ],
+    });
+    expect(validApply.staged).toBe(3);
+    expect(validApply.drafted).toBeUndefined();
+    expect(validApply.rejected).toEqual([
+      expect.objectContaining({ index: 3, code: "INVALID_INPUT" }),
+    ]);
+
+    // 3. Commit
+    const ended = await desk.sleep.end("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      commit: true,
+      summary: "Created 3 draft proposals.",
+    });
+    expect(ended.state).toBe("committed");
+    expect(ended.applied).toBe(3);
+    expect(ended.conflicts).toEqual([]);
+    expect(ended.change_id).toMatch(/^c-\d+$/);
+    expect(ended.report_id).toMatch(/^sleep\/2026-12-16/);
+
+    // 4. Verify created draft SleepProposal concepts
+    const readProps = await desk.changes.read({
+      ids: [
+        "sleep/proposals/dedupe-111111111111",
+        "sleep/proposals/contradiction-222222222222",
+        "sleep/proposals/stale-333333333333",
+      ],
+    });
+    expect(readProps.missing).toEqual([]);
+    const byId = new Map(readProps.concepts.map((c) => [c.id, c]));
+
+    const dedupeProp = byId.get("sleep/proposals/dedupe-111111111111");
+    expect(dedupeProp).toMatchObject({
+      type: "SleepProposal",
+      title: "Merge Deploy Guide B into A",
+      status: "draft",
+      tags: ["sleep", "proposal", "dedupe"],
+      body: "Proposed consolidation rationale.",
+    });
+    expect(dedupeProp?.extra.proposal).toEqual({
+      kind: "dedupe",
+      status: "pending",
+      sleep_id: begun.sleep_id,
+      targets: ["guides/deploy-a", "guides/deploy-b"],
+      why: "Both guides cover the same deploy steps",
+      merge_from: "guides/deploy-b",
+      merge_into: "guides/deploy-a",
+      proposed_body: "Consolidated deploy guide A+B.",
+    });
+
+    const staleProp = byId.get("sleep/proposals/stale-333333333333");
+    expect(staleProp?.tags).toEqual(["sleep", "proposal", "stale"]);
+    expect(staleProp?.extra.proposal).toMatchObject({
+      kind: "stale",
+      status: "pending",
+      proposed_tags: ["ops", "stale", "needs-review"],
+    });
+
+    // 5. Dream journal includes proposals section
+    if (!ended.report_id || !ended.change_id) {
+      throw new Error("Expected report_id and change_id");
+    }
+    const journal = (await desk.changes.read({ ids: [ended.report_id] })).concepts[0];
+    expect(journal?.body).toContain("## Proposals for human review");
+    expect(journal?.body).toContain("sleep/proposals/dedupe-111111111111");
+
+    // 6. ZERO overwrite of human-verified targets
+    const targetsAfter = await desk.changes.read({
+      ids: ["guides/deploy-a", "guides/deploy-b", "decisions/db-choice"],
+    });
+    for (const c of targetsAfter.concepts) {
+      expect(c.version).toBe(1);
+      expect(c.status).toBe("published");
+      expect(c.author).toBe("human:alice");
+    }
+
+    // 7. changes_since_last_sleep is 0 immediately (idempotent)
+    const status = await desk.sleep.getStatus();
+    expect(status.changes_since_last_sleep).toBe(0);
+    await expect(desk.sleep.begin("agent:sleeper")).rejects.toMatchObject({
+      code: "NOTHING_TO_DO",
+    });
+
+    // 8. Next sleep rejects already-existing proposal id at staging
+    await desk.changes.write("human:alice", {
+      id: "notes/unrelated",
+      type: "Note",
+      body: "Trigger a second sleep.",
+    });
+    const begun2 = await desk.sleep.begin("agent:sleeper");
+    const dupApply = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: begun2.sleep_id,
+      ops: [
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-111111111111",
+          proposal_kind: "dedupe",
+          targets: ["guides/deploy-a", "guides/deploy-b"],
+          title: "Already exists",
+          body: "Should reject.",
+          why: "Duplicate",
+        },
+      ],
+    });
+    expect(dupApply.staged).toBe(0);
+    expect(dupApply.rejected[0]?.code).toBe("INVALID_INPUT");
+    await desk.sleep.end("agent:sleeper", {
+      sleep_id: begun2.sleep_id,
+      commit: false,
+      summary: "Abort test sleep 2",
+    });
+
+    // 9. Single atomic revert removes all proposals and dream journal
+    await desk.changes.revert("human:alice", ended.change_id);
+    const afterRevert = await desk.changes.read({
+      ids: [
+        "sleep/proposals/dedupe-111111111111",
+        "sleep/proposals/contradiction-222222222222",
+        "sleep/proposals/stale-333333333333",
+        ended.report_id,
+      ],
+    });
+    expect(afterRevert.concepts).toEqual([]);
+    expect(afterRevert.missing).toHaveLength(4);
+  });
+
+  it("leaves the desk completely unchanged when a sleep with staged propose ops is aborted", async () => {
+    const { desk } = await openProposeDesk();
+    await desk.changes.write("human:alice", {
+      id: "guides/one",
+      type: "Guide",
+      body: "Guide one.",
+    });
+    await desk.changes.write("human:alice", {
+      id: "guides/two",
+      type: "Guide",
+      body: "Guide two.",
+    });
+
+    const beforeChanges = await desk.changes.listChanges({ limit: 50 });
+    const begun = await desk.sleep.begin("agent:sleeper");
+    const applied = await desk.sleep.apply("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      ops: [
+        {
+          op: "propose",
+          id: "sleep/proposals/dedupe-aaaaaaaaaaaa",
+          proposal_kind: "dedupe",
+          targets: ["guides/one", "guides/two"],
+          title: "Merge guides",
+          body: "Rationale.",
+          why: "Duplicate guides",
+        },
+      ],
+    });
+    expect(applied.staged).toBe(1);
+
+    const aborted = await desk.sleep.end("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      commit: false,
+      summary: "Aborted dry-run.",
+    });
+    expect(aborted.state).toBe("aborted");
+    expect(aborted.applied).toBe(0);
+
+    const readProp = await desk.changes.read({ ids: ["sleep/proposals/dedupe-aaaaaaaaaaaa"] });
+    expect(readProp.missing).toEqual(["sleep/proposals/dedupe-aaaaaaaaaaaa"]);
+    const afterChanges = await desk.changes.listChanges({ limit: 50 });
+    expect(afterChanges.length).toBe(beforeChanges.length);
+  });
+
+  it("enforces ACL checks on propose ops during staging", async () => {
+    const { desk } = await openProposeDesk();
+    await desk.changes.write("human:alice", {
+      id: "public/doc",
+      type: "Concept",
+      body: "Public doc.",
+    });
+    await desk.changes.write("human:alice", {
+      id: "secret/doc",
+      type: "Concept",
+      body: "Secret doc.",
+    });
+
+    const begun = await desk.sleep.begin("agent:sleeper");
+    const restrictedAcl = createAclView("agent:sleeper", [
+      { actor: "agent:sleeper", prefix: "secret", access: "none" },
+      { actor: "agent:sleeper", prefix: "sleep/proposals", access: "read" },
+    ]);
+
+    // Read-only sleep/proposals -> FORBIDDEN
+    const res1 = await desk.sleep.apply(
+      "agent:sleeper",
+      {
+        sleep_id: begun.sleep_id,
+        ops: [
+          {
+            op: "propose",
+            id: "sleep/proposals/stale-acl1",
+            proposal_kind: "stale",
+            targets: ["public/doc"],
+            title: "ACL check",
+            body: "Body",
+            why: "Why",
+          },
+        ],
+      },
+      { acl: restrictedAcl },
+    );
+    expect(res1.staged).toBe(0);
+    expect(res1.rejected[0]?.code).toBe("FORBIDDEN");
+
+    // Writable sleep/proposals, hidden target -> NOT_FOUND
+    const hiddenTargetAcl = createAclView("agent:sleeper", [
+      { actor: "agent:sleeper", prefix: "secret", access: "none" },
+    ]);
+    const res2 = await desk.sleep.apply(
+      "agent:sleeper",
+      {
+        sleep_id: begun.sleep_id,
+        ops: [
+          {
+            op: "propose",
+            id: "sleep/proposals/stale-acl2",
+            proposal_kind: "stale",
+            targets: ["secret/doc"],
+            title: "Hidden target",
+            body: "Body",
+            why: "Why",
+          },
+        ],
+      },
+      { acl: hiddenTargetAcl },
+    );
+    expect(res2.staged).toBe(0);
+    expect(res2.rejected[0]?.code).toBe("NOT_FOUND");
+
+    await desk.sleep.end("agent:sleeper", {
+      sleep_id: begun.sleep_id,
+      commit: false,
+      summary: "Done ACL test",
+    });
   });
 });

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { LoredeskError } from "../errors.js";
-import { SLEEP_OP_REJECTION_CODES } from "../sleep/ops.js";
+import { SLEEP_OP_REJECTION_CODES, SLEEP_PROPOSAL_KINDS } from "../sleep/ops.js";
 import { MAX_MAX_CANDIDATES, MIN_MAX_CANDIDATES } from "../sleep/packet.js";
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
@@ -756,6 +756,30 @@ export const SleepPromoteOpSchema = z.object({
   why: z.string().describe("Short explanation recorded in the dream journal"),
 });
 
+export const SleepProposalKindSchema = z.enum(SLEEP_PROPOSAL_KINDS);
+
+export const SleepProposeOpSchema = z.object({
+  op: z.literal("propose"),
+  id: z
+    .string()
+    .describe("New draft proposal concept id starting with 'sleep/proposals/' (must not exist)"),
+  proposal_kind: SleepProposalKindSchema.describe("Kind of consolidation proposal"),
+  targets: z
+    .array(z.string())
+    .min(1)
+    .describe("Distinct target concept ids (>= 2 for dedupe/contradiction, >= 1 for stale)"),
+  title: z.string().describe("Human-readable proposal title"),
+  body: z.string().describe("Markdown rationale and suggested resolution/diff"),
+  proposed_body: z
+    .string()
+    .optional()
+    .describe("Optional proposed merged/replacement Markdown body"),
+  proposed_tags: z.array(z.string()).optional().describe("Optional proposed tags"),
+  merge_from: z.string().optional().describe("Optional source concept id to merge from"),
+  merge_into: z.string().optional().describe("Optional destination concept id to merge into"),
+  why: z.string().describe("Short explanation recorded in the dream journal"),
+});
+
 export const SleepOpSchema = z.discriminatedUnion("op", [
   SleepRewriteOpSchema,
   SleepMergeOpSchema,
@@ -765,6 +789,7 @@ export const SleepOpSchema = z.discriminatedUnion("op", [
   SleepRetagOpSchema,
   SleepDescribeSectionOpSchema,
   SleepPromoteOpSchema,
+  SleepProposeOpSchema,
 ]);
 
 export const SleepApplyInputSchema = z.object({
@@ -1084,7 +1109,7 @@ export const SLEEPER_TOOL_CONTRACTS = {
   sleep_apply: {
     name: "sleep_apply",
     description:
-      "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+      "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote, propose) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     input: SleepApplyInputSchema,
     output: SleepApplyOutputSchema,
   },

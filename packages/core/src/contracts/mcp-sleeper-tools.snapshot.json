@@ -23,7 +23,7 @@
   },
   {
     "name": "sleep_apply",
-    "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
+    "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote, propose) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -279,6 +279,65 @@
                   }
                 },
                 "required": ["op", "scratch_ref", "id", "why"],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "const": "propose"
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "New draft proposal concept id starting with 'sleep/proposals/' (must not exist)"
+                  },
+                  "proposal_kind": {
+                    "type": "string",
+                    "enum": ["dedupe", "contradiction", "stale"],
+                    "description": "Kind of consolidation proposal"
+                  },
+                  "targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Distinct target concept ids (>= 2 for dedupe/contradiction, >= 1 for stale)"
+                  },
+                  "title": {
+                    "type": "string",
+                    "description": "Human-readable proposal title"
+                  },
+                  "body": {
+                    "type": "string",
+                    "description": "Markdown rationale and suggested resolution/diff"
+                  },
+                  "proposed_body": {
+                    "description": "Optional proposed merged/replacement Markdown body",
+                    "type": "string"
+                  },
+                  "proposed_tags": {
+                    "description": "Optional proposed tags",
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "merge_from": {
+                    "description": "Optional source concept id to merge from",
+                    "type": "string"
+                  },
+                  "merge_into": {
+                    "description": "Optional destination concept id to merge into",
+                    "type": "string"
+                  },
+                  "why": {
+                    "type": "string",
+                    "description": "Short explanation recorded in the dream journal"
+                  }
+                },
+                "required": ["op", "id", "proposal_kind", "targets", "title", "body", "why"],
                 "additionalProperties": false
               }
             ]

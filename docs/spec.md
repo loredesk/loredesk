@@ -388,6 +388,7 @@ The agent can also `search` and `read` freely during sleep, e.g. to spot contrad
 | `retag` | replace tags |
 | `describe_section` | set the description of a folder, shown in `orient` and `index.md` |
 | `promote` | *(opt-in via `--sleep-reads-scratch`)* create a new `draft` concept from a scratch candidate (never overwrites an existing concept; leaves the scratch entry untouched) |
+| `propose` | create a new `draft` `SleepProposal` concept under `sleep/proposals/<slug>` (`dedupe`, `contradiction`, or `stale`) for human review without modifying any existing concept |
 
 **4. Commit.** `sleep_end` commits in **one transaction as one change**, so a bad night is undone with a single `revert` (restoring concept bodies, archived concepts, link weights/kinds, salience, and section descriptions, and tombstoning promoted drafts so their scratch candidates may reappear). Any staged op whose target concept (or scratch candidate) changed meanwhile is skipped and reported (`VERSION_CONFLICT` per op, listed in the `sleep_end` result and the dream journal); the remaining ops commit together in that same single change. It also writes a `SleepReport` concept under `sleep/<date>` (adding `-2`, `-3`, … if that id has ever been used in history, including after a revert) with status `draft`, the *dream journal*: what was merged, relinked, promoted (draft id + source actor/key, not the full scratch value), drafted, skipped, and archived, and why. Humans read it with their morning coffee and may publish it if desired.
 
@@ -1270,6 +1271,9 @@ Validates and stages operations in `sleeps.ops`. Nothing becomes visible in conc
     | { op: "describe_section"; path: string; description: string; why?: string }
     | { op: "promote"; scratch_ref: string; id: string; title?: string; type?: string;
         description?: string; tags?: string[]; body?: string; why: string }
+    | { op: "propose"; id: string; proposal_kind: "dedupe" | "contradiction" | "stale";
+        targets: string[]; title: string; body: string; proposed_body?: string;
+        proposed_tags?: string[]; merge_from?: string; merge_into?: string; why: string }
   )[] }
 // output
 { staged: number;
@@ -1285,6 +1289,7 @@ Semantics:
 - **Per-op validation & ACL:** invalid ops are reported in `rejected` rather than throwing: unknown concept or non-existent `(src, dst)` link (`NOT_FOUND`), invalid arguments (`INVALID_INPUT`), or `rewrite` `expected_version` mismatch at staging (`VERSION_CONFLICT`). For token-authenticated sleeper calls with ACL rules, ACL checks run before draft/human/version checks: ops targeting (or merging `from`/`into`, linking from `src` or to hidden `dst`, describing a hidden section, or promoting to a hidden id or from a hidden task's scratch) a hidden concept are rejected per-op with `NOT_FOUND`; ops mutating a read-only concept (or read-only `src` link, read-only section, or read-only `promote` target) are rejected per-op with `FORBIDDEN`. Each staged op records the target concept version(s) seen at staging for commit-time conflict detection.
 - **Draft protection:** drafts are read-only during sleep (someone's work in progress) and draft protection always stays active even when `protect: "none"`. Every op targeting a draft (`rewrite`, `retag`, `archive`, `salience`, `merge` where `from` or `into` is a draft, and `link` where `src` or `dst` is a draft) is rejected per-op with `DRAFT_PROTECTED`. The sleep may at most mention drafts in the dream journal summary; `describe_section` is allowed. `promote` only creates **new** `draft` concepts and never targets or modifies any existing draft or published concept, so draft read-only protection is unchanged; a promoted draft is then read-only (`DRAFT_PROTECTED`) for all later sleeps until a human publishes or edits it.
 - **Scratchpad promotion (`promote`):** requires `reads_scratch = 1` on the running sleep row, otherwise rejected per-op with `SCRATCH_NOT_ENABLED` (without touching `scratch` or consuming `max_ops`). `scratch_ref` must decode to an `agent:*` scratch entry (`INVALID_INPUT` if malformed or non-agent) that currently exists and is non-expired (`NOT_FOUND` otherwise) with an unchanged value hash (`VERSION_CONFLICT` otherwise). `id` must be a valid concept id (`INVALID_INPUT` otherwise) that does not already exist as any live concept (draft, published, or archived) and is not already targeted by another staged `promote` op in the same sleep (`VERSION_CONFLICT`). Promoting a scratch note `(actor, scope, task_id, key, value_hash)` that already has a live promotion from any sleep (using the same live-incarnation rule as `scratch_candidates`) or is already targeted by another staged `promote` op in the same sleep — even under a different concept id or across separate `sleep_apply` calls — is rejected with `VERSION_CONFLICT` (if the note's value changed or its promoted concept was reverted/tombstoned, re-promotion is allowed). Counts against `max_ops` (`OP_LIMIT`). `body` is optional and defaults at commit to the full formatted scratch value (the sleeper may edit/condense it; core never calls an LLM).
+- **Consolidation proposals (`propose`):** creates a brand-new `draft` `SleepProposal` concept under `sleep/proposals/` without mutating any existing or human-verified concept. `id` must be a valid concept id starting with `sleep/proposals/` (`INVALID_INPUT` otherwise), must not already exist in `concepts`, and must not already be staged by another `propose` op in the same sleep (`INVALID_INPUT`). `proposal_kind` must be `"dedupe"`, `"contradiction"`, or `"stale"`. `targets` must be unique valid concept ids (`>= 2` for `dedupe`/`contradiction`, `>= 1` for `stale`); every target must currently exist and not be archived (`NOT_FOUND` if missing, archived, or hidden by ACL). Optional `merge_from` and `merge_into` must be distinct ids present in `targets`. When ACL restrictions apply, `id` must be writable (`NOT_FOUND` if hidden, `FORBIDDEN` if read-only) and every target must be readable (`NOT_FOUND` if hidden). Counts against `max_ops` (`OP_LIMIT`) and is always staged with `drafted: false` and `expected_versions: {}`.
 - **Human protection (`protect: "human"`):** for concepts whose effective content author (`concept_revisions.content_author`, following revert chains while keeping the reverter as the audit actor) is a `human:*` actor, content ops (`rewrite`, `retag`, and `merge` into a human-authored target) are staged as draft revisions (committed with `status: "draft"` for a human to publish via `write`) and their 0-based indexes are returned in `drafted`; `archive` of a human-authored concept and `merge` `from` a human-authored concept are rejected per-op with `HUMAN_PROTECTED`. `link` and `salience` are allowed.
 - **Draft-only mode (`--agent-writes draft`):** using the draft-only mode captured when the sleep began (falling back to the current desk setting for older running sleeps), regardless of `protect` (`human` or `none`) and regardless of whether the sleeper actor is `agent:*` or `human:*`, `rewrite`, `retag`, `merge`, and `archive` ops targeting currently `published` concepts are staged as drafts and their 0-based indexes are included in `drafted` (human-authored `archive` and `merge` `from` are still rejected with `HUMAN_PROTECTED` when `protect: "human"`; `link`, `salience`, `describe_section`, and `promote` are unchanged).
 
@@ -1314,6 +1319,7 @@ Semantics:
   - **`retag`:** replaces `tags` (writes `draft` if human-protected or if the target is `published` under `--agent-writes draft`).
   - **`describe_section`:** updates `sections` via `ChangeService` and records prior description in `change_meta`.
   - **`promote`:** re-checks that `id` is still free (no live concept), that the same scratch note `(actor, scope, task_id, key, value_hash)` neither already has a live promotion from any sleep nor has already been promoted earlier in this sleep commit, and that the scratch entry is still non-expired with the same value hash (otherwise skips and lists `{ op_index, id }` in `conflicts`). Creates the new concept with `status = "draft"` (default `type = "Concept"`, default `body` = full formatted scratch value) via `ChangeService` in the same `kind = 'sleep'` change (attributed to the sleeper as change actor, with `concept_revisions.content_author` set to the scratch owner so reading the promoted draft — current or `as_of` — shows the scratch owner as `author`; the audit `actor` on the sleep revision intentionally stays the sleeper, and only the `author` returned on read changes), records the marker (including `concept_version`) in `scratch_promotions`, and leaves the `scratch` entry untouched. Emits no new anonymous-visible events.
+  - **`propose`:** re-checks that `id` still does not exist in `concepts` (otherwise skips and records `{ op_index, id }` in `conflicts`). Creates a brand-new draft concept at `id` (`type: "SleepProposal"`, `status: "draft"`, `tags: ["sleep", "proposal", proposal_kind]`, `title`, `body`, and `extra.proposal` storing `{ kind, status: "pending", sleep_id, targets, why, merge_from?, merge_into?, proposed_body?, proposed_tags? }`) inside the same `kind = 'sleep'` transaction without modifying any target concept. Listed in the dream journal under *Proposals for human review* and hidden from anonymous `public-read` callers until published.
   - **Dream journal:** writes a `SleepReport` concept at `sleep/<YYYY-MM-DD>` (appending `-2`, `-3`, … if that id has ever been used in history, including tombstoned/reverted journals) with `status: "draft"` (so it stays hidden from anonymous `public-read` callers until a human publishes it) containing `summary`, applied operations with their `why`, promoted drafts (`id` + source actor/key, not the full scratch value), drafted operations, and skipped conflicts. Committed even when all staged ops conflicted.
   - Updates `sleeps` (`state = 'committed'`, `change_id`, `report_id`, `ended_at`), resets `concept_stats.reads_since_sleep = 0` for all concepts, and emits `sleep.committed` (`{ sleep_id, change, report_id, applied, conflicts }`).
   - **Atomic revert:** calling `revert` on the sleep's `change_id` (`c-<n>`) restores all modified/archived concepts, tombstones promoted drafts and the dream journal (allowing reverted scratch candidates to reappear in later sleeps — even if a human later creates an unrelated new concept under the same id — while unambiguously reverting the revert restores the promoted incarnation and hides the unchanged note again; an ambiguous or unresolvable revert target treats the promotion as not live so the note is not hidden), and restores exact pre-sleep link weights/kinds, salience scores, and section descriptions from `change_meta` in one transaction.
@@ -1733,62 +1739,87 @@ orient → inbox → task_claim → (search / read / write / task_create) → ta
 
 ## Reference sleeper: `loredesk-sleeper`
 
-Loredesk itself never calls a model. `loredesk-sleeper` is a separate, tiny reference agent that does the night shift with **your own model key**, and a readable example of how to build agents on the Loredesk API.
+Loredesk core, server, client, and UI never call a model. `loredesk-sleeper` (`packages/sleeper`) is a zero-external-dependency reference agent that uses **only native `fetch()`** with **your own model key** (or a local Ollama / OpenAI-compatible server), and is integrated directly into the CLI as `loredesk sleep run` as well as runnable standalone as `loredesk-sleeper`.
 
 ```bash
-export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, or any OpenAI-compatible endpoint
-npx loredesk-sleeper --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dry-run
+# Local SQLite desk (default actor: agent:loredesk-sleeper, requires sleeper role)
+export OPENAI_API_KEY=...        # or ANTHROPIC_API_KEY, LOREDESK_LLM_BASE_URL, or --provider ollama
+loredesk sleep run --db ./lore.db --dry-run
+loredesk sleep run --db ./lore.db --json
+
+# Remote HTTP desk
+loredesk sleep run --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dry-run
+# Or standalone binary
+loredesk-sleeper --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dry-run
 ```
 
-### Modes
+### Providers & environment variables
 
-| Flag | Behaviour |
-|---|---|
-| *(default)* | Daemon: polls `inbox` for `sleep.due` and runs one sleep each time it fires |
-| `--once` | Runs a single sleep now and exits (cron, CI, before a demo) |
-| `--dry-run` | Runs the whole cycle, prints proposed ops as a readable diff, then `sleep_end(commit: false)` |
+| Provider | Default model | Default base URL | Auth env var |
+|---|---|---|---|
+| `openai` | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
+| `anthropic` | `claude-sonnet-4-5` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
+| `openai-compatible` | `gpt-4o-mini` | `LOREDESK_LLM_BASE_URL` / `--base-url` (required) | optional `LOREDESK_LLM_API_KEY` / `OPENAI_API_KEY` |
+| `ollama` | `llama3.2` | `OLLAMA_HOST` or `http://127.0.0.1:11434/v1` | none required |
 
-### Options
+Auto-detection order when `--provider` is omitted: `LOREDESK_LLM_PROVIDER` → `--base-url` / `LOREDESK_LLM_BASE_URL` (`openai-compatible`) → `ANTHROPIC_API_KEY` (`anthropic`) → `OPENAI_API_KEY` (`openai`) → `OLLAMA_HOST` (`ollama`). When nothing is configured, the sleeper fails fast before opening a sleep cycle with `NO_PROVIDER_CONFIGURED` and actionable setup guidance.
+
+### Modes & options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--desk` | `http://localhost:4747` | Loredesk URL |
-| `--token` | `LOREDESK_TOKEN` | token of an actor with the `sleeper` role |
-| `--model` | `claude-sonnet-5-5` | any supported model id |
-| `--provider` | auto from env | `anthropic` · `openai` · `openai-compatible` (with `--base-url`) |
-| `--max-cost` | `0.50` | USD ceiling per sleep, estimated from token usage |
-| `--max-tokens` | – | alternative hard ceiling in tokens |
-| `--focus` | all | limit to candidate kinds, e.g. `--focus near_duplicates,broken_links` |
-| `--rules` | `SLEEPER.md` | file with your house rules, appended to the built-in prompt |
+| `--db <path>` | `./lore.db` | Run locally in-process against a SQLite desk (default when `--url`/`--desk` not set) |
+| `--url` / `--desk <url>` | `LOREDESK_URL` | Run remotely against a Loredesk HTTP server |
+| `--actor` / `--as <actor>` | `agent:loredesk-sleeper` | Sleeper actor id (`LOREDESK_ACTOR` / `LOREDESK_AS`) |
+| `--token <token>` | `LOREDESK_TOKEN` | Bearer token of an actor with the `sleeper` role (remote mode) |
+| `--provider <name>` | auto from env | `openai` · `anthropic` · `openai-compatible` · `ollama` |
+| `--model <id>` | provider default / `LOREDESK_LLM_MODEL` | LLM model id |
+| `--base-url <url>` | provider default / `LOREDESK_LLM_BASE_URL` | Custom `http://` or `https://` provider base URL |
+| `--api-key <key>` | env | Explicit API key (prefer environment variables) |
+| `--focus <passes>` | all 4 passes | Comma-separated subset of `dedupe,contradictions,promote,stale` |
+| `--max-items <n>` | `25` | Max candidates inspected per pass (1..200) |
+| `--max-cost <usd>` | `0.50` | Estimated USD ceiling per sleep cycle |
+| `--max-tokens <n>` | – | Hard token ceiling per sleep cycle |
+| `--timeout-ms <ms>` | `30000` | Per-request LLM HTTP timeout (clamped `1000..300000`) |
+| `--max-response-bytes <n>` | `524288` | Max LLM HTTP response body size (clamped `1024..10485760`) |
+| `--rules <path>` | – | Optional house rules Markdown file (e.g. `SLEEPER.md`) appended to system prompts |
+| `--sleep-reads-scratch` | off | Opt-in scratchpad promotion in local `--db` mode |
+| `--dry-run` | off | Run all passes, print planned proposals, then `sleep_end(commit: false)` |
+| `--once` | default | Run one sleep cycle and exit (`nothing_to_do` exits `0`) |
+| `--watch` | off | Continuously poll inbox for `sleep.due` events (non-overlapping) |
+| `--interval <dur>` | – | Continuously run on a fixed schedule (e.g. `30m`, `6h`, `24h`, non-overlapping) |
+| `--json` | off | Emit structured JSON (`status`, `provider`, `model`, `sleep_id`, `change_id`, `report_id`, `passes`, `totals`, `proposals`, `rejected_ops`, `conflicts`) |
 
-### The loop
+### The 4 consolidation passes
 
 ```
-sleep_begin
-  └─ for each candidate group, most valuable first:
-       hot → near_duplicates → broken_links → orphans → stale → cold
-       ├─ search / read for context (bounded per group)
-       ├─ decide ops, each with a one-line `why`
-       └─ sleep_apply (batch of ≤ 20 ops)
-  └─ budget check after every model call; at 90% → stop picking new groups
-sleep_end(commit: true, summary)   →   dream journal at sleep/<date>
+resolveProviderConfig (fail fast before touching desk)
+  └─ sleep_begin (NOTHING_TO_DO -> exit 0 cleanly)
+       ├─ 1. dedupe         near_duplicates + changed/published -> draft SleepProposal (sleep/proposals/dedupe-<hash>)
+       ├─ 2. contradictions Decisions + changed/hot/published   -> draft SleepProposal (sleep/proposals/contradiction-<hash>)
+       ├─ 3. promote        scratch_candidates (opt-in only)    -> draft promoted concept (op: "promote")
+       └─ 4. stale          genuine packet.stale only           -> draft SleepProposal (sleep/proposals/stale-<hash>)
+  └─ budget check (max-cost, max-tokens, max-ops) after every LLM call
+  └─ sleep_apply (batches of ≤ 20 ops) -> sleep_end(commit: true, summary)
+       (or commit: false on --dry-run or on ANY mid-run error, releasing the lease atomically)
 ```
 
-Design rules for the reference implementation:
+### Safety & security guarantees
 
-- **Budget-safe.** When the budget runs out it commits what is already staged and stops. A sleep never ends half-applied and never exceeds `--max-cost`.
-- **Conservative by default.** Prefer `link` and `salience` over `merge`; merge only when similarity is high *and* the model can state why the two concepts are the same thing. Never archives anything read in the last 7 days.
-- **Explains itself.** Every op carries `why`; the summary groups ops by kind with counts and the three most important changes first.
-- **Small and readable.** Target under 600 lines of TypeScript, no framework. Uses the Loredesk REST API through a typed client that is also published as `@loredesk/client`.
+- **Zero overwrites of human-verified concepts:** all 4 passes emit ONLY additive `propose` (`SleepProposal` drafts under `sleep/proposals/`) and opt-in `promote` (new `draft` concepts). Existing published or human-verified concepts are never overwritten or turned into drafts.
+- **Idempotent by construction:** deterministic SHA-256 proposal IDs skip already-existing proposals across runs, and committing a sleep immediately resets `changes_since_last_sleep` to `0` so an immediate second run returns `nothing_to_do` with zero LLM calls.
+- **Atomic rollback & lease release on error:** provider HTTP errors (`401`/`403` `PROVIDER_AUTH_ERROR`, `429` `PROVIDER_RATE_LIMITED`, `5xx` `PROVIDER_SERVER_ERROR`, timeout `PROVIDER_TIMEOUT`, oversized response `PROVIDER_RESPONSE_TOO_LARGE`, malformed JSON `PROVIDER_INVALID_RESPONSE`, network error `PROVIDER_NETWORK_ERROR`) immediately call `sleep_end(commit: false)` so the desk is 100% unchanged and the sleep lease is released for the next run.
+- **No credential forwarding on redirects:** all LLM HTTP calls and remote desk HTTP calls enforce `redirect: "error"` and explicitly reject `301`/`302`/`303`/`307`/`308` responses (`PROVIDER_REDIRECT_BLOCKED`), never forwarding `Authorization` or `x-api-key` headers. Non-`http:`/`https:` URL schemes and embedded URL credentials are rejected with `INVALID_PROVIDER_URL`.
+- **Mandatory secret redaction:** API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `LOREDESK_LLM_API_KEY`, `sk-*`, `sk-ant-*`, `sk-proj-*`, `AIza*`, `xai-*`, `ghp_*`, `github_pat_*`), desk tokens (`ld_*`), `Bearer`/`x-api-key` headers, URL userinfo, and OAuth/secret query parameters are scrubbed from stdout, stderr, `--json` output, thrown errors, proposals, and dream journal DB records.
 
 ### `SLEEPER.md` example
 
 ```markdown
 # House rules for the night shift
-- Customer concepts (customers/*) are never merged automatically, only linked.
-- Anything tagged `legal` is protected: suggest drafts, never rewrite.
+- Customer concepts (customers/*) are never proposed for merge, only flagged if contradictory.
+- Anything tagged `legal` requires explicit legal team sign-off in the proposal body.
 - Prefer English titles; keep Polish bodies as they are.
-- A pricing concept older than 90 days with high reads → raise salience and add tag `needs-review`.
+- A pricing concept older than 90 days with high reads → flag as stale with tag `needs-review`.
 ```
 
 ---
