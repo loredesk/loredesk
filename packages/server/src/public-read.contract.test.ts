@@ -4696,4 +4696,36 @@ describe("public-read auth mode contract tests", () => {
 
     expect(after).toEqual(before);
   });
+
+  it("never exposes getting_started on anonymous REST or MCP orient even on an empty desk (Issue #153)", async () => {
+    const clock = createFakeClock("2026-12-19T12:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk, authMode: "public-read" });
+    const restRes = await app.request("/api/v1/orient");
+    expect(restRes.status).toBe(200);
+    const restBody = (await restRes.json()) as Record<string, unknown>;
+    expect(restBody.actor).toBe("anonymous");
+    expect("getting_started" in restBody).toBe(false);
+
+    const srv = await startNodeServer({
+      desk,
+      authMode: "public-read",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => srv.close());
+
+    const mcp = new Client({ name: "anon-orient-empty-check", version: "0.1.0" });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`)));
+    cleanups.push(() => mcp.close());
+
+    const mcpBody = parseToolJson(
+      (await mcp.callTool({ name: "orient", arguments: {} })) as ToolCallResult,
+    ) as Record<string, unknown>;
+    expect(mcpBody.actor).toBe("anonymous");
+    expect("getting_started" in mcpBody).toBe(false);
+  });
 });

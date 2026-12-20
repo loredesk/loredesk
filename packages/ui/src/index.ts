@@ -9,6 +9,7 @@ export {
   formatRateLimitMessage,
   isRateLimitError,
   parseRetryAfterSeconds,
+  type SubscribeEventsOptions,
 } from "./lib/api.js";
 export {
   type BuildExploreOptions,
@@ -21,6 +22,18 @@ export {
   type SigmaEdgeAttributes,
   type SigmaNodeAttributes,
 } from "./lib/graph-layout.js";
+export {
+  copyTextToClipboard,
+  IMPORT_COMMAND_VARIANTS,
+  type ImportCommandVariant,
+  type ImportCommandVariantKey,
+  ONBOARDING_DISMISSED_KEY,
+  type OnboardingViewState,
+  type ResolveOnboardingOptions,
+  readOnboardingDismissed,
+  resolveOnboardingViewState,
+  writeOnboardingDismissed,
+} from "./lib/onboarding.js";
 export {
   conceptHref,
   parseRoute,

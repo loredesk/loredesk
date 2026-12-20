@@ -23,6 +23,8 @@ export {
   type EventKind,
   EventKindSchema,
   InboxEventSchema,
+  OrientGettingStartedNextStepSchema,
+  OrientGettingStartedSchema,
   OrientSectionSchema,
   ProjectFieldsSchema,
   ProjectStateNameSchema,

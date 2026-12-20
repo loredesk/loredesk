@@ -807,7 +807,8 @@ Start here. Progressive disclosure, like OKF `index.md`.
   my_open_tasks: TaskSummary[],      // assigned to me, open or claimed by me (unchanged)
   waiting_on: WaitingOnTask[],       // my blocked tasks and their open blockers
   inbox_cursor: number,
-  recent_changes: { id: string; title: string; at: string; author: string }[]
+  recent_changes: { id: string; title: string; at: string; author: string }[],
+  getting_started?: OrientGettingStarted  // omitted once >= 1 agent AND >= 1 knowledge concept exist
 }
 
 type BlockerSummary = {
@@ -821,11 +822,41 @@ type BlockerSummary = {
 type WaitingOnTask = TaskSummary & {
   blockers: BlockerSummary[];
 }
+
+type OrientGettingStartedNextStep = {
+  id: "connect_agent" | "import_docs";
+  label: string;
+  command: string;
+  hint: string;
+}
+
+type OrientGettingStarted = {
+  connected_agents: number;          // actors with kind = 'agent'
+  connected_agent_ids: string[];     // up to 6 agent actor ids, ordered by created_at ASC, id ASC
+  imported_docs: number;             // visible non-archived knowledge concepts with provenance metadata
+  total_concepts: number;            // visible non-archived concepts excluding Task and Project
+  open_blockers: number;             // waiting_on.length
+  steps: {
+    connect_agent: boolean;          // connected_agents > 0
+    import_docs: boolean;            // total_concepts > 0
+  };
+  next_step: OrientGettingStartedNextStep;
+}
 ```
 
 `sections` lists every folder prefix (both top-level such as `projects` and nested such as `projects/acme`) that contains at least one non-archived concept, sorted by `path`, with `concepts` reporting the subtree count of non-archived concepts under that prefix and optional `description` from `sections`.
 
 `my_open_tasks` is unchanged (open or claimed tasks assigned to or leased by the caller). `waiting_on` lists the actor's `blocked` tasks (assigned to the actor, leased by the actor, or unassigned tasks blocked by an unfinished task the actor created), each with its open (not `done` or `cancelled`) blockers across `blocks`, `depends_on`, and unfinished subtasks, deduplicated and ordered deterministically. Blockers unreadable under path-prefix ACL are omitted completely; anonymous `public-read` calls return `waiting_on: []`.
+
+**First-run `getting_started` (zero-noise rule):** `getting_started` is included **only** while `!(connected_agents > 0 && total_concepts > 0)`. Once a desk has at least one registered agent actor (`kind = 'agent'`) and at least one visible non-archived knowledge concept (`type NOT IN ('Task', 'Project')`), the `getting_started` key is omitted completely so mature desks carry zero extra payload. When `connected_agents === 0`, `next_step` recommends `connect_agent` (`npx loredesk connect`); when `connected_agents > 0 && total_concepts === 0`, `next_step` recommends `import_docs` (`npx loredesk import --from markdown ./docs`). Under path-prefix ACL, `total_concepts` and `imported_docs` count only concepts readable by the caller. Anonymous `public-read` calls (`publicRead.orient()`) **never** return `getting_started`.
+
+**Web UI first-run onboarding:** When signed in (local or token mode) and not dismissed (`localStorage["loredesk.onboarding.dismissed"]`), the Knowledge home view (`/`) maps `orient.getting_started` into four states:
+- **Empty (`connected_agents === 0 && total_concepts === 0`):** renders the flat `.onboarding-card` checklist (live status strip + Step 1 `npx loredesk connect` + Step 2 `loredesk import` with `Markdown` / `CLAUDE.md` / `GitHub issues` command chips + manual `New concept` / `Skip to Knowledge →` footer) instead of empty placeholder cards.
+- **Partial — agents connected, 0 docs (`connected_agents > 0 && total_concepts === 0`):** keeps `.onboarding-card` with Step 1 marked done (listing connected agent IDs) and Step 2 highlighted as active.
+- **Partial — docs ready, 0 agents (`connected_agents === 0 && total_concepts > 0`):** shows the normal Knowledge view with a compact, dismissible `.onboarding-banner` offering copyable `npx loredesk connect`.
+- **Ready / Dismissed / Read-only:** hides all onboarding chrome and renders only the standard Knowledge view.
+
+While onboarding is active (`!readOnly && !dismissed && orient.getting_started`), the Knowledge page subscribes to `GET /api/v1/events/stream` and also refreshes `orient` every 4 seconds plus on `window` `focus` and `document` `visibilitychange` (so external CLI runs of `loredesk connect` / `loredesk import` against SQLite update the checklist and sidebar Agents list live without manual reload), tearing down all subscriptions and timers immediately once `getting_started` disappears or is dismissed. On `/tasks`, a 0-task writable desk shows a subtle one-line tip for `loredesk import --from github owner/repo`.
 
 ### `search`
 

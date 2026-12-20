@@ -1,5 +1,6 @@
 import {
   type AclView,
+  type AclVisibility,
   canReadTask,
   classifyChangesForAcl,
   createEventAclContext,
@@ -72,6 +73,26 @@ export interface OrientSection {
   description?: string;
 }
 
+export interface OrientGettingStartedNextStep {
+  id: "connect_agent" | "import_docs";
+  label: string;
+  command: string;
+  hint: string;
+}
+
+export interface OrientGettingStarted {
+  connected_agents: number;
+  connected_agent_ids: string[];
+  imported_docs: number;
+  total_concepts: number;
+  open_blockers: number;
+  steps: {
+    connect_agent: boolean;
+    import_docs: boolean;
+  };
+  next_step: OrientGettingStartedNextStep;
+}
+
 export interface OrientResult {
   actor: string;
   sections: OrientSection[];
@@ -79,6 +100,7 @@ export interface OrientResult {
   waiting_on: WaitingOnTask[];
   inbox_cursor: number;
   recent_changes: { id: string; title: string; at: string; author: string }[];
+  getting_started?: OrientGettingStarted;
 }
 
 interface EventRow {
@@ -103,6 +125,83 @@ interface BlockerRow {
   priority: number;
   due_at: string | null;
   created_at: string;
+}
+
+function hasImportProvenance(rawExtra: string): boolean {
+  if (!rawExtra || rawExtra === "{}") return false;
+  try {
+    const parsed = JSON.parse(rawExtra) as unknown;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const provenance = (parsed as Record<string, unknown>).provenance;
+    if (provenance === null || typeof provenance !== "object" || Array.isArray(provenance)) {
+      return false;
+    }
+    const prov = provenance as Record<string, unknown>;
+    return (
+      (typeof prov.source_type === "string" && prov.source_type.trim() !== "") ||
+      (typeof prov.imported_at === "string" && prov.imported_at.trim() !== "")
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function computeGettingStarted(
+  tx: Storage,
+  openBlockers: number,
+  visibility: AclVisibility | undefined,
+): Promise<OrientGettingStarted | undefined> {
+  const agentRows = await tx.all<{ id: string }>(
+    "SELECT id FROM actors WHERE kind = 'agent' ORDER BY created_at ASC, id ASC",
+  );
+  const connected_agents = agentRows.length;
+  const connected_agent_ids = agentRows.slice(0, 6).map((r) => r.id);
+
+  const knowledgeRows = await tx.all<{ id: string; extra: string }>(
+    "SELECT id, extra FROM concepts WHERE status <> 'archived' AND type NOT IN ('Task', 'Project')",
+  );
+  let total_concepts = 0;
+  let imported_docs = 0;
+  for (const row of knowledgeRows) {
+    if (visibility && !visibility.canReadId(row.id)) continue;
+    total_concepts += 1;
+    if (hasImportProvenance(row.extra)) {
+      imported_docs += 1;
+    }
+  }
+
+  // Zero-noise rule: omit getting_started completely on mature desks.
+  if (connected_agents > 0 && total_concepts > 0) {
+    return undefined;
+  }
+
+  const next_step: OrientGettingStartedNextStep =
+    connected_agents === 0
+      ? {
+          id: "connect_agent",
+          label: "Connect local AI agents",
+          command: "npx loredesk connect",
+          hint: "Auto-detects Claude Code, Cursor, Codex, and Gemini CLI.",
+        }
+      : {
+          id: "import_docs",
+          label: "Import existing docs or repo rules",
+          command: "npx loredesk import --from markdown ./docs",
+          hint: "Import Markdown docs, CLAUDE.md (--from agents-md), or GitHub issues, or call write_concept.",
+        };
+
+  return {
+    connected_agents,
+    connected_agent_ids,
+    imported_docs,
+    total_concepts,
+    open_blockers: openBlockers,
+    steps: {
+      connect_agent: connected_agents > 0,
+      import_docs: total_concepts > 0,
+    },
+    next_step,
+  };
 }
 
 function compareBlockerRows(a: BlockerRow, b: BlockerRow): number {
@@ -646,6 +745,8 @@ export class InboxService {
         return summary;
       });
 
+      const getting_started = await computeGettingStarted(tx, waiting_on.length, visibility);
+
       if (acl === null) {
         const head =
           (await tx.get<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events"))?.seq ?? 0;
@@ -675,7 +776,18 @@ export class InboxService {
             author: change.actor ?? "system",
           });
         }
-        return { actor, sections, my_open_tasks, waiting_on, inbox_cursor: head, recent_changes };
+        const result: OrientResult = {
+          actor,
+          sections,
+          my_open_tasks,
+          waiting_on,
+          inbox_cursor: head,
+          recent_changes,
+        };
+        if (getting_started !== undefined) {
+          result.getting_started = getting_started;
+        }
+        return result;
       }
 
       const eventCtx = await createEventAclContext(tx, acl, visibility);
@@ -731,7 +843,18 @@ export class InboxService {
         cursorId = lastInBatch.id;
       }
 
-      return { actor, sections, my_open_tasks, waiting_on, inbox_cursor: head, recent_changes };
+      const result: OrientResult = {
+        actor,
+        sections,
+        my_open_tasks,
+        waiting_on,
+        inbox_cursor: head,
+        recent_changes,
+      };
+      if (getting_started !== undefined) {
+        result.getting_started = getting_started;
+      }
+      return result;
     });
   }
 }

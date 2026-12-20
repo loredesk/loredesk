@@ -1892,4 +1892,55 @@ describe("MCP contract tests", () => {
     cleanups.push(() => stdioClient.close());
     expect(stdioClient.getInstructions()).toBe(MCP_SERVER_INSTRUCTIONS);
   });
+
+  it("returns getting_started in MCP orient on empty/partial desks and omits it on mature desks (Issue #153)", async () => {
+    const clock = createFakeClock("2026-12-19T12:15:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const human = await connectInMemory(desk, "human:local");
+    cleanups.push(() => human.close());
+
+    // 1. Empty desk
+    const empty = await callOk(human.client, "orient", {});
+    expect(empty.getting_started).toEqual({
+      connected_agents: 0,
+      connected_agent_ids: [],
+      imported_docs: 0,
+      total_concepts: 0,
+      open_blockers: 0,
+      steps: { connect_agent: false, import_docs: false },
+      next_step: {
+        id: "connect_agent",
+        label: "Connect local AI agents",
+        command: "npx loredesk connect",
+        hint: "Auto-detects Claude Code, Cursor, Codex, and Gemini CLI.",
+      },
+    });
+
+    // 2. Partial desk (agent registered, 0 docs)
+    await desk.actors.addActor("agent:cursor", { name: "Cursor" });
+    const partial = await callOk(human.client, "orient", {});
+    expect(partial.getting_started?.connected_agents).toBe(1);
+    expect(partial.getting_started?.connected_agent_ids).toEqual(["agent:cursor"]);
+    expect(partial.getting_started?.steps).toEqual({ connect_agent: true, import_docs: false });
+    expect(partial.getting_started?.next_step.id).toBe("import_docs");
+
+    // 3. Mature desk (agent + concept) -> getting_started omitted completely
+    await callOk(human.client, "write", {
+      id: "guides/start",
+      type: "Guide",
+      title: "Start",
+      body: "Hello desk.",
+    });
+    const rawMature = (await human.client.callTool({
+      name: "orient",
+      arguments: {},
+    })) as ToolCallResult;
+    const parsedMature = parseToolJson(rawMature) as Record<string, unknown>;
+    expect("getting_started" in parsedMature).toBe(false);
+    const validatedMature = TOOL_CONTRACTS.orient.output.parse(parsedMature);
+    expect(validatedMature.getting_started).toBeUndefined();
+  });
 });
