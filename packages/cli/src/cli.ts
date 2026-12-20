@@ -43,7 +43,7 @@ import {
   startNodeServer,
   startStdioMcp,
 } from "@loredesk/server";
-import { type CliConfig, parseCliArgs } from "./args.js";
+import { type CliConfig, type ParsedCli, parseCliArgs } from "./args.js";
 import {
   buildLocalConnectOutput,
   buildRemoteConnectOutput,
@@ -58,6 +58,18 @@ import {
   rollbackConnectToken,
   verifyConnectToken,
 } from "./connect.js";
+import {
+  applyConnectSetup,
+  type ConnectClientTargetPlan,
+  type ConnectSetupResult,
+  checkConnectStatus,
+  createConnectEnvironment,
+  detectConnectClients,
+  formatConnectSetupText,
+  formatConnectStatusText,
+  getDefaultActorForClient,
+  parseConnectClients,
+} from "./connect-setup.js";
 import {
   buildInitNextCommands,
   formatInitText,
@@ -113,7 +125,8 @@ export function formatHelp(): string {
     "Usage:",
     `  loredesk init [--template <name>]  Create a new desk (templates: ${templates.join(", ")})`,
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
-    "  loredesk connect <actor>      Print client setup snippets (pass --url for token auth, --role sleeper)",
+    "  loredesk connect              Auto-detect and configure local AI clients (--client, --status, --dry-run, --rule, --url)",
+    "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import <path>        Import an OKF bundle, or --from obsidian|notion|confluence (folder or .zip)",
     "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
@@ -166,6 +179,9 @@ export function formatHelp(): string {
     "  --url <url>                   Base server URL for `connect`, `mcp` proxy, `search`, or `write` (LOREDESK_URL)",
     "  --token <token>               Bearer token for `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
+    "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, gemini-cli; comma-separated)",
+    "  --print                       Print client setup snippets without modifying config files (with `connect`)",
+    "  --rule                        Install or update managed Loredesk start-of-session rule markers (with `connect`)",
     "  --name <display-name>         Display name for `actor add` or `connect` (default: actor slug)",
     "  --role <role>                 Grant a host-level role (e.g. sleeper) with `actor add` or `connect`",
     "  --type <type>                 Concept type filter for `search`, or OKF type for `write` (default Concept)",
@@ -174,10 +190,10 @@ export function formatHelp(): string {
     "  --body <text>                 Concept Markdown body for `write` (alternative: --file or stdin)",
     "  --file <path>                 Read concept Markdown body from file for `write` (use '-' for stdin)",
     "  --tags <t1,t2,...>            Comma-separated tags for `write`",
-    "  --status <status>             Concept status for `write` (draft | published | archived); boolean switch on `sleep`",
+    "  --status <status>             Concept status for `write` (draft | published | archived); boolean switch on `sleep` and `connect`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
     "  --from <source>               Import source format: okf (default) | obsidian | notion | confluence",
-    "  --dry-run                     Preview `retention run` without writing files or modifying DB (default)",
+    "  --dry-run                     Preview `connect` or `retention run` without writing files or modifying DB",
     "  --apply                       Execute `retention run` (requires retention to be enabled)",
     "  --version-days <n>            Revision squash cutoff in days (1-36500, default 30)",
     "  --event-days <n>              Events archive cutoff in days (1-36500, default 90)",
@@ -817,6 +833,632 @@ async function runWithDesk(
   }
 }
 
+async function runConnectSnippetMode(
+  actorId: string,
+  config: CliConfig,
+  flags: ParsedCli["flags"],
+  io: CliIo,
+): Promise<number> {
+  const roleToGrant = parseRoleFlag(flags.role);
+  const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
+  if (config.url === undefined) {
+    if (flags.rotate) {
+      throw new Error(
+        "--rotate requires --url <base url> (local stdio mode does not use actor tokens)",
+      );
+    }
+    const customDbPath = resolveCustomDbPath(flags.explicitDb);
+    await runWithDesk(config, async (desk) => {
+      if (roleToGrant !== undefined) {
+        await desk.actors.assertCanGrantRole(actorId, roleToGrant);
+      }
+      const actor = await desk.actors.ensureActor(actorId, {
+        ...(displayName !== undefined ? { name: displayName } : {}),
+      });
+      if (roleToGrant !== undefined) {
+        await desk.actors.grantRole(actor.id, roleToGrant);
+      }
+      const output = buildLocalConnectOutput({
+        actor: actor.id,
+        ...(customDbPath !== undefined ? { customDbPath } : {}),
+      });
+      if (flags.json) {
+        const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
+        io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
+        return;
+      }
+      if (roleToGrant !== undefined) {
+        io.stdout(`Granted role ${roleToGrant} to ${actor.id}\n\n`);
+      }
+      io.stdout(formatConnectText(output));
+    });
+    return 0;
+  }
+
+  const normalizedActor = parseActorId(actorId).id;
+  if (normalizedActor === ANONYMOUS_ACL_ACTOR) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+      { actor: normalizedActor },
+    );
+  }
+  const baseUrl = normalizeBaseUrl(config.url);
+  const parsedBaseUrl = new URL(baseUrl);
+  const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
+
+  if (localDbPath === ":memory:") {
+    throw new Error(
+      formatDbMismatchError({
+        actor: normalizedActor,
+        baseUrl,
+        localDbPath,
+        reason: "memory",
+        rotate: flags.rotate,
+        ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+      }),
+    );
+  }
+
+  assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+
+  // Pre-check which database the desk at --url actually serves before opening/creating
+  // any local SQLite file or rotating an existing token in the wrong database.
+  // Use manual redirects so 3xx responses stay inconclusive instead of producing false decisions.
+  const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
+    redirect: "manual",
+  });
+  let dbConfirmed = false;
+  // A missing local database can never be the desk's database, so refuse even when
+  // the health probe is inconclusive (never create a new database file here).
+  const local = readDeskIdFromFile(localDbPath);
+  if (local.status === "missing") {
+    throw new Error(
+      formatDbMismatchError({
+        actor: normalizedActor,
+        baseUrl,
+        localDbPath,
+        reason: "missing",
+        rotate: flags.rotate,
+        ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+      }),
+    );
+  }
+  if (health?.desk_id !== undefined) {
+    if (local.status === "error") {
+      throw new Error(
+        formatDbMismatchError({
+          actor: normalizedActor,
+          baseUrl,
+          localDbPath,
+          reason: "unreadable",
+          detail: local.message,
+          rotate: flags.rotate,
+          ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+        }),
+      );
+    }
+    if (local.status !== "found" || local.deskId !== health.desk_id) {
+      throw new Error(
+        formatDbMismatchError({
+          actor: normalizedActor,
+          baseUrl,
+          localDbPath,
+          reason: "mismatch",
+          rotate: flags.rotate,
+          ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+        }),
+      );
+    }
+    dbConfirmed = true;
+  }
+
+  const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
+  await runWithDesk(config, async (desk) => {
+    if (roleToGrant !== undefined) {
+      await desk.actors.assertCanGrantRole(normalizedActor, roleToGrant);
+    }
+    const issued = await desk.actors.issueToken(normalizedActor, {
+      rotate: flags.rotate,
+      ...(displayName !== undefined ? { name: displayName } : {}),
+    });
+    const previousActor = issued.existedBefore
+      ? { token_hash: issued.previousTokenHash }
+      : undefined;
+
+    if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
+      const verification = await verifyConnectToken(
+        baseUrl,
+        issued.token,
+        CONNECT_PROBE_TIMEOUT_MS,
+      );
+      if (verification === "ok") {
+        dbConfirmed = true;
+      } else if (verification === "unauthorized") {
+        let rollbackStatus: RollbackConnectTokenStatus = "failed";
+        try {
+          rollbackStatus = await rollbackConnectToken(desk.storage, {
+            actorId: normalizedActor,
+            issuedTokenHash: hashActorToken(issued.token),
+            previousActor,
+          });
+        } catch (rollbackError) {
+          rollbackStatus = "failed";
+          const reason =
+            rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          io.stderr(`note: could not roll back the token written to ${localDbPath}: ${reason}\n`);
+        }
+        throw new Error(
+          formatRejectedTokenError({
+            actor: issued.id,
+            baseUrl,
+            localDbPath,
+            rotate: flags.rotate,
+            rotated: issued.rotated,
+            ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+            createdDbFile,
+            rollbackStatus,
+          }),
+        );
+      }
+    }
+
+    if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+      io.stderr(
+        `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+      );
+    }
+
+    if (roleToGrant !== undefined) {
+      await desk.actors.grantRole(issued.id, roleToGrant);
+      io.stderr(
+        `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
+      );
+    }
+
+    if (!dbConfirmed) {
+      io.stderr(
+        `${formatUnverifiedDbNote({
+          baseUrl,
+          localDbPath,
+          tokenIssued: issued.tokenIssued,
+        })}\n`,
+      );
+    }
+
+    const output = buildRemoteConnectOutput({
+      actor: issued.id,
+      url: baseUrl,
+      token: issued.token ?? null,
+      tokenIssued: issued.tokenIssued,
+    });
+    if (flags.json) {
+      const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
+      io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
+      return;
+    }
+    if (roleToGrant !== undefined) {
+      io.stdout(`Granted role ${roleToGrant} to ${issued.id}\n\n`);
+    }
+    io.stdout(formatConnectText(output, { rotated: issued.rotated }));
+  });
+  return 0;
+}
+
+async function runConnectStatusMode(
+  positionalActor: string | undefined,
+  config: CliConfig,
+  flags: ParsedCli["flags"],
+  io: CliIo,
+): Promise<number> {
+  if (flags.dryRun || flags.rule || flags.rotate) {
+    throw new Error("Cannot combine --status with --dry-run, --rule, or --rotate.");
+  }
+  const explicitClients =
+    flags.client !== undefined ? parseConnectClients(flags.client) : undefined;
+  const rawActor = positionalActor ?? config.actor;
+  const explicitActor = rawActor !== undefined ? parseActorId(rawActor).id : undefined;
+  const connectEnv = createConnectEnvironment({
+    env: io.env ?? process.env,
+    cwd: process.cwd(),
+  });
+
+  const mode = config.url !== undefined ? "remote" : "local";
+  const baseUrl = config.url !== undefined ? normalizeBaseUrl(config.url) : undefined;
+  const mcpUrl = baseUrl !== undefined ? `${baseUrl}/mcp` : undefined;
+  const customDbPath = mode === "local" ? resolveCustomDbPath(flags.explicitDb) : undefined;
+
+  const report = await checkConnectStatus({
+    env: connectEnv,
+    mode,
+    ...(explicitClients !== undefined ? { clients: explicitClients } : {}),
+    ...(customDbPath !== undefined ? { customDbPath } : {}),
+    ...(mcpUrl !== undefined ? { mcpUrl } : {}),
+    ...(explicitActor !== undefined ? { actor: explicitActor } : {}),
+  });
+
+  if (flags.json) {
+    io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    io.stdout(formatConnectStatusText(report));
+  }
+  return report.exitCode;
+}
+
+function emitConnectSetupErrors(result: ConnectSetupResult, io: CliIo): void {
+  for (const client of result.clients) {
+    if (client.error !== null) {
+      io.stderr(`error (${client.client}): ${client.error}\n`);
+    }
+  }
+  for (const rule of result.rules) {
+    if (rule.error !== null) {
+      io.stderr(`error (${rule.path}): ${rule.error}\n`);
+    }
+  }
+}
+
+async function runConnectAutoSetupMode(
+  positionalActor: string | undefined,
+  config: CliConfig,
+  flags: ParsedCli["flags"],
+  io: CliIo,
+): Promise<number> {
+  const explicitClients =
+    flags.client !== undefined ? parseConnectClients(flags.client) : undefined;
+  const roleToGrant = parseRoleFlag(flags.role);
+  const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
+  const rawActor = positionalActor ?? config.actor;
+  const explicitActor = rawActor !== undefined ? parseActorId(rawActor).id : undefined;
+
+  if (config.url === undefined && flags.rotate) {
+    throw new Error(
+      "--rotate requires --url <base url> (local stdio mode does not use actor tokens)",
+    );
+  }
+
+  const baseUrl = config.url !== undefined ? normalizeBaseUrl(config.url) : undefined;
+  const mcpUrl = baseUrl !== undefined ? `${baseUrl}/mcp` : undefined;
+  const mode: "local" | "remote" = baseUrl !== undefined ? "remote" : "local";
+
+  const connectEnv = createConnectEnvironment({
+    env: io.env ?? process.env,
+    cwd: process.cwd(),
+  });
+  const detected = detectConnectClients(connectEnv);
+  const detectedCount = detected.filter((item) => item.detected).length;
+  const targetClientIds =
+    explicitClients ?? detected.filter((item) => item.detected).map((item) => item.client);
+
+  if (targetClientIds.length === 0) {
+    const emptyResult: ConnectSetupResult = {
+      mode,
+      dryRun: flags.dryRun,
+      url: baseUrl ?? null,
+      mcpUrl: mcpUrl ?? null,
+      detectedCount: 0,
+      ok: true,
+      clients: [],
+      rules: [],
+    };
+    if (flags.json) {
+      io.stdout(`${JSON.stringify(emptyResult, null, 2)}\n`);
+    } else {
+      io.stdout(formatConnectSetupText(emptyResult));
+    }
+    return 0;
+  }
+
+  const targetPlans: ConnectClientTargetPlan[] = targetClientIds.map((client) => ({
+    client,
+    actor: explicitActor ?? getDefaultActorForClient(client),
+    token: null,
+    tokenIssued: false,
+    rotated: false,
+  }));
+
+  if (mode === "remote") {
+    for (const plan of targetPlans) {
+      if (plan.actor === ANONYMOUS_ACL_ACTOR) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
+          { actor: plan.actor },
+        );
+      }
+    }
+  }
+
+  const customDbPath = mode === "local" ? resolveCustomDbPath(flags.explicitDb) : undefined;
+
+  if (flags.dryRun) {
+    if (baseUrl !== undefined) {
+      const parsedBaseUrl = new URL(baseUrl);
+      if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+        io.stderr(
+          `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+        );
+      }
+      if (config.token !== undefined) {
+        for (const plan of targetPlans) {
+          plan.token = config.token;
+        }
+      }
+    }
+
+    const result = await applyConnectSetup({
+      env: connectEnv,
+      targets: targetPlans,
+      mode,
+      ...(baseUrl !== undefined ? { url: baseUrl } : {}),
+      ...(mcpUrl !== undefined ? { mcpUrl } : {}),
+      ...(customDbPath !== undefined ? { customDbPath } : {}),
+      dryRun: true,
+      rule: flags.rule,
+      detectedCount,
+    });
+    if (flags.json) {
+      io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      io.stdout(formatConnectSetupText(result));
+    }
+    if (!result.ok) {
+      emitConnectSetupErrors(result, io);
+      return 1;
+    }
+    return 0;
+  }
+
+  const uniqueActors = [...new Set(targetPlans.map((plan) => plan.actor))];
+
+  if (mode === "local") {
+    await runWithDesk(config, async (desk) => {
+      if (roleToGrant !== undefined) {
+        for (const actorId of uniqueActors) {
+          await desk.actors.assertCanGrantRole(actorId, roleToGrant);
+        }
+      }
+      for (const actorId of uniqueActors) {
+        const actor = await desk.actors.ensureActor(actorId, {
+          ...(displayName !== undefined ? { name: displayName } : {}),
+        });
+        if (roleToGrant !== undefined) {
+          await desk.actors.grantRole(actor.id, roleToGrant);
+        }
+      }
+    });
+
+    const result = await applyConnectSetup({
+      env: connectEnv,
+      targets: targetPlans,
+      mode: "local",
+      ...(customDbPath !== undefined ? { customDbPath } : {}),
+      dryRun: false,
+      rule: flags.rule,
+      detectedCount,
+    });
+    if (flags.json) {
+      const jsonOut = roleToGrant !== undefined ? { ...result, role: roleToGrant } : result;
+      io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
+    } else {
+      io.stdout(
+        formatConnectSetupText(result, {
+          ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+        }),
+      );
+    }
+    if (!result.ok) {
+      emitConnectSetupErrors(result, io);
+      return 1;
+    }
+    return 0;
+  }
+
+  // Remote auto-setup mode: run full DB mismatch protection before opening writable or writing client configs.
+  const remoteBaseUrl = baseUrl ?? normalizeBaseUrl(config.url ?? "");
+  const remoteMcpUrl = `${remoteBaseUrl}/mcp`;
+  const parsedBaseUrl = new URL(remoteBaseUrl);
+  const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
+  const primaryActor = uniqueActors[0] ?? "agent:assistant";
+
+  if (localDbPath === ":memory:") {
+    throw new Error(
+      formatDbMismatchError({
+        actor: primaryActor,
+        baseUrl: remoteBaseUrl,
+        localDbPath,
+        reason: "memory",
+        rotate: flags.rotate,
+        ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+      }),
+    );
+  }
+
+  assertDbPathUsable(config.dbPath, { allowMissingParent: false });
+
+  const health = await probeServerInfo(remoteBaseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
+    redirect: "manual",
+  });
+  let dbConfirmed = false;
+  const local = readDeskIdFromFile(localDbPath);
+  if (local.status === "missing") {
+    throw new Error(
+      formatDbMismatchError({
+        actor: primaryActor,
+        baseUrl: remoteBaseUrl,
+        localDbPath,
+        reason: "missing",
+        rotate: flags.rotate,
+        ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+      }),
+    );
+  }
+  if (health?.desk_id !== undefined) {
+    if (local.status === "error") {
+      throw new Error(
+        formatDbMismatchError({
+          actor: primaryActor,
+          baseUrl: remoteBaseUrl,
+          localDbPath,
+          reason: "unreadable",
+          detail: local.message,
+          rotate: flags.rotate,
+          ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+        }),
+      );
+    }
+    if (local.status !== "found" || local.deskId !== health.desk_id) {
+      throw new Error(
+        formatDbMismatchError({
+          actor: primaryActor,
+          baseUrl: remoteBaseUrl,
+          localDbPath,
+          reason: "mismatch",
+          rotate: flags.rotate,
+          ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+        }),
+      );
+    }
+    dbConfirmed = true;
+  }
+
+  const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
+  const issuedByActor = new Map<
+    string,
+    { token: string | null; tokenIssued: boolean; rotated: boolean }
+  >();
+  let anyTokenIssued = false;
+
+  await runWithDesk(config, async (desk) => {
+    if (roleToGrant !== undefined) {
+      for (const actorId of uniqueActors) {
+        await desk.actors.assertCanGrantRole(actorId, roleToGrant);
+      }
+    }
+
+    for (const actorId of uniqueActors) {
+      const issued = await desk.actors.issueToken(actorId, {
+        rotate: flags.rotate,
+        ...(displayName !== undefined ? { name: displayName } : {}),
+      });
+      const previousActor = issued.existedBefore
+        ? { token_hash: issued.previousTokenHash }
+        : undefined;
+
+      if (
+        health !== undefined &&
+        !dbConfirmed &&
+        issued.tokenIssued &&
+        issued.token !== undefined
+      ) {
+        const verification = await verifyConnectToken(
+          remoteBaseUrl,
+          issued.token,
+          CONNECT_PROBE_TIMEOUT_MS,
+        );
+        if (verification === "ok") {
+          dbConfirmed = true;
+        } else if (verification === "unauthorized") {
+          let rollbackStatus: RollbackConnectTokenStatus = "failed";
+          try {
+            rollbackStatus = await rollbackConnectToken(desk.storage, {
+              actorId,
+              issuedTokenHash: hashActorToken(issued.token),
+              previousActor,
+            });
+          } catch (rollbackError) {
+            rollbackStatus = "failed";
+            const reason =
+              rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+            io.stderr(`note: could not roll back the token written to ${localDbPath}: ${reason}\n`);
+          }
+          throw new Error(
+            formatRejectedTokenError({
+              actor: issued.id,
+              baseUrl: remoteBaseUrl,
+              localDbPath,
+              rotate: flags.rotate,
+              rotated: issued.rotated,
+              ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+              createdDbFile,
+              rollbackStatus,
+            }),
+          );
+        }
+      }
+
+      if (issued.tokenIssued) {
+        anyTokenIssued = true;
+      }
+      issuedByActor.set(actorId, {
+        token: issued.token ?? config.token ?? null,
+        tokenIssued: issued.tokenIssued,
+        rotated: issued.rotated,
+      });
+    }
+
+    if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
+      io.stderr(
+        `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
+      );
+    }
+
+    if (roleToGrant !== undefined) {
+      for (const actorId of uniqueActors) {
+        await desk.actors.grantRole(actorId, roleToGrant);
+      }
+      io.stderr(
+        `warning: role ${roleToGrant} granted to ${uniqueActors.join(", ")} on the local desk at ${localDbPath}; --url only sets the server address in the client configs\n`,
+      );
+    }
+
+    if (!dbConfirmed) {
+      io.stderr(
+        `${formatUnverifiedDbNote({
+          baseUrl: remoteBaseUrl,
+          localDbPath,
+          tokenIssued: anyTokenIssued,
+        })}\n`,
+      );
+    }
+  });
+
+  for (const plan of targetPlans) {
+    const info = issuedByActor.get(plan.actor);
+    if (info !== undefined) {
+      plan.token = info.token;
+      plan.tokenIssued = info.tokenIssued;
+      plan.rotated = info.rotated;
+    }
+  }
+
+  const result = await applyConnectSetup({
+    env: connectEnv,
+    targets: targetPlans,
+    mode: "remote",
+    url: remoteBaseUrl,
+    mcpUrl: remoteMcpUrl,
+    dryRun: false,
+    rule: flags.rule,
+    detectedCount,
+  });
+  if (flags.json) {
+    const jsonOut = roleToGrant !== undefined ? { ...result, role: roleToGrant } : result;
+    io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
+  } else {
+    io.stdout(
+      formatConnectSetupText(result, {
+        ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
+      }),
+    );
+  }
+  if (!result.ok) {
+    emitConnectSetupErrors(result, io);
+    return 1;
+  }
+  return 0;
+}
+
 /**
  * Main CLI dispatcher. Thin adapter over core services and `@loredesk/server`.
  * Returns process exit code (0 on success, 1 on error).
@@ -943,218 +1585,40 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         return await runMcp(config, io);
 
       case "connect": {
-        const actorId = positionals[0];
-        if (!actorId) {
+        if (positionals.length > 1) {
           throw new Error(
-            "Usage: loredesk connect <actor> [--url <base url>] [--rotate] [--role <role>] [--db <path>] [--json]",
+            "Usage: loredesk connect [<actor>] [--client <names>] [--status] [--dry-run] [--rule] [--print] [--url <base url>] [--rotate] [--role <role>] [--db <path>] [--json]",
           );
         }
-        const roleToGrant = parseRoleFlag(flags.role);
-        const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
-        if (config.url === undefined) {
-          if (flags.rotate) {
+        const positionalActor = positionals[0];
+
+        if (flags.print) {
+          if (flags.status || flags.dryRun || flags.rule || flags.client !== undefined) {
             throw new Error(
-              "--rotate requires --url <base url> (local stdio mode does not use actor tokens)",
+              "Cannot combine --print with --status, --dry-run, --rule, or --client.",
             );
           }
-          const customDbPath = resolveCustomDbPath(flags.explicitDb);
-          await runWithDesk(config, async (desk) => {
-            if (roleToGrant !== undefined) {
-              await desk.actors.assertCanGrantRole(actorId, roleToGrant);
-            }
-            const actor = await desk.actors.ensureActor(actorId, {
-              ...(displayName !== undefined ? { name: displayName } : {}),
-            });
-            if (roleToGrant !== undefined) {
-              await desk.actors.grantRole(actor.id, roleToGrant);
-            }
-            const output = buildLocalConnectOutput({
-              actor: actor.id,
-              ...(customDbPath !== undefined ? { customDbPath } : {}),
-            });
-            if (flags.json) {
-              const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
-              io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
-              return;
-            }
-            if (roleToGrant !== undefined) {
-              io.stdout(`Granted role ${roleToGrant} to ${actor.id}\n\n`);
-            }
-            io.stdout(formatConnectText(output));
-          });
-          return 0;
+          const actorId = positionalActor ?? config.actor ?? "agent:assistant";
+          return await runConnectSnippetMode(actorId, config, flags, io);
         }
 
-        const normalizedActor = parseActorId(actorId).id;
-        if (normalizedActor === ANONYMOUS_ACL_ACTOR) {
-          throw new LoredeskError(
-            "INVALID_INPUT",
-            `'${ANONYMOUS_ACL_ACTOR}' is reserved for anonymous public-read visitors and cannot have a token`,
-            { actor: normalizedActor },
-          );
-        }
-        const baseUrl = normalizeBaseUrl(config.url);
-        const parsedBaseUrl = new URL(baseUrl);
-        const localDbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
-
-        if (localDbPath === ":memory:") {
-          throw new Error(
-            formatDbMismatchError({
-              actor: normalizedActor,
-              baseUrl,
-              localDbPath,
-              reason: "memory",
-              rotate: flags.rotate,
-              ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-            }),
-          );
+        // Preserve 100% backward compatibility for `loredesk connect <actor>` snippet mode
+        // whenever a positional <actor> is given without the auto-setup/status flags.
+        const isLegacySnippetMode =
+          positionalActor !== undefined &&
+          flags.client === undefined &&
+          !flags.status &&
+          !flags.dryRun &&
+          !flags.rule;
+        if (isLegacySnippetMode) {
+          return await runConnectSnippetMode(positionalActor, config, flags, io);
         }
 
-        assertDbPathUsable(config.dbPath, { allowMissingParent: false });
-
-        // Pre-check which database the desk at --url actually serves before opening/creating
-        // any local SQLite file or rotating an existing token in the wrong database.
-        // Use manual redirects so 3xx responses stay inconclusive instead of producing false decisions.
-        const health = await probeServerInfo(baseUrl, undefined, CONNECT_PROBE_TIMEOUT_MS, {
-          redirect: "manual",
-        });
-        let dbConfirmed = false;
-        // A missing local database can never be the desk's database, so refuse even when
-        // the health probe is inconclusive (never create a new database file here).
-        const local = readDeskIdFromFile(localDbPath);
-        if (local.status === "missing") {
-          throw new Error(
-            formatDbMismatchError({
-              actor: normalizedActor,
-              baseUrl,
-              localDbPath,
-              reason: "missing",
-              rotate: flags.rotate,
-              ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-            }),
-          );
-        }
-        if (health?.desk_id !== undefined) {
-          if (local.status === "error") {
-            throw new Error(
-              formatDbMismatchError({
-                actor: normalizedActor,
-                baseUrl,
-                localDbPath,
-                reason: "unreadable",
-                detail: local.message,
-                rotate: flags.rotate,
-                ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-              }),
-            );
-          }
-          if (local.status !== "found" || local.deskId !== health.desk_id) {
-            throw new Error(
-              formatDbMismatchError({
-                actor: normalizedActor,
-                baseUrl,
-                localDbPath,
-                reason: "mismatch",
-                rotate: flags.rotate,
-                ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-              }),
-            );
-          }
-          dbConfirmed = true;
+        if (flags.status) {
+          return await runConnectStatusMode(positionalActor, config, flags, io);
         }
 
-        const createdDbFile = config.dbPath !== ":memory:" && !existsSync(localDbPath);
-        await runWithDesk(config, async (desk) => {
-          if (roleToGrant !== undefined) {
-            await desk.actors.assertCanGrantRole(normalizedActor, roleToGrant);
-          }
-          const issued = await desk.actors.issueToken(normalizedActor, {
-            rotate: flags.rotate,
-            ...(displayName !== undefined ? { name: displayName } : {}),
-          });
-          const previousActor = issued.existedBefore
-            ? { token_hash: issued.previousTokenHash }
-            : undefined;
-
-          if (health !== undefined && issued.tokenIssued && issued.token !== undefined) {
-            const verification = await verifyConnectToken(
-              baseUrl,
-              issued.token,
-              CONNECT_PROBE_TIMEOUT_MS,
-            );
-            if (verification === "ok") {
-              dbConfirmed = true;
-            } else if (verification === "unauthorized") {
-              let rollbackStatus: RollbackConnectTokenStatus = "failed";
-              try {
-                rollbackStatus = await rollbackConnectToken(desk.storage, {
-                  actorId: normalizedActor,
-                  issuedTokenHash: hashActorToken(issued.token),
-                  previousActor,
-                });
-              } catch (rollbackError) {
-                rollbackStatus = "failed";
-                const reason =
-                  rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-                io.stderr(
-                  `note: could not roll back the token written to ${localDbPath}: ${reason}\n`,
-                );
-              }
-              throw new Error(
-                formatRejectedTokenError({
-                  actor: issued.id,
-                  baseUrl,
-                  localDbPath,
-                  rotate: flags.rotate,
-                  rotated: issued.rotated,
-                  ...(roleToGrant !== undefined ? { role: roleToGrant } : {}),
-                  createdDbFile,
-                  rollbackStatus,
-                }),
-              );
-            }
-          }
-
-          if (isUnspecifiedHost(parsedBaseUrl.hostname)) {
-            io.stderr(
-              `warning: '${parsedBaseUrl.hostname}' is an unspecified bind address that remote clients cannot reach. Substitute the hostname or IP address clients use to reach this desk.\n`,
-            );
-          }
-
-          if (roleToGrant !== undefined) {
-            await desk.actors.grantRole(issued.id, roleToGrant);
-            io.stderr(
-              `warning: role ${roleToGrant} granted to ${issued.id} on the local desk at ${localDbPath}; --url only sets the server address in the printed client snippets\n`,
-            );
-          }
-
-          if (!dbConfirmed) {
-            io.stderr(
-              `${formatUnverifiedDbNote({
-                baseUrl,
-                localDbPath,
-                tokenIssued: issued.tokenIssued,
-              })}\n`,
-            );
-          }
-
-          const output = buildRemoteConnectOutput({
-            actor: issued.id,
-            url: baseUrl,
-            token: issued.token ?? null,
-            tokenIssued: issued.tokenIssued,
-          });
-          if (flags.json) {
-            const jsonOut = roleToGrant !== undefined ? { ...output, role: roleToGrant } : output;
-            io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
-            return;
-          }
-          if (roleToGrant !== undefined) {
-            io.stdout(`Granted role ${roleToGrant} to ${issued.id}\n\n`);
-          }
-          io.stdout(formatConnectText(output, { rotated: issued.rotated }));
-        });
-        return 0;
+        return await runConnectAutoSetupMode(positionalActor, config, flags, io);
       }
 
       case "import": {

@@ -58,6 +58,9 @@ export interface ParsedCli {
     includeDrafts: boolean;
     status: boolean;
     conceptStatus: ConceptStatus | undefined;
+    client: string | undefined;
+    print: boolean;
+    rule: boolean;
     explicitDb: string | undefined;
     asOf: string | undefined;
     defaultType: string | undefined;
@@ -284,6 +287,7 @@ const STRING_OPTION_NAMES = new Set([
   "event-days",
   "archive-dir",
   "archive-file",
+  "client",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -317,7 +321,8 @@ function invalidLeadingDashDbError(source: "--db" | "LOREDESK_DB", raw?: string)
 }
 
 function parseRawArgs(argv: readonly string[]) {
-  const isSleepCommand = detectCommand(argv) === "sleep";
+  const detectedCommand = detectCommand(argv);
+  const isBooleanStatusCommand = detectedCommand === "sleep" || detectedCommand === "connect";
   try {
     return parseArgs({
       args: [...argv],
@@ -346,8 +351,11 @@ function parseRawArgs(argv: readonly string[]) {
         "sleep-max-ops": { type: "string" },
         "sleep-protect": { type: "string" },
         "sleep-reads-scratch": { type: "boolean", default: false },
-        // `sleep --status` is a boolean switch while `write --status <status>` takes a value.
-        status: isSleepCommand ? { type: "boolean", default: false } : { type: "string" },
+        // `sleep --status` and `connect --status` are boolean switches while `write --status <status>` takes a value.
+        status: isBooleanStatusCommand ? { type: "boolean", default: false } : { type: "string" },
+        client: { type: "string" },
+        print: { type: "boolean", default: false },
+        rule: { type: "boolean", default: false },
         rotate: { type: "boolean", default: false },
         json: { type: "boolean", default: false },
         "print-token": { type: "boolean", default: false },
@@ -484,6 +492,9 @@ export function parseCliArgs(
       status: typeof values.status === "boolean" ? values.status : false,
       conceptStatus:
         typeof values.status === "string" ? parseConceptStatusFlag(values.status) : undefined,
+      client: values.client,
+      print: values.print,
+      rule: values.rule,
       explicitDb,
       asOf: values["as-of"],
       defaultType: values["default-type"],
