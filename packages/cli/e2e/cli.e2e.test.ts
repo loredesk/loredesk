@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { createClient } from "@loredesk/client";
 import { parseConceptFile, TOOL_NAMES } from "@loredesk/core";
@@ -11,6 +12,7 @@ import {
   parseToolOutput,
   REPO_ROOT,
   runNpx,
+  runNpxResult,
   startPackedServer,
   type ToolCallResult,
 } from "./helpers.js";
@@ -261,5 +263,128 @@ describe("loredesk packed CLI e2e", () => {
 
     const parsedPricing = parseConceptFile(exportedPricing);
     expect(parsedPricing.document.type).toBeDefined();
+  });
+
+  it("runs loredesk status --json and loredesk doctor --json in an isolated environment", async () => {
+    const packed = await packLoredeskCli("loredesk-e2e-diag-");
+    cleanups.push(() => packed.cleanup());
+
+    const rootDir = await mkdtemp(join(tmpdir(), "loredesk-e2e-diag-work-"));
+    cleanups.push(() => rm(rootDir, { recursive: true, force: true }));
+
+    const workDir = join(rootDir, "work");
+    const isolatedHome = join(rootDir, "home");
+    const isolatedBin = join(rootDir, "bin");
+    await mkdir(workDir, { recursive: true });
+    await mkdir(isolatedHome, { recursive: true });
+    await mkdir(isolatedBin, { recursive: true });
+
+    // Expose only node/npm/npx/sh on PATH so host AI client binaries are never detected.
+    await symlink(process.execPath, join(isolatedBin, "node"));
+    for (const cmd of ["npx", "npm", "sh"]) {
+      for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+        if (!dir) continue;
+        const candidate = join(dir, cmd);
+        if (existsSync(candidate)) {
+          await symlink(candidate, join(isolatedBin, cmd));
+          break;
+        }
+      }
+    }
+
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...packed.npxEnv,
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+      PATH: isolatedBin,
+    };
+    delete isolatedEnv.LOREDESK_URL;
+    delete isolatedEnv.LOREDESK_TOKEN;
+    delete isolatedEnv.LOREDESK_DB;
+
+    const missingDb = join(workDir, "missing.db");
+
+    // 1. Missing DB: status exits 0 and never creates the DB file; doctor exits 1 and never creates it.
+    const missingStatusRes = runNpxResult(
+      packed.tarball,
+      ["status", "--db", missingDb, "--port", "0", "--json"],
+      { cwd: workDir, env: isolatedEnv },
+    );
+    expect(missingStatusRes.status, missingStatusRes.stderr).toBe(0);
+    expect(existsSync(missingDb)).toBe(false);
+    const missingStatus = JSON.parse(missingStatusRes.stdout) as {
+      mode: string;
+      db: { exists: boolean };
+      server: { running: boolean };
+      onboarding: string;
+      clients: { detected: number };
+      next_steps: { command: string }[];
+    };
+    expect(missingStatus.mode).toBe("local");
+    expect(missingStatus.db.exists).toBe(false);
+    expect(missingStatus.server.running).toBe(false);
+    expect(missingStatus.onboarding).toBe("empty");
+    expect(missingStatus.clients.detected).toBe(0);
+    expect(missingStatus.next_steps.some((s) => s.command.includes("loredesk init"))).toBe(true);
+
+    const missingDoctorRes = runNpxResult(
+      packed.tarball,
+      ["doctor", "--db", missingDb, "--port", "0", "--json"],
+      { cwd: workDir, env: isolatedEnv },
+    );
+    expect(missingDoctorRes.status).toBe(1);
+    expect(existsSync(missingDb)).toBe(false);
+    const missingDoctor = JSON.parse(missingDoctorRes.stdout) as {
+      ok: boolean;
+      exit_code: number;
+      checks: { id: string; status: string }[];
+    };
+    expect(missingDoctor.ok).toBe(false);
+    expect(missingDoctor.exit_code).toBe(1);
+    expect(missingDoctor.checks.find((c) => c.id === "database")?.status).toBe("fail");
+
+    // 2. Live server + DB: status shows running & doctor passes (exit 0; clients warn does not fail).
+    const liveDb = join(workDir, "live.db");
+    const liveServer = await startPackedServer(packed.tarball, liveDb, {
+      cwd: workDir,
+      env: isolatedEnv,
+    });
+    cleanups.push(() => liveServer.stop());
+
+    const liveStatusRes = runNpxResult(packed.tarball, ["status", "--db", liveDb, "--json"], {
+      cwd: workDir,
+      env: isolatedEnv,
+    });
+    expect(liveStatusRes.status, liveStatusRes.stderr).toBe(0);
+    const liveStatus = JSON.parse(liveStatusRes.stdout) as {
+      db: { exists: boolean; readable: boolean };
+      server: { running: boolean; url: string; desk_id_match: boolean };
+    };
+    expect(liveStatus.db.exists).toBe(true);
+    expect(liveStatus.db.readable).toBe(true);
+    expect(liveStatus.server.running).toBe(true);
+    expect(liveStatus.server.url).toBe(liveServer.url);
+    expect(liveStatus.server.desk_id_match).toBe(true);
+
+    const liveDoctorRes = runNpxResult(packed.tarball, ["doctor", "--db", liveDb, "--json"], {
+      cwd: workDir,
+      env: isolatedEnv,
+    });
+    expect(liveDoctorRes.status, liveDoctorRes.stderr).toBe(0);
+    const liveDoctor = JSON.parse(liveDoctorRes.stdout) as {
+      ok: boolean;
+      exit_code: number;
+      summary: { pass: number; warn: number; fail: number };
+      checks: { id: string; status: string }[];
+    };
+    expect(liveDoctor.ok).toBe(true);
+    expect(liveDoctor.exit_code).toBe(0);
+    expect(liveDoctor.summary.fail).toBe(0);
+    expect(liveDoctor.checks.find((c) => c.id === "node_version")?.status).toBe("pass");
+    expect(liveDoctor.checks.find((c) => c.id === "database")?.status).toBe("pass");
+    expect(liveDoctor.checks.find((c) => c.id === "server")?.status).toBe("pass");
+    expect(liveDoctor.checks.find((c) => c.id === "mcp")?.status).toBe("pass");
+    expect(liveDoctor.checks.find((c) => c.id === "port")?.status).toBe("pass");
+    expect(liveDoctor.checks.find((c) => c.id === "clients")?.status).toBe("warn");
   });
 });

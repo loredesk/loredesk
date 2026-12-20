@@ -71,6 +71,14 @@ import {
   parseConnectClients,
 } from "./connect-setup.js";
 import {
+  collectDiagnosticSecrets,
+  formatDeskDoctorText,
+  formatDeskStatusText,
+  redactDiagnosticSecrets,
+  runDeskDoctor,
+  runDeskStatus,
+} from "./diagnostics.js";
+import {
   buildInitNextCommands,
   formatInitText,
   type InitOutput,
@@ -129,6 +137,8 @@ export function formatHelp(): string {
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
     "  loredesk connect              Auto-detect and configure local AI clients (--client, --status, --dry-run, --rule, --url)",
     "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
+    "  loredesk status               Quick desk status (DB, server, counts, onboarding, AI clients, next steps)",
+    "  loredesk doctor               Diagnose Node, DB, server, MCP handshake, port, and AI clients",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import [<path>]      Import OKF, --from markdown|agents-md|obsidian|notion|confluence|github (--prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
@@ -178,8 +188,8 @@ export function formatHelp(): string {
     "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
-    "  --url <url>                   Base server URL for `connect`, `mcp` proxy, `search`, or `write` (LOREDESK_URL)",
-    "  --token <token>               Bearer token for `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
+    "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, or `write` (LOREDESK_URL)",
+    "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, gemini-cli; comma-separated)",
     "  --print                       Print client setup snippets without modifying config files (with `connect`)",
@@ -1469,8 +1479,13 @@ async function runConnectAutoSetupMode(
  * Returns process exit code (0 on success, 1 on error).
  */
 export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Promise<number> {
+  const env = io.env ?? process.env;
+  let parsedCommand: string | undefined;
+  let parsedConfig: CliConfig | undefined;
   try {
-    const parsed = parseCliArgs(argv, io.env ?? process.env);
+    const parsed = parseCliArgs(argv, env);
+    parsedCommand = parsed.command;
+    parsedConfig = parsed.config;
 
     if (parsed.flags.version) {
       io.stdout(`${CLI_VERSION}\n`);
@@ -2598,16 +2613,67 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         return 0;
       }
 
+      case "status": {
+        if (positionals.length > 0) {
+          throw new Error(
+            "Usage: loredesk status [--db <path>] [--port <port>] [--host <host>] [--url <url>] [--token <token>] [--json]",
+          );
+        }
+        const report = await runDeskStatus({
+          config,
+          explicitDb: flags.explicitDb,
+          env,
+          version: CLI_VERSION,
+          ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+        });
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          io.stdout(formatDeskStatusText(report));
+        }
+        return 0;
+      }
+
+      case "doctor": {
+        if (positionals.length > 0) {
+          throw new Error(
+            "Usage: loredesk doctor [--db <path>] [--port <port>] [--host <host>] [--url <url>] [--token <token>] [--json]",
+          );
+        }
+        const report = await runDeskDoctor({
+          config,
+          explicitDb: flags.explicitDb,
+          env,
+          version: CLI_VERSION,
+          ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+        });
+        if (flags.json) {
+          io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          io.stdout(formatDeskDoctorText(report));
+        }
+        return report.exit_code;
+      }
+
       default:
         throw new Error(`Unknown command '${command}'. Run 'loredesk --help' for usage.`);
     }
   } catch (error) {
+    const isDiagnostics =
+      parsedCommand === "status" ||
+      parsedCommand === "doctor" ||
+      argv.includes("status") ||
+      argv.includes("doctor");
+    const sanitize = (msg: string) =>
+      isDiagnostics
+        ? redactDiagnosticSecrets(msg, collectDiagnosticSecrets(parsedConfig, env))
+        : msg;
     if (isLoredeskError(error) || error instanceof LoredeskClientError) {
-      io.stderr(`error [${error.code}]: ${error.message}\n`);
+      io.stderr(`error [${error.code}]: ${sanitize(error.message)}\n`);
     } else if (error instanceof Error) {
-      io.stderr(`error: ${error.message}\n`);
+      io.stderr(`error: ${sanitize(error.message)}\n`);
     } else {
-      io.stderr(`error: ${String(error)}\n`);
+      io.stderr(`error: ${sanitize(String(error))}\n`);
     }
     return 1;
   }

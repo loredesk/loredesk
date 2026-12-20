@@ -1545,6 +1545,8 @@ loredesk init [--template business|dev|maintainer|personal|research|sales|suppor
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
 loredesk connect              # auto-detect & configure Claude Code, Cursor, Codex, Gemini CLI (--client, --status, --dry-run, --rule, --url)
 loredesk connect <actor>      # print local stdio snippets (or --print [<actor>]; add --url <base> [--rotate], --role sleeper)
+loredesk status               # quick desk status: DB, server, counts, onboarding state, AI clients, next steps
+loredesk doctor               # diagnose Node, DB, server, MCP handshake, port, and AI clients (exit 0/1)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
 loredesk clone <source>       # clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory
@@ -1594,8 +1596,8 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--trust-proxy` | `LOREDESK_TRUST_PROXY` | `0` | In `public-read` mode, key anonymous rate limits by `CF-Connecting-IP` then left-most valid `X-Forwarded-For` IP (fallback socket IP). Enable **only** behind a trusted reverse proxy/tunnel that sets or overwrites those headers; otherwise clients can spoof IPs to bypass the rate limit |
 | `--as <actor>` | `LOREDESK_AS` | – | Actor id (`agent:*` or `human:*`) for local stdio and CLI commands |
 | `--agent-writes <mode>` | `LOREDESK_AGENT_WRITES` | `published` | `draft` or `published` |
-| `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` (checks target desk DB via `/api/v1/health` and verifies newly issued tokens), `mcp` stdio proxy, `search`, or `write` |
-| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `mcp` (embedded or proxy), `search`, `write`, and Codex/Cursor/script snippets |
+| `--url <url>` | `LOREDESK_URL` | – | Base server URL for `connect` (checks target desk DB via `/api/v1/health` and verifies newly issued tokens), `status`, `doctor`, `mcp` stdio proxy, `search`, or `write` |
+| `--token <token>` | `LOREDESK_TOKEN` | – | Bearer token for `status`, `doctor` (MCP handshake), `mcp` (embedded or proxy), `search`, `write`, and Codex/Cursor/script snippets |
 | `--rotate` | – | `false` | Rotate an existing actor's token (with `connect --url`) |
 | `--client <names>` | – | auto-detect | Comma-separated client list for `connect` (`claude-code`, `cursor`, `codex`, `gemini-cli`; aliases `claude`, `gemini`) |
 | `--print` | – | `false` | Print client setup snippets without modifying config files (with `connect`; defaults actor to `agent:assistant` when omitted) |
@@ -1629,6 +1631,31 @@ CLI flags always override `LOREDESK_*` environment variables:
 | – | `LOREDESK_ADMIN_TOKEN` | – | Idempotently bootstrap a `human:*` admin Bearer token at server start (at least 16 chars; stored only as SHA-256 hash, never returned or logged) |
 | – | `LOREDESK_BOOTSTRAP_ACTOR` | `human:admin` | Target `human:*` actor id for `LOREDESK_ADMIN_TOKEN` bootstrap |
 | – | `LOREDESK_WEBHOOK_ALLOW_PRIVATE` | `0` (off) | Opt-in: permit loopback and private network webhook targets (for local runtimes); link-local/metadata, unspecified, and multicast/reserved targets remain blocked |
+
+### Quick status (`loredesk status`)
+
+`loredesk status [--db <path>] [--port <port>] [--host <host>] [--url <url>] [--token <token>] [--json]` prints a fast (<1s locally) non-mutating overview of the desk without ever creating a database file if missing.
+
+- **Modes:** operates in `local` mode (default, inspecting `--db` strictly read-only via `node:sqlite`) or `remote` mode when `--url` / `LOREDESK_URL` is set.
+- **Database inspection:** never creates or migrates SQLite files. When a local DB exists and is readable, reads `concepts` count, `tasks` counts (`total`, `open`, `waiting_on`, `blocked`), `actors` count, `connected_agents` count, `desk_id`, `schema_version` (`schema_migrations` count), and computes `onboarding` (`"empty" | "partial" | "ready"`). Corrupt or unreadable databases are reported gracefully without crashing.
+- **Server & client detection:** checks explicit `--url`, `<dbPath>.server.json` sidecar, or `http://<probeHost>:<port>/api/v1/health` (`500ms` timeout, `redirect: "error"`, verifying `desk_id` against the local DB when present) and inspects detected local AI clients via `connect --status` (`claude-code`, `cursor`, `codex`, `gemini-cli`).
+- **JSON output (`--json`):** `{ version, mode, db, server, counts, onboarding, clients, next_steps }` where `next_steps` lists actionable copy-pasteable commands (`loredesk init`, `loredesk serve`, `loredesk import`, `loredesk connect`) whenever the DB is missing, the server is stopped, the desk is empty, or detected clients are disconnected/outdated. Exits `0` on valid invocations.
+- **Secret redaction:** all output (text, `--json`, hints, and stderr) recursively redacts `ld_*` tokens, `Bearer ...` credentials, URL userinfo (`scheme://user:pass@host` → `scheme://user:[REDACTED]@host`, `scheme://user@host` → `scheme://[REDACTED]@host`), sensitive URL query parameters (`token`, `password`, `secret`, `api_key`, `apikey`), and exact values from `--token`, `LOREDESK_TOKEN`, `LOREDESK_ADMIN_TOKEN`, and `GITHUB_TOKEN`.
+
+### Diagnostics (`loredesk doctor`)
+
+`loredesk doctor [--db <path>] [--port <port>] [--host <host>] [--url <url>] [--token <token>] [--json]` runs 6 structured health checks with actionable fix hints and never creates a missing database file:
+
+1. **`node_version`:** verifies Node.js `>= 22.16.0`.
+2. **`database`:** in `remote` mode passes automatically; in `local` mode verifies parent directory, non-directory path, file existence, read/write permissions (`R_OK | W_OK`), read-only `PRAGMA quick_check`, `schema_migrations` count, and `desk_id`.
+3. **`server`:** probes `GET <target>/api/v1/health` (`1500ms` timeout, `redirect: "error"`), verifying HTTP `200` with `{ ok: true }` and matching `desk_id` in local mode (failing if another Loredesk database is served on that URL).
+4. **`mcp`:** when `server` passes, sends a JSON-RPC 2.0 `initialize` `POST` to `<target>/mcp` (`Accept: application/json, text/event-stream`, `redirect: "error"`, with `Authorization: Bearer <token>` when provided), parses JSON or SSE responses, verifies `result.serverInfo`, and surfaces targeted fix hints on HTTP `401` (auth required) or `404` (`--no-mcp`).
+5. **`port`:** skipped in `remote` mode; in `local` mode passes when the target port is served by this Loredesk server or free to bind, and fails on `EADDRINUSE` or another Loredesk database occupying the port with a `loredesk serve --port <port+1>` hint.
+6. **`clients`:** checks detected AI clients (`claude-code`, `cursor`, `codex`, `gemini-cli`) against the expected local DB or remote `<url>/mcp` target: `fail` if any detected client is `outdated` or `error`, `pass` if all detected clients are `connected`, and `warn` if some detected clients are `disconnected` or none are detected.
+
+- **JSON output (`--json`):** `{ ok, exit_code, version, mode, summary: { pass, warn, fail }, checks: [{ id, name, status, detail, hint? }] }`.
+- **Exit codes:** `0` when `summary.fail === 0` (warnings alone still exit `0`), `1` when `summary.fail > 0`.
+- **Secret redaction:** applies the same strict recursive redaction as `loredesk status` across stdout, stderr, fix hints, and `--json`.
 
 ### History retention & events archive (`loredesk retention`)
 
