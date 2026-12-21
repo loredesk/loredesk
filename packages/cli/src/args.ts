@@ -65,6 +65,8 @@ export interface ParsedCli {
     status: boolean;
     conceptStatus: ConceptStatus | undefined;
     client: string | undefined;
+    config: string | undefined;
+    noVerify: boolean;
     print: boolean;
     rule: boolean;
     explicitDb: string | undefined;
@@ -419,6 +421,7 @@ const STRING_OPTION_NAMES = new Set([
   "archive-dir",
   "archive-file",
   "client",
+  "config",
   "actor",
   "desk",
   "provider",
@@ -519,6 +522,8 @@ function parseRawArgs(argv: readonly string[]) {
         // `sleep --status` and `connect --status` are boolean switches while `write --status <status>` takes a value.
         status: isBooleanStatusCommand ? { type: "boolean", default: false } : { type: "string" },
         client: { type: "string" },
+        config: { type: "string" },
+        "no-verify": { type: "boolean", default: false },
         print: { type: "boolean", default: false },
         rule: { type: "boolean", default: false },
         rotate: { type: "boolean", default: false },
@@ -696,6 +701,8 @@ export function parseCliArgs(
       conceptStatus:
         typeof values.status === "string" ? parseConceptStatusFlag(values.status) : undefined,
       client: values.client,
+      config: values.config,
+      noVerify: values["no-verify"],
       print: values.print,
       rule: values.rule,
       explicitDb,

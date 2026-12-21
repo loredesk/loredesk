@@ -6,6 +6,7 @@ import { openDesk } from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  CONNECT_CLIENT_IDS,
   type ConnectOutput,
   type ConnectSetupResult,
   type ConnectStatusReport,
@@ -13,6 +14,7 @@ import {
   detectConnectClients,
   formatHelp,
   formatUnifiedDiff,
+  isClientDetected,
   LOREDESK_RULE_END,
   LOREDESK_RULE_START,
   mergeCodexLoredeskToml,
@@ -22,7 +24,11 @@ import {
   readCodexLoredeskEntry,
   redactConnectSecrets,
   resolveClientConfigPath,
+  resolveClientRulePath,
   runCli,
+  tryParseConnectClient,
+  verifyLocalMcpHandshake,
+  verifyRemoteMcpHandshake,
   writeFileAtomicallyWithBackup,
 } from "./index.js";
 
@@ -269,19 +275,93 @@ describe("connect-setup unit helpers", () => {
   });
 
   it("parses client names and aliases and rejects unknown clients", () => {
-    expect(parseConnectClients("claude,cursor,codex,gemini")).toEqual([
+    expect(CONNECT_CLIENT_IDS).toEqual([
       "claude-code",
       "cursor",
       "codex",
+      "claude-desktop",
+      "gemini-cli",
+    ]);
+    expect(parseConnectClients("claude,cursor,codex,claude-desktop,gemini")).toEqual([
+      "claude-code",
+      "cursor",
+      "codex",
+      "claude-desktop",
       "gemini-cli",
     ]);
     expect(parseConnectClients("claude-code, claude, gemini-cli")).toEqual([
       "claude-code",
       "gemini-cli",
     ]);
+    expect(tryParseConnectClient("claude-desktop")).toBe("claude-desktop");
+    expect(tryParseConnectClient("  CLAUDE ")).toBe("claude-code");
+    expect(tryParseConnectClient("gemini")).toBe("gemini-cli");
+    expect(tryParseConnectClient("agent:assistant")).toBeNull();
+    expect(tryParseConnectClient("unknown")).toBeNull();
+    expect(tryParseConnectClient("   ")).toBeNull();
     expect(() => parseConnectClients("unknown-ide")).toThrow(/Unknown --client/);
     expect(() => parseConnectClients("")).toThrow(/Invalid --client/);
     expect(() => parseConnectClients("claude,")).toThrow(/Invalid --client/);
+  });
+
+  it("resolves Claude Desktop config paths across darwin, win32, and linux and detects via file or parent dir", async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), "loredesk-cd-home-"));
+    const tempCwd = await mkdtemp(join(tmpdir(), "loredesk-cd-cwd-"));
+    const tempXdg = join(tempHome, "custom-xdg");
+    const tempAppData = join(tempHome, "CustomAppData");
+    cleanups.push(() => rm(tempHome, { recursive: true, force: true }));
+    cleanups.push(() => rm(tempCwd, { recursive: true, force: true }));
+
+    const darwinEnv = createConnectEnvironment({
+      env: { HOME: tempHome, PATH: "" },
+      cwd: tempCwd,
+      platform: "darwin",
+    });
+    expect(resolveClientConfigPath("claude-desktop", darwinEnv)).toBe(
+      join(tempHome, "Library", "Application Support", "Claude", "claude_desktop_config.json"),
+    );
+
+    const winWithAppData = createConnectEnvironment({
+      env: { USERPROFILE: tempHome, APPDATA: tempAppData, PATH: "" },
+      cwd: tempCwd,
+      platform: "win32",
+    });
+    expect(resolveClientConfigPath("claude-desktop", winWithAppData)).toBe(
+      join(tempAppData, "Claude", "claude_desktop_config.json"),
+    );
+
+    const winFallback = createConnectEnvironment({
+      env: { USERPROFILE: tempHome, APPDATA: "   ", PATH: "" },
+      cwd: tempCwd,
+      platform: "win32",
+    });
+    expect(resolveClientConfigPath("claude-desktop", winFallback)).toBe(
+      join(tempHome, "AppData", "Roaming", "Claude", "claude_desktop_config.json"),
+    );
+
+    const linuxWithXdg = createConnectEnvironment({
+      env: { HOME: tempHome, XDG_CONFIG_HOME: tempXdg, PATH: "" },
+      cwd: tempCwd,
+      platform: "linux",
+    });
+    const linuxXdgConfig = join(tempXdg, "Claude", "claude_desktop_config.json");
+    expect(resolveClientConfigPath("claude-desktop", linuxWithXdg)).toBe(linuxXdgConfig);
+
+    const linuxFallback = createConnectEnvironment({
+      env: { HOME: tempHome, PATH: "" },
+      cwd: tempCwd,
+      platform: "linux",
+    });
+    expect(resolveClientConfigPath("claude-desktop", linuxFallback)).toBe(
+      join(tempHome, ".config", "Claude", "claude_desktop_config.json"),
+    );
+
+    expect(resolveClientRulePath("claude-desktop", linuxWithXdg)).toBe(join(tempCwd, "CLAUDE.md"));
+    expect(isClientDetected("claude-desktop", linuxWithXdg)).toBe(false);
+
+    // Creating parent Claude directory detects Claude Desktop
+    await mkdir(join(tempXdg, "Claude"), { recursive: true });
+    expect(isClientDetected("claude-desktop", linuxWithXdg)).toBe(true);
   });
 
   it("resolves Cursor config path precedence and detects clients via files, dirs, or PATH", async () => {
@@ -412,7 +492,10 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
   it("documents auto-setup flags in help while preserving 'loredesk connect <actor>'", () => {
     const help = formatHelp();
     expect(help).toContain("loredesk connect <actor>");
+    expect(help).toContain("claude-desktop");
     expect(help).toContain("--client");
+    expect(help).toContain("--config");
+    expect(help).toContain("--no-verify");
     expect(help).toContain("--print");
     expect(help).toContain("--rule");
     expect(help).toContain("--dry-run");
@@ -436,6 +519,7 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
       expect(connectRes.stdout).toContain("claude-code");
       expect(connectRes.stdout).toContain("cursor");
       expect(connectRes.stdout).toContain("codex");
+      expect(connectRes.stdout).toContain("claude-desktop");
       expect(connectRes.stdout).toContain("gemini-cli");
       expect(connectRes.stdout).toContain("--client");
       expect(connectRes.stdout).toContain("--print");
@@ -502,9 +586,12 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
       });
       expect(statusBefore.code).toBe(1);
       const reportBefore = JSON.parse(statusBefore.stdout) as ConnectStatusReport;
-      expect(reportBefore.clients).toHaveLength(4);
-      expect(reportBefore.clients.every((c) => c.detected && c.status === "disconnected")).toBe(
-        true,
+      expect(reportBefore.clients).toHaveLength(5);
+      const detectedBefore = reportBefore.clients.filter((c) => c.detected);
+      expect(detectedBefore).toHaveLength(4);
+      expect(detectedBefore.every((c) => c.status === "disconnected")).toBe(true);
+      expect(reportBefore.clients.find((c) => c.client === "claude-desktop")?.status).toBe(
+        "not_detected",
       );
 
       // Run 1-command auto-setup
@@ -588,23 +675,26 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
         await desk.close();
       }
 
-      // Status after connect: all connected -> exit 0
+      // Status after connect: all detected connected -> exit 0
       const statusAfter = await captureCli(["connect", "--status", "--db", dbPath, "--json"], {
         env,
       });
       expect(statusAfter.code).toBe(0);
       const reportAfter = JSON.parse(statusAfter.stdout) as ConnectStatusReport;
-      expect(reportAfter.ok).toBe(true);
-      expect(reportAfter.clients.every((c) => c.status === "connected")).toBe(true);
+      const detectedAfter = reportAfter.clients.filter((c) => c.detected);
+      expect(detectedAfter).toHaveLength(4);
+      expect(detectedAfter.every((c) => c.status === "connected")).toBe(true);
 
-      // Status against a different DB -> outdated -> exit 1
+      // Status against a different DB -> all detected outdated -> exit 1
       const otherDb = join(tempCwd, "other.db");
       const statusOutdated = await captureCli(["connect", "--status", "--db", otherDb, "--json"], {
         env,
       });
       expect(statusOutdated.code).toBe(1);
       const reportOutdated = JSON.parse(statusOutdated.stdout) as ConnectStatusReport;
-      expect(reportOutdated.clients.every((c) => c.status === "outdated")).toBe(true);
+      const detectedOutdated = reportOutdated.clients.filter((c) => c.detected);
+      expect(detectedOutdated).toHaveLength(4);
+      expect(detectedOutdated.every((c) => c.status === "outdated")).toBe(true);
 
       // Idempotent second run: unchanged, NO new backups created
       const homeBackupsBefore = await listBackupFiles(tempHome);
@@ -933,19 +1023,23 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
       });
       expect(orientRes.status).toBe(200);
 
-      // --status --url reports all 4 connected (exit 0)
+      // --status --url reports all 4 detected clients connected (exit 0)
       const statusOk = await captureCli(["connect", "--status", "--url", server.url, "--json"], {
         env,
       });
       expect(statusOk.code).toBe(0);
       const statusReport = JSON.parse(statusOk.stdout) as ConnectStatusReport;
-      expect(statusReport.clients.every((c) => c.status === "connected")).toBe(true);
+      const detectedOk = statusReport.clients.filter((c) => c.detected);
+      expect(detectedOk).toHaveLength(4);
+      expect(detectedOk.every((c) => c.status === "connected")).toBe(true);
 
-      // --status without --url (expects local) reports all 4 outdated (exit 1)
+      // --status without --url (expects local) reports all 4 detected outdated (exit 1)
       const statusLocal = await captureCli(["connect", "--status", "--json"], { env });
       expect(statusLocal.code).toBe(1);
       const statusLocalReport = JSON.parse(statusLocal.stdout) as ConnectStatusReport;
-      expect(statusLocalReport.clients.every((c) => c.status === "outdated")).toBe(true);
+      const detectedLocal = statusLocalReport.clients.filter((c) => c.detected);
+      expect(detectedLocal).toHaveLength(4);
+      expect(detectedLocal.every((c) => c.status === "outdated")).toBe(true);
 
       // Re-run WITHOUT --rotate preserves existing raw token in configs and creates no backup
       const rerun = await captureCli(
@@ -1426,4 +1520,348 @@ describe("loredesk connect CLI auto-setup, --status, --dry-run, --rule, --print"
       }
     },
   );
+
+  it("supports positional client targeting, --config, --no-verify, live MCP initialize verification, and error guards", async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), "loredesk-c189-pos-home-"));
+    const tempCwd = await mkdtemp(join(tmpdir(), "loredesk-c189-pos-cwd-"));
+    cleanups.push(() => rm(tempHome, { recursive: true, force: true }));
+    cleanups.push(() => rm(tempCwd, { recursive: true, force: true }));
+
+    const dbPath = join(tempCwd, "desk.db");
+    const absDb = resolve(dbPath);
+    const customConfigPath = join(tempCwd, "custom", "claude_desktop_config.json");
+    const xdgConfigHome = join(tempHome, "xdg");
+    const env = { HOME: tempHome, XDG_CONFIG_HOME: xdgConfigHome, PATH: "" };
+
+    const prevCwd = process.cwd();
+    process.chdir(tempCwd);
+    try {
+      // 1. Positional dry-run: prints diff, writes nothing, marks verification skipped (dry-run)
+      const dryRes = await captureCli(
+        ["connect", "claude-code", "--dry-run", "--db", dbPath, "--json"],
+        { env },
+      );
+      expect(dryRes.code).toBe(0);
+      expect(dryRes.stderr).toBe("");
+      const dryJson = JSON.parse(dryRes.stdout) as ConnectSetupResult;
+      expect(dryJson.ok).toBe(true);
+      expect(dryJson.clients).toHaveLength(1);
+      expect(dryJson.clients[0]?.client).toBe("claude-code");
+      expect(dryJson.clients[0]?.action).toBe("planned_create");
+      expect(dryJson.verification).toEqual({
+        status: "skipped",
+        transport: null,
+        protocolVersion: null,
+        serverName: null,
+        serverVersion: null,
+        reason: "dry-run",
+      });
+      expect(existsSync(join(tempHome, ".claude.json"))).toBe(false);
+      expect(existsSync(dbPath)).toBe(false);
+
+      // 2. Positional claude-desktop with --config <path>: creates config + runs live MCP initialize verification
+      const desktopRes = await captureCli(
+        ["connect", "claude-desktop", "--config", customConfigPath, "--db", dbPath, "--json"],
+        { env },
+      );
+      expect(desktopRes.code, desktopRes.stderr).toBe(0);
+      expect(desktopRes.stderr).toBe("");
+      const desktopJson = JSON.parse(desktopRes.stdout) as ConnectSetupResult;
+      expect(desktopJson.ok).toBe(true);
+      expect(desktopJson.clients).toHaveLength(1);
+      expect(desktopJson.clients[0]?.client).toBe("claude-desktop");
+      expect(desktopJson.clients[0]?.actor).toBe("agent:claude-desktop");
+      expect(desktopJson.clients[0]?.configPath).toBe(resolve(customConfigPath));
+      expect(desktopJson.clients[0]?.action).toBe("created");
+      expect(desktopJson.verification?.status).toBe("ok");
+      expect(desktopJson.verification?.transport).toBe("stdio");
+      expect(desktopJson.verification?.protocolVersion).toBeTruthy();
+      expect(desktopJson.verification?.serverName).toBeTruthy();
+
+      const writtenDesktop = JSON.parse(await readFile(customConfigPath, "utf8")) as {
+        mcpServers: { loredesk: { command: string; args: string[] } };
+      };
+      expect(writtenDesktop.mcpServers.loredesk).toEqual({
+        command: "npx",
+        args: ["-y", "loredesk", "mcp", "--as", "agent:claude-desktop", "--db", absDb],
+      });
+
+      // Positional --status with --config checks the custom path
+      const desktopStatus = await captureCli(
+        [
+          "connect",
+          "claude-desktop",
+          "--status",
+          "--config",
+          customConfigPath,
+          "--db",
+          dbPath,
+          "--json",
+        ],
+        { env },
+      );
+      expect(desktopStatus.code).toBe(0);
+      const desktopStatusJson = JSON.parse(desktopStatus.stdout) as ConnectStatusReport;
+      expect(desktopStatusJson.clients).toHaveLength(1);
+      expect(desktopStatusJson.clients[0]?.status).toBe("connected");
+      expect(desktopStatusJson.clients[0]?.configPath).toBe(resolve(customConfigPath));
+
+      // Idempotent second run on claude-desktop --config: unchanged, no backup created
+      const desktopSecond = await captureCli(
+        ["connect", "claude-desktop", "--config", customConfigPath, "--db", dbPath],
+        { env },
+      );
+      expect(desktopSecond.code).toBe(0);
+      expect(desktopSecond.stdout).toContain("unchanged");
+      expect(desktopSecond.stdout).toContain("MCP handshake: OK");
+      expect(desktopSecond.stdout).toContain("Next step: restart Claude Desktop");
+      expect(await listBackupFiles(join(tempCwd, "custom"))).toEqual([]);
+
+      // 3. Positional cursor with --no-verify: skips verification cleanly
+      const cursorRes = await captureCli(
+        ["connect", "cursor", "--no-verify", "--db", dbPath, "--json"],
+        { env },
+      );
+      expect(cursorRes.code).toBe(0);
+      const cursorJson = JSON.parse(cursorRes.stdout) as ConnectSetupResult;
+      expect(cursorJson.ok).toBe(true);
+      expect(cursorJson.clients[0]?.client).toBe("cursor");
+      expect(cursorJson.clients[0]?.action).toBe("created");
+      expect(cursorJson.verification).toEqual({
+        status: "skipped",
+        transport: null,
+        protocolVersion: null,
+        serverName: null,
+        serverVersion: null,
+        reason: "disabled (--no-verify)",
+      });
+
+      // 4. Positional codex: writes TOML + runs live verification
+      const codexRes = await captureCli(["connect", "codex", "--db", dbPath, "--json"], { env });
+      expect(codexRes.code, codexRes.stderr).toBe(0);
+      const codexJson = JSON.parse(codexRes.stdout) as ConnectSetupResult;
+      expect(codexJson.ok).toBe(true);
+      expect(codexJson.clients[0]?.client).toBe("codex");
+      expect(codexJson.verification?.status).toBe("ok");
+
+      // 5. Validation errors: unknown client, positional + --client, positional + --print, --config errors, --no-verify errors
+      const unknownRes = await captureCli(["connect", "vscode"], { env });
+      expect(unknownRes.code).toBe(1);
+      expect(unknownRes.stderr).toContain("Unknown client 'vscode'");
+      expect(unknownRes.stderr).toContain("claude-desktop");
+      expect(unknownRes.stderr).toContain("agent:<name>");
+
+      const bothClientRes = await captureCli(["connect", "claude-code", "--client", "cursor"], {
+        env,
+      });
+      expect(bothClientRes.code).toBe(1);
+      expect(bothClientRes.stderr).toContain(
+        "Cannot specify both a positional client and --client.",
+      );
+
+      const posPrintRes = await captureCli(["connect", "claude-code", "--print"], { env });
+      expect(posPrintRes.code).toBe(1);
+      expect(posPrintRes.stderr).toContain("--print");
+
+      const configPrintRes = await captureCli(
+        ["connect", "--print", "--config", customConfigPath],
+        {
+          env,
+        },
+      );
+      expect(configPrintRes.code).toBe(1);
+      expect(configPrintRes.stderr).toContain("--print");
+
+      const configMultiRes = await captureCli(
+        ["connect", "--client", "claude,cursor", "--config", customConfigPath],
+        { env },
+      );
+      expect(configMultiRes.code).toBe(1);
+      expect(configMultiRes.stderr).toContain("--config requires a single target client");
+
+      const configZeroRes = await captureCli(["connect", "--config", customConfigPath], {
+        env: { HOME: join(tempHome, "empty-home"), PATH: "" },
+      });
+      expect(configZeroRes.code).toBe(1);
+      expect(configZeroRes.stderr).toContain("--config requires a single target client");
+
+      const noVerifyPrintRes = await captureCli(["connect", "--print", "--no-verify"], { env });
+      expect(noVerifyPrintRes.code).toBe(1);
+      expect(noVerifyPrintRes.stderr).toContain("--no-verify");
+
+      const noVerifyStatusRes = await captureCli(["connect", "--status", "--no-verify"], { env });
+      expect(noVerifyStatusRes.code).toBe(1);
+      expect(noVerifyStatusRes.stderr).toContain("--no-verify");
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
+
+  it("verifies local in-process fallback and remote HTTP MCP initialize handshakes", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "loredesk-c189-verify-"));
+    cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
+    const dbPath = join(tempDir, "lore.db");
+
+    // 1. Local in-process fallback (simulating unbuilt src/ when dist/bin.js does not exist)
+    const inProc = await verifyLocalMcpHandshake({
+      actor: "agent:claude-desktop",
+      dbPath,
+      binPath: null,
+    });
+    expect(inProc.status).toBe("ok");
+    expect(inProc.transport).toBe("stdio");
+    expect(inProc.protocolVersion).toBeTruthy();
+    expect(inProc.serverName).toBe("loredesk");
+    expect(inProc.reason).toBeNull();
+
+    // 2. Remote HTTP verification against a live token-mode server
+    const server = await startNodeServer({
+      dbPath,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const issued = await server.desk.actors.issueToken("agent:claude-desktop");
+    expect(issued.token).toMatch(/^ld_/);
+
+    // Without token -> 401 -> skipped
+    const skipped = await verifyRemoteMcpHandshake({
+      mcpUrl: `${server.url}/mcp`,
+    });
+    expect(skipped.status).toBe("skipped");
+    expect(skipped.transport).toBe("http");
+    expect(skipped.reason).toContain("no bearer token");
+
+    // With valid token -> ok
+    const ok = await verifyRemoteMcpHandshake({
+      mcpUrl: `${server.url}/mcp`,
+      token: issued.token,
+    });
+    expect(ok.status).toBe("ok");
+    expect(ok.transport).toBe("http");
+    expect(ok.protocolVersion).toBeTruthy();
+    expect(ok.serverName).toBe("loredesk");
+
+    // With invalid token -> 401 -> failed
+    const bad = await verifyRemoteMcpHandshake({
+      mcpUrl: `${server.url}/mcp`,
+      token: "ld_invalid_token_value",
+    });
+    expect(bad.status).toBe("failed");
+    expect(bad.transport).toBe("http");
+    expect(bad.reason).toContain("HTTP 401");
+  });
+
+  it("redacts unrelated API keys/tokens/secrets in JSON and TOML diffs while keeping files untouched and preserving *_env_var and env placeholders", async () => {
+    const tempHome = await mkdtemp(join(tmpdir(), "loredesk-c189-secrets-home-"));
+    const tempCwd = await mkdtemp(join(tmpdir(), "loredesk-c189-secrets-cwd-"));
+    cleanups.push(() => rm(tempHome, { recursive: true, force: true }));
+    cleanups.push(() => rm(tempCwd, { recursive: true, force: true }));
+
+    const openaiKey = "sk-proj-supersecret-openai-99999";
+    const githubTok = "ghp_supersecretgithubtoken123456";
+    const apiSecret = "api_secret_value_abc123";
+    const xApiKey = "x_api_key_secret_xyz789";
+    const dbPassword = "hunter2_secret_password";
+    const clientSecret = "oauth_client_secret_4242";
+
+    const claudePath = join(tempHome, ".claude.json");
+    const origClaude = `${JSON.stringify(
+      {
+        mcpServers: {
+          openai: {
+            command: "npx",
+            args: ["-y", "openai-mcp"],
+            env: {
+              OPENAI_API_KEY: openaiKey,
+              GITHUB_TOKEN: githubTok,
+              API_SECRET: apiSecret,
+              KEEP_PLACEHOLDER_1: "$OPENAI_API_KEY",
+              KEEP_PLACEHOLDER_2: `\${GITHUB_TOKEN}`,
+              KEEP_PLACEHOLDER_3: `\${env:API_SECRET}`,
+            },
+            headers: {
+              "x-api-key": xApiKey,
+            },
+            password: dbPassword,
+            client_secret: clientSecret,
+          },
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    await writeFile(claudePath, origClaude, "utf8");
+
+    const codexDir = join(tempHome, ".codex");
+    await mkdir(codexDir, { recursive: true });
+    const codexPath = join(codexDir, "config.toml");
+    const origCodex = [
+      "[mcp_servers.other]",
+      'url = "https://other.example.com/mcp"',
+      'bearer_token_env_var = "LOREDESK_TOKEN"',
+      `env = { OPENAI_API_KEY = "${openaiKey}", GITHUB_TOKEN = '${githubTok}' }`,
+      `client_secret = "${clientSecret}"`,
+      `password = '${dbPassword}'`,
+      "",
+    ].join("\n");
+    await writeFile(codexPath, origCodex, "utf8");
+
+    const env = { HOME: tempHome, PATH: "" };
+    const prevCwd = process.cwd();
+    process.chdir(tempCwd);
+    try {
+      const jsonDry = await captureCli(["connect", "claude-code", "--dry-run"], { env });
+      expect(jsonDry.code).toBe(0);
+      for (const secret of [openaiKey, githubTok, apiSecret, xApiKey, dbPassword, clientSecret]) {
+        expect(jsonDry.stdout).not.toContain(secret);
+      }
+      expect(await readFile(claudePath, "utf8")).toBe(origClaude);
+
+      const tomlDry = await captureCli(["connect", "codex", "--dry-run"], { env });
+      expect(tomlDry.code).toBe(0);
+      for (const secret of [openaiKey, githubTok, clientSecret, dbPassword]) {
+        expect(tomlDry.stdout).not.toContain(secret);
+      }
+      expect(await readFile(codexPath, "utf8")).toBe(origCodex);
+
+      // Direct unit check on redactConnectSecrets for JSON + TOML + env placeholders + *_env_var
+      const sample = [
+        '  "OPENAI_API_KEY": "sk-live-secret-1",',
+        '  "GITHUB_TOKEN": "ghp_secret_2",',
+        '  "API_SECRET": "sec_3",',
+        '  "x-api-key": "key_4",',
+        '  "password": "pw_5",',
+        '  "client_secret": "cs_6",',
+        '  "OPENAI_API_KEY": "$OPENAI_API_KEY",',
+        `  "GITHUB_TOKEN": "\${GITHUB_TOKEN}",`,
+        `  "API_SECRET": "\${env:API_SECRET}",`,
+        'bearer_token_env_var = "LOREDESK_TOKEN"',
+        'OPENAI_API_KEY = "sk-toml-secret-7"',
+        "GITHUB_TOKEN = 'ghp_toml_secret_8'",
+      ].join("\n");
+      const redacted = redactConnectSecrets(sample);
+      expect(redacted).toContain('"OPENAI_API_KEY": "[REDACTED]"');
+      expect(redacted).toContain('"GITHUB_TOKEN": "[REDACTED]"');
+      expect(redacted).toContain('"API_SECRET": "[REDACTED]"');
+      expect(redacted).toContain('"x-api-key": "[REDACTED]"');
+      expect(redacted).toContain('"password": "[REDACTED]"');
+      expect(redacted).toContain('"client_secret": "[REDACTED]"');
+      expect(redacted).toContain('"OPENAI_API_KEY": "$OPENAI_API_KEY"');
+      expect(redacted).toContain(`"GITHUB_TOKEN": "\${GITHUB_TOKEN}"`);
+      expect(redacted).toContain(`"API_SECRET": "\${env:API_SECRET}"`);
+      expect(redacted).toContain('bearer_token_env_var = "LOREDESK_TOKEN"');
+      expect(redacted).toContain('OPENAI_API_KEY = "[REDACTED]"');
+      expect(redacted).toContain("GITHUB_TOKEN = '[REDACTED]'");
+      expect(redacted).not.toContain("sk-live-secret-1");
+      expect(redacted).not.toContain("sk-toml-secret-7");
+      expect(redacted).not.toContain("ghp_toml_secret_8");
+    } finally {
+      process.chdir(prevCwd);
+    }
+  });
 });

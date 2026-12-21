@@ -68,6 +68,7 @@ export {
   resolveClientConfigPath,
   resolveClientRulePath,
   resolveHomeDirFromEnv,
+  tryParseConnectClient,
   writeFileAtomicallyWithBackup,
 } from "./connect-setup.js";
 export {
@@ -79,6 +80,17 @@ export {
   type ParsedCodexLoredeskEntry,
   readCodexLoredeskEntry,
 } from "./connect-toml.js";
+export {
+  type ConnectVerificationResult,
+  DEFAULT_LOCAL_VERIFY_TIMEOUT_MS,
+  DEFAULT_REMOTE_VERIFY_TIMEOUT_MS,
+  MCP_VERIFY_PROTOCOL_VERSION,
+  resolveCliBinPath,
+  type VerifyLocalMcpOptions,
+  type VerifyRemoteMcpOptions,
+  verifyLocalMcpHandshake,
+  verifyRemoteMcpHandshake,
+} from "./connect-verify.js";
 export {
   collectDiagnosticSecrets,
   DEFAULT_DOCTOR_TIMEOUT_MS,

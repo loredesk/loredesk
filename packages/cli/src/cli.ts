@@ -98,6 +98,8 @@ import {
 } from "./connect.js";
 import {
   applyConnectSetup,
+  CONNECT_CLIENT_IDS,
+  type ConnectClientId,
   type ConnectClientTargetPlan,
   type ConnectSetupResult,
   checkConnectStatus,
@@ -107,7 +109,9 @@ import {
   formatConnectStatusText,
   getDefaultActorForClient,
   parseConnectClients,
+  tryParseConnectClient,
 } from "./connect-setup.js";
+import { verifyLocalMcpHandshake, verifyRemoteMcpHandshake } from "./connect-verify.js";
 import {
   collectDiagnosticSecrets,
   formatDeskDoctorText,
@@ -187,7 +191,7 @@ export function formatHelp(): string {
     "Usage:",
     `  loredesk init [--template <name> | --list-templates]  Create a new desk or list templates (${templates.join(", ")})`,
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
-    "  loredesk connect              Auto-detect and configure local AI clients (--client, --status, --dry-run, --rule, --url)",
+    "  loredesk connect [<client>]   Auto-detect or configure a client (claude-code, cursor, codex, claude-desktop, gemini-cli; --config, --no-verify, --client, --status, --dry-run, --rule, --url)",
     "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
     "  loredesk status               Quick desk status (DB, server, counts, onboarding, AI clients, next steps)",
     "  loredesk doctor               Diagnose Node, DB, server, MCP handshake, port, and AI clients",
@@ -258,7 +262,9 @@ export function formatHelp(): string {
     "  --result <text>               Completion result for `task done` or override for `task approve`",
     "  --reason <text>               Dismissal reason for `task dismiss`",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
-    "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, gemini-cli; comma-separated)",
+    "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, claude-desktop, gemini-cli; comma-separated)",
+    "  --config <path>               Override target client config file path for `connect` (requires a single target client)",
+    "  --no-verify                   Skip live MCP initialize handshake verification after `connect` writes configs",
     "  --print                       Print client setup snippets without modifying config files (with `connect`)",
     "  --rule                        Install or update managed Loredesk start-of-session rule markers (with `connect`)",
     "  --name <display-name>         Display name for `actor add` or `connect` (default: actor slug)",
@@ -1202,12 +1208,22 @@ async function runConnectStatusMode(
   config: CliConfig,
   flags: ParsedCli["flags"],
   io: CliIo,
+  clientOverrides?: readonly ConnectClientId[],
 ): Promise<number> {
-  if (flags.dryRun || flags.rule || flags.rotate) {
-    throw new Error("Cannot combine --status with --dry-run, --rule, or --rotate.");
+  if (flags.dryRun || flags.rule || flags.rotate || flags.noVerify) {
+    throw new Error("Cannot combine --status with --dry-run, --rule, --rotate, or --no-verify.");
   }
   const explicitClients =
-    flags.client !== undefined ? parseConnectClients(flags.client) : undefined;
+    clientOverrides ?? (flags.client !== undefined ? parseConnectClients(flags.client) : undefined);
+  const configPathOverride = parseOptionalNonEmptyFlag("--config", flags.config);
+  if (
+    configPathOverride !== undefined &&
+    (explicitClients === undefined || explicitClients.length !== 1)
+  ) {
+    throw new Error(
+      "--config requires a single target client (e.g. 'loredesk connect claude-desktop --config <path>').",
+    );
+  }
   const rawActor = positionalActor ?? config.actor;
   const explicitActor = rawActor !== undefined ? parseActorId(rawActor).id : undefined;
   const connectEnv = createConnectEnvironment({
@@ -1227,6 +1243,7 @@ async function runConnectStatusMode(
     ...(customDbPath !== undefined ? { customDbPath } : {}),
     ...(mcpUrl !== undefined ? { mcpUrl } : {}),
     ...(explicitActor !== undefined ? { actor: explicitActor } : {}),
+    ...(configPathOverride !== undefined ? { configPathOverride } : {}),
   });
 
   if (flags.json) {
@@ -1248,6 +1265,11 @@ function emitConnectSetupErrors(result: ConnectSetupResult, io: CliIo): void {
       io.stderr(`error (${rule.path}): ${rule.error}\n`);
     }
   }
+  if (result.verification?.status === "failed") {
+    io.stderr(
+      `error (mcp-verify): ${result.verification.reason ?? "MCP initialize handshake failed"}\n`,
+    );
+  }
 }
 
 async function runConnectAutoSetupMode(
@@ -1255,9 +1277,11 @@ async function runConnectAutoSetupMode(
   config: CliConfig,
   flags: ParsedCli["flags"],
   io: CliIo,
+  clientOverrides?: readonly ConnectClientId[],
 ): Promise<number> {
   const explicitClients =
-    flags.client !== undefined ? parseConnectClients(flags.client) : undefined;
+    clientOverrides ?? (flags.client !== undefined ? parseConnectClients(flags.client) : undefined);
+  const configPathOverride = parseOptionalNonEmptyFlag("--config", flags.config);
   const roleToGrant = parseRoleFlag(flags.role);
   const displayName = parseOptionalNonEmptyFlag("--name", flags.name);
   const rawActor = positionalActor ?? config.actor;
@@ -1281,6 +1305,12 @@ async function runConnectAutoSetupMode(
   const detectedCount = detected.filter((item) => item.detected).length;
   const targetClientIds =
     explicitClients ?? detected.filter((item) => item.detected).map((item) => item.client);
+
+  if (configPathOverride !== undefined && targetClientIds.length !== 1) {
+    throw new Error(
+      "--config requires a single target client (e.g. 'loredesk connect claude-desktop --config <path>').",
+    );
+  }
 
   if (targetClientIds.length === 0) {
     const emptyResult: ConnectSetupResult = {
@@ -1345,10 +1375,19 @@ async function runConnectAutoSetupMode(
       ...(baseUrl !== undefined ? { url: baseUrl } : {}),
       ...(mcpUrl !== undefined ? { mcpUrl } : {}),
       ...(customDbPath !== undefined ? { customDbPath } : {}),
+      ...(configPathOverride !== undefined ? { configPathOverride } : {}),
       dryRun: true,
       rule: flags.rule,
       detectedCount,
     });
+    result.verification = {
+      status: "skipped",
+      transport: null,
+      protocolVersion: null,
+      serverName: null,
+      serverVersion: null,
+      reason: "dry-run",
+    };
     if (flags.json) {
       io.stdout(`${JSON.stringify(result, null, 2)}\n`);
     } else {
@@ -1385,10 +1424,35 @@ async function runConnectAutoSetupMode(
       targets: targetPlans,
       mode: "local",
       ...(customDbPath !== undefined ? { customDbPath } : {}),
+      ...(configPathOverride !== undefined ? { configPathOverride } : {}),
       dryRun: false,
       rule: flags.rule,
       detectedCount,
     });
+    if (flags.noVerify) {
+      result.verification = {
+        status: "skipped",
+        transport: null,
+        protocolVersion: null,
+        serverName: null,
+        serverVersion: null,
+        reason: "disabled (--no-verify)",
+      };
+    } else if (result.ok && result.clients.length > 0) {
+      const primaryClient = result.clients[0];
+      if (primaryClient !== undefined) {
+        const verification = await verifyLocalMcpHandshake({
+          actor: primaryClient.actor,
+          dbPath: config.dbPath,
+          env: io.env ?? process.env,
+          clientVersion: CLI_VERSION,
+        });
+        result.verification = verification;
+        if (verification.status === "failed") {
+          result.ok = false;
+        }
+      }
+    }
     if (flags.json) {
       const jsonOut = roleToGrant !== undefined ? { ...result, role: roleToGrant } : result;
       io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
@@ -1590,10 +1654,47 @@ async function runConnectAutoSetupMode(
     mode: "remote",
     url: remoteBaseUrl,
     mcpUrl: remoteMcpUrl,
+    ...(configPathOverride !== undefined ? { configPathOverride } : {}),
     dryRun: false,
     rule: flags.rule,
     detectedCount,
   });
+  if (flags.noVerify) {
+    result.verification = {
+      status: "skipped",
+      transport: null,
+      protocolVersion: null,
+      serverName: null,
+      serverVersion: null,
+      reason: "disabled (--no-verify)",
+    };
+  } else if (result.ok && result.clients.length > 0) {
+    if (!dbConfirmed) {
+      result.verification = {
+        status: "skipped",
+        transport: "http",
+        protocolVersion: null,
+        serverName: null,
+        serverVersion: null,
+        reason: "remote server could not be confirmed",
+      };
+    } else {
+      const verifyToken =
+        result.clients.find((c) => c.token !== null && c.token.trim() !== "")?.token ??
+        flags.explicitToken ??
+        config.token;
+      const verification = await verifyRemoteMcpHandshake({
+        mcpUrl: remoteMcpUrl,
+        ...(verifyToken !== undefined ? { token: verifyToken } : {}),
+        clientVersion: CLI_VERSION,
+        ...(io.fetch !== undefined ? { fetchFn: io.fetch } : {}),
+      });
+      result.verification = verification;
+      if (verification.status === "failed") {
+        result.ok = false;
+      }
+    }
+  }
   if (flags.json) {
     const jsonOut = roleToGrant !== undefined ? { ...result, role: roleToGrant } : result;
     io.stdout(`${JSON.stringify(jsonOut, null, 2)}\n`);
@@ -1758,38 +1859,68 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       case "connect": {
         if (positionals.length > 1) {
           throw new Error(
-            "Usage: loredesk connect [<actor>] [--client <names>] [--status] [--dry-run] [--rule] [--print] [--url <base url>] [--rotate] [--role <role>] [--db <path>] [--json]",
+            "Usage: loredesk connect [<client>|<actor>] [--client <names>] [--config <path>] [--no-verify] [--status] [--dry-run] [--rule] [--print] [--url <base url>] [--rotate] [--role <role>] [--db <path>] [--json]",
           );
         }
-        const positionalActor = positionals[0];
+        const positional = positionals[0];
+        const positionalClient =
+          positional !== undefined ? tryParseConnectClient(positional) : null;
+
+        if (positionalClient !== null) {
+          if (flags.print) {
+            throw new Error("Cannot combine a positional client with --print.");
+          }
+          if (flags.client !== undefined) {
+            throw new Error("Cannot specify both a positional client and --client.");
+          }
+          if (flags.status) {
+            return await runConnectStatusMode(undefined, config, flags, io, [positionalClient]);
+          }
+          return await runConnectAutoSetupMode(undefined, config, flags, io, [positionalClient]);
+        }
+
+        if (positional !== undefined && !positional.includes(":")) {
+          throw new Error(
+            `Unknown client '${positional}'. Supported clients: ${CONNECT_CLIENT_IDS.join(", ")} (or pass an actor ID such as 'agent:<name>' or 'human:<name>').`,
+          );
+        }
 
         if (flags.print) {
-          if (flags.status || flags.dryRun || flags.rule || flags.client !== undefined) {
+          if (
+            flags.status ||
+            flags.dryRun ||
+            flags.rule ||
+            flags.client !== undefined ||
+            flags.config !== undefined ||
+            flags.noVerify
+          ) {
             throw new Error(
-              "Cannot combine --print with --status, --dry-run, --rule, or --client.",
+              "Cannot combine --print with --status, --dry-run, --rule, --client, --config, or --no-verify.",
             );
           }
-          const actorId = positionalActor ?? config.actor ?? "agent:assistant";
+          const actorId = positional ?? config.actor ?? "agent:assistant";
           return await runConnectSnippetMode(actorId, config, flags, io);
         }
 
         // Preserve 100% backward compatibility for `loredesk connect <actor>` snippet mode
         // whenever a positional <actor> is given without the auto-setup/status flags.
         const isLegacySnippetMode =
-          positionalActor !== undefined &&
+          positional !== undefined &&
           flags.client === undefined &&
+          flags.config === undefined &&
+          !flags.noVerify &&
           !flags.status &&
           !flags.dryRun &&
           !flags.rule;
         if (isLegacySnippetMode) {
-          return await runConnectSnippetMode(positionalActor, config, flags, io);
+          return await runConnectSnippetMode(positional, config, flags, io);
         }
 
         if (flags.status) {
-          return await runConnectStatusMode(positionalActor, config, flags, io);
+          return await runConnectStatusMode(positional, config, flags, io);
         }
 
-        return await runConnectAutoSetupMode(positionalActor, config, flags, io);
+        return await runConnectAutoSetupMode(positional, config, flags, io);
       }
 
       case "import": {
