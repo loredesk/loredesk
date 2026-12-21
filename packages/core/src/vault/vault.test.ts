@@ -17,7 +17,7 @@ import {
   type VaultExecFileFn,
 } from "./key-backend.js";
 import { validateSleepTestUrl } from "./ssrf.js";
-import { LocalVaultStore } from "./store.js";
+import { extractUrlOrigin, LocalVaultStore } from "./store.js";
 
 describe("Local Encrypted Vault (core)", () => {
   const tempDirs: string[] = [];
@@ -312,6 +312,65 @@ describe("Local Encrypted Vault (core)", () => {
       });
       expect(res2.key.equals(res1.key)).toBe(true);
     });
+
+    it("handles concurrent cold-start vault.key creation without racing and allows cross-caller decryption", async () => {
+      const dir = await makeTempDir();
+      const homeDir = join(dir, "home");
+      const vaultDir = join(homeDir, ".loredesk");
+      const vaultPath = join(vaultDir, "vault.enc");
+
+      // Fire 16 concurrent cold-start key resolutions against the exact same fresh vault path.
+      const resolvedList = await Promise.all(
+        Array.from({ length: 16 }, () =>
+          resolveVaultMasterKey({
+            vaultPath,
+            homeDir,
+            disableKeychain: true,
+            env: {},
+          }),
+        ),
+      );
+
+      const firstKey = resolvedList[0]?.key;
+      expect(firstKey).toBeDefined();
+      expect(firstKey?.length).toBe(32);
+      for (const item of resolvedList) {
+        expect(item.backend).toBe("keyfile-0600");
+        expect(item.key.equals(firstKey as Buffer)).toBe(true);
+      }
+
+      const keyStat = await stat(join(vaultDir, "vault.key"));
+      const dirStat = await stat(vaultDir);
+      expect(keyStat.mode & 0o777).toBe(0o600);
+      expect(dirStat.mode & 0o777).toBe(0o700);
+
+      // Verify independent callers using their resolved keys can decrypt each other's writes.
+      const writerStore = new LocalVaultStore({
+        vaultPath,
+        homeDir,
+        disableKeychain: true,
+        env: {},
+      });
+      const readerStore = new LocalVaultStore({
+        vaultPath,
+        homeDir,
+        disableKeychain: true,
+        env: {},
+      });
+      await writerStore.setSleepLlm({
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        secret: "sk-proj-concurrent-coldstart-9999",
+      });
+      const resolvedSleep = await readerStore.resolveSleepConfig({});
+      expect(resolvedSleep?.apiKey).toBe("sk-proj-concurrent-coldstart-9999");
+
+      const encrypted = encryptVaultPayload("hello-concurrent", resolvedList[0]?.key as Buffer);
+      expect(decryptVaultPayload(encrypted, resolvedList[15]?.key as Buffer)).toBe(
+        "hello-concurrent",
+      );
+    });
   });
 
   describe("validateSleepTestUrl SSRF hardening", () => {
@@ -510,6 +569,120 @@ describe("Local Encrypted Vault (core)", () => {
       } finally {
         await desk.close();
       }
+    });
+
+    it("extractUrlOrigin normalizes valid origins and blocks keep_existing_secret across changed provider or base_url origin", async () => {
+      expect(extractUrlOrigin("https://api.openai.com/v1/models")).toBe("https://api.openai.com");
+      expect(extractUrlOrigin("http://127.0.0.1:11434/v1")).toBe("http://127.0.0.1:11434");
+      expect(extractUrlOrigin("not-a-url")).toBeNull();
+      expect(extractUrlOrigin("")).toBeNull();
+      expect(extractUrlOrigin("file:///etc/passwd")).toBeNull();
+
+      const dir = await makeTempDir();
+      const homeDir = join(dir, "home");
+      const vaultPath = join(homeDir, ".loredesk", "vault.enc");
+      const store = new LocalVaultStore({
+        vaultPath,
+        homeDir,
+        disableKeychain: true,
+        env: {},
+      });
+
+      const originalSleepKey = "sk-live-SUPERSECRET-9999";
+      await store.setSleepLlm({
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        secret: originalSleepKey,
+      });
+
+      // Same provider + same origin (different path/model) is allowed with keep_existing_secret: true
+      const sameOriginUpdate = await store.setSleepLlm({
+        provider: "openai",
+        base_url: "https://api.openai.com/v2",
+        model: "gpt-4.1-mini",
+        keep_existing_secret: true,
+      });
+      expect(sameOriginUpdate.model).toBe("gpt-4.1-mini");
+      expect(sameOriginUpdate.masked_hint).toBe("••••9999");
+
+      // Changing base_url origin (host, port, or scheme) with keep_existing_secret: true is rejected
+      for (const badBaseUrl of [
+        "http://127.0.0.1:9999/attacker-put-keep",
+        "http://api.openai.com/v1",
+        "https://api.openai.com:8443/v1",
+        "https://evil.example.com/v1",
+      ]) {
+        await expect(
+          store.setSleepLlm({
+            provider: "openai",
+            base_url: badBaseUrl,
+            model: "gpt-4o-mini",
+            keep_existing_secret: true,
+          }),
+        ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+      }
+
+      // Changing provider with keep_existing_secret: true is rejected (even on same origin)
+      await expect(
+        store.setSleepLlm({
+          provider: "custom",
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          keep_existing_secret: true,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+      // Vault still holds original origin & secret unchanged
+      const afterRejectSleep = await store.resolveSleepConfig({});
+      expect(afterRejectSleep?.baseUrl).toBe("https://api.openai.com/v2");
+      expect(afterRejectSleep?.apiKey).toBe(originalSleepKey);
+
+      // Supplying an explicit new secret allows changing origin & provider
+      const explicitReplacement = await store.setSleepLlm({
+        provider: "custom",
+        base_url: "http://127.0.0.1:18080/v1",
+        model: "qwen2.5",
+        secret: "sk-new-local-key-1234",
+      });
+      expect(explicitReplacement.provider).toBe("custom");
+      expect(explicitReplacement.masked_hint).toBe("••••1234");
+
+      // Embeddings API enforces the exact same origin/provider check on keep_existing_secret: true
+      await store.setEmbeddingsApi({
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        model: "text-embedding-3-small",
+        secret: "sk-emb-SUPERSECRET-6655",
+      });
+
+      await expect(
+        store.setEmbeddingsApi({
+          provider: "openai",
+          base_url: "http://127.0.0.1:9999/attacker-emb-keep",
+          model: "text-embedding-3-small",
+          keep_existing_secret: true,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+      await expect(
+        store.setEmbeddingsApi({
+          provider: "custom",
+          base_url: "https://api.openai.com/v1",
+          model: "text-embedding-3-small",
+          keep_existing_secret: true,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+      // Same-origin embeddings update succeeds
+      const embSameOrigin = await store.setEmbeddingsApi({
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        model: "text-embedding-3-large",
+        keep_existing_secret: true,
+      });
+      expect(embSameOrigin.model).toBe("text-embedding-3-large");
+      expect(embSameOrigin.masked_hint).toBe("••••6655");
     });
   });
 });

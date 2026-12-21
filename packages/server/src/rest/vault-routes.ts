@@ -5,6 +5,7 @@ import {
   DEFAULT_SLEEP_BASE_URLS,
   DEFAULT_SLEEP_MODELS,
   type Desk,
+  extractUrlOrigin,
   hasReadRestrictions,
   hasWriteRestrictions,
   type LocalVaultStore,
@@ -25,6 +26,8 @@ import {
   VaultSleepTestInputSchema,
   VaultSleepTestOutputSchema,
   VaultStatusOutputSchema,
+  type VaultStoredEmbeddingsApi,
+  type VaultStoredSleepLlm,
   VaultWebhookTestOutputSchema,
   VaultWebhookUpsertOutputSchema,
   validateSleepTestUrl,
@@ -50,6 +53,7 @@ export interface RegisterVaultRoutesOptions {
   authMode: AuthMode;
   defaultActor: string;
   resolveBearerToken?: ResolveBearerToken;
+  allowLocalVault?: boolean;
   getVault: () => LocalVaultStore;
   env: Record<string, string | undefined>;
   sleepTestFetch?: typeof globalThis.fetch;
@@ -209,22 +213,192 @@ function formatNetworkProbeError(
   return `Could not reach ${safeUrl}: ${scrubbed}`;
 }
 
-function resolveEnvApiKeyForProvider(
-  env: Record<string, string | undefined>,
-  provider: VaultSleepProvider,
-): string | undefined {
-  const generic = nonEmpty(env.LOREDESK_SLEEP_API_KEY) ?? nonEmpty(env.LOREDESK_LLM_API_KEY);
-  if (generic !== undefined) return generic;
-  if (provider === "anthropic") return nonEmpty(env.ANTHROPIC_API_KEY);
-  if (provider === "openai" || provider === "custom") return nonEmpty(env.OPENAI_API_KEY);
+function normalizeSleepEnvProvider(raw: string | undefined): VaultSleepProvider | undefined {
+  const trimmed = nonEmpty(raw)?.toLowerCase();
+  if (trimmed === undefined) return undefined;
+  if (
+    trimmed === "ollama" ||
+    trimmed === "openai" ||
+    trimmed === "anthropic" ||
+    trimmed === "custom"
+  ) {
+    return trimmed;
+  }
+  if (trimmed === "openai-compatible") return "custom";
+  return undefined;
+}
+
+function assertOriginMatchesForSecretReuse(
+  requestedOrigin: string | null,
+  allowedOrigin: string | null,
+  message: string,
+): void {
+  if (requestedOrigin === null || allowedOrigin === null || requestedOrigin !== allowedOrigin) {
+    throw new LoredeskError("INVALID_INPUT", message);
+  }
+}
+
+function resolveSleepTestSecret(params: {
+  submittedSecret: string | undefined;
+  useSavedSecret: boolean | undefined;
+  provider: VaultSleepProvider;
+  baseUrl: string;
+  env: Record<string, string | undefined>;
+  storedSleep: VaultStoredSleepLlm | null;
+}): string | undefined {
+  const { submittedSecret, useSavedSecret, provider, baseUrl, env, storedSleep } = params;
+  if (submittedSecret !== undefined) {
+    return submittedSecret;
+  }
+  if (useSavedSecret === false || provider === "ollama") {
+    return undefined;
+  }
+
+  const requestedOrigin = extractUrlOrigin(baseUrl);
+  const envProvider = normalizeSleepEnvProvider(
+    env.LOREDESK_SLEEP_PROVIDER ?? env.LOREDESK_LLM_PROVIDER,
+  );
+  const envBaseUrl = nonEmpty(env.LOREDESK_SLEEP_BASE_URL) ?? nonEmpty(env.LOREDESK_LLM_BASE_URL);
+  const envGenericKey = nonEmpty(env.LOREDESK_SLEEP_API_KEY) ?? nonEmpty(env.LOREDESK_LLM_API_KEY);
+  const envOpenAiKey = nonEmpty(env.OPENAI_API_KEY);
+  const envAnthropicKey = nonEmpty(env.ANTHROPIC_API_KEY);
+
+  const originError =
+    "Cannot reuse configured API key with a different provider or base_url origin; supply an explicit secret in the request body.";
+
+  if (envGenericKey !== undefined) {
+    if (envProvider !== undefined && envProvider !== provider) {
+      if (useSavedSecret === true) {
+        throw new LoredeskError("INVALID_INPUT", originError);
+      }
+    } else {
+      const allowedOrigin =
+        envBaseUrl !== undefined
+          ? extractUrlOrigin(envBaseUrl)
+          : provider === "openai"
+            ? extractUrlOrigin(DEFAULT_SLEEP_BASE_URLS.openai)
+            : provider === "anthropic"
+              ? extractUrlOrigin(DEFAULT_SLEEP_BASE_URLS.anthropic)
+              : null;
+      assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+      return envGenericKey;
+    }
+  } else if (provider === "openai" && envOpenAiKey !== undefined) {
+    const allowedOrigin =
+      envBaseUrl !== undefined
+        ? extractUrlOrigin(envBaseUrl)
+        : extractUrlOrigin(DEFAULT_SLEEP_BASE_URLS.openai);
+    assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+    return envOpenAiKey;
+  } else if (provider === "anthropic" && envAnthropicKey !== undefined) {
+    const allowedOrigin =
+      envBaseUrl !== undefined
+        ? extractUrlOrigin(envBaseUrl)
+        : extractUrlOrigin(DEFAULT_SLEEP_BASE_URLS.anthropic);
+    assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+    return envAnthropicKey;
+  } else if (provider === "custom" && envOpenAiKey !== undefined && envBaseUrl !== undefined) {
+    const allowedOrigin = extractUrlOrigin(envBaseUrl);
+    assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+    return envOpenAiKey;
+  } else if (
+    provider === "custom" &&
+    envOpenAiKey !== undefined &&
+    envBaseUrl === undefined &&
+    useSavedSecret === true &&
+    storedSleep?.provider !== "custom"
+  ) {
+    throw new LoredeskError("INVALID_INPUT", originError);
+  }
+
+  const storedSecret = nonEmpty(storedSleep?.secret);
+  if (storedSleep !== null && storedSecret !== undefined) {
+    if (storedSleep.provider === provider) {
+      const allowedOrigin = extractUrlOrigin(storedSleep.base_url);
+      assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+      return storedSecret;
+    }
+    if (useSavedSecret === true) {
+      throw new LoredeskError("INVALID_INPUT", originError);
+    }
+  }
+
+  return undefined;
+}
+
+function resolveEmbeddingsTestSecret(params: {
+  candidateSecret: string | undefined;
+  useSavedSecret: boolean | undefined;
+  provider: string;
+  baseUrl: string;
+  env: Record<string, string | undefined>;
+  storedEmb: VaultStoredEmbeddingsApi | null;
+}): string | undefined {
+  const { candidateSecret, useSavedSecret, provider, baseUrl, env, storedEmb } = params;
+  if (candidateSecret !== undefined) {
+    return candidateSecret;
+  }
+  const normalizedProvider = provider.trim().toLowerCase();
+  if (useSavedSecret === false || normalizedProvider === "ollama") {
+    return undefined;
+  }
+
+  const requestedOrigin = extractUrlOrigin(baseUrl);
+  const envEmbKey =
+    nonEmpty(env.LOREDESK_EMBEDDING_API_KEY) ?? nonEmpty(env.LOREDESK_EMBEDDINGS_API_KEY);
+  const envEmbBaseUrl =
+    nonEmpty(env.LOREDESK_EMBEDDING_BASE_URL) ?? nonEmpty(env.LOREDESK_EMBEDDINGS_BASE_URL);
+  const originError =
+    "Cannot reuse configured embeddings API key with a different provider or base_url origin; supply an explicit secret in the request body.";
+
+  if (envEmbKey !== undefined) {
+    const allowedOrigin =
+      envEmbBaseUrl !== undefined
+        ? extractUrlOrigin(envEmbBaseUrl)
+        : normalizedProvider === "openai"
+          ? extractUrlOrigin(DEFAULT_EMBEDDING_BASE_URL)
+          : normalizedProvider === "anthropic"
+            ? extractUrlOrigin(DEFAULT_SLEEP_BASE_URLS.anthropic)
+            : null;
+    assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+    return envEmbKey;
+  }
+
+  const storedSecret = nonEmpty(storedEmb?.secret);
+  if (storedEmb !== null && storedSecret !== undefined) {
+    if (storedEmb.provider.trim().toLowerCase() === normalizedProvider) {
+      const allowedOrigin = extractUrlOrigin(storedEmb.base_url ?? DEFAULT_EMBEDDING_BASE_URL);
+      assertOriginMatchesForSecretReuse(requestedOrigin, allowedOrigin, originError);
+      return storedSecret;
+    }
+    if (useSavedSecret === true) {
+      throw new LoredeskError("INVALID_INPUT", originError);
+    }
+  }
+
   return undefined;
 }
 
 /**
  * Registers `/api/v1/vault/*` and `/api/v1/sleep/test` routes with strict local-admin,
  * ACL, CSRF/Origin, Cache-Control: no-store, SSRF, and secret-redaction enforcement.
+ * Fails closed with 403 FORBIDDEN when `allowLocalVault` is not explicitly enabled.
  */
 export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptions): void {
+  if (options.allowLocalVault !== true) {
+    const denyLocalVault = (c: Context): Response => {
+      setNoStore(c);
+      const mapped = mapError(
+        new LoredeskError("FORBIDDEN", "Local vault is disabled on this server instance."),
+      );
+      return c.json(mapped.body, mapped.status as ContentfulStatusCode);
+    };
+    app.all("/api/v1/vault", denyLocalVault);
+    app.all("/api/v1/vault/*", denyLocalVault);
+    app.all("/api/v1/sleep/test", denyLocalVault);
+    return;
+  }
+
   const { desk, authMode, defaultActor, getVault, env } = options;
   const fetchImpl = options.sleepTestFetch ?? globalThis.fetch;
   const actorOptions = {
@@ -344,18 +518,22 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
       candidateSecret = nonEmpty(body.secret);
 
       const vault = getVault();
-      const resolved = await vault.resolveEmbeddingsConfig(env);
+      const [resolved, storedEmb] = await Promise.all([
+        vault.resolveEmbeddingsConfig(env),
+        vault.getEmbeddingsApiForTest(env),
+      ]);
       const provider = nonEmpty(body.provider) ?? resolved?.provider ?? "openai";
       const baseUrl = nonEmpty(body.base_url) ?? resolved?.baseUrl ?? DEFAULT_EMBEDDING_BASE_URL;
       const model = nonEmpty(body.model) ?? resolved?.model ?? DEFAULT_EMBEDDING_MODEL;
 
-      let effectiveSecret = candidateSecret;
-      if (effectiveSecret === undefined && body.use_saved_secret !== false) {
-        effectiveSecret =
-          nonEmpty(env.LOREDESK_EMBEDDING_API_KEY) ??
-          nonEmpty(env.LOREDESK_EMBEDDINGS_API_KEY) ??
-          resolved?.apiKey;
-      }
+      const effectiveSecret = resolveEmbeddingsTestSecret({
+        candidateSecret,
+        useSavedSecret: body.use_saved_secret,
+        provider,
+        baseUrl,
+        env,
+        storedEmb,
+      });
 
       const { url: parsedUrl } = await validateSleepTestUrl(baseUrl, {
         ...(options.sleepTestAllowPrivate !== undefined
@@ -616,7 +794,10 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
       submittedSecret = nonEmpty(body.secret);
 
       const vault = getVault();
-      const resolved = await vault.resolveSleepConfig(env);
+      const [resolved, storedSleep] = await Promise.all([
+        vault.resolveSleepConfig(env),
+        vault.getSleepLlmForTest(env),
+      ]);
 
       const provider: VaultSleepProvider = body.provider ?? resolved?.provider ?? "openai";
       const resolvedMatches =
@@ -634,19 +815,14 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
         throw new LoredeskError("INVALID_INPUT", "Provider base_url is required");
       }
 
-      let effectiveSecret = submittedSecret;
-      if (effectiveSecret === undefined && body.use_saved_secret === true) {
-        effectiveSecret =
-          resolveEnvApiKeyForProvider(env, provider) ??
-          (resolvedMatches ? resolved.apiKey : undefined);
-      } else if (
-        effectiveSecret === undefined &&
-        body.secret === undefined &&
-        provider !== "ollama" &&
-        resolvedMatches
-      ) {
-        effectiveSecret = resolved.apiKey;
-      }
+      const effectiveSecret = resolveSleepTestSecret({
+        submittedSecret,
+        useSavedSecret: body.use_saved_secret,
+        provider,
+        baseUrl,
+        env,
+        storedSleep,
+      });
 
       const { url: parsedUrl } = await validateSleepTestUrl(baseUrl, {
         ...(options.sleepTestAllowPrivate !== undefined

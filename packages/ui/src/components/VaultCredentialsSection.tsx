@@ -1108,17 +1108,6 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                             Updated {formatRelativeTimeLong(item.updated_at)}
                           </span>
                         </div>
-                        <div class="cred-badges">
-                          <span class="vault-pill vault-pill-success">
-                            <IconLock size={12} />
-                            <span class="mono">{item.masked_url}</span>
-                          </span>
-                          {item.events.map((ev) => (
-                            <span key={ev} class="vault-pill vault-pill-neutral mono">
-                              {ev}
-                            </span>
-                          ))}
-                        </div>
                       </div>
 
                       <div class="cred-actions">
@@ -1157,6 +1146,18 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                           Remove
                         </button>
                       </div>
+                    </div>
+
+                    <div class="cred-badges cred-webhook-badges">
+                      <span class="vault-pill vault-pill-success">
+                        <IconLock size={12} />
+                        <span class="mono">{item.masked_url}</span>
+                      </span>
+                      {item.events.map((ev) => (
+                        <span key={ev} class="vault-pill vault-pill-neutral mono">
+                          {ev}
+                        </span>
+                      ))}
                     </div>
 
                     {testRes && (

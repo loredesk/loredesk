@@ -313,6 +313,12 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
     expect(vaultCss).toContain("overflow-wrap: anywhere;");
     expect(vaultCss).toContain("word-break: break-word;");
 
+    // Mobile status dot stays inline on title line and webhook chips align cleanly
+    expect(vaultCss).toContain(".vault-brief-bar-line");
+    expect(vaultCss).toContain("flex-wrap: nowrap;");
+    expect(vaultCss).toContain(".vault-brief-bar-line > .vault-dot");
+    expect(vaultCss).toContain(".cred-webhook-badges");
+
     // Responsive 860px flex collapse & 640px mobile touch targets + 16px inputs
     expect(vaultCss).toContain("@media (max-width: 860px)");
     expect(vaultCss).toContain("flex: 0 0 auto;");

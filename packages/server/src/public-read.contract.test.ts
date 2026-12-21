@@ -314,18 +314,6 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/sleep/proposals/sp-101/reject", {}],
       ["POST", "/api/v1/sleep/proposals/sp-101/revert", {}],
       ["POST", "/api/v1/sleep/run", {}],
-      ["POST", "/api/v1/sleep/test", {}],
-      ["GET", "/api/v1/vault/status"],
-      ["GET", "/api/v1/vault/credentials"],
-      [
-        "PUT",
-        "/api/v1/vault/credentials/sleep_llm",
-        { provider: "ollama", base_url: "http://localhost:11434/v1", model: "llama3.1" },
-      ],
-      ["DELETE", "/api/v1/vault/credentials/sleep_llm"],
-      ["DELETE", "/api/v1/vault/credentials/webhook/vwh_missing"],
-      ["POST", "/api/v1/vault/credentials/embeddings_api/test", {}],
-      ["POST", "/api/v1/vault/credentials/webhook/vwh_missing/test", {}],
       ["POST", "/api/v1/webhooks", { url: "https://93.184.216.34/events" }],
       ["GET", "/api/v1/webhooks"],
       ["GET", "/api/v1/webhooks/wh_missing/deliveries"],
@@ -358,6 +346,69 @@ describe("public-read auth mode contract tests", () => {
       const parsed = ErrorEnvelopeSchema.parse(await res.json());
       expect(parsed.error.code).toBe("PUBLIC_READ_ONLY");
       expect(parsed.error.message).toBe(PUBLIC_READ_ONLY_MESSAGE);
+    }
+
+    // 4b. Vault & sleep/test endpoints fail closed with 403 FORBIDDEN (no-store) by default,
+    // and return 403 PUBLIC_READ_ONLY for anonymous callers even when allowLocalVault is enabled
+    const vaultDeniedRequests: [string, string, unknown?][] = [
+      ["POST", "/api/v1/sleep/test", {}],
+      ["GET", "/api/v1/vault/status"],
+      ["GET", "/api/v1/vault/credentials"],
+      [
+        "PUT",
+        "/api/v1/vault/credentials/sleep_llm",
+        { provider: "ollama", base_url: "http://localhost:11434/v1", model: "llama3.1" },
+      ],
+      ["DELETE", "/api/v1/vault/credentials/sleep_llm"],
+      ["DELETE", "/api/v1/vault/credentials/webhook/vwh_missing"],
+      ["POST", "/api/v1/vault/credentials/embeddings_api/test", {}],
+      ["POST", "/api/v1/vault/credentials/webhook/vwh_missing/test", {}],
+    ];
+    const appWithVault = createApp({
+      desk,
+      dbPath: "/var/private/company-lore.db",
+      authMode: "public-read",
+      allowLocalVault: true,
+    });
+    for (const [method, path, body] of vaultDeniedRequests) {
+      const headers: Record<string, string> = { [ACTOR_HEADER]: "human:owner" };
+      const init: RequestInit = { method, headers };
+      if (body !== undefined) {
+        headers["content-type"] = "application/json";
+        init.body = JSON.stringify(body);
+      }
+      // With default allowLocalVault: false, unsafe anonymous requests are blocked by public-read
+      // middleware (403 PUBLIC_READ_ONLY) and GET requests fail closed (403 FORBIDDEN), both with no-store.
+      const resDisabled = await app.request(path, init);
+      expect(resDisabled.status, `${method} ${path} disabled should return 403`).toBe(403);
+      expect(resDisabled.headers.get("cache-control")).toBe("no-store");
+      const expectedAnonDisabledCode = method === "GET" ? "FORBIDDEN" : "PUBLIC_READ_ONLY";
+      expect(ErrorEnvelopeSchema.parse(await resDisabled.json()).error.code).toBe(
+        expectedAnonDisabledCode,
+      );
+
+      // Even an authenticated owner token gets 403 FORBIDDEN + no-store when allowLocalVault is false.
+      const authedDisabled = await app.request(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(authedDisabled.status, `${method} ${path} authed disabled should return 403`).toBe(
+        403,
+      );
+      expect(authedDisabled.headers.get("cache-control")).toBe("no-store");
+      expect(ErrorEnvelopeSchema.parse(await authedDisabled.json()).error.code).toBe("FORBIDDEN");
+
+      // With allowLocalVault: true, anonymous callers still get 403 PUBLIC_READ_ONLY + no-store.
+      const resEnabled = await appWithVault.request(path, init);
+      expect(resEnabled.status, `${method} ${path} anon should return 403`).toBe(403);
+      expect(resEnabled.headers.get("cache-control")).toBe("no-store");
+      const parsedEnabled = ErrorEnvelopeSchema.parse(await resEnabled.json());
+      expect(parsedEnabled.error.code).toBe("PUBLIC_READ_ONLY");
+      expect(parsedEnabled.error.message).toBe(PUBLIC_READ_ONLY_MESSAGE);
     }
 
     // 5. Anonymous GET & HEAD reads succeed and redact drafts, scratch, and actor metadata
@@ -1323,6 +1374,8 @@ describe("public-read auth mode contract tests", () => {
       "webhooks",
       "webhooks/deliveries",
       "acl",
+      "vault/status",
+      "vault/credentials",
       "system/update",
       "public-pages/index",
       "public-pages/concept",
@@ -1605,6 +1658,8 @@ describe("public-read auth mode contract tests", () => {
         expectedStatus: 403,
       },
       { route: "acl", path: "/api/v1/acl", expectedStatus: 403 },
+      { route: "vault/status", path: "/api/v1/vault/status", expectedStatus: 403 },
+      { route: "vault/credentials", path: "/api/v1/vault/credentials", expectedStatus: 403 },
       { route: "system/update", path: "/api/system/update", expectedStatus: 403 },
       // public pages, og-image, sitemap, robots
       { route: "public-pages/index", path: "/p", expectedStatus: 200 },

@@ -839,6 +839,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     headless: config.headless,
     mcp: !config.noMcp,
     env,
+    allowLocalVault: true,
     vault,
     sleep: config.sleep,
     sleepRunner,

@@ -9062,12 +9062,19 @@ button.date-chip:hover {
 
 .vault-brief-bar-line {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-wrap: nowrap;
+  align-items: flex-start;
   gap: 8px;
   font-size: 13.5px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--text);
+  min-width: 0;
+}
+
+.vault-brief-bar-line > span:not(.vault-dot) {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .vault-brief-bar-pills {
@@ -9146,6 +9153,11 @@ button.date-chip:hover {
 
 .vault-dot-idle {
   background: var(--dot-idle);
+}
+
+.vault-brief-bar-line > .vault-dot {
+  margin-top: 6px;
+  flex-shrink: 0;
 }
 
 /* Inline Sleep Mode & Credential Forms */
@@ -9598,8 +9610,20 @@ button.date-chip:hover {
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+}
+
+.cred-webhook-item > .cred-row-top {
+  align-items: center;
+}
+
+.cred-webhook-badges {
+  margin-top: 0;
+}
+
+.cred-webhook-badges .vault-pill {
+  white-space: nowrap;
 }
 
 .cred-webhook-label {
@@ -9698,6 +9722,10 @@ button.date-chip:hover {
 
   .cred-row {
     padding: 14px;
+  }
+
+  .cred-webhook-badges .vault-pill {
+    white-space: normal;
   }
 
   .cred-actions {

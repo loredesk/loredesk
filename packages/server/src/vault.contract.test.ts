@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +34,7 @@ describe("Encrypted Local Vault & /api/v1/sleep/test contract tests", () => {
 
   async function setupHarness(options?: {
     authMode?: "local" | "token" | "public-read";
+    allowLocalVault?: boolean;
     env?: Record<string, string | undefined>;
     sleepTestFetch?: typeof globalThis.fetch;
     sleepTestLookup?: (host: string) => Promise<readonly { address: string; family?: 4 | 6 }[]>;
@@ -59,6 +61,7 @@ describe("Encrypted Local Vault & /api/v1/sleep/test contract tests", () => {
     const app = createApp({
       desk,
       authMode: options?.authMode ?? "local",
+      allowLocalVault: options?.allowLocalVault ?? true,
       vault,
       env,
       ...(options?.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
@@ -687,5 +690,348 @@ describe("Encrypted Local Vault & /api/v1/sleep/test contract tests", () => {
     const runAfter = SleepRunOutputSchema.parse(JSON.parse(runAfterText));
     expect(runAfter.status).toBe("completed");
     expect(runCalls).toBe(1);
+  });
+
+  it("blocks all 5 secret exfiltration vectors via custom base_url while allowing legitimate same-origin and explicit-secret tests", async () => {
+    const fetchCalls: { url: string; auth: string | null; xApiKey: string | null }[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      fetchCalls.push({
+        url,
+        auth: headers.get("authorization"),
+        xApiKey: headers.get("x-api-key"),
+      });
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    };
+    const mockLookup = async (host: string) => {
+      if (host === "api.openai.com") return [{ address: "104.18.7.192", family: 4 as const }];
+      if (host === "api.anthropic.com") return [{ address: "160.79.104.10", family: 4 as const }];
+      if (host === "localhost") return [{ address: "127.0.0.1", family: 4 as const }];
+      throw new Error(`unexpected lookup: ${host}`);
+    };
+
+    const env: Record<string, string | undefined> = {};
+    const { app } = await setupHarness({
+      env,
+      sleepTestFetch: mockFetch,
+      sleepTestLookup: mockLookup,
+    });
+
+    const savedSleepSecret = "sk-live-SUPERSECRET-9999";
+    const savedEmbSecret = "sk-emb-EXFIL-TEST-665544";
+
+    expect(
+      (
+        await app.request("/api/v1/vault/credentials/sleep_llm", {
+          method: "PUT",
+          headers: localHeaders,
+          body: JSON.stringify({
+            provider: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            secret: savedSleepSecret,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request("/api/v1/vault/credentials/embeddings_api", {
+          method: "PUT",
+          headers: localHeaders,
+          body: JSON.stringify({
+            provider: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "text-embedding-3-small",
+            secret: savedEmbSecret,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Vector 1: POST /api/v1/sleep/test with custom base_url + use_saved_secret: true
+    const v1 = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-sleep-vault",
+        use_saved_secret: true,
+      }),
+    });
+    expect(v1.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v1.json()).error.code).toBe("INVALID_INPUT");
+    expect(fetchCalls).toHaveLength(0);
+
+    // Vector 2: POST /api/v1/sleep/test with custom base_url without use_saved_secret (implicit reuse)
+    const v2 = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-sleep-implicit",
+      }),
+    });
+    expect(v2.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v2.json()).error.code).toBe("INVALID_INPUT");
+    expect(fetchCalls).toHaveLength(0);
+
+    // Vector 3: POST /api/v1/sleep/test with env OPENAI_API_KEY + custom base_url (both explicit & implicit & custom provider)
+    env.OPENAI_API_KEY = "sk-env-EXFIL-SECRET-112233";
+    for (const payload of [
+      {
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/env-exfil",
+        use_saved_secret: true,
+      },
+      {
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/env-exfil-implicit",
+      },
+      {
+        provider: "custom",
+        base_url: "http://127.0.0.1:49111/env-exfil-custom",
+        use_saved_secret: true,
+      },
+    ]) {
+      const v3 = await app.request("/api/v1/sleep/test", {
+        method: "POST",
+        headers: localHeaders,
+        body: JSON.stringify(payload),
+      });
+      expect(v3.status).toBe(400);
+      expect(ErrorEnvelopeSchema.parse(await v3.json()).error.code).toBe("INVALID_INPUT");
+    }
+    expect(fetchCalls).toHaveLength(0);
+
+    // Same-origin env test succeeds (https://api.openai.com/v1)
+    const envLegit = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+        use_saved_secret: true,
+      }),
+    });
+    expect(envLegit.status).toBe(200);
+    expect(VaultSleepTestOutputSchema.parse(await envLegit.json()).ok).toBe(true);
+    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls[0]?.url).toBe("https://api.openai.com/v1/models");
+    expect(fetchCalls[0]?.auth).toBe("Bearer sk-env-EXFIL-SECRET-112233");
+    delete env.OPENAI_API_KEY;
+    fetchCalls.length = 0;
+
+    // Vector 4: POST /api/v1/vault/credentials/embeddings_api/test with custom base_url (vault & env)
+    const v4Vault = await app.request("/api/v1/vault/credentials/embeddings_api/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-emb",
+      }),
+    });
+    expect(v4Vault.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v4Vault.json()).error.code).toBe("INVALID_INPUT");
+
+    env.LOREDESK_EMBEDDING_API_KEY = "sk-env-emb-EXFIL-778899";
+    const v4Env = await app.request("/api/v1/vault/credentials/embeddings_api/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-emb-env",
+        use_saved_secret: true,
+      }),
+    });
+    expect(v4Env.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v4Env.json()).error.code).toBe("INVALID_INPUT");
+    delete env.LOREDESK_EMBEDDING_API_KEY;
+    expect(fetchCalls).toHaveLength(0);
+
+    // Vector 5: 2-step pivot via PUT keep_existing_secret: true changing base_url origin or provider
+    const v5Sleep = await app.request("/api/v1/vault/credentials/sleep_llm", {
+      method: "PUT",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-put-keep",
+        model: "gpt-4o-mini",
+        keep_existing_secret: true,
+      }),
+    });
+    expect(v5Sleep.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v5Sleep.json()).error.code).toBe("INVALID_INPUT");
+
+    const v5Emb = await app.request("/api/v1/vault/credentials/embeddings_api", {
+      method: "PUT",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "openai",
+        base_url: "http://127.0.0.1:49111/attacker-emb-keep",
+        model: "text-embedding-3-small",
+        keep_existing_secret: true,
+      }),
+    });
+    expect(v5Emb.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await v5Emb.json()).error.code).toBe("INVALID_INPUT");
+    expect(fetchCalls).toHaveLength(0);
+
+    // Legitimate: testing a new origin WITH an explicit secret in the body succeeds
+    const explicitOriginRes = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "custom",
+        base_url: "http://127.0.0.1:18080/v1",
+        model: "local-qwen",
+        secret: "sk-explicit-local-token",
+      }),
+    });
+    expect(explicitOriginRes.status).toBe(200);
+    expect(VaultSleepTestOutputSchema.parse(await explicitOriginRes.json()).ok).toBe(true);
+    expect(fetchCalls[0]?.url).toBe("http://127.0.0.1:18080/v1/models");
+    expect(fetchCalls[0]?.auth).toBe("Bearer sk-explicit-local-token");
+    fetchCalls.length = 0;
+
+    // Legitimate: saving a custom local endpoint and testing it against its SAME saved origin succeeds
+    expect(
+      (
+        await app.request("/api/v1/vault/credentials/sleep_llm", {
+          method: "PUT",
+          headers: localHeaders,
+          body: JSON.stringify({
+            provider: "custom",
+            base_url: "http://127.0.0.1:18080/v1",
+            model: "local-qwen",
+            secret: "sk-saved-custom-origin",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const sameCustomOrigin = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "custom",
+        base_url: "http://127.0.0.1:18080/v1",
+        use_saved_secret: true,
+      }),
+    });
+    expect(sameCustomOrigin.status).toBe(200);
+    expect(VaultSleepTestOutputSchema.parse(await sameCustomOrigin.json()).ok).toBe(true);
+    expect(fetchCalls[0]?.auth).toBe("Bearer sk-saved-custom-origin");
+
+    // Different port on same loopback host is rejected as a different origin
+    const differentPort = await app.request("/api/v1/sleep/test", {
+      method: "POST",
+      headers: localHeaders,
+      body: JSON.stringify({
+        provider: "custom",
+        base_url: "http://127.0.0.1:19999/v1",
+        use_saved_secret: true,
+      }),
+    });
+    expect(differentPort.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await differentPort.json()).error.code).toBe("INVALID_INPUT");
+    expect(fetchCalls).toHaveLength(1);
+  });
+
+  it("fails closed with 403 FORBIDDEN + no-store and never touches the filesystem when allowLocalVault is omitted/false", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-vault-disabled-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const clock = createFakeClock("2026-12-21T10:30:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const admin = await desk.actors.addActor("human:owner", { name: "Owner", withToken: true });
+    const isolatedParent = join(dir, "never-created-vault-dir");
+    const isolatedPath = join(isolatedParent, "vault.enc");
+
+    // Exact Cloud / Worker pattern: createApp without allowLocalVault, even with LOREDESK_VAULT_PATH set
+    const app = createApp({
+      desk,
+      authMode: "token",
+      allowSelfUpgrade: false,
+      env: { LOREDESK_VAULT_PATH: isolatedPath },
+    });
+
+    const authHeaders = {
+      host: "cloud.loredesk.example",
+      origin: "https://cloud.loredesk.example",
+      authorization: `Bearer ${admin.token}`,
+      "content-type": "application/json",
+    };
+
+    const disabledEndpoints: [string, string, unknown?][] = [
+      ["GET", "/api/v1/vault/status"],
+      ["GET", "/api/v1/vault/credentials"],
+      [
+        "PUT",
+        "/api/v1/vault/credentials/sleep_llm",
+        {
+          provider: "openai",
+          base_url: "https://api.openai.com/v1",
+          model: "gpt-4o-mini",
+          secret: "sk-should-never-be-saved",
+        },
+      ],
+      [
+        "PUT",
+        "/api/v1/vault/credentials/embeddings_api",
+        {
+          provider: "openai",
+          model: "text-embedding-3-small",
+          secret: "sk-should-never-be-saved",
+        },
+      ],
+      [
+        "PUT",
+        "/api/v1/vault/credentials/webhook",
+        { label: "#brief", url: "https://hooks.slack.com/services/T/B/X", events: [] },
+      ],
+      ["DELETE", "/api/v1/vault/credentials/sleep_llm"],
+      ["DELETE", "/api/v1/vault/credentials/webhook/vwh_1"],
+      ["POST", "/api/v1/vault/credentials/embeddings_api/test", {}],
+      ["POST", "/api/v1/vault/credentials/webhook/vwh_1/test", {}],
+      ["POST", "/api/v1/sleep/test", {}],
+    ];
+
+    for (const [method, path, body] of disabledEndpoints) {
+      const res = await app.request(path, {
+        method,
+        headers: authHeaders,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(res.status, `${method} ${path} must return 403 when allowLocalVault is false`).toBe(
+        403,
+      );
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("FORBIDDEN");
+    }
+
+    // Sleep/orient routes must also work without instantiating or touching LocalVaultStore
+    const orientRes = await app.request("/api/v1/orient", { headers: authHeaders });
+    expect(orientRes.status).toBe(200);
+    const briefRes = await app.request("/api/v1/sleep/brief", { headers: authHeaders });
+    expect(briefRes.status).toBe(200);
+    expect(SleepBriefOutputSchema.parse(await briefRes.json()).sleeper_configured).toBe(false);
+    const runRes = await app.request("/api/v1/sleep/run", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(runRes.status).toBe(422);
+
+    // Zero filesystem side effects: neither parent dir nor vault.key nor vault.enc was created
+    expect(existsSync(isolatedParent)).toBe(false);
+    expect(existsSync(join(isolatedParent, "vault.key"))).toBe(false);
+    expect(existsSync(isolatedPath)).toBe(false);
   });
 });

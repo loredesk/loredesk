@@ -33,6 +33,8 @@ import {
   type VaultSleepLlmCredential,
   type VaultSleepProvider,
   type VaultStatusOutput,
+  type VaultStoredEmbeddingsApi,
+  type VaultStoredSleepLlm,
   type VaultStoredWebhook,
   type VaultWebhookChannel,
   type VaultWebhooksCredential,
@@ -72,6 +74,7 @@ const EMBEDDINGS_ENV_VARS = [
   "LOREDESK_EMBEDDING_API_KEY",
   "LOREDESK_EMBEDDINGS_API_KEY",
   "LOREDESK_EMBEDDING_BASE_URL",
+  "LOREDESK_EMBEDDINGS_BASE_URL",
   "LOREDESK_EMBEDDING_MODEL",
 ] as const;
 
@@ -128,6 +131,22 @@ function nonEmpty(value: string | undefined | null): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Extracts the normalized URL origin (`scheme://host[:port]`) for origin-bound secret reuse checks.
+ * Returns `null` when the URL is invalid or has an opaque (`"null"`) origin.
+ */
+export function extractUrlOrigin(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (trimmed === "") return null;
+  try {
+    const origin = new URL(trimmed).origin;
+    return origin === "null" ? null : origin;
+  } catch {
+    return null;
+  }
 }
 
 function activeEnvVars(
@@ -538,7 +557,8 @@ export class LocalVaultStore {
     const stored = payload.embeddings_api;
     const envApiKey =
       nonEmpty(env.LOREDESK_EMBEDDING_API_KEY) ?? nonEmpty(env.LOREDESK_EMBEDDINGS_API_KEY);
-    const envBaseUrl = nonEmpty(env.LOREDESK_EMBEDDING_BASE_URL);
+    const envBaseUrl =
+      nonEmpty(env.LOREDESK_EMBEDDING_BASE_URL) ?? nonEmpty(env.LOREDESK_EMBEDDINGS_BASE_URL);
     const envModel = nonEmpty(env.LOREDESK_EMBEDDING_MODEL);
 
     const hasEnvConfig =
@@ -617,7 +637,8 @@ export class LocalVaultStore {
     const { payload } = await this.#readPayload(env);
 
     const suppliedSecret = nonEmpty(input.secret);
-    const existingSecret = nonEmpty(payload.sleep_llm?.secret);
+    const existingStored = payload.sleep_llm;
+    const existingSecret = nonEmpty(existingStored?.secret);
     let finalSecret: string | undefined;
 
     if (input.provider === "ollama") {
@@ -625,6 +646,21 @@ export class LocalVaultStore {
     } else if (suppliedSecret !== undefined) {
       finalSecret = suppliedSecret;
     } else if (input.keep_existing_secret === true && existingSecret !== undefined) {
+      const existingOrigin =
+        existingStored !== undefined ? extractUrlOrigin(existingStored.base_url) : null;
+      const nextOrigin = extractUrlOrigin(normalizedBaseUrl);
+      if (
+        existingStored === undefined ||
+        input.provider !== existingStored.provider ||
+        existingOrigin === null ||
+        nextOrigin === null ||
+        existingOrigin !== nextOrigin
+      ) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Changing provider or base_url origin requires supplying a new API key; stored secrets cannot be reused across providers or origins.",
+        );
+      }
       finalSecret = existingSecret;
     } else {
       finalSecret = undefined;
@@ -668,12 +704,30 @@ export class LocalVaultStore {
     const { payload } = await this.#readPayload(env);
 
     const suppliedSecret = nonEmpty(input.secret);
-    const existingSecret = nonEmpty(payload.embeddings_api?.secret);
+    const existingStored = payload.embeddings_api;
+    const existingSecret = nonEmpty(existingStored?.secret);
     let finalSecret: string | undefined;
 
     if (suppliedSecret !== undefined) {
       finalSecret = suppliedSecret;
     } else if (input.keep_existing_secret === true && existingSecret !== undefined) {
+      const existingOrigin =
+        existingStored !== undefined
+          ? extractUrlOrigin(existingStored.base_url ?? DEFAULT_EMBEDDING_BASE_URL)
+          : null;
+      const nextOrigin = extractUrlOrigin(normalizedBaseUrl);
+      if (
+        existingStored === undefined ||
+        input.provider.trim().toLowerCase() !== existingStored.provider.trim().toLowerCase() ||
+        existingOrigin === null ||
+        nextOrigin === null ||
+        existingOrigin !== nextOrigin
+      ) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Changing embeddings provider or base_url origin requires supplying a new API key; stored secrets cannot be reused across providers or origins.",
+        );
+      }
       finalSecret = existingSecret;
     } else {
       finalSecret = undefined;
@@ -822,6 +876,30 @@ export class LocalVaultStore {
       await this.#writePayload({ ...payload, version: 1, webhooks: nextList }, env);
     }
     return { removed: true, kind: "webhook", id: trimmedId };
+  }
+
+  /**
+   * Internal helper used by server-side Sleep LLM connection tests to enforce origin-bound secret reuse.
+   * Never expose the return value directly in API responses.
+   */
+  async getSleepLlmForTest(
+    envOverride?: Record<string, string | undefined>,
+  ): Promise<VaultStoredSleepLlm | null> {
+    const env = this.#resolveEnv(envOverride);
+    const { payload } = await this.#readPayload(env);
+    return payload.sleep_llm !== undefined ? { ...payload.sleep_llm } : null;
+  }
+
+  /**
+   * Internal helper used by server-side Embeddings API connection tests to enforce origin-bound secret reuse.
+   * Never expose the return value directly in API responses.
+   */
+  async getEmbeddingsApiForTest(
+    envOverride?: Record<string, string | undefined>,
+  ): Promise<VaultStoredEmbeddingsApi | null> {
+    const env = this.#resolveEnv(envOverride);
+    const { payload } = await this.#readPayload(env);
+    return payload.embeddings_api !== undefined ? { ...payload.embeddings_api } : null;
   }
 
   /**

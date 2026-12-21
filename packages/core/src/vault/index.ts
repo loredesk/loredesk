@@ -97,6 +97,7 @@ export {
 export {
   DEFAULT_SLEEP_BASE_URLS,
   DEFAULT_SLEEP_MODELS,
+  extractUrlOrigin,
   LocalVaultStore,
   type LocalVaultStoreOptions,
   type ResolvedVaultEmbeddingsConfig,

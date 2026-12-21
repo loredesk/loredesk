@@ -317,6 +317,45 @@ export async function atomicWriteOwnerOnlyFile(
   }
 }
 
+const KEYFILE_READ_RETRY_ATTEMPTS = 10;
+const KEYFILE_READ_RETRY_DELAY_MS = 10;
+
+async function readExistingKeyfile(
+  keyfilePath: string,
+  backendLabel: string,
+): Promise<ResolvedMasterKey | null> {
+  for (let attempt = 0; attempt < KEYFILE_READ_RETRY_ATTEMPTS; attempt += 1) {
+    let raw: string;
+    try {
+      raw = (await readFile(keyfilePath, "utf8")).trim();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        return null;
+      }
+      throw new LoredeskError("VAULT_ERROR", "Failed to read local vault keyfile");
+    }
+
+    if (HEX_64_RE.test(raw)) {
+      return {
+        key: Buffer.from(raw, "hex"),
+        backend: "keyfile-0600",
+        backendLabel,
+        keyfilePath,
+      };
+    }
+
+    // Retry briefly if a concurrent cold-start creator just won open(..., "wx") and is flushing bytes.
+    if (raw.length < 64 && attempt + 1 < KEYFILE_READ_RETRY_ATTEMPTS) {
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, KEYFILE_READ_RETRY_DELAY_MS));
+      continue;
+    }
+
+    throw new LoredeskError("VAULT_ERROR", "Local vault keyfile is corrupted");
+  }
+  throw new LoredeskError("VAULT_ERROR", "Local vault keyfile is corrupted");
+}
+
 async function resolveOrCreateKeyfile(
   vaultPath: string,
   randomBytesImpl: (size: number) => Buffer,
@@ -327,34 +366,57 @@ async function resolveOrCreateKeyfile(
   const hint = formatVaultPathHint(keyfilePath, homeDir);
   const backendLabel = `Encrypted keyfile (${hint} · 0600)`;
 
+  const existing = await readExistingKeyfile(keyfilePath, backendLabel);
+  if (existing !== null) {
+    return existing;
+  }
+
+  await ensureVaultParentDir(keyfilePath, homeDir);
+  const freshKey = randomBytesImpl(VAULT_MASTER_KEY_BYTES);
+  const freshHex = freshKey.toString("hex");
+
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let createdByUs = false;
   try {
-    const raw = (await readFile(keyfilePath, "utf8")).trim();
-    if (!HEX_64_RE.test(raw)) {
-      throw new LoredeskError("VAULT_ERROR", "Local vault keyfile is corrupted");
-    }
+    handle = await open(keyfilePath, "wx", 0o600);
+    createdByUs = true;
+    await handle.writeFile(`${freshHex}\n`, "utf8");
+    await handle.sync();
+    await chmod(keyfilePath, 0o600);
+    await handle.close();
+    handle = undefined;
     return {
-      key: Buffer.from(raw, "hex"),
+      key: freshKey,
       backend: "keyfile-0600",
       backendLabel,
       keyfilePath,
     };
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT") {
-      if (error instanceof LoredeskError) throw error;
-      throw new LoredeskError("VAULT_ERROR", "Failed to read local vault keyfile");
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch {
+        // Ignore close errors during cleanup.
+      }
     }
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "EEXIST") {
+      const winner = await readExistingKeyfile(keyfilePath, backendLabel);
+      if (winner !== null) {
+        return winner;
+      }
+      throw new LoredeskError("VAULT_ERROR", "Local vault keyfile disappeared during creation");
+    }
+    if (createdByUs) {
+      try {
+        await unlink(keyfilePath);
+      } catch {
+        // Ignore cleanup errors on partial creation failure.
+      }
+    }
+    if (error instanceof LoredeskError) throw error;
+    throw new LoredeskError("VAULT_ERROR", "Failed to create local vault keyfile");
   }
-
-  const freshKey = randomBytesImpl(VAULT_MASTER_KEY_BYTES);
-  const freshHex = freshKey.toString("hex");
-  await atomicWriteOwnerOnlyFile(keyfilePath, `${freshHex}\n`, homeDir);
-  return {
-    key: freshKey,
-    backend: "keyfile-0600",
-    backendLabel,
-    keyfilePath,
-  };
 }
 
 /**

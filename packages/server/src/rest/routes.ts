@@ -106,6 +106,7 @@ export interface RegisterRestOptions {
   sleepRunner?: SleepRunner;
   webhookTestSender?: WebhookTestSender;
   env?: Record<string, string | undefined>;
+  allowLocalVault?: boolean;
   vault?: LocalVaultStore;
   vaultPath?: string;
   sleepTestFetch?: typeof globalThis.fetch;
@@ -385,15 +386,20 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         clock: desk.clock,
       }).sendTest(target));
   const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
-  const explicitVault: LocalVaultStore | undefined =
-    options.vault ??
-    (options.vaultPath !== undefined
-      ? new LocalVaultStore({ vaultPath: options.vaultPath, env: routeEnv, clock: desk.clock })
-      : routeEnv.LOREDESK_VAULT_PATH?.trim()
-        ? new LocalVaultStore({ env: routeEnv, clock: desk.clock })
-        : undefined);
+  const allowLocalVault = options.allowLocalVault === true;
+  const explicitVault: LocalVaultStore | undefined = allowLocalVault
+    ? (options.vault ??
+      (options.vaultPath !== undefined
+        ? new LocalVaultStore({ vaultPath: options.vaultPath, env: routeEnv, clock: desk.clock })
+        : routeEnv.LOREDESK_VAULT_PATH?.trim()
+          ? new LocalVaultStore({ env: routeEnv, clock: desk.clock })
+          : undefined))
+    : undefined;
   let lazyVault: LocalVaultStore | undefined = explicitVault;
   const getVault = (): LocalVaultStore => {
+    if (!allowLocalVault) {
+      throw new LoredeskError("FORBIDDEN", "Local vault is disabled on this server instance.");
+    }
     if (lazyVault === undefined) {
       lazyVault = new LocalVaultStore({ env: routeEnv, clock: desk.clock });
     }
@@ -405,7 +411,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     } else if (isSleeperConfiguredFromEnv(routeEnv)) {
       return true;
     }
-    if (explicitVault !== undefined) {
+    if (allowLocalVault && explicitVault !== undefined) {
       try {
         return (await explicitVault.resolveSleepConfig(routeEnv)) !== null;
       } catch {
@@ -1708,7 +1714,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   app.post("/api/v1/sleep/run", async (c) => {
     setNoStore(c);
     const vaultSecrets =
-      explicitVault !== undefined ? await explicitVault.collectVaultSecrets(routeEnv) : [];
+      allowLocalVault && explicitVault !== undefined
+        ? await explicitVault.collectVaultSecrets(routeEnv)
+        : [];
     const secrets = collectServerSleepSecrets(routeEnv, vaultSecrets);
     const redactMappedError = (err: unknown): Response => {
       if (err instanceof LoredeskError) {
@@ -1811,6 +1819,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     desk,
     authMode,
     defaultActor,
+    allowLocalVault,
     getVault,
     env: routeEnv,
     ...(options.resolveBearerToken !== undefined
