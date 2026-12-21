@@ -10,8 +10,15 @@ import {
   type ParsedCodexLoredeskEntry,
   readCodexLoredeskEntry,
 } from "./connect-toml.js";
+import type { ConnectVerificationResult } from "./connect-verify.js";
 
-export const CONNECT_CLIENT_IDS = ["claude-code", "cursor", "codex", "gemini-cli"] as const;
+export const CONNECT_CLIENT_IDS = [
+  "claude-code",
+  "cursor",
+  "codex",
+  "claude-desktop",
+  "gemini-cli",
+] as const;
 export type ConnectClientId = (typeof CONNECT_CLIENT_IDS)[number];
 
 export const LOREDESK_RULE_START = "<!-- loredesk:start -->";
@@ -97,6 +104,7 @@ export interface ConnectSetupResult {
   ok: boolean;
   clients: ConnectClientSetupOutcome[];
   rules: ConnectRuleSetupOutcome[];
+  verification?: ConnectVerificationResult;
 }
 
 interface ClientMetadata {
@@ -125,6 +133,12 @@ const CLIENT_METADATA: Record<ConnectClientId, ClientMetadata> = {
     binaryName: "codex",
     configFormat: "toml",
   },
+  "claude-desktop": {
+    displayName: "Claude Desktop",
+    defaultActor: "agent:claude-desktop",
+    binaryName: "claude-desktop",
+    configFormat: "json",
+  },
   "gemini-cli": {
     displayName: "Gemini CLI",
     defaultActor: "agent:gemini-cli",
@@ -138,9 +152,16 @@ const CLIENT_ALIASES: Record<string, ConnectClientId> = {
   "claude-code": "claude-code",
   cursor: "cursor",
   codex: "codex",
+  "claude-desktop": "claude-desktop",
   gemini: "gemini-cli",
   "gemini-cli": "gemini-cli",
 };
+
+export function tryParseConnectClient(raw: string): ConnectClientId | null {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "") return null;
+  return CLIENT_ALIASES[normalized] ?? null;
+}
 
 export function getClientDisplayName(client: ConnectClientId): string {
   return CLIENT_METADATA[client].displayName;
@@ -308,6 +329,29 @@ export function resolveClientConfigPath(client: ConnectClientId, env: ConnectEnv
     }
     case "codex":
       return join(env.homeDir, ".codex", "config.toml");
+    case "claude-desktop": {
+      if (env.platform === "darwin") {
+        return join(
+          env.homeDir,
+          "Library",
+          "Application Support",
+          "Claude",
+          "claude_desktop_config.json",
+        );
+      }
+      if (env.platform === "win32") {
+        const appData =
+          env.env.APPDATA && env.env.APPDATA.trim() !== ""
+            ? env.env.APPDATA
+            : join(env.homeDir, "AppData", "Roaming");
+        return join(appData, "Claude", "claude_desktop_config.json");
+      }
+      const xdgConfigHome =
+        env.env.XDG_CONFIG_HOME && env.env.XDG_CONFIG_HOME.trim() !== ""
+          ? env.env.XDG_CONFIG_HOME
+          : join(env.homeDir, ".config");
+      return join(xdgConfigHome, "Claude", "claude_desktop_config.json");
+    }
     case "gemini-cli":
       return join(env.homeDir, ".gemini", "settings.json");
   }
@@ -316,6 +360,7 @@ export function resolveClientConfigPath(client: ConnectClientId, env: ConnectEnv
 export function resolveClientRulePath(client: ConnectClientId, env: ConnectEnvironment): string {
   switch (client) {
     case "claude-code":
+    case "claude-desktop":
       return join(env.cwd, "CLAUDE.md");
     case "cursor":
       return join(env.cwd, ".cursor", "rules", "loredesk.mdc");
@@ -345,6 +390,10 @@ export function isClientDetected(client: ConnectClientId, env: ConnectEnvironmen
         existsSync(join(env.homeDir, ".codex")) ||
         isOnPath("codex", env)
       );
+    case "claude-desktop": {
+      const configPath = resolveClientConfigPath("claude-desktop", env);
+      return existsSync(configPath) || existsSync(dirname(configPath));
+    }
     case "gemini-cli":
       return (
         existsSync(join(env.homeDir, ".gemini", "settings.json")) ||
@@ -402,6 +451,7 @@ export function buildDesiredMcpEntry(options: {
 
   switch (options.client) {
     case "claude-code":
+    case "claude-desktop":
       return {
         type: "http",
         url: mcpUrl,
@@ -503,7 +553,7 @@ function existingRemoteEntryKeepsRawToken(
   if (!/^Bearer ld_[A-Za-z0-9_-]+$/.test(existingAuth)) return false;
   if (/^Bearer ld_[A-Za-z0-9_-]+$/.test(desiredAuth)) return false;
 
-  if (client === "claude-code") {
+  if (client === "claude-code" || client === "claude-desktop") {
     return existing.type === desired.type && existing.url === desired.url;
   }
   if (client === "cursor") {
@@ -579,6 +629,45 @@ export function resolveBackupPath(filePath: string, now: () => Date = () => new 
 const BEARER_SECRET_RE = /\b(Bearer[ \t]+)([^\s"'`]+)/gi;
 const LD_TOKEN_RE = /\bld_[A-Za-z0-9_-]+/g;
 const ENV_PLACEHOLDER_RE = /^\$(?:\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/;
+const JSON_STRING_KV_RE = /("([^"\\]+)"\s*:\s*")((?:\\.|[^"\\])*)(")/g;
+const TOML_DOUBLE_STRING_KV_RE =
+  /((?:^|[\s{,+-])(?:(?:"([^"\\]+)")|(?:'([^']+)')|([A-Za-z0-9_.-]+))\s*=\s*")((?:\\.|[^"\\])*)(")/gm;
+const TOML_SINGLE_STRING_KV_RE =
+  /((?:^|[\s{,+-])(?:(?:"([^"\\]+)")|(?:'([^']+)')|([A-Za-z0-9_.-]+))\s*=\s*')([^']*)(')/gm;
+
+function isSensitiveSecretKey(rawKey: string): boolean {
+  const key = rawKey.trim();
+  if (key === "") return false;
+  // Never redact env-var pointer keys such as bearer_token_env_var = "LOREDESK_TOKEN".
+  if (/(?:^|[_.-])env(?:[_-]?var)?$/i.test(key) || /EnvVar$/.test(key)) {
+    return false;
+  }
+  const leaf = key.includes(".") ? (key.split(".").pop() ?? key) : key;
+  if (/^max[_-]?tokens?$/i.test(leaf)) {
+    return false;
+  }
+  return (
+    /(?:^|[_-])(?:secret|token|password|passwd|credential|credentials|authorization)(?:$|[_-])/i.test(
+      leaf,
+    ) ||
+    /(?:secret|token|password|passwd|credential)/i.test(leaf) ||
+    /(?:api[_-]?key|apikey|private[_-]?key|privatekey)/i.test(leaf) ||
+    /(?:^|[_-])auth(?:$|[_-])/i.test(leaf) ||
+    /^auth[A-Z]/.test(leaf)
+  );
+}
+
+function shouldPreserveSensitiveValue(value: string): boolean {
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed === "[REDACTED]" || ENV_PLACEHOLDER_RE.test(trimmed)) {
+    return true;
+  }
+  const bearerMatch = /^Bearer[ \t]+([^\s"'`]+)$/i.exec(trimmed);
+  if (bearerMatch?.[1] !== undefined) {
+    return bearerMatch[1] === "[REDACTED]" || ENV_PLACEHOLDER_RE.test(bearerMatch[1]);
+  }
+  return false;
+}
 
 export function redactConnectSecrets(text: string, knownSecrets: readonly string[] = []): string {
   let out = text;
@@ -598,6 +687,51 @@ export function redactConnectSecrets(text: string, knownSecrets: readonly string
     return `${prefix}[REDACTED]`;
   });
   out = out.replace(LD_TOKEN_RE, "[REDACTED]");
+  out = out.replace(
+    JSON_STRING_KV_RE,
+    (match, prefix: string, key: string, value: string, quote: string) => {
+      if (!isSensitiveSecretKey(key) || shouldPreserveSensitiveValue(value)) {
+        return match;
+      }
+      return `${prefix}[REDACTED]${quote}`;
+    },
+  );
+  out = out.replace(
+    TOML_DOUBLE_STRING_KV_RE,
+    (
+      match,
+      prefix: string,
+      dqKey: string | undefined,
+      sqKey: string | undefined,
+      bareKey: string | undefined,
+      value: string,
+      quote: string,
+    ) => {
+      const key = dqKey ?? sqKey ?? bareKey ?? "";
+      if (!isSensitiveSecretKey(key) || shouldPreserveSensitiveValue(value)) {
+        return match;
+      }
+      return `${prefix}[REDACTED]${quote}`;
+    },
+  );
+  out = out.replace(
+    TOML_SINGLE_STRING_KV_RE,
+    (
+      match,
+      prefix: string,
+      dqKey: string | undefined,
+      sqKey: string | undefined,
+      bareKey: string | undefined,
+      value: string,
+      quote: string,
+    ) => {
+      const key = dqKey ?? sqKey ?? bareKey ?? "";
+      if (!isSensitiveSecretKey(key) || shouldPreserveSensitiveValue(value)) {
+        return match;
+      }
+      return `${prefix}[REDACTED]${quote}`;
+    },
+  );
   return out;
 }
 
@@ -1052,9 +1186,9 @@ function inspectJsonEntry(client: ConnectClientId, entry: unknown): ParsedConfig
     const normalizedUrl = urlField.replace(/\/+$/, "");
     let validForClient = true;
     let detail: string | undefined;
-    if (client === "claude-code" && entry.type !== "http") {
+    if ((client === "claude-code" || client === "claude-desktop") && entry.type !== "http") {
       validForClient = false;
-      detail = 'missing type: "http" for Claude Code HTTP MCP entry';
+      detail = `missing type: "http" for ${getClientDisplayName(client)} HTTP MCP entry`;
     } else if (client === "gemini-cli" && typeof entry.httpUrl !== "string") {
       validForClient = false;
       detail = "expected 'httpUrl' field for Gemini CLI HTTP MCP entry";
@@ -1142,6 +1276,7 @@ export async function checkConnectStatus(options: {
   customDbPath?: string;
   mcpUrl?: string;
   actor?: string;
+  configPathOverride?: string;
 }): Promise<ConnectStatusReport> {
   const explicitClients = options.clients !== undefined && options.clients.length > 0;
   const detectedList = detectConnectClients(options.env);
@@ -1161,15 +1296,23 @@ export async function checkConnectStatus(options: {
   const statuses: ConnectClientStatus[] = [];
 
   for (const item of selected) {
+    const configPath =
+      options.configPathOverride !== undefined && selected.length === 1
+        ? resolve(options.configPathOverride)
+        : item.configPath;
+    const effectiveDetected =
+      options.configPathOverride !== undefined && selected.length === 1
+        ? item.detected || existsSync(configPath)
+        : item.detected;
     const ruleInstalled = await isRuleInstalledAtPath(item.rulePath);
 
-    if (!existsSync(item.configPath)) {
+    if (!existsSync(configPath)) {
       statuses.push({
         client: item.client,
-        detected: item.detected,
-        configPath: item.configPath,
-        status: item.detected ? "disconnected" : "not_detected",
-        detail: item.detected
+        detected: effectiveDetected,
+        configPath,
+        status: effectiveDetected ? "disconnected" : "not_detected",
+        detail: effectiveDetected
           ? "Config file does not exist yet (loredesk not configured)"
           : "Client not detected",
         configuredTarget: null,
@@ -1182,13 +1325,13 @@ export async function checkConnectStatus(options: {
 
     let rawContent: string;
     try {
-      rawContent = await readFile(item.configPath, "utf8");
+      rawContent = await readFile(configPath, "utf8");
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       statuses.push({
         client: item.client,
-        detected: item.detected,
-        configPath: item.configPath,
+        detected: effectiveDetected,
+        configPath,
         status: "error",
         detail: `Cannot read config file: ${reason}`,
         configuredTarget: null,
@@ -1202,12 +1345,12 @@ export async function checkConnectStatus(options: {
     let inspected: ParsedConfiguredEntry | undefined;
     try {
       if (item.configFormat === "toml") {
-        const entry = readCodexLoredeskEntry(rawContent, item.configPath);
+        const entry = readCodexLoredeskEntry(rawContent, configPath);
         if (entry !== undefined) {
           inspected = inspectCodexEntry(entry);
         }
       } else {
-        const { mcpServers } = parseJsonConfigRoot(rawContent, item.configPath);
+        const { mcpServers } = parseJsonConfigRoot(rawContent, configPath);
         if (Object.hasOwn(mcpServers, "loredesk") && mcpServers.loredesk !== undefined) {
           inspected = inspectJsonEntry(item.client, mcpServers.loredesk);
         }
@@ -1216,8 +1359,8 @@ export async function checkConnectStatus(options: {
       const reason = error instanceof Error ? error.message : String(error);
       statuses.push({
         client: item.client,
-        detected: item.detected,
-        configPath: item.configPath,
+        detected: effectiveDetected,
+        configPath,
         status: "error",
         detail: reason,
         configuredTarget: null,
@@ -1231,9 +1374,9 @@ export async function checkConnectStatus(options: {
     if (inspected === undefined) {
       statuses.push({
         client: item.client,
-        detected: item.detected,
-        configPath: item.configPath,
-        status: item.detected ? "disconnected" : "not_detected",
+        detected: effectiveDetected,
+        configPath,
+        status: effectiveDetected ? "disconnected" : "not_detected",
         detail: "No loredesk MCP server entry configured",
         configuredTarget: null,
         expectedTarget,
@@ -1268,8 +1411,8 @@ export async function checkConnectStatus(options: {
 
     statuses.push({
       client: item.client,
-      detected: item.detected,
-      configPath: item.configPath,
+      detected: effectiveDetected,
+      configPath,
       status: matches ? "connected" : "outdated",
       detail: matches
         ? inspected.actor !== undefined
@@ -1302,9 +1445,9 @@ export function formatConnectStatusText(report: ConnectStatusReport): string {
   for (const item of report.clients) {
     const display = getClientDisplayName(item.client);
     const ruleTag = item.ruleInstalled ? " [rule]" : "";
-    lines.push(`  ${display.padEnd(12)} ${item.status.padEnd(13)} ${item.configPath}${ruleTag}`);
+    lines.push(`  ${display.padEnd(14)} ${item.status.padEnd(13)} ${item.configPath}${ruleTag}`);
     if (item.status !== "not_detected") {
-      lines.push(`               ${item.detail}`);
+      lines.push(`                 ${item.detail}`);
     }
   }
   lines.push("");
@@ -1352,6 +1495,7 @@ export async function applyConnectSetup(options: {
   url?: string;
   mcpUrl?: string;
   customDbPath?: string;
+  configPathOverride?: string;
   dryRun: boolean;
   rule: boolean;
   detectedCount: number;
@@ -1361,7 +1505,10 @@ export async function applyConnectSetup(options: {
 
   for (const target of options.targets) {
     const displayName = getClientDisplayName(target.client);
-    const configPath = resolveClientConfigPath(target.client, options.env);
+    const configPath =
+      options.configPathOverride !== undefined && options.targets.length === 1
+        ? resolve(options.configPathOverride)
+        : resolveClientConfigPath(target.client, options.env);
 
     try {
       const existing = await readExistingFileSafe(configPath);
@@ -1450,7 +1597,7 @@ export async function applyConnectSetup(options: {
         action: existing.existed ? "updated" : "created",
         changed: true,
         backupPath,
-        diff: rawDiff,
+        diff: redactConnectSecrets(rawDiff, knownSecrets),
         token: target.token,
         tokenIssued: target.tokenIssued,
         rotated: target.rotated,
@@ -1644,13 +1791,13 @@ export function formatConnectSetupText(
           ? "would update"
           : item.action;
     lines.push(
-      `  ${item.displayName.padEnd(12)} ${statusLabel.padEnd(13)} ${item.configPath} (${item.actor})`,
+      `  ${item.displayName.padEnd(14)} ${statusLabel.padEnd(13)} ${item.configPath} (${item.actor})`,
     );
     if (item.backupPath !== null) {
-      lines.push(`               backup: ${item.backupPath}`);
+      lines.push(`                 backup: ${item.backupPath}`);
     }
     if (item.error !== null) {
-      lines.push(`               error: ${item.error}`);
+      lines.push(`                 error: ${item.error}`);
     }
     if (result.dryRun && item.diff !== null && item.diff !== "") {
       lines.push("");
@@ -1682,6 +1829,37 @@ export function formatConnectSetupText(
         lines.push("");
       }
     }
+  }
+
+  if (result.verification !== undefined) {
+    lines.push("");
+    const v = result.verification;
+    if (v.status === "ok") {
+      const serverLabel = [v.serverName, v.serverVersion].filter(Boolean).join(" ");
+      const details = [
+        serverLabel !== "" ? serverLabel : null,
+        v.protocolVersion !== null ? `protocol ${v.protocolVersion}` : null,
+      ]
+        .filter((part): part is string => part !== null)
+        .join(", ");
+      lines.push(details !== "" ? `MCP handshake: OK (${details})` : "MCP handshake: OK");
+    } else if (v.status === "skipped") {
+      lines.push(
+        v.reason !== null ? `MCP handshake: skipped (${v.reason})` : "MCP handshake: skipped",
+      );
+    } else {
+      lines.push(
+        v.reason !== null ? `MCP handshake: FAILED (${v.reason})` : "MCP handshake: FAILED",
+      );
+    }
+  }
+
+  if (!result.dryRun && result.ok && result.clients.length > 0) {
+    const clientNames = result.clients.map((c) => c.displayName).join(", ");
+    lines.push("");
+    lines.push(
+      `Next step: restart ${clientNames} (or reload MCP servers) so the client picks up Loredesk.`,
+    );
   }
 
   if (lines[lines.length - 1] !== "") {

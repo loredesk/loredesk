@@ -15,6 +15,7 @@ import {
 import type { CliConfig } from "./args.js";
 import { normalizeBaseUrl, resolveCustomDbPath } from "./connect.js";
 import {
+  CONNECT_CLIENT_IDS,
   type ConnectClientStatus,
   type ConnectEnvironment,
   checkConnectStatus,
@@ -1663,7 +1664,7 @@ export async function runDeskDoctor(options: DiagnosticsOptions): Promise<DeskDo
       id: "clients",
       name: "AI clients",
       status: "warn",
-      detail: "No supported AI clients detected (claude-code, cursor, codex, gemini-cli)",
+      detail: `No supported AI clients detected (${CONNECT_CLIENT_IDS.join(", ")})`,
       hint: buildConnectCommand({
         print: true,
         ...(mode === "remote" ? { url: targetServer.url } : {}),
