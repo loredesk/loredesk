@@ -13,6 +13,14 @@ export interface TaskRef {
   name?: string;
 }
 
+/** Pending agent-proposed closure awaiting human approval on a human:* task. */
+export interface ProposedClosure {
+  result: string;
+  comment?: string;
+  proposed_by: string;
+  proposed_at: string;
+}
+
 /** Versioned task fields: part of the concept revision, exported in `task:`. */
 export interface TaskState {
   kind: string;
@@ -31,6 +39,7 @@ export interface TaskState {
   recur?: string;
   refs: TaskRef[];
   result?: string;
+  proposed_closure?: ProposedClosure;
 }
 
 export interface TaskRollup {
@@ -89,6 +98,17 @@ export function canonicalTask(task: TaskState): TaskState {
   ] as const) {
     const value = task[key];
     if (value !== undefined) out[key] = value;
+  }
+  if (task.proposed_closure !== undefined) {
+    const proposal: ProposedClosure = {
+      result: task.proposed_closure.result,
+      proposed_by: task.proposed_closure.proposed_by,
+      proposed_at: task.proposed_closure.proposed_at,
+    };
+    if (task.proposed_closure.comment !== undefined) {
+      proposal.comment = task.proposed_closure.comment;
+    }
+    out.proposed_closure = proposal;
   }
   return out;
 }
@@ -198,4 +218,71 @@ export interface TaskHandoffResult {
   assignee: string | null;
   version: number;
   updated_at: string;
+}
+
+export interface TaskProposeDoneInput {
+  id: string;
+  result: string;
+  comment?: string;
+}
+
+export interface TaskProposeDoneResult {
+  id: string;
+  state: TaskStateName;
+  proposed_closure: ProposedClosure;
+  version: number;
+  cli_hint: string;
+  ui_url: string;
+}
+
+export interface TaskApproveClosureInput {
+  id: string;
+  result?: string;
+  comment?: string;
+}
+
+export interface TaskApproveClosureResult {
+  id: string;
+  state: "done";
+  result: string;
+  comment?: string;
+  approved_by: string;
+  proposed_by: string;
+  version: number;
+  unblocked_parent?: string;
+}
+
+export interface TaskDismissClosureInput {
+  id: string;
+  reason?: string;
+}
+
+export interface TaskDismissClosureResult {
+  id: string;
+  state: TaskStateName;
+  dismissed_by: string;
+  proposed_by: string;
+  version: number;
+}
+
+export interface TaskCompleteHumanInput {
+  id: string;
+  result?: string;
+}
+
+export interface TaskCompleteHumanResult {
+  id: string;
+  state: "done";
+  result: string;
+  completed_by: string;
+  proposed_by?: string;
+  version: number;
+  unblocked_parent?: string;
+}
+
+export interface TaskProposalResult {
+  id: string;
+  state: TaskStateName;
+  assignee?: string;
+  proposed_closure: ProposedClosure | null;
 }

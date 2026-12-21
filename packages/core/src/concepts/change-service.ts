@@ -2116,7 +2116,7 @@ async function getRow(db: Storage, id: string): Promise<ConceptRow | undefined> 
 
 /** Current state of a concept row, including its task and project fields. */
 export async function loadState(db: Storage, row: ConceptRow): Promise<ConceptState> {
-  return { ...stateFromRow(row), ...(await loadStructured(db, row.id)) };
+  return { ...stateFromRow(row), ...(await loadStructured(db, row.id, row.version)) };
 }
 
 /** Historical task fields: ready and child roll-up judged as of the same change. */
@@ -2162,6 +2162,9 @@ async function historicalTaskFields(
     if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
     if (task.recur !== undefined) fields.recur = task.recur;
     if (task.result !== undefined) fields.result = task.result;
+    if (task.proposed_closure !== undefined) {
+      fields.proposed_closure = task.proposed_closure;
+    }
   }
   const childStates: TaskStateName[] = [];
   for (const c of allConcepts) {

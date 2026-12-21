@@ -37,6 +37,7 @@ import {
   type ProjectRoadmapEpic,
   type ProjectRoadmapOutput,
   ProjectRoadmapOutputSchema,
+  type ProposedClosure,
   type RejectProposalResult,
   type RestProjectRoadmapQuery,
   type RestSleepBriefQuery,
@@ -45,7 +46,11 @@ import {
   type RestSleepProposalRejectBody,
   type RestSleepProposalRevertBody,
   type RestSleepRunBody,
+  type RestTaskApproveClosureBody,
+  type RestTaskDismissClosureBody,
+  type RestTaskDoneBody,
   type RestTaskHandoffBody,
+  type RestTaskProposeClosureBody,
   type RevertInput,
   type RevertOutput,
   RevertOutputSchema,
@@ -81,11 +86,21 @@ import {
   SystemUpgradeResponseSchema,
   type TagOutput,
   TagOutputSchema,
+  type TaskApproveClosureOutput,
+  TaskApproveClosureOutputSchema,
   TaskClaimOutputSchema,
+  type TaskCompleteHumanOutput,
+  TaskCompleteHumanOutputSchema,
   TaskCreateOutputSchema,
   type TaskDerivedSchedule,
+  type TaskDismissClosureOutput,
+  TaskDismissClosureOutputSchema,
   type TaskHandoffOutput,
   TaskHandoffOutputSchema,
+  type TaskProposalResponse,
+  TaskProposalResponseSchema,
+  type TaskProposeDoneOutput,
+  TaskProposeDoneOutputSchema,
   type TaskStatusFilter,
   TaskUpdateOutputSchema,
   type ToolInput,
@@ -115,6 +130,7 @@ export type {
   OrientSleepBrief,
   ProjectRoadmapEpic,
   ProjectRoadmapOutput,
+  ProposedClosure,
   RejectProposalResult,
   RestProjectRoadmapQuery,
   RestSleepBriefQuery,
@@ -123,7 +139,11 @@ export type {
   RestSleepProposalRejectBody,
   RestSleepProposalRevertBody,
   RestSleepRunBody,
+  RestTaskApproveClosureBody,
+  RestTaskDismissClosureBody,
+  RestTaskDoneBody,
   RestTaskHandoffBody,
+  RestTaskProposeClosureBody,
   RevertProposalResult,
   RoadmapItem,
   SkippedProposal,
@@ -139,8 +159,13 @@ export type {
   SystemUpdateInfo,
   SystemUpgradeInput,
   SystemUpgradeResponse,
+  TaskApproveClosureOutput,
+  TaskCompleteHumanOutput,
   TaskDerivedSchedule,
+  TaskDismissClosureOutput,
   TaskHandoffOutput,
+  TaskProposalResponse,
+  TaskProposeDoneOutput,
   TaskStatusFilter,
   UpdateStatus,
 };
@@ -311,6 +336,59 @@ export class LoredeskClient {
       "POST",
       `/api/v1/tasks/${encodeConceptPath(id)}/handoff`,
       TaskHandoffOutputSchema,
+      { body: input },
+    );
+  }
+
+  getTaskProposal(id: string): Promise<TaskProposalResponse> {
+    return this.#json(
+      "GET",
+      `/api/v1/tasks/${encodeConceptPath(id)}/proposal`,
+      TaskProposalResponseSchema,
+    );
+  }
+
+  proposeTaskClosure(
+    id: string,
+    input: RestTaskProposeClosureBody,
+  ): Promise<TaskProposeDoneOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/tasks/${encodeConceptPath(id)}/propose-closure`,
+      TaskProposeDoneOutputSchema,
+      { body: input },
+    );
+  }
+
+  approveTaskClosure(
+    id: string,
+    input: RestTaskApproveClosureBody = {},
+  ): Promise<TaskApproveClosureOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/tasks/${encodeConceptPath(id)}/approve-closure`,
+      TaskApproveClosureOutputSchema,
+      { body: input },
+    );
+  }
+
+  dismissTaskClosure(
+    id: string,
+    input: RestTaskDismissClosureBody = {},
+  ): Promise<TaskDismissClosureOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/tasks/${encodeConceptPath(id)}/dismiss-closure`,
+      TaskDismissClosureOutputSchema,
+      { body: input },
+    );
+  }
+
+  completeTaskHuman(id: string, input: RestTaskDoneBody = {}): Promise<TaskCompleteHumanOutput> {
+    return this.#json(
+      "POST",
+      `/api/v1/tasks/${encodeConceptPath(id)}/done`,
+      TaskCompleteHumanOutputSchema,
       { body: input },
     );
   }
@@ -533,6 +611,7 @@ export class LoredeskClient {
     if (query.q !== undefined) params.set("q", query.q);
     if (query.overdue !== undefined) params.set("overdue", String(query.overdue));
     if (query.has_due_date !== undefined) params.set("has_due_date", String(query.has_due_date));
+    if (query.has_proposal !== undefined) params.set("has_proposal", String(query.has_proposal));
     if (query.due_before !== undefined) params.set("due_before", query.due_before);
     if (query.due_after !== undefined) params.set("due_after", query.due_after);
     if (query.kind !== undefined) params.set("kind", query.kind);

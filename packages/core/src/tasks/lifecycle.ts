@@ -73,6 +73,7 @@ export async function maybeAutoComplete(
     ...parent.task,
     state: transition(parent.effective, "auto_complete"),
   };
+  delete next.proposed_closure;
   await putTask(scope, parent.current, next, null);
   await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
   const unblocked = await onTaskFinished(scope, parentId, next);

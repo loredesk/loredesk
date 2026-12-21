@@ -13,7 +13,7 @@ import {
 import { DEFAULT_GRAPH_LIMIT, MAX_GRAPH_LIMIT, MAX_LOCAL_DEPTH } from "../graph/graph-service.js";
 import { MAX_SLEEP_PROPOSALS_LIMIT } from "../sleep/review.js";
 import { AclAccessSchema, AclRuleSchema } from "./acl.js";
-import { ConceptStatusSchema } from "./common.js";
+import { ConceptStatusSchema, ProposedClosureSchema, TaskStateNameSchema } from "./common.js";
 import {
   ActorSummarySchema,
   ActorsOutputSchema,
@@ -60,6 +60,8 @@ import {
   TaskListInputSchema,
   TaskListItemSchema,
   TaskListOutputSchema,
+  TaskProposeDoneInputSchema,
+  TaskProposeDoneOutputSchema,
   TaskUpdateInputSchema,
   WaitingChainNodeSchema,
   WaitingChainSchema,
@@ -74,6 +76,62 @@ export const RestTaskUpdateBodySchema = TaskUpdateInputSchema.omit({ id: true })
 
 /** POST /api/v1/tasks/{id}/handoff request body (id comes from URL path). */
 export const RestTaskHandoffBodySchema = TaskHandoffInputSchema.omit({ id: true });
+
+/** POST /api/v1/tasks/{id}/propose-closure request body (id comes from URL path). */
+export const RestTaskProposeClosureBodySchema = TaskProposeDoneInputSchema.omit({ id: true });
+
+/** POST /api/v1/tasks/{id}/approve-closure request body (optional result and comment override). */
+export const RestTaskApproveClosureBodySchema = z.object({
+  result: z.string().optional(),
+  comment: z.string().optional(),
+});
+
+export const TaskApproveClosureOutputSchema = z.object({
+  id: z.string(),
+  state: z.literal("done"),
+  result: z.string(),
+  comment: z.string().optional(),
+  approved_by: z.string(),
+  proposed_by: z.string(),
+  version: z.number().int().min(1),
+  unblocked_parent: z.string().optional(),
+});
+
+/** POST /api/v1/tasks/{id}/dismiss-closure request body (optional reason). */
+export const RestTaskDismissClosureBodySchema = z.object({
+  reason: z.string().optional(),
+});
+
+export const TaskDismissClosureOutputSchema = z.object({
+  id: z.string(),
+  state: TaskStateNameSchema,
+  dismissed_by: z.string(),
+  proposed_by: z.string(),
+  version: z.number().int().min(1),
+});
+
+/** POST /api/v1/tasks/{id}/done request body (optional result). */
+export const RestTaskDoneBodySchema = z.object({
+  result: z.string().optional(),
+});
+
+export const TaskCompleteHumanOutputSchema = z.object({
+  id: z.string(),
+  state: z.literal("done"),
+  result: z.string(),
+  completed_by: z.string(),
+  proposed_by: z.string().optional(),
+  version: z.number().int().min(1),
+  unblocked_parent: z.string().optional(),
+});
+
+/** GET /api/v1/tasks/{id}/proposal response body. */
+export const TaskProposalResponseSchema = z.object({
+  id: z.string(),
+  state: TaskStateNameSchema,
+  assignee: z.string().optional(),
+  proposed_closure: ProposedClosureSchema.nullable(),
+});
 
 /** GET /api/v1/agents/coordination query parameters. */
 export const RestAgentCoordinationQuerySchema = AgentCoordinationInputSchema;
@@ -195,6 +253,8 @@ export {
   TaskHandoffInputSchema,
   TaskHandoffOutputSchema,
   TaskListItemSchema,
+  TaskProposeDoneInputSchema,
+  TaskProposeDoneOutputSchema,
   WaitingChainNodeSchema,
   WaitingChainSchema,
 };
@@ -538,6 +598,15 @@ export type GraphHeatOutput = z.infer<typeof GraphHeatOutputSchema>;
 export type RestWriteBody = z.infer<typeof RestWriteBodySchema>;
 export type RestTaskUpdateBody = z.infer<typeof RestTaskUpdateBodySchema>;
 export type RestTaskHandoffBody = z.infer<typeof RestTaskHandoffBodySchema>;
+export type RestTaskProposeClosureBody = z.infer<typeof RestTaskProposeClosureBodySchema>;
+export type TaskProposeDoneOutput = z.infer<typeof TaskProposeDoneOutputSchema>;
+export type RestTaskApproveClosureBody = z.infer<typeof RestTaskApproveClosureBodySchema>;
+export type TaskApproveClosureOutput = z.infer<typeof TaskApproveClosureOutputSchema>;
+export type RestTaskDismissClosureBody = z.infer<typeof RestTaskDismissClosureBodySchema>;
+export type TaskDismissClosureOutput = z.infer<typeof TaskDismissClosureOutputSchema>;
+export type RestTaskDoneBody = z.infer<typeof RestTaskDoneBodySchema>;
+export type TaskCompleteHumanOutput = z.infer<typeof TaskCompleteHumanOutputSchema>;
+export type TaskProposalResponse = z.infer<typeof TaskProposalResponseSchema>;
 export type RestAgentCoordinationQuery = z.infer<typeof RestAgentCoordinationQuerySchema>;
 export type AgentCoordinationOutput = z.infer<typeof AgentCoordinationOutputSchema>;
 export type TaskHandoffOutput = z.infer<typeof TaskHandoffOutputSchema>;

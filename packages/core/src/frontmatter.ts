@@ -168,6 +168,17 @@ export function taskToFrontmatter(task: TaskState): Record<string, unknown> {
     });
   }
   if (task.result !== undefined) out.result = task.result;
+  if (task.proposed_closure !== undefined) {
+    const proposal: Record<string, unknown> = {
+      result: task.proposed_closure.result,
+      proposed_by: task.proposed_closure.proposed_by,
+      proposed_at: task.proposed_closure.proposed_at,
+    };
+    if (task.proposed_closure.comment !== undefined) {
+      proposal.comment = task.proposed_closure.comment;
+    }
+    out.proposed_closure = proposal;
+  }
   return out;
 }
 

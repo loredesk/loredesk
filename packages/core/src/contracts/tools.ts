@@ -22,6 +22,7 @@ import {
   OrientSectionSchema,
   OrientSleepBriefSchema,
   ProjectStateNameSchema,
+  ProposedClosureSchema,
   RecentChangeSchema,
   ScheduleSourceSchema,
   ScratchKeySummarySchema,
@@ -332,6 +333,10 @@ export const TaskListInputSchema = z.object({
     .optional()
     .describe("Filter by whether due_date is overdue relative to today"),
   has_due_date: z.boolean().optional().describe("Filter by whether the task has a due_date"),
+  has_proposal: z
+    .boolean()
+    .optional()
+    .describe("Filter by whether the task has a pending closure proposal"),
   due_before: z.string().optional().describe("Filter tasks with due_date on or before YYYY-MM-DD"),
   due_after: z.string().optional().describe("Filter tasks with due_date on or after YYYY-MM-DD"),
   kind: z.string().optional().describe("Filter by task kind"),
@@ -368,6 +373,7 @@ export const TaskListItemSchema = z.object({
   lease_owner: z.string().optional(),
   lease_until: z.string().optional(),
   result: z.string().optional(),
+  proposed_closure: ProposedClosureSchema.optional(),
   updated_at: z.string(),
   children: TaskRollupSchema.optional(),
 });
@@ -662,6 +668,23 @@ export const TaskHandoffOutputSchema = z.object({
   assignee: z.string().nullable(),
   version: z.number().int().min(1),
   updated_at: z.string(),
+});
+
+// --- 11d. task_propose_done ---
+
+export const TaskProposeDoneInputSchema = z.object({
+  id: z.string().describe("Task concept id (must be assigned to a human:* actor)"),
+  result: z.string().min(1).describe("Proposed completion outcome or summary for human approval"),
+  comment: z.string().optional().describe("Optional context or note for the human reviewer"),
+});
+
+export const TaskProposeDoneOutputSchema = z.object({
+  id: z.string(),
+  state: TaskStateNameSchema,
+  proposed_closure: ProposedClosureSchema,
+  version: z.number().int().min(1),
+  cli_hint: z.string(),
+  ui_url: z.string(),
 });
 
 /**
@@ -1317,6 +1340,7 @@ export const TOOL_NAMES = [
   "task_update",
   "agent_coordination",
   "task_handoff",
+  "task_propose_done",
   "inbox",
   "scratch",
   "history",
@@ -1473,6 +1497,13 @@ export const TOOL_CONTRACTS = {
       "Atomically reassign a task lease to another actor or release it back to the open queue in a single transaction with optimistic concurrency guards (expected_lease_owner, expected_version) and zero double-claim window.",
     input: TaskHandoffInputSchema,
     output: TaskHandoffOutputSchema,
+  },
+  task_propose_done: {
+    name: "task_propose_done",
+    description:
+      "Propose completing a task assigned to a human:* actor without changing its state. Stores a pending completion proposal for the human to approve or dismiss via CLI or Web UI, and returns a CLI command hint and Web UI URL.",
+    input: TaskProposeDoneInputSchema,
+    output: TaskProposeDoneOutputSchema,
   },
   inbox: {
     name: "inbox",

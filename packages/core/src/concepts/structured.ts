@@ -7,12 +7,14 @@ import { extractCalendarDate } from "../tasks/schedule.js";
 import { isFinished } from "../tasks/state.js";
 import type {
   ProjectState,
+  ProposedClosure,
   TaskFields,
   TaskRef,
   TaskRollup,
   TaskState,
   TaskStateName,
 } from "../tasks/types.js";
+import { decodeMeta } from "./revisions.js";
 
 // The projects and tasks tables are projections of the versioned concept state
 // (plus lease columns and the derived ready flag). Only ChangeService calls the
@@ -167,9 +169,39 @@ export function taskStateFromRow(row: TaskRow, dependsOn: string[]): TaskState {
   return task;
 }
 
+/** Extracts a valid `proposed_closure` from a `concept_revisions.snapshot` JSON string. */
+export function extractProposedClosureFromSnapshot(
+  snapshot: string | null | undefined,
+): ProposedClosure | undefined {
+  if (!snapshot) return undefined;
+  try {
+    const raw = decodeMeta(snapshot).task?.proposed_closure;
+    if (
+      raw !== undefined &&
+      typeof raw === "object" &&
+      raw !== null &&
+      typeof raw.proposed_by === "string" &&
+      typeof raw.proposed_at === "string" &&
+      typeof raw.result === "string"
+    ) {
+      const proposal: ProposedClosure = {
+        result: raw.result,
+        proposed_by: raw.proposed_by,
+        proposed_at: raw.proposed_at,
+      };
+      if (typeof raw.comment === "string") proposal.comment = raw.comment;
+      return proposal;
+    }
+  } catch {
+    // Ignore malformed snapshot JSON.
+  }
+  return undefined;
+}
+
 export async function loadStructured(
   db: Storage,
   id: string,
+  version?: number,
 ): Promise<{ project?: ProjectState; task?: TaskState }> {
   const out: { project?: ProjectState; task?: TaskState } = {};
   const project = await db.get<ProjectRow>("SELECT * FROM projects WHERE concept_id = ?", [id]);
@@ -178,7 +210,24 @@ export async function loadStructured(
     if (project.owner !== null) out.project.owner = project.owner;
   }
   const task = await loadTaskRow(db, id);
-  if (task) out.task = taskStateFromRow(task, await loadDependencies(db, id));
+  if (task) {
+    const taskState = taskStateFromRow(task, await loadDependencies(db, id));
+    const rev =
+      version !== undefined
+        ? await db.get<{ snapshot: string | null }>(
+            "SELECT snapshot FROM concept_revisions WHERE concept_id = ? AND version = ?",
+            [id, version],
+          )
+        : await db.get<{ snapshot: string | null }>(
+            "SELECT snapshot FROM concept_revisions WHERE concept_id = ? AND snapshot IS NOT NULL ORDER BY version DESC LIMIT 1",
+            [id],
+          );
+    const proposal = extractProposedClosureFromSnapshot(rev?.snapshot);
+    if (proposal !== undefined) {
+      taskState.proposed_closure = proposal;
+    }
+    out.task = taskState;
+  }
   return out;
 }
 
@@ -270,6 +319,9 @@ export async function currentTaskFields(
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
   if (task.result !== undefined) fields.result = task.result;
+  if (task.proposed_closure !== undefined) {
+    fields.proposed_closure = task.proposed_closure;
+  }
 
   if (row && row.state === "claimed") {
     if (leaseLive(row, now) && row.lease_owner !== null && row.lease_until !== null) {

@@ -36,6 +36,9 @@ export const EVENT_KINDS = [
   "task.commented",
   "task.ready",
   "task.done",
+  "task.done_proposed",
+  "task.closure_approved",
+  "task.closure_dismissed",
   "task.cancelled",
   "task.due",
   "task.remind",
@@ -78,6 +81,13 @@ export const TaskRollupSchema = z.object({
   percent_done: z.number().min(0).max(100),
 });
 
+export const ProposedClosureSchema = z.object({
+  result: z.string(),
+  comment: z.string().optional(),
+  proposed_by: z.string(),
+  proposed_at: z.string(),
+});
+
 export const TaskFieldsSchema = z.object({
   kind: z.string(),
   state: TaskStateNameSchema,
@@ -95,6 +105,7 @@ export const TaskFieldsSchema = z.object({
   recur: z.string().optional(),
   refs: z.array(TaskRefSchema),
   result: z.string().optional(),
+  proposed_closure: ProposedClosureSchema.optional(),
   ready: z.boolean(),
   lease_owner: z.string().optional(),
   lease_until: z.string().optional(),

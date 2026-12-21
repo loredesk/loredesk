@@ -484,7 +484,11 @@ async function loadRedactionContext(
     if (state.resource !== undefined) clean.resource = redactText(state.resource);
     if (state.timestamp !== undefined) clean.timestamp = state.timestamp;
     if (state.project !== undefined) clean.project = state.project;
-    if (state.task !== undefined) clean.task = state.task;
+    if (state.task !== undefined) {
+      // Never expose unapproved agent closure proposals to anonymous public-read callers.
+      const { proposed_closure: _strippedProposal, ...publicTask } = state.task;
+      clean.task = publicTask;
+    }
     return clean;
   };
 
@@ -2264,6 +2268,9 @@ export class PublicReadService {
 
   async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
     validateTaskFilterDates(query);
+    if (query.has_proposal === true) {
+      return [];
+    }
     return this.#changes.readOnly(async (db, now) => {
       const acl = await loadAnonymousAcl(db);
       const [ctx, timeZone] = await Promise.all([

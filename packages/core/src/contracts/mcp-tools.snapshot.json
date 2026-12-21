@@ -348,6 +348,10 @@
           "description": "Filter by whether the task has a due_date",
           "type": "boolean"
         },
+        "has_proposal": {
+          "description": "Filter by whether the task has a pending closure proposal",
+          "type": "boolean"
+        },
         "due_before": {
           "description": "Filter tasks with due_date on or before YYYY-MM-DD",
           "type": "string"
@@ -688,6 +692,30 @@
         }
       },
       "required": ["id", "action"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "task_propose_done",
+    "description": "Propose completing a task assigned to a human:* actor without changing its state. Stores a pending completion proposal for the human to approve or dismiss via CLI or Web UI, and returns a CLI command hint and Web UI URL.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Task concept id (must be assigned to a human:* actor)"
+        },
+        "result": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Proposed completion outcome or summary for human approval"
+        },
+        "comment": {
+          "type": "string",
+          "description": "Optional context or note for the human reviewer"
+        }
+      },
+      "required": ["id", "result"],
       "additionalProperties": false
     }
   },

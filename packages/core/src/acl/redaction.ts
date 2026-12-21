@@ -64,11 +64,29 @@ function buildAclBodyRedactor(options: {
     const title = state.title !== undefined ? redactText(state.title) : undefined;
     const description = state.description !== undefined ? redactText(state.description) : undefined;
     const resource = state.resource !== undefined ? redactText(state.resource) : undefined;
+    let redactedTask = state.task;
+    if (state.task?.proposed_closure !== undefined) {
+      const p = state.task.proposed_closure;
+      const redactedResult = redactText(p.result);
+      const redactedComment = p.comment !== undefined ? redactText(p.comment) : undefined;
+      if (redactedResult !== p.result || redactedComment !== p.comment) {
+        redactedTask = {
+          ...state.task,
+          proposed_closure: {
+            result: redactedResult,
+            ...(redactedComment !== undefined ? { comment: redactedComment } : {}),
+            proposed_by: p.proposed_by,
+            proposed_at: p.proposed_at,
+          },
+        };
+      }
+    }
     if (
       body === state.body &&
       title === state.title &&
       description === state.description &&
-      resource === state.resource
+      resource === state.resource &&
+      redactedTask === state.task
     ) {
       return state;
     }
@@ -76,6 +94,7 @@ function buildAclBodyRedactor(options: {
     if (title !== undefined) out.title = title;
     if (description !== undefined) out.description = description;
     if (resource !== undefined) out.resource = resource;
+    if (redactedTask !== undefined) out.task = redactedTask;
     return out;
   };
 

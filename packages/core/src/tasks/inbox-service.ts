@@ -274,6 +274,14 @@ export function summarizeEvent(
       return payload.auto === true
         ? `"${title}" is done: all its children are finished`
         : `${who} finished "${title}": ${quote(payload.result)}`;
+    case "task.done_proposed":
+      return `${String(payload.proposed_by ?? who)} proposed completing "${title}": ${quote(payload.result)}`;
+    case "task.closure_approved":
+      return `${String(payload.approved_by ?? who)} approved closure proposal for "${title}": ${quote(payload.result)}`;
+    case "task.closure_dismissed":
+      return typeof payload.reason === "string"
+        ? `${String(payload.dismissed_by ?? who)} dismissed closure proposal for "${title}": ${quote(payload.reason)}`
+        : `${String(payload.dismissed_by ?? who)} dismissed closure proposal for "${title}"`;
     case "task.cancelled":
       return `${who} cancelled "${title}"`;
     case "task.remind":

@@ -64,6 +64,7 @@ export async function handleMcpHttpRequest(
           ...(options.sleeperConfigured !== undefined
             ? { sleeperConfigured: options.sleeperConfigured }
             : {}),
+          uiBaseUrl: new URL(request.url).origin,
           ...(options.version !== undefined ? { version: options.version } : {}),
         },
   );

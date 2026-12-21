@@ -31,8 +31,13 @@ import {
   SleepBeginOutputSchema,
   SleepEndOutputSchema,
   TagOutputSchema,
+  TaskApproveClosureOutputSchema,
   TaskClaimOutputSchema,
+  TaskCompleteHumanOutputSchema,
   TaskCreateOutputSchema,
+  TaskDismissClosureOutputSchema,
+  TaskProposalResponseSchema,
+  TaskProposeDoneOutputSchema,
   TaskUpdateOutputSchema,
   WriteOutputSchema,
 } from "@loredesk/core";
@@ -2266,5 +2271,197 @@ describe("REST API contract tests", () => {
     expect(orientOut.key_concepts?.[1]?.stale).toBe(true);
     expect(orientOut.key_concepts?.[1]?.needs_confirmation).toBe(true);
     expect(orientOut.key_concepts?.[1]?.verified_at).toBeUndefined();
+  });
+
+  it("enforces full REST lifecycle and security invariants for task closure proposals & human completion (Issue #184)", async () => {
+    const clock = createFakeClock("2026-12-21T14:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const owner = await desk.actors.addActor("human:owner", { name: "Owner", withToken: true });
+    const otherHuman = await desk.actors.addActor("human:other", {
+      name: "Other",
+      withToken: true,
+    });
+    const agent = await desk.actors.addActor("agent:coder", { name: "Coder", withToken: true });
+
+    const ownerToken = owner.token as string;
+    const otherHumanToken = otherHuman.token as string;
+    const agentToken = agent.token as string;
+
+    const t1 = await desk.tasks.taskCreate("agent:coder", {
+      title: "Approve release notes",
+      body: "Check changelog",
+      assignee: "human:owner",
+    });
+    const t2 = await desk.tasks.taskCreate("agent:coder", {
+      title: "Verify vault docs",
+      body: "Check vault docs",
+      assignee: "human:owner",
+    });
+    const t3 = await desk.tasks.taskCreate("agent:coder", {
+      title: "Direct close task",
+      body: "Human closes directly",
+      assignee: "human:owner",
+    });
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    // 1. Agent proposes closure on t1 and t2
+    const proposeRes = await req(app, "POST", `/api/v1/tasks/${t1.id}/propose-closure`, {
+      token: agentToken,
+      body: { result: "Release notes drafted", comment: "Ready to tag" },
+    });
+    expect(proposeRes.status).toBe(200);
+    const proposed = TaskProposeDoneOutputSchema.parse(await proposeRes.json());
+    expect(proposed.state).toBe("open");
+    expect(proposed.proposed_closure.result).toBe("Release notes drafted");
+    expect(proposed.cli_hint).toBe(`loredesk task approve ${t1.id}`);
+    expect(proposed.ui_url).toContain(`/tasks?selected=${t1.id}`);
+
+    await req(app, "POST", `/api/v1/tasks/${t2.id}/propose-closure`, {
+      token: agentToken,
+      body: { result: "Vault docs checked" },
+    });
+
+    // 2. GET /api/v1/tasks/{id}/proposal & GET /api/v1/tasks?has_proposal=true
+    const getPropRes = await req(app, "GET", `/api/v1/tasks/${t1.id}/proposal`, {
+      token: ownerToken,
+    });
+    expect(getPropRes.status).toBe(200);
+    const getProp = TaskProposalResponseSchema.parse(await getPropRes.json());
+    expect(getProp.proposed_closure?.result).toBe("Release notes drafted");
+
+    const listPropRes = await req(app, "GET", "/api/v1/tasks?has_proposal=true", {
+      token: ownerToken,
+    });
+    expect(listPropRes.status).toBe(200);
+    const listProp = ListTasksOutputSchema.parse(await listPropRes.json());
+    expect(listProp.tasks.map((t) => t.id).sort()).toEqual([t1.id, t2.id].sort());
+
+    // 3. Anonymous callers in public-read mode: denied on proposal + writes, redacted on reads
+    const anonGetProp = await req(app, "GET", `/api/v1/tasks/${t1.id}/proposal`);
+    expect(anonGetProp.status).toBe(403);
+    expect(ErrorEnvelopeSchema.parse(await anonGetProp.json()).error.code).toBe("PUBLIC_READ_ONLY");
+
+    for (const suffix of ["propose-closure", "approve-closure", "dismiss-closure", "done"]) {
+      const anonWrite = await req(app, "POST", `/api/v1/tasks/${t1.id}/${suffix}`, {
+        body: { result: "anon" },
+      });
+      expect(anonWrite.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await anonWrite.json()).error.code).toBe("PUBLIC_READ_ONLY");
+    }
+
+    const anonHasProp = await req(app, "GET", "/api/v1/tasks?has_proposal=true");
+    expect(anonHasProp.status).toBe(200);
+    expect(ListTasksOutputSchema.parse(await anonHasProp.json()).tasks).toEqual([]);
+
+    const anonConcept = await req(app, "GET", `/api/v1/concepts/${t1.id}`);
+    expect(anonConcept.status).toBe(200);
+    expect(ConceptSchema.parse(await anonConcept.json()).task?.proposed_closure).toBeUndefined();
+
+    // 4. Security negative: agent token rejected with 403 NOT_ASSIGNED_TO_YOU on approve/dismiss/done
+    for (const suffix of ["approve-closure", "dismiss-closure", "done"]) {
+      const agentRes = await req(app, "POST", `/api/v1/tasks/${t1.id}/${suffix}`, {
+        token: agentToken,
+        body: {},
+      });
+      expect(agentRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await agentRes.json()).error.code).toBe(
+        "NOT_ASSIGNED_TO_YOU",
+      );
+    }
+
+    // 5. Security negative: cross-human rejected with 403 NOT_ASSIGNED_TO_YOU
+    for (const suffix of ["approve-closure", "dismiss-closure", "done"]) {
+      const crossRes = await req(app, "POST", `/api/v1/tasks/${t1.id}/${suffix}`, {
+        token: otherHumanToken,
+        body: {},
+      });
+      expect(crossRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await crossRes.json()).error.code).toBe(
+        "NOT_ASSIGNED_TO_YOU",
+      );
+    }
+
+    // 6. No pending proposal -> 409 INVALID_TRANSITION
+    for (const suffix of ["approve-closure", "dismiss-closure"]) {
+      const noPropRes = await req(app, "POST", `/api/v1/tasks/${t3.id}/${suffix}`, {
+        token: ownerToken,
+        body: {},
+      });
+      expect(noPropRes.status).toBe(409);
+      expect(ErrorEnvelopeSchema.parse(await noPropRes.json()).error.code).toBe(
+        "INVALID_TRANSITION",
+      );
+    }
+
+    // 7. Human approves t1 with edited result & comment (also works with empty body on t2 later)
+    const approveRes = await req(app, "POST", `/api/v1/tasks/${t1.id}/approve-closure`, {
+      token: ownerToken,
+      body: { result: "Edited release notes approved", comment: "Ship it" },
+    });
+    expect(approveRes.status).toBe(200);
+    const approved = TaskApproveClosureOutputSchema.parse(await approveRes.json());
+    expect(approved).toMatchObject({
+      id: t1.id,
+      state: "done",
+      result: "Edited release notes approved",
+      comment: "Ship it",
+      approved_by: "human:owner",
+      proposed_by: "agent:coder",
+    });
+
+    // 8. Already closed -> 409 INVALID_TRANSITION
+    for (const suffix of ["propose-closure", "approve-closure", "dismiss-closure", "done"]) {
+      const closedRes = await req(app, "POST", `/api/v1/tasks/${t1.id}/${suffix}`, {
+        token: suffix === "propose-closure" ? agentToken : ownerToken,
+        body: { result: "too late" },
+      });
+      expect(closedRes.status).toBe(409);
+      expect(ErrorEnvelopeSchema.parse(await closedRes.json()).error.code).toBe(
+        "INVALID_TRANSITION",
+      );
+    }
+
+    // 9. Human dismisses t2 with reason -> stays open
+    const dismissRes = await req(app, "POST", `/api/v1/tasks/${t2.id}/dismiss-closure`, {
+      token: ownerToken,
+      body: { reason: "Needs screenshot" },
+    });
+    expect(dismissRes.status).toBe(200);
+    const dismissed = TaskDismissClosureOutputSchema.parse(await dismissRes.json());
+    expect(dismissed).toMatchObject({
+      id: t2.id,
+      state: "open",
+      dismissed_by: "human:owner",
+      proposed_by: "agent:coder",
+    });
+
+    // 10. Human completes t3 directly with /done (empty body -> default "Done")
+    const doneRes = await req(app, "POST", `/api/v1/tasks/${t3.id}/done`, {
+      token: ownerToken,
+    });
+    expect(doneRes.status).toBe(200);
+    const completed = TaskCompleteHumanOutputSchema.parse(await doneRes.json());
+    expect(completed).toMatchObject({
+      id: t3.id,
+      state: "done",
+      result: "Done",
+      completed_by: "human:owner",
+    });
+
+    // 11. CSRF cross-origin protection in local mode rejects foreign Origin with 403
+    const localApp = createApp({ desk, authMode: "local" });
+    for (const suffix of ["propose-closure", "approve-closure", "dismiss-closure", "done"]) {
+      const csrfRes = await req(localApp, "POST", `/api/v1/tasks/${t2.id}/${suffix}`, {
+        actor: "human:owner",
+        headers: { origin: "https://evil.example" },
+        body: { result: "csrf" },
+      });
+      expect(csrfRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await csrfRes.json()).error.code).toBe("FORBIDDEN");
+    }
   });
 });

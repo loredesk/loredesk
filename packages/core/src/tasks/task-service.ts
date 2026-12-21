@@ -13,7 +13,13 @@ import {
   type ChangeService,
   DEFAULT_LINK_WEIGHT,
 } from "../concepts/change-service.js";
-import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
+import {
+  computeTaskRollup,
+  extractProposedClosureFromSnapshot,
+  leaseLive,
+  loadTaskRow,
+  type TaskRow,
+} from "../concepts/structured.js";
 import type { Concept, ConceptState } from "../concepts/types.js";
 import type { ListTasksQuery, ProjectRoadmapInput, TaskListItem } from "../contracts/rest.js";
 import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
@@ -62,12 +68,22 @@ import { floatingMsToUtcMs, loadDeskTimezone, utcMsToFloatingMs } from "./timezo
 import {
   canonicalTask,
   DEFAULT_KINDS,
+  type ProposedClosure,
+  type TaskApproveClosureInput,
+  type TaskApproveClosureResult,
   type TaskClaimInput,
+  type TaskCompleteHumanInput,
+  type TaskCompleteHumanResult,
   type TaskCreateInput,
   type TaskCreateResult,
+  type TaskDismissClosureInput,
+  type TaskDismissClosureResult,
   type TaskFields,
   type TaskHandoffInput,
   type TaskHandoffResult,
+  type TaskProposalResult,
+  type TaskProposeDoneInput,
+  type TaskProposeDoneResult,
   type TaskRef,
   type TaskState,
   type TaskStateName,
@@ -656,8 +672,10 @@ export class TaskService {
             });
           }
           next.result = input.result;
+          delete next.proposed_closure;
           events.push(["task.done", withOnBehalfOf({ title, result: input.result })]);
         } else if (action === "cancel") {
+          delete next.proposed_closure;
           events.push(["task.cancelled", withOnBehalfOf({ title })]);
         } else {
           events.push(["task.released", withOnBehalfOf({ title })]);
@@ -918,12 +936,15 @@ export class TaskService {
       result.state = next.state;
       const newlyFinished = isFinished(next.state) && !isFinished(effective);
       if (newlyFinished) {
-        const unblocked = await onTaskFinished(scope, id, next);
-        if (unblocked !== undefined && (await isTaskReadable(scope, unblocked, readAcl))) {
+        const unblocked = await this.#handlePostCompletion(
+          scope,
+          id,
+          loaded.current.state,
+          next,
+          readAcl,
+        );
+        if (unblocked !== undefined) {
           result.unblocked_parent = unblocked;
-        }
-        if (next.state === "done" && next.recur !== undefined) {
-          await this.#spawnNextRecurrence(scope, id, loaded.current.state, next);
         }
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
         await maybeAutoComplete(scope, next.parent);
@@ -933,6 +954,586 @@ export class TaskService {
       }
       return result;
     });
+  }
+
+  /**
+   * Stores a pending closure proposal on an open/claimed/blocked task assigned to a `human:*`
+   * actor without changing its state or lease. Intended for AI agents proposing completion
+   * for human 1-click or CLI approval.
+   */
+  async taskProposeDone(
+    actor: string,
+    input: TaskProposeDoneInput,
+    options: { acl?: AclView | null; uiBaseUrl?: string } = {},
+  ): Promise<TaskProposeDoneResult> {
+    parseActorId(actor);
+    const trimmedResult = input.result.trim();
+    if (trimmedResult === "") {
+      throw new LoredeskError("INVALID_INPUT", "result must be a non-empty string", {
+        field: "result",
+      });
+    }
+    const trimmedComment =
+      input.comment !== undefined && input.comment.trim() !== "" ? input.comment.trim() : undefined;
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    await this.expireLeases();
+    return this.#changes.transact(
+      actor,
+      "task",
+      `propose closure for task ${input.id}`,
+      async (scope) => {
+        if (writeAcl !== null) {
+          const idAccess = writeAcl.accessFor(input.id);
+          if (idAccess === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (idAccess === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        await this.#lockTaskForUpdate(scope, input.id);
+        const loaded = await loadTask(scope, input.id);
+        if (writeAcl !== null) {
+          const access = effectiveTaskAccess(writeAcl, input.id, loaded.task.project);
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        if (isFinished(loaded.effective)) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Cannot propose closure for a task that is ${loaded.effective}`,
+            { id: input.id, state: loaded.effective },
+          );
+        }
+        if (
+          loaded.task.assignee === undefined ||
+          parseActorId(loaded.task.assignee).kind !== "human"
+        ) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            "task_propose_done can only be used on tasks assigned to a human:* actor",
+            { id: input.id, assignee: loaded.task.assignee ?? null },
+          );
+        }
+
+        const proposal: ProposedClosure = {
+          result: trimmedResult,
+          ...(trimmedComment !== undefined ? { comment: trimmedComment } : {}),
+          proposed_by: actor,
+          proposed_at: scope.now,
+        };
+        const next: TaskState = {
+          ...loaded.task,
+          state: loaded.effective,
+          proposed_closure: proposal,
+        };
+        const version = await scope.put(loaded.current.row.id, {
+          ...loaded.current.state,
+          task: next,
+        });
+        await scope.event("task.done_proposed", input.id, {
+          title: loaded.current.row.title,
+          proposed_by: actor,
+          assignee: loaded.task.assignee,
+          result: proposal.result,
+          ...(proposal.comment !== undefined ? { comment: proposal.comment } : {}),
+        });
+
+        const baseUrl = (options.uiBaseUrl?.trim() || "http://127.0.0.1:4747").replace(/\/+$/, "");
+        return {
+          id: input.id,
+          state: loaded.effective,
+          proposed_closure: proposal,
+          version,
+          cli_hint: `loredesk task approve ${input.id}`,
+          ui_url: `${baseUrl}/tasks?selected=${input.id}`,
+        };
+      },
+    );
+  }
+
+  /**
+   * Approves a pending closure proposal and transitions the task to `done`.
+   * Restricted strictly to `human:*` actors (fail-closed `NOT_ASSIGNED_TO_YOU`).
+   */
+  async taskApproveClosure(
+    actor: string,
+    input: TaskApproveClosureInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskApproveClosureResult> {
+    if (parseActorId(actor).kind !== "human") {
+      throw new LoredeskError(
+        "NOT_ASSIGNED_TO_YOU",
+        "Only human actors can approve a proposed task closure",
+        { id: input.id, actor },
+      );
+    }
+    let resultOverride: string | undefined;
+    if (input.result !== undefined) {
+      resultOverride = input.result.trim();
+      if (resultOverride === "") {
+        throw new LoredeskError("INVALID_INPUT", "result must be a non-empty string", {
+          field: "result",
+        });
+      }
+    }
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
+    await this.expireLeases();
+    return this.#changes.transact(
+      actor,
+      "task",
+      `approve closure for task ${input.id}`,
+      async (scope) => {
+        if (writeAcl !== null) {
+          const idAccess = writeAcl.accessFor(input.id);
+          if (idAccess === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (idAccess === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        await this.#lockTaskForUpdate(scope, input.id);
+        const loaded = await loadTask(scope, input.id);
+        if (writeAcl !== null) {
+          const access = effectiveTaskAccess(writeAcl, input.id, loaded.task.project);
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        if (isFinished(loaded.effective)) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Cannot approve closure for a task that is ${loaded.effective}`,
+            { id: input.id, state: loaded.effective },
+          );
+        }
+        const proposal = loaded.task.proposed_closure;
+        if (proposal === undefined) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Task ${input.id} has no pending closure proposal`,
+            { id: input.id },
+          );
+        }
+        if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            `${input.id} is assigned to ${loaded.task.assignee}`,
+            { id: input.id, assignee: loaded.task.assignee },
+          );
+        }
+        if (loaded.holder !== undefined && loaded.holder !== actor) {
+          throw new LoredeskError("LEASE_HELD", `${input.id} is claimed by ${loaded.holder}`, {
+            id: input.id,
+            lease_owner: loaded.holder,
+          });
+        }
+
+        const nextState = transition(loaded.effective, "done_human");
+        const finalResult = resultOverride ?? proposal.result;
+        const finalComment =
+          input.comment !== undefined ? input.comment.trim() || undefined : proposal.comment;
+        const next: TaskState = {
+          ...loaded.task,
+          state: nextState,
+          result: finalResult,
+        };
+        delete next.proposed_closure;
+
+        const version = await scope.put(
+          loaded.current.row.id,
+          { ...loaded.current.state, task: next },
+          { lease: null },
+        );
+        const title = loaded.current.row.title;
+        await scope.event("task.closure_approved", input.id, {
+          title,
+          proposed_by: proposal.proposed_by,
+          approved_by: actor,
+          result: finalResult,
+          ...(finalComment !== undefined ? { comment: finalComment } : {}),
+        });
+        await scope.event("task.done", input.id, {
+          title,
+          proposed_by: proposal.proposed_by,
+          approved_by: actor,
+          result: finalResult,
+        });
+        if (finalComment !== undefined) {
+          await scope.event("task.commented", input.id, {
+            title,
+            comment: finalComment,
+          });
+        }
+
+        const unblockedParent = await this.#handlePostCompletion(
+          scope,
+          input.id,
+          loaded.current.state,
+          next,
+          readAcl,
+        );
+        return {
+          id: input.id,
+          state: "done",
+          result: finalResult,
+          ...(finalComment !== undefined ? { comment: finalComment } : {}),
+          approved_by: actor,
+          proposed_by: proposal.proposed_by,
+          version,
+          ...(unblockedParent !== undefined ? { unblocked_parent: unblockedParent } : {}),
+        };
+      },
+    );
+  }
+
+  /**
+   * Dismisses a pending closure proposal while leaving the task open/claimed/blocked.
+   * Restricted strictly to `human:*` actors (fail-closed `NOT_ASSIGNED_TO_YOU`).
+   */
+  async taskDismissClosure(
+    actor: string,
+    input: TaskDismissClosureInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskDismissClosureResult> {
+    if (parseActorId(actor).kind !== "human") {
+      throw new LoredeskError(
+        "NOT_ASSIGNED_TO_YOU",
+        "Only human actors can dismiss a proposed task closure",
+        { id: input.id, actor },
+      );
+    }
+    const trimmedReason =
+      input.reason !== undefined && input.reason.trim() !== "" ? input.reason.trim() : undefined;
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    await this.expireLeases();
+    return this.#changes.transact(
+      actor,
+      "task",
+      `dismiss closure for task ${input.id}`,
+      async (scope) => {
+        if (writeAcl !== null) {
+          const idAccess = writeAcl.accessFor(input.id);
+          if (idAccess === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (idAccess === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        await this.#lockTaskForUpdate(scope, input.id);
+        const loaded = await loadTask(scope, input.id);
+        if (writeAcl !== null) {
+          const access = effectiveTaskAccess(writeAcl, input.id, loaded.task.project);
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+              id: input.id,
+            });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+              id: input.id,
+            });
+          }
+        }
+        if (isFinished(loaded.effective)) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Cannot dismiss closure for a task that is ${loaded.effective}`,
+            { id: input.id, state: loaded.effective },
+          );
+        }
+        const proposal = loaded.task.proposed_closure;
+        if (proposal === undefined) {
+          throw new LoredeskError(
+            "INVALID_TRANSITION",
+            `Task ${input.id} has no pending closure proposal`,
+            { id: input.id },
+          );
+        }
+        if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            `${input.id} is assigned to ${loaded.task.assignee}`,
+            { id: input.id, assignee: loaded.task.assignee },
+          );
+        }
+
+        const next: TaskState = { ...loaded.task, state: loaded.effective };
+        delete next.proposed_closure;
+        const version = await scope.put(loaded.current.row.id, {
+          ...loaded.current.state,
+          task: next,
+        });
+        const title = loaded.current.row.title;
+        await scope.event("task.closure_dismissed", input.id, {
+          title,
+          proposed_by: proposal.proposed_by,
+          dismissed_by: actor,
+          ...(trimmedReason !== undefined ? { reason: trimmedReason } : {}),
+        });
+        if (trimmedReason !== undefined) {
+          await scope.event("task.commented", input.id, {
+            title,
+            comment: trimmedReason,
+          });
+        }
+
+        return {
+          id: input.id,
+          state: loaded.effective,
+          dismissed_by: actor,
+          proposed_by: proposal.proposed_by,
+          version,
+        };
+      },
+    );
+  }
+
+  /**
+   * Directly completes an open or claimed task as a `human:*` actor (`loredesk task done`).
+   * If a pending closure proposal exists, its result is reused unless overridden and
+   * `task.closure_approved` is emitted alongside `task.done`.
+   */
+  async taskCompleteHuman(
+    actor: string,
+    input: TaskCompleteHumanInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskCompleteHumanResult> {
+    if (parseActorId(actor).kind !== "human") {
+      throw new LoredeskError(
+        "NOT_ASSIGNED_TO_YOU",
+        "Only human actors can complete a task with task done",
+        { id: input.id, actor },
+      );
+    }
+    let resultOverride: string | undefined;
+    if (input.result !== undefined) {
+      resultOverride = input.result.trim();
+      if (resultOverride === "") {
+        throw new LoredeskError("INVALID_INPUT", "result must be a non-empty string", {
+          field: "result",
+        });
+      }
+    }
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
+    await this.expireLeases();
+    return this.#changes.transact(actor, "task", `complete task ${input.id}`, async (scope) => {
+      if (writeAcl !== null) {
+        const idAccess = writeAcl.accessFor(input.id);
+        if (idAccess === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+            id: input.id,
+          });
+        }
+        if (idAccess === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
+      await this.#lockTaskForUpdate(scope, input.id);
+      const loaded = await loadTask(scope, input.id);
+      if (writeAcl !== null) {
+        const access = effectiveTaskAccess(writeAcl, input.id, loaded.task.project);
+        if (access === "none") {
+          throw new LoredeskError("NOT_FOUND", `Task ${input.id} does not exist`, {
+            id: input.id,
+          });
+        }
+        if (access === "read") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${input.id}'`, {
+            id: input.id,
+          });
+        }
+      }
+      if (isFinished(loaded.effective)) {
+        throw new LoredeskError(
+          "INVALID_TRANSITION",
+          `Cannot complete a task that is ${loaded.effective}`,
+          { id: input.id, state: loaded.effective },
+        );
+      }
+      if (loaded.task.assignee !== undefined && loaded.task.assignee !== actor) {
+        throw new LoredeskError(
+          "NOT_ASSIGNED_TO_YOU",
+          `${input.id} is assigned to ${loaded.task.assignee}`,
+          { id: input.id, assignee: loaded.task.assignee },
+        );
+      }
+      if (loaded.holder !== undefined && loaded.holder !== actor) {
+        throw new LoredeskError("LEASE_HELD", `${input.id} is claimed by ${loaded.holder}`, {
+          id: input.id,
+          lease_owner: loaded.holder,
+        });
+      }
+
+      const nextState = transition(loaded.effective, "done_human");
+      const pendingProposal = loaded.task.proposed_closure;
+      const finalResult = resultOverride ?? pendingProposal?.result ?? "Done";
+      const next: TaskState = {
+        ...loaded.task,
+        state: nextState,
+        result: finalResult,
+      };
+      delete next.proposed_closure;
+
+      const version = await scope.put(
+        loaded.current.row.id,
+        { ...loaded.current.state, task: next },
+        { lease: null },
+      );
+      const title = loaded.current.row.title;
+      if (pendingProposal !== undefined) {
+        await scope.event("task.closure_approved", input.id, {
+          title,
+          proposed_by: pendingProposal.proposed_by,
+          approved_by: actor,
+          result: finalResult,
+        });
+      }
+      await scope.event("task.done", input.id, {
+        title,
+        result: finalResult,
+        ...(pendingProposal !== undefined
+          ? { proposed_by: pendingProposal.proposed_by, approved_by: actor }
+          : {}),
+      });
+
+      const unblockedParent = await this.#handlePostCompletion(
+        scope,
+        input.id,
+        loaded.current.state,
+        next,
+        readAcl,
+      );
+      return {
+        id: input.id,
+        state: "done",
+        result: finalResult,
+        completed_by: actor,
+        ...(pendingProposal !== undefined ? { proposed_by: pendingProposal.proposed_by } : {}),
+        version,
+        ...(unblockedParent !== undefined ? { unblocked_parent: unblockedParent } : {}),
+      };
+    });
+  }
+
+  /** Returns the pending closure proposal (or null) for a task, honoring ACL read & redaction. */
+  async getTaskProposal(
+    id: string,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskProposalResult> {
+    await expireExpiredLeases(this.#changes);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    return this.#changes.readOnly(async (db, now) => {
+      if (acl !== null && !acl.canRead(id)) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+      const conceptRow = await db.get<{ id: string; version: number }>(
+        "SELECT id, version FROM concepts WHERE id = ?",
+        [id],
+      );
+      const taskRow = conceptRow ? await loadTaskRow(db, id) : undefined;
+      if (!conceptRow || !taskRow) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+      if (acl !== null && !canReadTask(acl, id, taskRow.project_id)) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+
+      const rev = await db.get<{ snapshot: string | null }>(
+        "SELECT snapshot FROM concept_revisions WHERE concept_id = ? AND version = ?",
+        [id, conceptRow.version],
+      );
+      let proposal = extractProposedClosureFromSnapshot(rev?.snapshot);
+      if (
+        proposal !== undefined &&
+        acl !== null &&
+        effectiveTaskAccess(acl, id, taskRow.project_id) === "read"
+      ) {
+        const visibility = await loadCurrentAclVisibility(db, acl);
+        const bodyRedactor = await loadCurrentAclBodyRedactor(db, acl, visibility);
+        if (bodyRedactor !== undefined) {
+          proposal = {
+            result: bodyRedactor.redactText(proposal.result),
+            ...(proposal.comment !== undefined
+              ? { comment: bodyRedactor.redactText(proposal.comment) }
+              : {}),
+            proposed_by: proposal.proposed_by,
+            proposed_at: proposal.proposed_at,
+          };
+        }
+      }
+
+      const live = leaseLive(taskRow, now);
+      const effective: TaskStateName =
+        taskRow.state === "claimed" && !live ? "open" : taskRow.state;
+      return {
+        id,
+        state: effective,
+        ...(taskRow.assignee !== null ? { assignee: taskRow.assignee } : {}),
+        proposed_closure: proposal ?? null,
+      };
+    });
+  }
+
+  async #lockTaskForUpdate(scope: ChangeScope, id: string): Promise<void> {
+    if (scope.tx.dialect === "postgres") {
+      await scope.tx.get<{ concept_id: string }>(
+        "SELECT concept_id FROM tasks WHERE concept_id = ? FOR UPDATE",
+        [id],
+      );
+      await scope.tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ? FOR UPDATE", [id]);
+    }
+  }
+
+  async #handlePostCompletion(
+    scope: ChangeScope,
+    id: string,
+    previousConcept: ConceptState,
+    completedTask: TaskState,
+    readAcl: AclView | null,
+  ): Promise<string | undefined> {
+    const unblocked = await onTaskFinished(scope, id, completedTask);
+    const visibleUnblocked =
+      unblocked !== undefined && (await isTaskReadable(scope, unblocked, readAcl))
+        ? unblocked
+        : undefined;
+    if (completedTask.state === "done" && completedTask.recur !== undefined) {
+      await this.#spawnNextRecurrence(scope, id, previousConcept, completedTask);
+    }
+    return visibleUnblocked;
   }
 
   /**
@@ -1167,11 +1768,13 @@ export class TaskService {
             body: string;
             tags: string;
             updated_at: string;
+            snapshot: string | null;
           }
         >(
-          `SELECT t.*, c.title, c.body, c.tags, c.updated_at
+          `SELECT t.*, c.title, c.body, c.tags, c.updated_at, r.snapshot
            FROM tasks t
            JOIN concepts c ON c.id = t.concept_id
+           LEFT JOIN concept_revisions r ON r.concept_id = t.concept_id AND r.version = c.version
            ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
         ),
       ]);
@@ -1199,6 +1802,18 @@ export class TaskService {
           const body = isReadOnlyTask
             ? bodyRedactor.redactBody(row.body, row.concept_id)
             : row.body;
+          const rawProposal = extractProposedClosureFromSnapshot(row.snapshot);
+          const proposedClosure: ProposedClosure | undefined =
+            rawProposal !== undefined && isReadOnlyTask
+              ? {
+                  result: bodyRedactor.redactText(rawProposal.result),
+                  ...(rawProposal.comment !== undefined
+                    ? { comment: bodyRedactor.redactText(rawProposal.comment) }
+                    : {}),
+                  proposed_by: rawProposal.proposed_by,
+                  proposed_at: rawProposal.proposed_at,
+                }
+              : rawProposal;
           const startDate = row.start_date ?? undefined;
           const dueDate = row.due_at !== null ? extractCalendarDate(row.due_at) : undefined;
           return {
@@ -1209,6 +1824,7 @@ export class TaskService {
             title,
             body,
             tags,
+            proposed_closure: proposedClosure,
             start_date: startDate,
             due_date: dueDate,
           };
@@ -1258,6 +1874,12 @@ export class TaskService {
         if (query.parent !== undefined && row.parent_id !== query.parent) continue;
         if (query.blocks !== undefined && row.blocks !== query.blocks) continue;
         if (query.state !== undefined && effectiveState !== query.state) continue;
+        if (
+          query.has_proposal !== undefined &&
+          (entry.proposed_closure !== undefined) !== query.has_proposal
+        ) {
+          continue;
+        }
 
         const descendantDates = collectDescendantScheduleDates(entry.id, childrenByParent);
         const schedule = computeDerivedSchedule({
@@ -1345,6 +1967,7 @@ export class TaskService {
         if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
         if (live && row.lease_until !== null) item.lease_until = row.lease_until;
         if (row.result !== null) item.result = row.result;
+        if (entry.proposed_closure !== undefined) item.proposed_closure = entry.proposed_closure;
         const childStates = childStatesByParent.get(entry.id);
         if (childStates) {
           const rollup = computeTaskRollup(childStates);

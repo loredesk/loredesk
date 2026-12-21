@@ -8,6 +8,7 @@ import {
   PROJECT_STATES,
   type ProjectState,
   type ProjectStateName,
+  type ProposedClosure,
   TASK_STATES,
   type TaskRef,
   type TaskState,
@@ -216,6 +217,36 @@ export function parseTaskNamespace(
     } catch (error) {
       // Keep OKF import lenient: store the rule verbatim and report a warning.
       warn(warnings, path, `Invalid task.recur (${(error as Error).message}), stored verbatim`);
+    }
+  }
+  if (raw.proposed_closure !== undefined) {
+    if (
+      typeof raw.proposed_closure === "object" &&
+      raw.proposed_closure !== null &&
+      !Array.isArray(raw.proposed_closure)
+    ) {
+      const rec = raw.proposed_closure as Record<string, unknown>;
+      if (
+        isValidActor(rec.proposed_by) &&
+        typeof rec.proposed_at === "string" &&
+        rec.proposed_at.trim() !== "" &&
+        typeof rec.result === "string" &&
+        rec.result.trim() !== ""
+      ) {
+        const proposal: ProposedClosure = {
+          result: rec.result,
+          proposed_by: rec.proposed_by,
+          proposed_at: rec.proposed_at,
+        };
+        if (typeof rec.comment === "string" && rec.comment.trim() !== "") {
+          proposal.comment = rec.comment;
+        }
+        task.proposed_closure = proposal;
+      } else {
+        warn(warnings, path, "Invalid task.proposed_closure fields, ignored");
+      }
+    } else {
+      warn(warnings, path, "task.proposed_closure must be an object, ignored");
     }
   }
   return task;

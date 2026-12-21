@@ -34,11 +34,18 @@ import type {
   SystemUpdateInfo,
   SystemUpgradeResponse,
   TagOutput,
+  TaskApproveClosureInput,
+  TaskApproveClosureOutput,
   TaskClaimOutput,
   TaskCreateInput,
+  TaskDismissClosureInput,
+  TaskDismissClosureOutput,
   TaskHandoffInput,
   TaskHandoffOutput,
   TaskListItem,
+  TaskProposalResponse,
+  TaskProposeClosureInput,
+  TaskProposeClosureOutput,
   TaskStateName,
   TaskStatusFilter,
   TaskUpdateInput,
@@ -203,6 +210,7 @@ export interface ApiClient {
     q?: string;
     overdue?: boolean;
     has_due_date?: boolean;
+    has_proposal?: boolean;
     due_before?: string;
     due_after?: string;
     kind?: string;
@@ -216,6 +224,10 @@ export interface ApiClient {
     project?: string;
   }): Promise<AgentCoordinationResponse>;
   handoffTask(id: string, input: TaskHandoffInput): Promise<TaskHandoffOutput>;
+  approveTaskClosure(id: string, body?: TaskApproveClosureInput): Promise<TaskApproveClosureOutput>;
+  dismissTaskClosure(id: string, body?: TaskDismissClosureInput): Promise<TaskDismissClosureOutput>;
+  proposeTaskClosure(id: string, body: TaskProposeClosureInput): Promise<TaskProposeClosureOutput>;
+  getTaskProposal(id: string): Promise<TaskProposalResponse>;
   listEvents(params?: {
     concept_id?: string;
     kind?: string;
@@ -634,6 +646,7 @@ export function createApiClient(
       if (params.q) qs.set("q", params.q);
       if (params.overdue !== undefined) qs.set("overdue", String(params.overdue));
       if (params.has_due_date !== undefined) qs.set("has_due_date", String(params.has_due_date));
+      if (params.has_proposal !== undefined) qs.set("has_proposal", String(params.has_proposal));
       if (params.due_before) qs.set("due_before", params.due_before);
       if (params.due_after) qs.set("due_after", params.due_after);
       if (params.kind) qs.set("kind", params.kind);
@@ -669,6 +682,30 @@ export function createApiClient(
       request<TaskHandoffOutput>("POST", `/api/v1/tasks/${encodeConceptPath(id)}/handoff`, {
         body: input,
       }),
+
+    approveTaskClosure: (id, body = {}) =>
+      request<TaskApproveClosureOutput>(
+        "POST",
+        `/api/v1/tasks/${encodeConceptPath(id)}/approve-closure`,
+        { body },
+      ),
+
+    dismissTaskClosure: (id, body = {}) =>
+      request<TaskDismissClosureOutput>(
+        "POST",
+        `/api/v1/tasks/${encodeConceptPath(id)}/dismiss-closure`,
+        { body },
+      ),
+
+    proposeTaskClosure: (id, body) =>
+      request<TaskProposeClosureOutput>(
+        "POST",
+        `/api/v1/tasks/${encodeConceptPath(id)}/propose-closure`,
+        { body },
+      ),
+
+    getTaskProposal: (id) =>
+      request<TaskProposalResponse>("GET", `/api/v1/tasks/${encodeConceptPath(id)}/proposal`),
 
     listEvents: (params = {}) => {
       const qs = new URLSearchParams();

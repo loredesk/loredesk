@@ -120,6 +120,8 @@ export interface ParsedCli {
     to: string | undefined;
     release: boolean;
     note: string | undefined;
+    result: string | undefined;
+    reason: string | undefined;
     expectOwner: string | undefined;
     expectVersion: number | undefined;
     leaseSeconds: number | undefined;
@@ -439,6 +441,8 @@ const STRING_OPTION_NAMES = new Set([
   "project",
   "to",
   "note",
+  "result",
+  "reason",
   "expect-owner",
   "expect-version",
   "lease-seconds",
@@ -573,6 +577,8 @@ function parseRawArgs(argv: readonly string[]) {
         to: { type: "string" },
         release: { type: "boolean", default: false },
         note: { type: "string" },
+        result: { type: "string" },
+        reason: { type: "string" },
         "expect-owner": { type: "string" },
         "expect-version": { type: "string" },
         "lease-seconds": { type: "string" },
@@ -755,6 +761,8 @@ export function parseCliArgs(
       to: values.to,
       release: values.release,
       note: values.note,
+      result: values.result,
+      reason: values.reason,
       expectOwner: values["expect-owner"],
       expectVersion: parseOptionalSleeperIntFlag("--expect-version", values["expect-version"]),
       leaseSeconds: parseOptionalSleeperIntFlag("--lease-seconds", values["lease-seconds"]),

@@ -34,6 +34,13 @@ export interface TaskRollup {
   percent_done: number;
 }
 
+export interface ProposedClosure {
+  result: string;
+  comment?: string;
+  proposed_by: string;
+  proposed_at: string;
+}
+
 export interface TaskFields {
   kind: string;
   state: TaskStateName;
@@ -51,6 +58,7 @@ export interface TaskFields {
   recur?: string;
   refs: TaskRef[];
   result?: string;
+  proposed_closure?: ProposedClosure | null;
   ready: boolean;
   lease_owner?: string;
   lease_until?: string;
@@ -373,6 +381,7 @@ export interface TaskListItem {
   lease_owner?: string;
   lease_until?: string;
   result?: string;
+  proposed_closure?: ProposedClosure | null;
   updated_at: string;
   children?: TaskRollup;
 }
@@ -732,6 +741,55 @@ export interface TaskUpdateOutput {
   id: string;
   state: TaskStateName;
   unblocked_parent?: string;
+}
+
+export interface TaskProposeClosureInput {
+  result: string;
+  comment?: string;
+}
+
+export interface TaskProposeClosureOutput {
+  id: string;
+  state: TaskStateName;
+  proposed_closure: ProposedClosure;
+  version: number;
+  cli_hint: string;
+  ui_url: string;
+}
+
+export interface TaskApproveClosureInput {
+  result?: string;
+  comment?: string;
+}
+
+export interface TaskApproveClosureOutput {
+  id: string;
+  state: "done";
+  result: string;
+  comment?: string;
+  approved_by: string;
+  proposed_by: string;
+  version: number;
+  unblocked_parent?: string;
+}
+
+export interface TaskDismissClosureInput {
+  reason?: string;
+}
+
+export interface TaskDismissClosureOutput {
+  id: string;
+  state: TaskStateName;
+  dismissed_by: string;
+  proposed_by: string;
+  version: number;
+}
+
+export interface TaskProposalResponse {
+  id: string;
+  state: TaskStateName;
+  assignee?: string;
+  proposed_closure: ProposedClosure | null;
 }
 
 export type AgentCoordinationStatus = "working" | "blocked" | "stale" | "idle";
