@@ -1,6 +1,6 @@
 {
   "name": "loredesk",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Shared knowledge and task desk for AI agents and humans, over MCP.",
   "mcpServers": {
     "loredesk": {

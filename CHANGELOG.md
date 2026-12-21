@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-21
+
+### Highlights
+
+- **Human task closure flow** (#184, #185): New CLI commands `loredesk task done`, `loredesk task approve`, and `loredesk task dismiss`, the MCP tool `task_propose_done` for agents to propose a resolution, and Web UI **Pending closures** with **Proposed resolution** for 1-click human approval.
+- **Simplified Settings → Credentials / Vault view** (#183): Streamlined credentials tab layout for Sleep Mode LLM, embeddings, and webhook secrets.
+- **Expanded CI** (#186): Workflow `concurrency`, `npm pack` smoke test installed outside the repo, headless Playwright Web UI E2E (no page/console errors, no Vault secret leaks), `gitleaks` secret scan, `pnpm audit --prod --audit-level=high`, and release version consistency check on every PR.
+
 ## [0.7.0] - 2026-12-21
 
 ### Highlights
