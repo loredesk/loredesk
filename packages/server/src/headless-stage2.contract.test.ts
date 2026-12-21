@@ -109,7 +109,7 @@ describe("Issue #143 Stage 2 contract tests (OpenAPI, client, import, SSE)", () 
         authMode: "token",
         headless: true,
         mcp: false,
-        version: "0.6.0-test",
+        version: "0.7.0-test",
       });
 
       const unauthRes = await tokenApp.request("/api/v1/openapi.json");
@@ -127,7 +127,7 @@ describe("Issue #143 Stage 2 contract tests (OpenAPI, client, import, SSE)", () 
 
       const spec = JSON.parse(rawText) as ReturnType<typeof generateOpenApiSpec>;
       expect(spec.openapi).toBe("3.1.0");
-      expect(spec.info.version).toBe("0.6.0-test");
+      expect(spec.info.version).toBe("0.7.0-test");
       expect(spec.components.securitySchemes.bearerAuth).toMatchObject({
         type: "http",
         scheme: "bearer",

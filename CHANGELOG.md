@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+### Highlights
+
+- **Web UI Credentials & Encrypted Local Vault** (#181, #182): Inline Sleep Mode setup on Morning brief (Ollama / OpenAI / Anthropic / Custom presets, connection test, and collapsible CLI/env snippet) and a reusable **Settings → Credentials / Vault** tab for Sleep Mode LLM, Embeddings API Key, and Slack/Discord webhooks. Secrets are encrypted with `AES-256-GCM` (`node:crypto`, zero new npm dependencies) in `~/.loredesk/vault.enc` (`0600`) outside `lore.db` (never exported by `loredesk clone`), using OS Keychain (`security` / `secret-tool`) with `LOREDESK_VAULT_KEY` / `0600` keyfile fallback, write-only API with `••••` masked hints, fail-closed `allowLocalVault`, and SSRF + origin-bound secret protection.
+- **Curated Starter Desk Packs & Hardened `loredesk clone`** (#161, #180): Three starter templates (`saas-engineering`, `solo-founder`, `product-research`) with `loredesk init --list-templates` / `--template`, plus SSRF, zip-slip, gzip-bomb, and symlink hardening for `loredesk clone`.
+- **Glama & Human-Task Improvements** (#179): Added `glama.json` for Glama MCP directory verification, unified human-task UI labels, and added `on_behalf_of` task completion support.
+- **Sidebar Version Badge & System-Update Hardening** (#178): Persistent monospace version badge in the sidebar header and hardened registry fetch / concurrent upgrade handling.
+
 ## [0.6.0] - 2026-12-20
 
 ### Highlights
