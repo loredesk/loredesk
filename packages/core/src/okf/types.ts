@@ -30,6 +30,14 @@ export interface ImportWarning {
 
 export type ImportExistingStrategy = "update" | "skip" | "error";
 
+export interface CloneProvenanceOptions {
+  source: string;
+  keyPrefix: string;
+  sourceUrl?: string;
+  sourcePath?: string;
+  importedAt?: string;
+}
+
 export interface ImportFilesOptions {
   /** Type assigned to files without frontmatter or without `type`. Default: "Concept". */
   defaultType?: string;
@@ -43,6 +51,8 @@ export interface ImportFilesOptions {
   prefix?: string;
   /** When true, computes the full import plan read-only without writing any DB rows. */
   dryRun?: boolean;
+  /** Optional provenance metadata attached to every imported concept's `extra.provenance`. */
+  provenance?: CloneProvenanceOptions;
 }
 
 export interface ImportBundleOptions extends ImportFilesOptions {

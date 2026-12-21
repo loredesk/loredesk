@@ -86,17 +86,24 @@ npx loredesk export ./bundle            # back to a clean OKF bundle, any time
 ### Start from a template
 
 ```bash
-npx loredesk init --template personal    # life OS for your personal agents
-npx loredesk init --template dev         # projects, epics, stories, tasks for coding agents
-npx loredesk init --template business    # small company: offer, clients, processes, decisions
-npx loredesk init --template support     # customer support: product docs, SLAs, playbooks, refund escalation
-npx loredesk init --template sales       # sales pipeline: ICP, qualification, discovery, objection handling
-npx loredesk init --template research    # research desk: hypotheses, cited sources, notes, synthesis
-npx loredesk init --template maintainer  # open-source maintainer: triage, PR checklist, release runbook
+npx loredesk init --list-templates              # list all starter templates (supports --json)
+npx loredesk init --template saas-engineering   # multi-agent SaaS engineering desk with ADRs & CTO approval
+npx loredesk init --template solo-founder       # solo founder OS: positioning, cadence, pricing, beta launch
+npx loredesk init --template product-research   # product discovery: rubric, interviews, benchmarks, PRDs
+npx loredesk init --template personal           # life OS for your personal agents
+npx loredesk init --template dev                # projects, epics, stories, tasks for coding agents
+npx loredesk init --template business           # small company: offer, clients, processes, decisions
+npx loredesk init --template support            # customer support: product docs, SLAs, playbooks, refund escalation
+npx loredesk init --template sales              # sales pipeline: ICP, qualification, discovery, objection handling
+npx loredesk init --template research           # research desk: hypotheses, cited sources, notes, synthesis
+npx loredesk init --template maintainer         # open-source maintainer: triage, PR checklist, release runbook
 ```
 
 | Template | Knowledge sections | Task kinds | Extras |
 |---|---|---|---|
+| `saas-engineering` | `architecture/`, `conventions/`, `decisions/`, `projects/` | `epic` → `story` → `task` | explicit agent operating rules, coding/review & incident/release conventions, 3 ADRs, Billing & Usage Metering v2 DAG, and CTO approval gate (`blocks`); recommends `--agent-writes draft` |
+| `solo-founder` | `conventions/`, `strategy/`, `decisions/`, `customers/`, `projects/` | `bet` → `milestone` → `task` | ICP positioning, weekly operating cadence, pricing/distribution decisions, early design partners, Public Beta Launch bet, and founder approval gate; recommends `--agent-writes draft` |
+| `product-research` | `conventions/`, `decisions/`, `research/`, `specs/`, `projects/` | `initiative` → `question` → `task` | discovery rubric, activation & prioritization decisions, interview synthesis, competitor landscape, onboarding PRD, and PM review task |
 | `personal` | `home/`, `family/`, `finance/`, `health/`, `contracts/`, `preferences/` | `area` → `goal` → `todo` | sample recurring bills, services and reminders, plus an access-boundary note showing how to hide `finance/` and `health/` from shopping agents with `loredesk acl set` |
 | `dev` | `projects/<name>/decisions/` (ADRs), `conventions/`, `environments/` | `epic` → `story` → `task` | dependencies and ready queue, `refs` to branches and PRs, GitHub webhook recipe concept (paired with the standalone example receiver in `examples/github-webhook/`; not a built-in inbound endpoint) |
 | `business` | `company/`, `offer/`, `clients/`, `processes/`, `decisions/` | `project` → `task` | ask-a-human approval flow example, sales and back-office examples |
@@ -107,7 +114,7 @@ npx loredesk init --template maintainer  # open-source maintainer: triage, PR ch
 
 See the generated [Template Gallery](templates.md) (`docs/templates.md`, regenerated via `pnpm templates:gallery`) for full previews of every starter template and instructions for contributing a community template.
 
-Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
+Each template is an OKF bundle plus `loredesk.template.json` (project kinds, sample tasks, suggested actors, and recommended flags), so you can write your own and share it. `loredesk init --list-templates [--json]` prints metadata for all bundled templates without creating a database (cannot be combined with `--template`). `loredesk init` refuses to overwrite an existing database file (pick another `--db` or delete it first), rejects unknown template names without creating a DB file (listing available templates), creates an empty desk when `--template` is omitted, registers the template's suggested actors without tokens, and prints the recommended startup flags and `loredesk connect <actor>` next steps (pass `--json` for machine-readable output).
 
 ---
 
@@ -1781,7 +1788,7 @@ Five additional REST-only endpoints (never exposed as MCP tools) power the mode 
 ## CLI
 
 ```bash
-loredesk init [--template business|dev|maintainer|personal|research|sales|support] # new desk (empty or from starter template)
+loredesk init [--template <name> | --list-templates] # new desk (empty or from starter template) or list available templates
 loredesk                      # serve UI + API + MCP/HTTP (default 127.0.0.1:4747, ./lore.db)
 loredesk connect              # auto-detect & configure Claude Code, Cursor, Codex, Gemini CLI (--client, --status, --dry-run, --rule, --url)
 loredesk connect <actor>      # print local stdio snippets (or --print [<actor>]; add --url <base> [--rotate], --role sleeper)
@@ -1791,7 +1798,7 @@ loredesk version [--check]    # print version or check npm registry for updates 
 loredesk upgrade [<version>]  # upgrade global npm/pnpm install via execFile (or print manual command for npx/docker/source; --yes, --json)
 loredesk mcp --as agent:x     # MCP over stdio (or --url <base> --token <token> to proxy)
 loredesk import <path> [--from okf|obsidian|notion|confluence]  # OKF folder (default), or Obsidian/Notion/Confluence folder or .zip
-loredesk clone <source>       # clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory
+loredesk clone <source> [--force] [--allow-private] [--on-existing skip|update|error]  # clone a public desk URL, GitHub repo/subpath, archive, or OKF dir
 loredesk export <dir>         # clean OKF bundle with index.md and log.md
 loredesk search <query>       # search concepts (--type, --limit, --as, --db | --url, --json)
 loredesk write <id>           # create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)
@@ -1855,7 +1862,10 @@ CLI flags always override `LOREDESK_*` environment variables:
 | `--file <path>` | – | – | Read Markdown body for `write` from a UTF-8 file (use `-` for stdin) |
 | `--tags <t1,t2,...>` | – | – | Comma-separated tags for `write` |
 | `--status <status>` | – | – | Concept status for `write` (`draft`, `published`, or `archived`); boolean switch on `sleep --status` and `connect --status` |
-| `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `research`, `sales`, `support`; see `docs/templates.md`) |
+| `--template <name>` | – | – | Starter template for `init` (`business`, `dev`, `maintainer`, `personal`, `product-research`, `research`, `saas-engineering`, `sales`, `solo-founder`, `support`; see `docs/templates.md`) |
+| `--list-templates` | – | `false` | List all available starter templates for `init` (human-readable or `--json`) without creating a database; cannot be combined with `--template` |
+| `--allow-private` | `LOREDESK_CLONE_ALLOW_PRIVATE` | `0` (off) | Opt-in for `clone` to permit loopback/private HTTP(S) desk targets during local dev/tests; link-local/metadata, unspecified, multicast, and reserved IPs remain blocked |
+| `--force` | – | `false` | Allow `clone` to import into a non-empty desk (honoring `--on-existing`), or force reindexing on `embed` |
 | `--from <source>` | – | `okf` | Import source format for `import`: `okf` (folder), `markdown` (folder, single `.md`/`.markdown`, or `.zip`), `agents-md` (repo dir or file; `<path>` defaults to `.`), `obsidian`, `notion`, `confluence` (folder or `.zip`), or `github` (`owner/repo`, `github:owner/repo`, `https://github.com/owner/repo`, or local `.json`) |
 | `--prefix <path>` | – | – | Validated concept-id path prefix prepended to every imported concept id, section folder, and matching in-batch task reference (`import`) |
 | `--state <state>` | – | `all` | GitHub issue state filter for `import --from github` (`open`, `closed`, or `all`) |
@@ -1953,13 +1963,15 @@ Configuration is persisted in `desk_settings` under key `retention_config` (`{ e
 
 ### Cloning a public desk (`loredesk clone`)
 
-`loredesk clone <source> [--db <path>] [--as <actor>] [--on-existing skip|update|error] [--json]` imports a public OKF bundle into a local SQLite desk as one atomic, revertible `import` change through `ChangeService`:
+`loredesk clone <source> [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]` imports a public OKF bundle into a local desk as one atomic, revertible `import` change through `ChangeService` with `extra.provenance` attached to every cloned concept:
 
 - **Sources:**
-  - Public desk HTTP/HTTPS URL (e.g. `https://kb.example.com`, `https://kb.example.com/p/`, or direct `https://kb.example.com/p/bundle.tar.gz`). Only `http:` and `https:` are allowed without embedded credentials; base desk URLs reject query/fragment strings, strip trailing `/p` or `/p/` and slashes, and append `/p/bundle.tar.gz`.
+  - Public desk HTTPS URL (e.g. `https://kb.example.com`, `https://kb.example.com/p/`, or direct `https://kb.example.com/p/bundle.tar.gz`). Only `http:`/`https:` without embedded credentials are permitted; base desk URLs reject query/fragment strings, strip trailing `/p` or `/p/` and slashes, and append `/p/bundle.tar.gz`.
+  - GitHub repository OKF bundles: `github:owner/repo`, `github:owner/repo@ref`, `github:owner/repo/subpath`, `github:owner/repo@ref/subpath`, `https://github.com/owner/repo`, `https://github.com/owner/repo/tree/<ref>`, and `https://github.com/owner/repo/tree/<ref>/<subpath>`. Resolves to `https://codeload.github.com/<owner>/<repo>/tar.gz/<ref|HEAD>`, strips the single top-level `<repo>-<sha>/` archive prefix, filters to `<subpath>/` when given (failing clearly if the subpath has no Markdown files), keeps `.md` files only, and records `source_url` pointing to GitHub.
   - Local `.tar.gz` or `.tgz` OKF bundle archive.
-  - Local OKF bundle directory.
-- **Safety & limits:** remote fetches enforce a 30s timeout and a 50 MiB bounded stream cap. Archive extraction (`extractTarGz`) uses `node:zlib` `gunzipSync` with fail-closed limits (50 MiB compressed, 100 MiB total extracted, 10,000 files, 10 MiB per file), verifies USTAR header checksums, rejects symlinks, hardlinks, devices/FIFOs, path traversal (`..`), absolute paths, backslashes, NUL bytes, and duplicate paths, and skips directories and PAX extended headers safely.
+  - Local OKF bundle directory (walked with `lstat` + `realpath` containment rejecting NUL bytes, unsafe entry names, and escaping symlinks).
+- **Non-empty desk protection & provenance:** before writing, `clone` checks `SELECT COUNT(*) AS count FROM concepts`. Empty desks (new or initialized via `loredesk init`) clone without `--force`. Non-empty desks refuse with exit code `1` unless `--force` is passed (which then honors `--on-existing`, defaulting to `skip`). Every imported concept records `extra.provenance` (`{ source: "loredesk-clone", source_key, source_url?, source_path, imported_at, source_hash }`), so re-cloning identical content with `--force --on-existing update` is idempotent (`unchanged > 0`, zero new revisions).
+- **Safety & limits:** remote fetches enforce HTTPS and reuse the webhook SSRF validator (`assertSafeWebhookUrl`) to block loopback, private, CGNAT, link-local/metadata, unspecified, multicast, and reserved IPs unless `--allow-private` / `LOREDESK_CLONE_ALLOW_PRIVATE=1` is set (which still keeps link-local/metadata, unspecified, multicast, and reserved IPs blocked). Redirects use `redirect: "manual"` with up to 3 hops, re-validating every redirect `Location` URL before following, plus a 30s timeout and a 50 MiB bounded stream cap. Archive extraction (`extractTarGz`) uses `node:zlib` `gunzipSync` with fail-closed limits (50 MiB compressed, 100 MiB total extracted, 10,000 files, 10 MiB per file), verifies USTAR header checksums, rejects symlinks, hardlinks, devices/FIFOs, path traversal (`..`), absolute paths, backslashes, NUL bytes, and duplicate paths, and skips directories and PAX extended headers safely.
 
 ### GitHub Action (`action.yml`)
 

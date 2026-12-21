@@ -79,6 +79,8 @@ export interface ParsedCli {
     log: string | undefined;
     name: string | undefined;
     template: string | undefined;
+    listTemplates: boolean;
+    allowPrivate: boolean;
     role: string | undefined;
     limit: number | undefined;
     type: string | undefined;
@@ -530,6 +532,8 @@ function parseRawArgs(argv: readonly string[]) {
         log: { type: "string" },
         name: { type: "string" },
         template: { type: "string" },
+        "list-templates": { type: "boolean", default: false },
+        "allow-private": { type: "boolean", default: false },
         role: { type: "string" },
         limit: { type: "string" },
         type: { type: "string" },
@@ -700,6 +704,10 @@ export function parseCliArgs(
       log: values.log,
       name: values.name,
       template: values.template,
+      listTemplates: values["list-templates"],
+      allowPrivate:
+        values["allow-private"] ||
+        parseBooleanEnv("LOREDESK_CLONE_ALLOW_PRIVATE", env.LOREDESK_CLONE_ALLOW_PRIVATE),
       role: values.role,
       limit:
         command === "embed"

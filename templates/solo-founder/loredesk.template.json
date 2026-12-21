@@ -1,0 +1,25 @@
+{
+  "name": "solo-founder",
+  "title": "Solo Founder Desk",
+  "description": "Lean solo-founder operating system combining ICP positioning, weekly cadence, pricing and distribution decisions, design partners, and a Public Beta Launch bet with builder, growth, and ops agents.",
+  "project_kinds": ["bet", "milestone", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-sf0001", "title": "Public Beta Launch" },
+    { "id": "tasks/t-sf0002", "title": "Ship self-serve onboarding and launch assets" },
+    {
+      "id": "tasks/t-sf0003",
+      "title": "Build interactive starter walkthrough for self-serve beta"
+    },
+    { "id": "tasks/t-sf0004", "title": "Draft launch announcement and design-partner stories" },
+    { "id": "tasks/t-sf0005", "title": "Approve public beta pricing copy and launch day schedule" }
+  ],
+  "suggested_actors": [
+    { "id": "human:founder", "name": "Founder" },
+    { "id": "agent:builder", "name": "Builder Agent" },
+    { "id": "agent:growth", "name": "Growth Agent" },
+    { "id": "agent:ops", "name": "Ops Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}

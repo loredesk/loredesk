@@ -101,8 +101,11 @@ const TEMPLATES = [
   "dev",
   "maintainer",
   "personal",
+  "product-research",
   "research",
+  "saas-engineering",
   "sales",
+  "solo-founder",
   "support",
 ] as const;
 
@@ -121,13 +124,168 @@ describe("loredesk init & templates", () => {
     return dir;
   }
 
-  it("discovers all starter templates and documents init/--template in help", () => {
+  it("discovers all starter templates and documents init/--template/--list-templates in help", () => {
     expect(listAvailableTemplates()).toEqual([...TEMPLATES]);
     const help = formatHelp();
-    expect(help).toContain("loredesk init [--template <name>]");
+    expect(help).toContain("loredesk init [--template <name> | --list-templates]");
     expect(help).toContain("--template <name>");
+    expect(help).toContain("--list-templates");
     for (const name of TEMPLATES) {
       expect(help).toContain(name);
+    }
+  });
+
+  it("lists all available templates with `init --list-templates` (human and --json) without creating a DB", async () => {
+    const dir = await makeTempDir("loredesk-list-templates-");
+    const dbPath = join(dir, "should-not-exist.db");
+
+    const human = await captureCli(["init", "--list-templates", "--db", dbPath], { env: {} });
+    expect(human.code).toBe(0);
+    expect(human.stderr).toBe("");
+    expect(existsSync(dbPath)).toBe(false);
+    for (const name of TEMPLATES) {
+      expect(human.stdout).toContain(name);
+    }
+    expect(human.stdout).toContain("SaaS Engineering Desk");
+    expect(human.stdout).toContain("Solo Founder Desk");
+    expect(human.stdout).toContain("Product & Research Desk");
+    expect(human.stdout).toContain("--agent-writes draft");
+
+    const jsonRes = await captureCli(["init", "--list-templates", "--json", "--db", dbPath], {
+      env: {},
+    });
+    expect(jsonRes.code).toBe(0);
+    expect(jsonRes.stderr).toBe("");
+    expect(existsSync(dbPath)).toBe(false);
+
+    const parsed = JSON.parse(jsonRes.stdout) as {
+      templates: {
+        name: string;
+        title: string;
+        description: string;
+        project_kinds: string[];
+        suggested_actors: { id: string; name: string }[];
+        recommended_flags: Record<string, unknown>;
+      }[];
+    };
+    expect(parsed.templates.map((t) => t.name)).toEqual([...TEMPLATES]);
+    const saas = parsed.templates.find((t) => t.name === "saas-engineering");
+    expect(saas).toMatchObject({
+      name: "saas-engineering",
+      title: "SaaS Engineering Desk",
+      project_kinds: ["epic", "story", "task"],
+      recommended_flags: { agent_writes: "draft" },
+    });
+    expect(saas?.suggested_actors.map((a) => a.id)).toEqual([
+      "human:cto",
+      "agent:architect",
+      "agent:coder",
+      "agent:reviewer",
+    ]);
+
+    const conflict = await captureCli(
+      ["init", "--list-templates", "--template", "saas-engineering", "--db", dbPath],
+      { env: {} },
+    );
+    expect(conflict.code).toBe(1);
+    expect(conflict.stderr).toContain("Cannot combine --list-templates with --template");
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  it("verifies saas-engineering orient(), section descriptions, DAG, and CTO approval unblocking", async () => {
+    const dir = await makeTempDir("loredesk-saas-eng-");
+    const dbPath = join(dir, "saas.db");
+    const res = await captureCli(["init", "--template", "saas-engineering", "--db", dbPath], {
+      env: {},
+    });
+    expect(res.code).toBe(0);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const orient = await desk.inbox.orient("human:cto");
+      const sectionsByPath = new Map(orient.sections.map((s) => [s.path, s]));
+      for (const expected of ["architecture", "conventions", "decisions", "projects", "tasks"]) {
+        const sec = sectionsByPath.get(expected);
+        expect(sec, `Missing orient section '${expected}'`).toBeDefined();
+        expect(sec?.description?.trim().length).toBeGreaterThan(0);
+      }
+      expect(orient.key_concepts?.length ?? 0).toBeGreaterThan(0);
+      expect(orient.my_open_tasks.map((t) => t.id)).toContain("tasks/t-se0006");
+
+      const read = await desk.changes.read({
+        ids: [
+          "projects/billing-v2",
+          "tasks/t-se0001",
+          "tasks/t-se0002",
+          "tasks/t-se0003",
+          "tasks/t-se0004",
+          "tasks/t-se0005",
+          "tasks/t-se0006",
+        ],
+      });
+      expect(read.missing).toEqual([]);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("projects/billing-v2")?.project?.kinds).toEqual(["epic", "story", "task"]);
+      expect(byId.get("tasks/t-se0003")?.task?.ready).toBe(true);
+      expect(byId.get("tasks/t-se0004")?.task?.ready).toBe(false);
+      expect(byId.get("tasks/t-se0004")?.task?.depends_on).toEqual(["tasks/t-se0003"]);
+      expect(byId.get("tasks/t-se0005")?.task?.state).toBe("blocked");
+      expect(byId.get("tasks/t-se0006")?.task?.blocks).toBe("tasks/t-se0005");
+
+      await desk.tasks.taskClaim("human:cto", { id: "tasks/t-se0006" });
+      const approved = await desk.tasks.taskUpdate("human:cto", {
+        id: "tasks/t-se0006",
+        state: "done",
+        result: "Approved schema and progressive rollout rings.",
+      });
+      expect(approved.unblocked_parent).toBe("tasks/t-se0005");
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("verifies solo-founder and product-research orient(), sections, and task hierarchies", async () => {
+    const dir = await makeTempDir("loredesk-curated-extra-");
+
+    const soloDb = join(dir, "solo.db");
+    const soloRes = await captureCli(["init", "--template", "solo-founder", "--db", soloDb], {
+      env: {},
+    });
+    expect(soloRes.code).toBe(0);
+    const soloDesk = await openDesk({ path: soloDb });
+    try {
+      const orient = await soloDesk.inbox.orient("human:founder");
+      expect(orient.sections.map((s) => s.path)).toEqual(
+        expect.arrayContaining(["conventions", "customers", "decisions", "projects", "strategy"]),
+      );
+      expect(orient.sections.every((s) => (s.description?.trim().length ?? 0) > 0)).toBe(true);
+      expect(orient.my_open_tasks.map((t) => t.id)).toContain("tasks/t-sf0005");
+    } finally {
+      await soloDesk.close();
+    }
+
+    const prDb = join(dir, "product-research.db");
+    const prRes = await captureCli(["init", "--template", "product-research", "--db", prDb], {
+      env: {},
+    });
+    expect(prRes.code).toBe(0);
+    const prDesk = await openDesk({ path: prDb });
+    try {
+      const orient = await prDesk.inbox.orient("human:pm");
+      expect(orient.sections.map((s) => s.path)).toEqual(
+        expect.arrayContaining([
+          "conventions",
+          "decisions",
+          "projects",
+          "research",
+          "specs",
+          "tasks",
+        ]),
+      );
+      expect(orient.sections.every((s) => (s.description?.trim().length ?? 0) > 0)).toBe(true);
+      expect(orient.my_open_tasks.map((t) => t.id)).toContain("tasks/t-pr0005");
+    } finally {
+      await prDesk.close();
     }
   });
 
@@ -643,7 +801,7 @@ describe("loredesk init & templates", () => {
     const res = await captureCli(["init", "--template", "foo", "--db", dbPath], { env: {} });
     expect(res.code).toBe(1);
     expect(res.stderr).toContain(
-      "Unknown template 'foo' (available: business, dev, maintainer, personal, research, sales, support)",
+      "Unknown template 'foo' (available: business, dev, maintainer, personal, product-research, research, saas-engineering, sales, solo-founder, support)",
     );
     expect(existsSync(dbPath)).toBe(false);
   });

@@ -1983,6 +1983,7 @@ describe("loredesk CLI", () => {
     const baseRes = await captureCli([
       "clone",
       server.url,
+      "--allow-private",
       "--db",
       dbFromBase,
       "--as",
@@ -2015,7 +2016,15 @@ describe("loredesk CLI", () => {
     expect(clonedRoadmap?.author).toBe("human:cloner");
 
     // 2. Re-cloning with --on-existing skip / update / error
-    const skipRes = await captureCli(["clone", `${server.url}/p/`, "--db", dbFromBase, "--json"]);
+    const skipRes = await captureCli([
+      "clone",
+      `${server.url}/p/`,
+      "--allow-private",
+      "--force",
+      "--db",
+      dbFromBase,
+      "--json",
+    ]);
     expect(skipRes.code).toBe(0);
     const parsedSkip = JSON.parse(skipRes.stdout) as { created: number; updated: number };
     expect(parsedSkip.created).toBe(0);
@@ -2024,6 +2033,8 @@ describe("loredesk CLI", () => {
     const errExisting = await captureCli([
       "clone",
       `${server.url}/p/bundle.tar.gz`,
+      "--allow-private",
+      "--force",
       "--db",
       dbFromBase,
       "--on-existing",
@@ -2043,6 +2054,8 @@ describe("loredesk CLI", () => {
     const updateRes = await captureCli([
       "clone",
       `${server.url}/p/bundle.tar.gz`,
+      "--allow-private",
+      "--force",
       "--db",
       dbFromBase,
       "--on-existing",
@@ -2095,6 +2108,7 @@ describe("loredesk CLI", () => {
     const notFoundUrlRes = await captureCli([
       "clone",
       `${server.url}/missing.tar.gz`,
+      "--allow-private",
       "--db",
       join(dir, "notfound.db"),
     ]);
