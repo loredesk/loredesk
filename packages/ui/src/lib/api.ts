@@ -186,7 +186,11 @@ export interface ApiClient {
   writeConcept(input: WriteConceptInput): Promise<WriteConceptOutput>;
   history(id: string): Promise<{ id: string; revisions: HistoryEntry[] }>;
   diff(id: string, from: number, to: number): Promise<DiffOutput>;
-  revert(target: string, log?: string): Promise<RevertOutput>;
+  revert(
+    target: string,
+    log?: string,
+    options?: { expected_version?: number },
+  ): Promise<RevertOutput>;
   listChanges(params?: {
     actor?: string;
     kind?: string;
@@ -592,10 +596,16 @@ export function createApiClient(
         `/api/v1/concepts/${encodeConceptPath(id)}?view=diff&from=${from}&to=${to}`,
       ),
 
-    revert: (target, log) =>
-      request<RevertOutput>("POST", `/api/v1/changes/${encodeConceptPath(target)}/revert`, {
-        body: log ? { log } : {},
-      }),
+    revert: (target, log, options) => {
+      const body: { log?: string; expected_version?: number } = {};
+      if (log) body.log = log;
+      if (options?.expected_version !== undefined) {
+        body.expected_version = options.expected_version;
+      }
+      return request<RevertOutput>("POST", `/api/v1/changes/${encodeConceptPath(target)}/revert`, {
+        body,
+      });
+    },
 
     listChanges: (params = {}) => {
       const qs = new URLSearchParams();

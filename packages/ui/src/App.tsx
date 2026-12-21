@@ -1009,6 +1009,9 @@ function DeskShell({
               conceptId={route.id}
               initialEdit={readOnly ? false : route.edit}
               {...(route.asOf !== undefined ? { initialAsOf: route.asOf } : {})}
+              {...(route.tab !== undefined ? { initialTab: route.tab } : {})}
+              {...(route.from !== undefined ? { initialFrom: route.from } : {})}
+              {...(route.to !== undefined ? { initialTo: route.to } : {})}
               isDark={isDark}
               readOnly={readOnly}
             />

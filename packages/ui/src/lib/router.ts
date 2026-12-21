@@ -4,9 +4,19 @@ const VALID_GRAPH_MODES = new Set<string>(["last-night", "health", "agent-view",
 
 export type SettingsTab = "general" | "credentials";
 
+export type ConceptTab = "view" | "history";
+
 export type Route =
   | { page: "home"; query: string; folder: string }
-  | { page: "concept"; id: string; edit: boolean; asOf?: string }
+  | {
+      page: "concept";
+      id: string;
+      edit: boolean;
+      asOf?: string;
+      tab?: ConceptTab;
+      from?: number;
+      to?: number;
+    }
   | { page: "tasks"; selected?: string }
   | { page: "projects" }
   | { page: "project"; slug: string; id: string }
@@ -142,8 +152,24 @@ export function parseRoute(pathname: string, search: string): Route {
     const id = decodeSegments(clean.slice("/concepts/".length));
     if (id !== "") {
       const asOf = params.get("as_of") ?? undefined;
+      const rawTab = params.get("tab")?.trim().toLowerCase();
+      const tab: ConceptTab | undefined =
+        rawTab === "history" || rawTab === "view" ? rawTab : undefined;
+      const rawFrom = params.get("from")?.trim();
+      const from =
+        rawFrom && /^\d+$/.test(rawFrom) && Number.parseInt(rawFrom, 10) >= 1
+          ? Number.parseInt(rawFrom, 10)
+          : undefined;
+      const rawTo = params.get("to")?.trim();
+      const to =
+        rawTo && /^\d+$/.test(rawTo) && Number.parseInt(rawTo, 10) >= 1
+          ? Number.parseInt(rawTo, 10)
+          : undefined;
       const out: Route = { page: "concept", id, edit: params.get("edit") === "1" };
       if (asOf) out.asOf = asOf;
+      if (tab !== undefined) out.tab = tab;
+      if (from !== undefined) out.from = from;
+      if (to !== undefined) out.to = to;
       return out;
     }
   }
@@ -155,9 +181,24 @@ export function parseRoute(pathname: string, search: string): Route {
   };
 }
 
-export function conceptHref(id: string, opts?: { edit?: boolean }): string {
+export function conceptHref(
+  id: string,
+  opts?: { edit?: boolean; tab?: ConceptTab; from?: number; to?: number; asOf?: string },
+): string {
   const base = `/concepts/${encodeSegments(id)}`;
-  return opts?.edit ? `${base}?edit=1` : base;
+  if (!opts) return base;
+  const qs = new URLSearchParams();
+  if (opts.edit) qs.set("edit", "1");
+  if (opts.asOf) qs.set("as_of", opts.asOf);
+  if (opts.tab === "history") qs.set("tab", "history");
+  if (opts.from !== undefined && Number.isInteger(opts.from) && opts.from >= 1) {
+    qs.set("from", String(opts.from));
+  }
+  if (opts.to !== undefined && Number.isInteger(opts.to) && opts.to >= 1) {
+    qs.set("to", String(opts.to));
+  }
+  const q = qs.toString();
+  return q ? `${base}?${q}` : base;
 }
 
 export function projectHref(projectId: string): string {

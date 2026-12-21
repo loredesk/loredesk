@@ -1284,7 +1284,8 @@ List revision history of one concept, newest first. Metadata-only sleep ops (`sa
 { id: string;
   revisions: { version: number; change: string; at: string; actor?: string;
                kind: string; message?: string; deleted: boolean;
-               status?: "draft" | "published" | "archived"; title?: string }[] }
+               status?: "draft" | "published" | "archived"; title?: string;
+               additions?: number; deletions?: number; verified_by?: string }[] }
 ```
 
 Errors: `NOT_FOUND`.
@@ -1316,7 +1317,8 @@ List recorded desk changes newest-first with optional filters and cursor paginat
 // output
 { changes: { id: string; at: string; actor?: string;
              kind: "write" | "import" | "revert" | "sleep" | "task";
-             message?: string; reverts?: string }[];
+             message?: string; reverts?: string;
+             concepts?: { id: string; version: number }[] }[];
   next_cursor?: string }
 ```
 
@@ -1328,14 +1330,15 @@ Undo a whole change (`c-<n>`) or restore a single concept version (`<concept-id>
 
 ```ts
 // input
-{ target: string /* 'c-<n>' or '<concept-id>@<version>' */; log?: string }
+{ target: string /* 'c-<n>' or '<concept-id>@<version>' */; log?: string;
+  expected_version?: number /* optional optimistic concurrency check for '<concept-id>@<version>' */ }
 // output
 { change?: string;
   reverted: { id: string; version: number; deleted: boolean }[];
   overwritten: string[] }
 ```
 
-Errors: `INVALID_ID`, `NOT_FOUND`, `INVALID_INPUT` (reverting `c-<n>` when a touched concept has `min_v > 1` and its predecessor revision `< min_v` was squashed by history retention; reverting to a specific retained version via `<concept-id>@<version>` remains possible), `FORBIDDEN` (agent tried to restore a `published` revision via `c-<n>` or `<concept-id>@<version>` in `--agent-writes draft` mode).
+Errors: `INVALID_ID`, `NOT_FOUND`, `CONFLICT` (when `expected_version` does not match the concept's current latest version), `INVALID_INPUT` (reverting `c-<n>` when a touched concept has `min_v > 1` and its predecessor revision `< min_v` was squashed by history retention; reverting to a specific retained version via `<concept-id>@<version>` remains possible), `FORBIDDEN` (agent tried to restore a `published` revision via `c-<n>` or `<concept-id>@<version>` in `--agent-writes draft` mode).
 
 ### `tag`
 

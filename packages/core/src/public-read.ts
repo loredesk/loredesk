@@ -30,7 +30,13 @@ import {
   loadSectionDescriptions,
   loadState,
 } from "./concepts/change-service.js";
-import { decodeMeta, loadRevisionState } from "./concepts/revisions.js";
+import {
+  countBodyLineDiff,
+  decodeMeta,
+  extractVerifiedBy,
+  loadRevisionState,
+  reconstructRevisionBodies,
+} from "./concepts/revisions.js";
 import { computeTaskRollup, leaseLive, loadTaskRow, type TaskRow } from "./concepts/structured.js";
 import type {
   Concept,
@@ -527,6 +533,7 @@ interface ClassifiedPublicChange {
   visible: boolean;
   hasHidden: boolean;
   summary: string;
+  visibleConcepts: { id: string; version: number }[];
 }
 
 /**
@@ -641,6 +648,7 @@ async function classifyPublicChangesForAcl(
     const metas = metaByChange.get(changeId) ?? [];
     const seenConcepts = new Set<string>();
     const visibleNames: string[] = [];
+    const visibleConcepts: { id: string; version: number }[] = [];
     let hasHidden = false;
 
     for (const rev of revs) {
@@ -693,6 +701,7 @@ async function classifyPublicChangesForAcl(
       } else {
         visibleNames.push(rev.concept_id);
       }
+      visibleConcepts.push({ id: rev.concept_id, version: rev.version });
     }
 
     if (!hasHidden) {
@@ -718,6 +727,7 @@ async function classifyPublicChangesForAcl(
       visible: visibleNames.length > 0,
       hasHidden,
       summary,
+      visibleConcepts,
     });
   }
 
@@ -2022,13 +2032,16 @@ export class PublicReadService {
       version: number;
       change_id: number;
       snapshot: string | null;
+      body_hash: string | null;
+      body_delta: Uint8Array | null;
       at: string;
       actor: string | null;
       kind: string;
       message: string | null;
       has_hidden: number;
     }>(
-      `SELECT r.version, r.change_id, r.snapshot, ch.at, ch.actor, ch.kind, ch.message,
+      `SELECT r.version, r.change_id, r.snapshot, r.body_hash, r.body_delta,
+              ch.at, ch.actor, ch.kind, ch.message,
               CASE WHEN ${hasHiddenRevisionSql(this.#storage.dialect, "ch")} THEN 1 ELSE 0 END AS has_hidden
        FROM concept_revisions r
        JOIN changes ch ON ch.id = r.change_id
@@ -2081,9 +2094,15 @@ export class PublicReadService {
       );
     }
 
+    const bodies = await reconstructRevisionBodies(this.#storage, id, rows);
+    let prevBody: string | undefined;
     const visible: HistoryEntry[] = visibleRows.map(({ row, meta }) => {
       const isMixed = row.has_hidden === 1 || (classified?.get(row.change_id)?.hasHidden ?? false);
       if (meta !== undefined) {
+        const rawBody = bodies.get(row.version) ?? "";
+        const redactedBody = ctx.redactMarkdown(rawBody, id);
+        const { additions, deletions } = countBodyLineDiff(prevBody, redactedBody);
+        prevBody = redactedBody;
         const entry: HistoryEntry = {
           version: row.version,
           change: formatChangeId(row.change_id),
@@ -2091,20 +2110,28 @@ export class PublicReadService {
           kind: row.kind,
           deleted: false,
           status: meta.status,
+          additions,
+          deletions,
         };
         if (row.actor !== null) entry.actor = row.actor;
         if (!isMixed && row.message !== null) {
           entry.message = ctx.redactMarkdown(row.message, "");
         }
         if (meta.title !== undefined) entry.title = ctx.redactText(meta.title);
+        const verifiedBy = extractVerifiedBy(meta);
+        if (verifiedBy !== undefined) entry.verified_by = ctx.redactText(verifiedBy);
         return entry;
       }
+      const { additions, deletions } = countBodyLineDiff(prevBody, undefined);
+      prevBody = undefined;
       const entry: HistoryEntry = {
         version: row.version,
         change: formatChangeId(row.change_id),
         at: row.at,
         kind: row.kind,
         deleted: true,
+        additions,
+        deletions,
       };
       if (row.actor !== null) entry.actor = row.actor;
       if (!isMixed && row.message !== null) {
@@ -2572,6 +2599,31 @@ export class PublicReadService {
       );
       const hasMore = rows.length > limit;
       const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const conceptsByChange = new Map<number, { id: string; version: number }[]>();
+      if (pageRows.length > 0) {
+        const placeholders = pageRows.map(() => "?").join(", ");
+        const revRows = await db.all<{
+          change_id: number;
+          concept_id: string;
+          version: number;
+        }>(
+          `SELECT r.change_id, r.concept_id, MAX(r.version) AS version
+           FROM concept_revisions r
+           WHERE r.change_id IN (${placeholders})
+             AND ${publicRevisionSql(db.dialect, "r")}
+           GROUP BY r.change_id, r.concept_id
+           ORDER BY r.concept_id ASC`,
+          pageRows.map((r) => r.id),
+        );
+        for (const rev of revRows) {
+          let list = conceptsByChange.get(rev.change_id);
+          if (!list) {
+            list = [];
+            conceptsByChange.set(rev.change_id, list);
+          }
+          list.push({ id: rev.concept_id, version: rev.version });
+        }
+      }
       const changes: ChangeSummary[] = [];
       for (const row of pageRows) {
         const summary: ChangeSummary = {
@@ -2589,6 +2641,8 @@ export class PublicReadService {
         if (row.reverts !== null && row.reverts_public === 1) {
           summary.reverts = formatChangeId(row.reverts);
         }
+        const touched = conceptsByChange.get(row.id);
+        if (touched && touched.length > 0) summary.concepts = touched;
         changes.push(summary);
       }
       const last = changes[changes.length - 1];
@@ -2676,6 +2730,9 @@ export class PublicReadService {
           (await isRevertedChangeVisible(row.reverts))
         ) {
           summary.reverts = formatChangeId(row.reverts);
+        }
+        if (info.visibleConcepts.length > 0) {
+          summary.concepts = info.visibleConcepts;
         }
         collected.push(summary);
         if (collected.length > limit) break;

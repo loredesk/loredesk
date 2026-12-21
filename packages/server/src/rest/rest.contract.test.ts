@@ -2464,4 +2464,116 @@ describe("REST API contract tests", () => {
       expect(ErrorEnvelopeSchema.parse(await csrfRes.json()).error.code).toBe("FORBIDDEN");
     }
   });
+
+  it("supports Issue #191 history line stats, change concepts (ACL-safe), and revert expected_version 409 CONFLICT", async () => {
+    const clock = createFakeClock("2026-12-21T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const app = createApp({ desk });
+
+    await desk.changes.write("human:patryk", {
+      id: "architecture/local-vault",
+      type: "Doc",
+      body: "line 1\nline 2",
+      extra: { verified_by: "human:patryk" },
+      log: "initial spec",
+    });
+    await desk.changes.write("agent:coder", {
+      id: "architecture/local-vault",
+      type: "Doc",
+      body: "line 1\nline 2 revised\nline 3",
+      expected_version: 1,
+      log: "coder update",
+    });
+
+    // 1. history returns additions, deletions, and verified_by
+    const histHttp = await req(
+      app,
+      "GET",
+      "/api/v1/concepts/architecture/local-vault?view=history",
+      {
+        actor: "human:patryk",
+      },
+    );
+    expect(histHttp.status).toBe(200);
+    const historyRes = ConceptHistoryOutputSchema.parse(await histHttp.json());
+    expect(historyRes.revisions).toHaveLength(2);
+    expect(historyRes.revisions[0]).toMatchObject({
+      version: 2,
+      actor: "agent:coder",
+      additions: 2,
+      deletions: 1,
+    });
+    expect(historyRes.revisions[1]).toMatchObject({
+      version: 1,
+      actor: "human:patryk",
+      additions: 2,
+      deletions: 0,
+      verified_by: "human:patryk",
+    });
+
+    // 2. changes returns touched concepts
+    const changesHttp = await req(app, "GET", "/api/v1/changes?limit=10", {
+      actor: "human:patryk",
+    });
+    expect(changesHttp.status).toBe(200);
+    const changesRes = ListChangesOutputSchema.parse(await changesHttp.json());
+    expect(changesRes.changes[0]?.concepts).toEqual([
+      { id: "architecture/local-vault", version: 2 },
+    ]);
+
+    // 3. revert with stale expected_version returns HTTP 409 CONFLICT
+    const staleRes = await req(app, "POST", "/api/v1/changes/architecture/local-vault@1/revert", {
+      actor: "human:patryk",
+      body: { log: "stale restore", expected_version: 1 },
+    });
+    expect(staleRes.status).toBe(409);
+    const staleBody = ErrorEnvelopeSchema.parse(await staleRes.json());
+    expect(staleBody.error.code).toBe("CONFLICT");
+    expect(staleBody.error.details).toMatchObject({
+      id: "architecture/local-vault",
+      expected_version: 1,
+      current_version: 2,
+    });
+
+    // 4. revert with matching expected_version appends v3 non-destructively
+    const okRes = await req(app, "POST", "/api/v1/changes/architecture/local-vault@1/revert", {
+      actor: "human:patryk",
+      body: { log: "restore v1", expected_version: 2 },
+    });
+    expect(okRes.status).toBe(200);
+    const okRevert = RevertOutputSchema.parse(await okRes.json());
+    expect(okRevert.reverted).toEqual([
+      { id: "architecture/local-vault", version: 3, deleted: false },
+    ]);
+
+    const afterHistHttp = await req(
+      app,
+      "GET",
+      "/api/v1/concepts/architecture/local-vault?view=history",
+      { actor: "human:patryk" },
+    );
+    const afterHistory = ConceptHistoryOutputSchema.parse(await afterHistHttp.json());
+    expect(afterHistory.revisions.map((r) => r.version)).toEqual([3, 2, 1]);
+
+    // 5. Public-read redaction: draft concepts never leak in changes.concepts
+    await desk.changes.write("agent:coder", {
+      id: "secret/draft-only",
+      type: "Doc",
+      status: "draft",
+      body: "hidden draft",
+      log: "draft only",
+    });
+    const publicApp = createApp({ desk, authMode: "public-read" });
+    const pubChangesRes = await req(publicApp, "GET", "/api/v1/changes");
+    expect(pubChangesRes.status).toBe(200);
+    const pubChanges = ListChangesOutputSchema.parse(await pubChangesRes.json());
+    const allPublicConceptIds = pubChanges.changes.flatMap(
+      (c) => c.concepts?.map((ref) => ref.id) ?? [],
+    );
+    expect(allPublicConceptIds).toContain("architecture/local-vault");
+    expect(allPublicConceptIds).not.toContain("secret/draft-only");
+  });
 });

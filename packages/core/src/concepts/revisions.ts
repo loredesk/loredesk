@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { deflateRawSync, gunzipSync, gzipSync, inflateRawSync } from "node:zlib";
-import { diffChars } from "diff";
+import { diffChars, diffLines } from "diff";
 import type { ConceptStatus } from "../frontmatter.js";
 import type { Storage } from "../storage/types.js";
 import {
@@ -264,6 +264,41 @@ export async function loadRevisionStateKeysUpTo(
     keys.set(row.version, revisionStateKey({ ...meta, body }));
   }
   return keys;
+}
+
+/**
+ * Computes added and deleted body line counts between two revision bodies.
+ * For an initial revision (`prevBody === undefined`), counts `nextBody` lines as additions.
+ * For a tombstone (`nextBody === undefined`), counts `prevBody` lines as deletions.
+ */
+export function countBodyLineDiff(
+  prevBody: string | undefined,
+  nextBody: string | undefined,
+): { additions: number; deletions: number } {
+  const normalize = (value: string | undefined): string => {
+    if (!value) return "";
+    return value.endsWith("\n") ? value : `${value}\n`;
+  };
+  const from = normalize(prevBody);
+  const to = normalize(nextBody);
+  if (from === to) return { additions: 0, deletions: 0 };
+  let additions = 0;
+  let deletions = 0;
+  for (const part of diffLines(from, to)) {
+    const lines =
+      part.count ?? (part.value === "" ? 0 : part.value.replace(/\n$/, "").split("\n").length);
+    if (part.added) additions += lines;
+    else if (part.removed) deletions += lines;
+  }
+  return { additions, deletions };
+}
+
+/** Extracts an optional non-empty `verified_by` string from decoded revision frontmatter metadata. */
+export function extractVerifiedBy(meta: Pick<ConceptMeta, "extra">): string | undefined {
+  const raw = meta.extra?.verified_by;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed !== "" ? trimmed : undefined;
 }
 
 /** Reconstructs a revision. undefined: no such revision; null: tombstone. */

@@ -1,5 +1,6 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { ActorPill } from "../components/ActorPill.js";
 import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
@@ -12,12 +13,6 @@ import {
 } from "../lib/format.js";
 import { conceptHref, graphHref, tasksHref } from "../lib/router.js";
 import type { ChangeSummary } from "../lib/types.js";
-
-function historyActorPillClass(actor?: string): string {
-  if (actor?.startsWith("agent:")) return "actor-pill actor-pill-agent";
-  if (actor?.startsWith("human:")) return "actor-pill actor-pill-human";
-  return "actor-pill actor-pill-system";
-}
 
 export interface HistoryPageProps {
   api: ApiClient;
@@ -212,7 +207,7 @@ export function HistoryPage({
             <div class="project-tree-card">
               {changes.map((ch) => {
                 const formatted = formatChangeLabel(ch);
-                const actorLabel = ch.actor ?? "system";
+                const primaryConcept = ch.concepts?.[0];
                 return (
                   <div key={ch.id} class="tree-row" style={{ padding: "12px 16px" }}>
                     <div class="stack" style={{ gap: "4px", minWidth: 0, flex: 1 }}>
@@ -242,12 +237,30 @@ export function HistoryPage({
                         )}
                       </div>
                       <div class="row muted" style={{ fontSize: "12px", gap: "8px" }}>
-                        <span class={historyActorPillClass(ch.actor)}>{actorLabel}</span>
+                        <ActorPill actor={ch.actor} />
                         <span>·</span>
                         <span title={formatTimestamp(ch.at)}>{formatRelativeTimeLong(ch.at)}</span>
                       </div>
                     </div>
                     <div class="row" style={{ gap: "6px", flexShrink: 0 }}>
+                      {primaryConcept && (
+                        <Link
+                          href={conceptHref(
+                            primaryConcept.id,
+                            primaryConcept.version > 1
+                              ? {
+                                  tab: "history",
+                                  from: primaryConcept.version - 1,
+                                  to: primaryConcept.version,
+                                }
+                              : { tab: "history" },
+                          )}
+                          class="btn btn-sm"
+                          title={`View diff for ${primaryConcept.id} v${primaryConcept.version}`}
+                        >
+                          View diff
+                        </Link>
+                      )}
                       <Link href={graphHref({ asOf: ch.id })} class="btn btn-sm">
                         Graph as of
                       </Link>

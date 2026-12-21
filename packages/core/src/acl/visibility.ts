@@ -238,7 +238,7 @@ export interface ClassifiedChange {
   /** True when the change also touched at least one hidden concept or hidden metadata row. */
   hasHidden: boolean;
   /** Visible concepts touched by the change (ordered by concept_id) for mixed-change summaries. */
-  visibleConcepts: { id: string; title?: string }[];
+  visibleConcepts: { id: string; version: number; title?: string }[];
 }
 
 export function summarizeVisibleConcepts(
@@ -379,7 +379,7 @@ export async function classifyChangesForAcl(
     const metas = metaByChange.get(changeId) ?? [];
 
     const seenConcepts = new Set<string>();
-    const visibleConcepts: { id: string; title?: string }[] = [];
+    const visibleConcepts: { id: string; version: number; title?: string }[] = [];
     let touchedAny = false;
     let hasVisibleMeta = false;
     let hasHidden = false;
@@ -404,7 +404,9 @@ export async function classifyChangesForAcl(
           title = decodeMeta(rev.snapshot).title;
         }
         visibleConcepts.push(
-          title !== undefined ? { id: rev.concept_id, title } : { id: rev.concept_id },
+          title !== undefined
+            ? { id: rev.concept_id, version: rev.version, title }
+            : { id: rev.concept_id, version: rev.version },
         );
       } else {
         hasHidden = true;

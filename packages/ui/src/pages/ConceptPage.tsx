@@ -1,14 +1,22 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { ActorPill } from "../components/ActorPill.js";
 import { DiffView } from "../components/DiffView.js";
 import { Link } from "../components/Link.js";
 import { LocalGraphPanel } from "../components/LocalGraphPanel.js";
 import { Markdown } from "../components/Markdown.js";
 import { type BreadcrumbItem, TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import { type ApiClient, formatApiError } from "../lib/api.js";
-import { formatRelativeTime, formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
-import { conceptHref, graphHref, navigateTo, projectHref, tasksHref } from "../lib/router.js";
+import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
+import { formatRelativeTime, formatRelativeTimeLong } from "../lib/format.js";
+import {
+  type ConceptTab,
+  conceptHref,
+  graphHref,
+  navigateTo,
+  projectHref,
+  tasksHref,
+} from "../lib/router.js";
 import {
   formatSaliencePercent,
   formatSalienceValue,
@@ -27,12 +35,16 @@ export interface ConceptPageProps {
   conceptId: string;
   initialEdit?: boolean;
   initialAsOf?: string;
+  initialTab?: ConceptTab;
+  initialFrom?: number;
+  initialTo?: number;
   isDark?: boolean;
   readOnly?: boolean;
   knownConceptIds?: ReadonlySet<string>;
 }
 
 type ConceptMode = "view" | "edit" | "history";
+type DiffDisplayMode = "unified" | "split";
 
 function capitalize(str: string): string {
   return str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
@@ -42,11 +54,30 @@ function formatVersionCount(count: number): string {
   return count === 1 ? "1 version" : `All ${count} versions`;
 }
 
+function resolveInitialMode(
+  readOnly: boolean,
+  initialEdit: boolean,
+  initialTab?: ConceptTab,
+): ConceptMode {
+  if (!readOnly && initialEdit) return "edit";
+  if (initialTab === "history") return "history";
+  return "view";
+}
+
+function replaceUrlSilently(url: string): void {
+  if (typeof window !== "undefined" && window.history?.replaceState) {
+    window.history.replaceState(null, "", url);
+  }
+}
+
 export function ConceptPage({
   api,
   conceptId,
   initialEdit = false,
   initialAsOf,
+  initialTab,
+  initialFrom,
+  initialTo,
   isDark = false,
   readOnly = false,
   knownConceptIds: knownConceptIdsProp,
@@ -59,7 +90,9 @@ export function ConceptPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [mode, setMode] = useState<ConceptMode>(!readOnly && initialEdit ? "edit" : "view");
+  const [mode, setMode] = useState<ConceptMode>(() =>
+    resolveInitialMode(readOnly, initialEdit, initialTab),
+  );
   const [asOf, setAsOf] = useState<string | undefined>(initialAsOf);
 
   // View as of popover
@@ -77,14 +110,32 @@ export function ConceptPage({
   const [editLog, setEditLog] = useState("");
   const [saving, setSaving] = useState(false);
 
-  // History + diff state (also loaded eagerly for right panel!)
+  // History + diff state (loaded eagerly for topbar count & right sidebar)
   const [revisions, setRevisions] = useState<HistoryEntry[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const [diffFrom, setDiffFrom] = useState<number>(1);
-  const [diffTo, setDiffTo] = useState<number>(1);
+  const [selectedVersion, setSelectedVersion] = useState<number>(initialTo ?? 1);
+  const [diffFrom, setDiffFrom] = useState<number>(initialFrom ?? 1);
+  const [diffTo, setDiffTo] = useState<number>(initialTo ?? 1);
+  const [diffMode, setDiffMode] = useState<DiffDisplayMode>("unified");
   const [diffResult, setDiffResult] = useState<DiffOutput | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
+
+  // Inline rollback state (zero modals, zero window.confirm)
+  const [confirmRestoreVersion, setConfirmRestoreVersion] = useState<number | null>(null);
   const [reverting, setReverting] = useState(false);
+  const [restoredNotice, setRestoredNotice] = useState<{
+    fromVersion: number;
+    newVersion: number;
+  } | null>(null);
+  const [conflictState, setConflictState] = useState<{
+    currentVersion?: number;
+  } | null>(null);
+
+  // Responsive viewport detection for Split -> Unified fallback (< 860px)
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia("(max-width: 860px)").matches;
+  });
 
   // Tagging current desk state
   const [showTagForm, setShowTagForm] = useState(false);
@@ -94,6 +145,20 @@ export function ConceptPage({
   // Optional inline local graph preview toggle & backlink expansion
   const [showLocalGraph, setShowLocalGraph] = useState(false);
   const [showAllBacklinks, setShowAllBacklinks] = useState(false);
+
+  const initialFromRef = useRef(initialFrom);
+  const initialToRef = useRef(initialTo);
+  initialFromRef.current = initialFrom;
+  initialToRef.current = initialTo;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 860px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
 
   const syncEditForm = useCallback((c: Concept) => {
     setEditTitle(c.title ?? "");
@@ -135,49 +200,103 @@ export function ConceptPage({
     }
   }, [api, conceptId, asOf, syncEditForm]);
 
-  const loadHistory = useCallback(async () => {
-    setLoadingHistory(true);
-    try {
-      const res = await api.history(conceptId);
-      setRevisions(res.revisions);
-      const latest = res.revisions[0]?.version ?? 1;
-      const prev = res.revisions[1]?.version ?? latest;
-      setDiffFrom(prev);
-      setDiffTo(latest);
-      if (latest > prev) {
+  const loadHistory = useCallback(
+    async (opts?: { preferredFrom?: number; preferredTo?: number; syncUrl?: boolean }) => {
+      setLoadingHistory(true);
+      try {
+        const res = await api.history(conceptId);
+        const revs = res.revisions;
+        setRevisions(revs);
+        const latest = revs[0]?.version ?? 1;
+
+        if (revs.length <= 1) {
+          setSelectedVersion(latest);
+          setDiffFrom(latest);
+          setDiffTo(latest);
+          setDiffResult(null);
+          return;
+        }
+
+        const versionSet = new Set(revs.map((r) => r.version));
+        const reqFrom = opts?.preferredFrom ?? initialFromRef.current;
+        const reqTo = opts?.preferredTo ?? initialToRef.current;
+
+        let targetFrom = revs[1]?.version ?? latest;
+        let targetTo = latest;
+        let nextSelected = latest;
+
+        if (
+          reqFrom !== undefined &&
+          reqTo !== undefined &&
+          versionSet.has(reqFrom) &&
+          versionSet.has(reqTo)
+        ) {
+          targetFrom = reqFrom;
+          targetTo = reqTo;
+          const oldestVersion = revs[revs.length - 1]?.version;
+          nextSelected =
+            reqFrom === oldestVersion && reqTo === latest && revs.length > 2 ? reqFrom : reqTo;
+        } else if (reqTo !== undefined && versionSet.has(reqTo)) {
+          const idx = revs.findIndex((r) => r.version === reqTo);
+          const prev = revs[idx + 1];
+          if (prev) {
+            targetFrom = prev.version;
+            targetTo = reqTo;
+            nextSelected = reqTo;
+          } else {
+            targetFrom = reqTo;
+            targetTo = latest;
+            nextSelected = reqTo;
+          }
+        }
+
+        setSelectedVersion(nextSelected);
+        setDiffFrom(targetFrom);
+        setDiffTo(targetTo);
+        if (opts?.syncUrl) {
+          replaceUrlSilently(
+            conceptHref(conceptId, { tab: "history", from: targetFrom, to: targetTo }),
+          );
+        }
+
         setLoadingDiff(true);
         try {
-          setDiffResult(await api.diff(conceptId, prev, latest));
+          setDiffResult(await api.diff(conceptId, targetFrom, targetTo));
         } finally {
           setLoadingDiff(false);
         }
-      } else {
+      } catch {
+        setRevisions([]);
         setDiffResult(null);
+      } finally {
+        setLoadingHistory(false);
       }
-    } catch {
-      setRevisions([]);
-      setDiffResult(null);
-    } finally {
-      setLoadingHistory(false);
-    }
-  }, [api, conceptId]);
+    },
+    [api, conceptId],
+  );
 
   useEffect(() => {
-    setMode(!readOnly && initialEdit ? "edit" : "view");
+    setMode(resolveInitialMode(readOnly, initialEdit, initialTab));
     setAsOf(initialAsOf);
     setAsOfInput(initialAsOf ?? "");
     setNotice(null);
+    setRestoredNotice(null);
+    setConflictState(null);
+    setConfirmRestoreVersion(null);
     setShowTagForm(false);
     setShowAllBacklinks(false);
-  }, [conceptId, initialEdit, initialAsOf, readOnly]);
+  }, [conceptId, initialEdit, initialAsOf, initialTab, readOnly]);
 
   useEffect(() => {
     void loadConcept();
   }, [loadConcept]);
 
   useEffect(() => {
-    void loadHistory();
-  }, [loadHistory]);
+    void loadHistory({
+      ...(initialFrom !== undefined ? { preferredFrom: initialFrom } : {}),
+      ...(initialTo !== undefined ? { preferredTo: initialTo } : {}),
+    });
+  }, [loadHistory, initialFrom, initialTo]);
 
   // Non-blocking background lookup of concept IDs when wikilinks are present
   useEffect(() => {
@@ -240,6 +359,68 @@ export function ConceptPage({
     return () => window.removeEventListener("keydown", onKey);
   }, [concept, asOf, readOnly]);
 
+  const handleRunDiff = useCallback(
+    async (from: number, to: number, updateUrl = false) => {
+      setDiffFrom(from);
+      setDiffTo(to);
+      if (updateUrl) {
+        replaceUrlSilently(conceptHref(conceptId, { tab: "history", from, to }));
+      }
+      setLoadingDiff(true);
+      setError(null);
+      try {
+        setDiffResult(await api.diff(conceptId, from, to));
+      } catch (err: unknown) {
+        setError(formatApiError(err, { includeCode: true }));
+      } finally {
+        setLoadingDiff(false);
+      }
+    },
+    [api, conceptId],
+  );
+
+  const switchToView = useCallback(() => {
+    setMode("view");
+    setConfirmRestoreVersion(null);
+    setConflictState(null);
+    replaceUrlSilently(conceptHref(conceptId, asOf ? { asOf } : undefined));
+  }, [conceptId, asOf]);
+
+  const switchToHistory = useCallback(
+    (opts?: { from?: number; to?: number; confirmRestore?: number }) => {
+      setAsOf(undefined);
+      setMode("history");
+      setConflictState(null);
+      setConfirmRestoreVersion(opts?.confirmRestore ?? null);
+      const from = opts?.from ?? diffFrom;
+      const to = opts?.to ?? diffTo;
+      if (revisions.length > 1) {
+        replaceUrlSilently(conceptHref(conceptId, { tab: "history", from, to }));
+        if (opts?.from !== undefined && opts?.to !== undefined) {
+          void handleRunDiff(opts.from, opts.to, false);
+        }
+      } else {
+        replaceUrlSilently(conceptHref(conceptId, { tab: "history" }));
+      }
+    },
+    [conceptId, diffFrom, diffTo, revisions.length, handleRunDiff],
+  );
+
+  const handleSelectRevision = useCallback(
+    (version: number) => {
+      setSelectedVersion(version);
+      setConfirmRestoreVersion(null);
+      setConflictState(null);
+      const latest = revisions[0]?.version ?? version;
+      const idx = revisions.findIndex((r) => r.version === version);
+      const prev = idx >= 0 ? revisions[idx + 1] : undefined;
+      const nextFrom = prev ? prev.version : version;
+      const nextTo = prev ? version : latest;
+      void handleRunDiff(nextFrom, nextTo, true);
+    },
+    [revisions, handleRunDiff],
+  );
+
   const handleSave = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!concept) return;
@@ -268,6 +449,7 @@ export function ConceptPage({
           : `Saved v${res.version}.`,
       );
       setMode("view");
+      replaceUrlSilently(conceptHref(conceptId));
       await Promise.all([loadConcept(), loadHistory()]);
     } catch (err: unknown) {
       setError(formatApiError(err, { includeCode: true }));
@@ -299,38 +481,61 @@ export function ConceptPage({
     }
   };
 
-  const handleRunDiff = async (from: number, to: number) => {
-    setDiffFrom(from);
-    setDiffTo(to);
-    setLoadingDiff(true);
-    setError(null);
-    try {
-      setDiffResult(await api.diff(conceptId, from, to));
-    } catch (err: unknown) {
-      setError(formatApiError(err, { includeCode: true }));
-    } finally {
-      setLoadingDiff(false);
-    }
-  };
+  const latestVersion = revisions[0]?.version ?? concept?.version ?? 1;
 
-  const handleRevertVersion = async (version: number) => {
+  const handleConfirmRestore = async (targetVersion: number) => {
     setReverting(true);
     setError(null);
     setNotice(null);
+    setRestoredNotice(null);
+    setConflictState(null);
     try {
-      const res = await api.revert(`${conceptId}@${version}`, `revert ${conceptId} to v${version}`);
-      setNotice(
-        res.change
-          ? `Restored v${version} as change ${res.change}.`
-          : `Concept is already identical to v${version}.`,
+      const res = await api.revert(
+        `${conceptId}@${targetVersion}`,
+        `revert ${conceptId} to v${targetVersion}`,
+        { expected_version: latestVersion },
       );
+      setConfirmRestoreVersion(null);
       setAsOf(undefined);
-      await Promise.all([loadConcept(), loadHistory()]);
+      if (res.change) {
+        const newVersion =
+          res.reverted.find((r) => r.id === conceptId)?.version ?? latestVersion + 1;
+        setRestoredNotice({ fromVersion: targetVersion, newVersion });
+        await Promise.all([
+          loadConcept(),
+          loadHistory({
+            preferredFrom: latestVersion,
+            preferredTo: newVersion,
+            syncUrl: true,
+          }),
+        ]);
+      } else {
+        setNotice(`Concept is already identical to v${targetVersion}.`);
+        await Promise.all([loadConcept(), loadHistory({ syncUrl: mode === "history" })]);
+      }
     } catch (err: unknown) {
-      setError(formatApiError(err, { includeCode: true }));
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.code === "CONFLICT" || err.code === "VERSION_CONFLICT")
+      ) {
+        const rawCurrent = err.details?.current_version;
+        const currentVersion =
+          typeof rawCurrent === "number" && Number.isInteger(rawCurrent) ? rawCurrent : undefined;
+        setConfirmRestoreVersion(null);
+        setConflictState(currentVersion !== undefined ? { currentVersion } : {});
+      } else {
+        setError(formatApiError(err, { includeCode: true }));
+      }
     } finally {
       setReverting(false);
     }
+  };
+
+  const handleReloadAfterConflict = async () => {
+    setConflictState(null);
+    setConfirmRestoreVersion(null);
+    setError(null);
+    await Promise.all([loadConcept(), loadHistory({ syncUrl: mode === "history" })]);
   };
 
   const handleCreateTag = async (e: TargetedEvent<HTMLFormElement>) => {
@@ -395,12 +600,50 @@ export function ConceptPage({
   };
 
   const latestRevision = revisions[0];
-  const prevVersionForRestore =
+  const fromRevision = useMemo(
+    () => revisions.find((r) => r.version === diffFrom),
+    [revisions, diffFrom],
+  );
+  const toRevision = useMemo(
+    () => revisions.find((r) => r.version === diffTo),
+    [revisions, diffTo],
+  );
+
+  // Restore target is the non-current, non-deleted version being inspected:
+  // - Viewing v3 -> v4 (Current): restores v3
+  // - Selecting v2 (comparing v1 -> v2): restores v2
+  // - Selecting v1 (comparing v1 -> v4): restores v1
+  const restoreTargetRevision = useMemo(() => {
+    if (readOnly || revisions.length <= 1) return undefined;
+    const candidate =
+      diffTo !== latestVersion
+        ? revisions.find((r) => r.version === diffTo)
+        : diffFrom !== latestVersion
+          ? revisions.find((r) => r.version === diffFrom)
+          : undefined;
+    if (!candidate || candidate.deleted || candidate.version === latestVersion) {
+      return undefined;
+    }
+    return candidate;
+  }, [readOnly, revisions, diffFrom, diffTo, latestVersion]);
+
+  const confirmTargetRevision = useMemo(
+    () =>
+      confirmRestoreVersion !== null
+        ? revisions.find((r) => r.version === confirmRestoreVersion)
+        : undefined,
+    [confirmRestoreVersion, revisions],
+  );
+
+  const prevVersionForSidebarRestore =
     diffFrom < (concept?.version ?? 0)
       ? diffFrom
       : revisions.find((r) => !r.deleted && r.version < (concept?.version ?? 0))?.version;
 
-  const topbarActions = concept ? (
+  const effectiveDiffMode: DiffDisplayMode = isMobileViewport ? "unified" : diffMode;
+  const revisionCount = revisions.length || concept?.version || 1;
+
+  const secondaryActions = concept ? (
     <>
       {!readOnly && concept.status === "draft" && !asOf && (
         <button
@@ -484,16 +727,58 @@ export function ConceptPage({
         )}
       </div>
 
-      {!readOnly && !asOf && (
+      <div class="segmented concept-mode-tabs" role="tablist" aria-label="Page mode">
         <button
           type="button"
-          class={mode === "edit" ? "btn" : "btn btn-primary"}
-          onClick={() => setMode((prev) => (prev === "edit" ? "view" : "edit"))}
+          role="tab"
+          aria-selected={mode === "view"}
+          class={`segmented-item${mode === "view" ? " active" : ""}`}
+          data-testid="concept-tab-view"
+          onClick={switchToView}
         >
-          {mode === "edit" ? "Cancel edit" : "Edit"}
+          View
         </button>
-      )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "history"}
+          class={`segmented-item${mode === "history" ? " active" : ""}`}
+          data-testid="concept-tab-history"
+          onClick={() => switchToHistory()}
+        >
+          History <span class="seg-count">({revisionCount})</span>
+        </button>
+      </div>
     </>
+  ) : undefined;
+
+  const editAction =
+    concept && !readOnly && !asOf ? (
+      <button
+        type="button"
+        class={mode === "edit" ? "btn" : "btn btn-primary"}
+        onClick={() => {
+          if (mode === "edit") {
+            switchToView();
+          } else {
+            setMode("edit");
+            replaceUrlSilently(conceptHref(conceptId, { edit: true }));
+          }
+        }}
+      >
+        {mode === "edit" ? "Cancel edit" : "Edit"}
+      </button>
+    ) : undefined;
+
+  const topbarActions = concept ? (
+    isMobileViewport ? (
+      editAction
+    ) : (
+      <>
+        {secondaryActions}
+        {editAction}
+      </>
+    )
   ) : undefined;
 
   if (loading) {
@@ -523,14 +808,29 @@ export function ConceptPage({
   }
 
   const extraEntries = Object.entries(concept.extra);
+  const fromActorLabel = fromRevision?.actor ?? "system";
+  const toActorLabel = toRevision?.actor ?? "system";
 
   return (
     <div class="page-body-flush">
       <TopBar breadcrumbs={breadcrumbs} actions={topbarActions} />
+      {isMobileViewport && (
+        <div class="concept-mobile-actions" data-testid="concept-mobile-actions">
+          {secondaryActions}
+        </div>
+      )}
 
-      <div class="concept-page-wrap">
+      <div
+        class={
+          mode === "history" ? "concept-page-wrap concept-page-wrap-history" : "concept-page-wrap"
+        }
+      >
         {/* Main left column: reading view, edit form, or full history */}
-        <div class="concept-main-col">
+        <div
+          class={
+            mode === "history" ? "concept-main-col concept-main-col-history" : "concept-main-col"
+          }
+        >
           <div class={mode === "view" ? "concept-reading-measure" : ""}>
             {asOf && (
               <div class="banner banner-warn space-between" style={{ marginBottom: "16px" }}>
@@ -567,7 +867,7 @@ export function ConceptPage({
                     {concept.author && (
                       <>
                         {" "}
-                        by <span class="mono">{concept.author}</span>
+                        by <ActorPill actor={concept.author} />
                       </>
                     )}
                     , {formatRelativeTimeLong(concept.updated_at)}
@@ -714,7 +1014,7 @@ export function ConceptPage({
                     class="btn"
                     onClick={() => {
                       syncEditForm(concept);
-                      setMode("view");
+                      switchToView();
                     }}
                   >
                     Cancel
@@ -724,115 +1024,276 @@ export function ConceptPage({
             )}
 
             {mode === "history" && (
-              <div class="stack" style={{ gap: "16px" }}>
-                <div class="space-between">
-                  <h2 style={{ margin: 0, fontSize: "18px" }}>
-                    {formatVersionCount(revisions.length)} of <span class="mono">{concept.id}</span>
-                  </h2>
-                  <button type="button" class="btn btn-sm" onClick={() => setMode("view")}>
-                    ← Back to concept
-                  </button>
+              <div class="okf-history-shell" data-testid="concept-history-view">
+                <div class="okf-history-page-head">
+                  <div>
+                    <h1 class="okf-history-title">{concept.title ?? concept.id}</h1>
+                    <p class="okf-history-sub">
+                      Compare OKF revisions across agents and humans. Restoring creates a new
+                      revision — history is append-only.
+                    </p>
+                  </div>
                 </div>
 
+                {restoredNotice && (
+                  <div class="okf-notice-bar" role="status" data-testid="restore-success-banner">
+                    <span>
+                      Restored v{restoredNotice.fromVersion} as v{restoredNotice.newVersion} ·{" "}
+                      <button type="button" class="okf-notice-link" onClick={switchToView}>
+                        View current page
+                      </button>
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      aria-label="Dismiss notice"
+                      onClick={() => setRestoredNotice(null)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {conflictState && (
+                  <div class="okf-conflict-bar" role="alert" data-testid="restore-conflict-banner">
+                    <span>
+                      This page changed while you were viewing it
+                      {conflictState.currentVersion !== undefined
+                        ? ` (now v${conflictState.currentVersion})`
+                        : ""}
+                      . Reload history to review before restoring.
+                    </span>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onClick={() => void handleReloadAfterConflict()}
+                    >
+                      Reload history
+                    </button>
+                  </div>
+                )}
+
                 {loadingHistory ? (
-                  <div class="muted ld-loading-state">
+                  <div class="card muted ld-loading-state">
                     <TurningPages mode="loop" size={24} />
                     <span>Loading revision history...</span>
                   </div>
+                ) : revisions.length <= 1 ? (
+                  <div class="okf-single-rev-card" data-testid="single-revision-empty">
+                    <div class="okf-single-rev-msg">
+                      Only 1 revision exists — future edits will appear here.
+                    </div>
+                    {revisions[0] && (
+                      <div class="okf-single-rev-meta">
+                        <span class="mono">v{revisions[0].version}</span>
+                        <ActorPill actor={revisions[0].actor} />
+                        <span class="muted">{formatRelativeTimeLong(revisions[0].at)}</span>
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <>
-                    {revisions.length > 1 && (
-                      <div class="row">
-                        <label class="row" style={{ fontSize: "12.5px" }}>
-                          <span>Compare</span>
-                          <select
-                            class="select"
-                            style={{ width: "auto" }}
-                            value={diffFrom}
-                            onChange={(e) =>
-                              void handleRunDiff(Number(e.currentTarget.value), diffTo)
-                            }
-                          >
-                            {revisions.map((r) => (
-                              <option key={r.version} value={r.version}>
-                                v{r.version} ({r.change})
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                        <span>→</span>
-                        <select
-                          class="select"
-                          style={{ width: "auto" }}
-                          value={diffTo}
-                          onChange={(e) =>
-                            void handleRunDiff(diffFrom, Number(e.currentTarget.value))
-                          }
-                        >
-                          {revisions.map((r) => (
+                    {/* Mobile revision picker (< 860px) */}
+                    <div class="okf-mobile-picker">
+                      <label class="okf-mobile-picker-label" for="mobile-rev-select">
+                        Revision
+                      </label>
+                      <select
+                        id="mobile-rev-select"
+                        class="okf-mobile-select"
+                        aria-label="Select revision"
+                        value={selectedVersion}
+                        onChange={(e) => handleSelectRevision(Number(e.currentTarget.value))}
+                      >
+                        {revisions.map((r) => {
+                          const isCurrent = r.version === latestVersion;
+                          return (
                             <option key={r.version} value={r.version}>
-                              v{r.version} ({r.change})
+                              v{r.version}
+                              {isCurrent ? " (Current)" : ""} · {r.actor ?? "system"} ·{" "}
+                              {formatRelativeTime(r.at)}
                             </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
+                          );
+                        })}
+                      </select>
+                    </div>
 
-                    {loadingDiff && (
-                      <div class="muted ld-loading-state">
-                        <TurningPages mode="loop" size={24} />
-                        <span>Computing diff...</span>
-                      </div>
-                    )}
-                    {diffResult && !loadingDiff && <DiffView diff={diffResult} />}
+                    <div class="okf-history-grid">
+                      {/* Left rail: REVISIONS (N) */}
+                      <section class="okf-rev-rail" aria-label="Revisions">
+                        <div class="okf-rev-rail-head">
+                          <span>Revisions</span>
+                          <span class="mono">({revisions.length})</span>
+                        </div>
+                        <div class="okf-rev-list">
+                          {revisions.map((rev) => {
+                            const isCurrent = rev.version === latestVersion;
+                            const isSelected = rev.version === selectedVersion;
+                            const hasLineStats =
+                              rev.additions !== undefined || rev.deletions !== undefined;
+                            return (
+                              <button
+                                key={rev.version}
+                                type="button"
+                                class={`okf-rev-item${isSelected ? " active" : ""}`}
+                                data-testid={`rev-item-v${rev.version}`}
+                                onClick={() => handleSelectRevision(rev.version)}
+                              >
+                                <div class="okf-rev-top">
+                                  <div class="okf-rev-ver-group">
+                                    <span class="okf-rev-ver">v{rev.version}</span>
+                                    {isCurrent && (
+                                      <span class="okf-pill okf-pill-current">Current</span>
+                                    )}
+                                    {rev.verified_by && (
+                                      <span
+                                        class="okf-pill okf-pill-verified"
+                                        title={`Verified by ${rev.verified_by}`}
+                                      >
+                                        Verified
+                                      </span>
+                                    )}
+                                    {rev.deleted && <span class="badge badge-danger">deleted</span>}
+                                  </div>
+                                  {hasLineStats && (
+                                    <span class="okf-rev-stats">
+                                      <span class="okf-stat-add">+{rev.additions ?? 0}</span>
+                                      <span class="okf-stat-del">−{rev.deletions ?? 0}</span>
+                                    </span>
+                                  )}
+                                </div>
+                                <div class="okf-rev-msg">{rev.message || rev.kind}</div>
+                                <div class="okf-rev-meta">
+                                  <ActorPill actor={rev.actor} />
+                                  <span>{formatRelativeTime(rev.at)}</span>
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
 
-                    <div class="card" style={{ padding: "4px 14px" }}>
-                      {revisions.map((rev) => (
-                        <div key={rev.version} class="list-item">
-                          <div class="space-between">
-                            <div class="row">
-                              <strong class="mono">v{rev.version}</strong>
-                              <span class="badge badge-neutral mono">{rev.change}</span>
-                              <span class="badge badge-neutral">{rev.kind}</span>
-                              {rev.deleted ? (
-                                <span class="badge badge-danger">deleted</span>
-                              ) : (
-                                rev.status && (
-                                  <span class={`badge badge-${rev.status}`}>{rev.status}</span>
-                                )
-                              )}
-                            </div>
-                            <div class="row">
-                              {rev.version > 1 && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  onClick={() => void handleRunDiff(rev.version - 1, rev.version)}
-                                >
-                                  Diff
-                                </button>
-                              )}
-                              {!readOnly && !rev.deleted && rev.version !== concept.version && (
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  disabled={reverting}
-                                  onClick={() => void handleRevertVersion(rev.version)}
-                                >
-                                  Restore v{rev.version}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <div class="space-between muted" style={{ fontSize: "12px" }}>
-                            <span>
-                              <span class="mono">{rev.actor ?? "system"}</span>
-                              {rev.message ? ` — ${rev.message}` : ""}
+                      {/* Right pane: Diff card */}
+                      <section class="okf-diff-card" aria-label="Revision diff">
+                        <div class="okf-diff-head">
+                          <div class="okf-diff-head-info">
+                            <span class="okf-diff-compare-label">
+                              {isMobileViewport
+                                ? `Comparing v${diffFrom} (${fromActorLabel}) → v${diffTo}`
+                                : `Comparing v${diffFrom} → v${diffTo}`}
                             </span>
-                            <span>{formatTimestamp(rev.at)}</span>
+                            <span class="okf-diff-authors">
+                              <ActorPill actor={fromRevision?.actor} />
+                              <span class="okf-diff-arrow" aria-hidden="true">
+                                →
+                              </span>
+                              <ActorPill actor={toRevision?.actor} />
+                            </span>
+                          </div>
+                          <div class="okf-diff-head-actions">
+                            <div
+                              class="segmented okf-diff-mode-toggle"
+                              role="tablist"
+                              aria-label="Diff view mode"
+                            >
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={effectiveDiffMode === "unified"}
+                                class={`segmented-item${effectiveDiffMode === "unified" ? " active" : ""}`}
+                                onClick={() => setDiffMode("unified")}
+                              >
+                                Unified
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={effectiveDiffMode === "split"}
+                                class={`segmented-item${effectiveDiffMode === "split" ? " active" : ""}`}
+                                onClick={() => setDiffMode("split")}
+                              >
+                                Split
+                              </button>
+                            </div>
+                            {restoreTargetRevision && (
+                              <button
+                                type="button"
+                                class="btn"
+                                data-testid="open-restore-btn"
+                                disabled={reverting}
+                                onClick={() => {
+                                  setConflictState(null);
+                                  setConfirmRestoreVersion((prev) =>
+                                    prev === restoreTargetRevision.version
+                                      ? null
+                                      : restoreTargetRevision.version,
+                                  );
+                                }}
+                              >
+                                Restore v{restoreTargetRevision.version}
+                              </button>
+                            )}
                           </div>
                         </div>
-                      ))}
+
+                        {/* Inline 1-line rollback confirmation bar (0 modals, 0 window.confirm) */}
+                        {confirmTargetRevision && !readOnly && (
+                          <section
+                            class="restore-bar"
+                            aria-label="Confirm restore"
+                            data-testid="restore-confirm-bar"
+                          >
+                            <div class="restore-bar-text">
+                              <strong>Restore v{confirmTargetRevision.version}</strong> from{" "}
+                              <span class="mono">{confirmTargetRevision.actor ?? "system"}</span>?{" "}
+                              <span class="restore-bar-sub">
+                                Creates a new revision v{latestVersion + 1} (nothing is permanently
+                                deleted).
+                              </span>
+                            </div>
+                            <div class="restore-bar-actions">
+                              <button
+                                type="button"
+                                class="btn btn-ghost"
+                                disabled={reverting}
+                                onClick={() => setConfirmRestoreVersion(null)}
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                class="btn btn-primary"
+                                data-testid="confirm-restore-btn"
+                                disabled={reverting}
+                                onClick={() =>
+                                  void handleConfirmRestore(confirmTargetRevision.version)
+                                }
+                              >
+                                {reverting
+                                  ? "Restoring..."
+                                  : `Restore v${confirmTargetRevision.version}`}
+                              </button>
+                            </div>
+                          </section>
+                        )}
+
+                        {loadingDiff ? (
+                          <div class="diff-empty-state ld-loading-state">
+                            <TurningPages mode="loop" size={22} />
+                            <span>Computing diff...</span>
+                          </div>
+                        ) : diffResult ? (
+                          <DiffView
+                            diff={diffResult}
+                            mode={effectiveDiffMode}
+                            hideHeader
+                            leftLabel={`v${diffFrom} · ${fromActorLabel}`}
+                            rightLabel={`v${diffTo} · ${toActorLabel}`}
+                          />
+                        ) : (
+                          <div class="diff-empty-state">Select a revision to inspect changes.</div>
+                        )}
+                      </section>
                     </div>
                   </>
                 )}
@@ -841,336 +1302,351 @@ export function ConceptPage({
           </div>
         </div>
 
-        {/* Right sidebar (~320px): Properties, Linked from, History, Diff, Actions */}
-        <aside class="concept-side-col">
-          {/* Properties */}
-          <section class="concept-side-section">
-            <div class="concept-side-heading">
-              <span>Properties</span>
-            </div>
-            <div class="prop-list">
-              <div class="prop-row">
-                <span class="prop-key">Type</span>
-                <span class="prop-val">{concept.type}</span>
-              </div>
-              {concept.author && (
-                <div class="prop-row">
-                  <span class="prop-key">Author</span>
-                  <span class="prop-val mono">{concept.author}</span>
-                </div>
-              )}
-              {graphNode && (
-                <>
-                  <div class="prop-row">
-                    <span class="prop-key">Reads</span>
-                    <span class="prop-val">{graphNode.reads}</span>
-                  </div>
-                  {shouldShowSalienceBar(graphData, graphNode) && (
-                    <div class="prop-row">
-                      <span class="prop-key">Salience</span>
-                      <span class="salience-bar-row">
-                        <span class="salience-track">
-                          <span
-                            class="salience-fill"
-                            style={{
-                              width: formatSaliencePercent(graphNode.salience),
-                            }}
-                          />
-                        </span>
-                        <span class="mono" style={{ fontSize: "12px" }}>
-                          {formatSalienceValue(graphNode.salience)}
-                        </span>
-                      </span>
-                    </div>
-                  )}
-                </>
-              )}
-              {concept.resource && (
-                <div class="prop-row">
-                  <span class="prop-key">Resource</span>
-                  <span class="prop-val mono">{concept.resource}</span>
-                </div>
-              )}
-              {concept.timestamp && (
-                <div class="prop-row">
-                  <span class="prop-key">Timestamp</span>
-                  <span class="prop-val mono">{concept.timestamp}</span>
-                </div>
-              )}
-              {extraEntries.map(([key, value]) => (
-                <div key={key} class="prop-row">
-                  <span class="prop-key mono">{key}</span>
-                  <span class="prop-val mono">
-                    {typeof value === "string" ? value : JSON.stringify(value)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {concept.task && (
-              <div
-                class="prop-list"
-                style={{ borderTop: "1px solid var(--border)", paddingTop: "10px" }}
-              >
-                <div class="prop-row">
-                  <span class="prop-key">Task state</span>
-                  <span class="prop-val">{concept.task.state}</span>
-                </div>
-                <div class="prop-row">
-                  <span class="prop-key">Assignee</span>
-                  <span class="prop-val mono">{concept.task.assignee ?? "anyone"}</span>
-                </div>
-                {concept.task.project && (
-                  <div class="prop-row">
-                    <span class="prop-key">Project</span>
-                    <Link href={projectHref(concept.task.project)} class="prop-val mono">
-                      {concept.task.project}
-                    </Link>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {concept.project && (
-              <div
-                class="prop-list"
-                style={{ borderTop: "1px solid var(--border)", paddingTop: "10px" }}
-              >
-                <div class="prop-row">
-                  <span class="prop-key">Project</span>
-                  <span class="prop-val">{concept.project.state}</span>
-                </div>
-                <div class="prop-row">
-                  <span class="prop-key">Kinds</span>
-                  <span class="prop-val mono">{concept.project.kinds.join(" → ")}</span>
-                </div>
-              </div>
-            )}
-          </section>
-
-          {/* Backlinks: Linked from N */}
-          <section class="concept-side-section">
-            <div class="concept-side-heading">
-              <span>Linked from {concept.backlinks?.length ?? 0}</span>
-              <Link href={graphHref({ center: concept.id, depth: 2 })} style={{ fontSize: "12px" }}>
-                Graph →
-              </Link>
-            </div>
-            {concept.backlinks && concept.backlinks.length > 0 ? (
-              <div class="stack" style={{ gap: "4px" }}>
-                {(showAllBacklinks ? concept.backlinks : concept.backlinks.slice(0, 5)).map(
-                  (id) => {
-                    const weight = backlinkWeights.get(id);
-                    const rightLabel = id.startsWith("tasks/")
-                      ? "task"
-                      : weight !== undefined
-                        ? weight.toFixed(1)
-                        : "";
-                    return (
-                      <div key={id} class="backlink-row">
-                        <Link
-                          href={conceptHref(id)}
-                          class="mono"
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {id}
-                        </Link>
-                        {rightLabel && <span class="backlink-weight">{rightLabel}</span>}
-                      </div>
-                    );
-                  },
-                )}
-                {concept.backlinks.length > 5 && (
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    style={{
-                      padding: "1px 0",
-                      fontSize: "11.5px",
-                      color: "var(--accent-link)",
-                      justifyContent: "flex-start",
-                    }}
-                    onClick={() => setShowAllBacklinks((v) => !v)}
-                  >
-                    {showAllBacklinks
-                      ? "Show fewer"
-                      : `Show all ${concept.backlinks.length} backlinks`}
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div class="muted" style={{ fontSize: "12px" }}>
-                No concepts link here yet.
-              </div>
-            )}
-
-            <div class="space-between" style={{ fontSize: "12px", alignItems: "flex-start" }}>
-              {concept.links.length > 0 ? (
-                <details style={{ fontSize: "12px", minWidth: 0 }}>
-                  <summary class="muted" style={{ cursor: "pointer" }}>
-                    Outbound ({concept.links.length})
-                  </summary>
-                  <div class="stack" style={{ gap: "4px", marginTop: "6px" }}>
-                    {concept.links.map((id) => (
-                      <Link key={id} href={conceptHref(id)} class="mono">
-                        {id}
-                      </Link>
-                    ))}
-                  </div>
-                </details>
-              ) : (
-                <span />
-              )}
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                style={{ padding: "0", fontSize: "12px" }}
-                onClick={() => setShowLocalGraph((v) => !v)}
-              >
-                {showLocalGraph ? "Hide mini graph" : "Mini graph"}
-              </button>
-            </div>
-            {showLocalGraph && (
-              <div>
-                <LocalGraphPanel
-                  api={api}
-                  conceptId={concept.id}
-                  isDark={isDark}
-                  onNavigate={(id) => navigateTo(conceptHref(id))}
-                />
-              </div>
-            )}
-          </section>
-
-          {/* History card list */}
-          <section class="concept-side-section">
-            <div class="concept-side-heading">
-              <span>History</span>
-              <button
-                type="button"
-                class="btn btn-ghost btn-sm"
-                style={{ padding: 0, fontSize: "12px", color: "var(--accent-link)" }}
-                onClick={() => setMode((prev) => (prev === "history" ? "view" : "history"))}
-              >
-                {formatVersionCount(revisions.length || concept.version)}
-              </button>
-            </div>
-
-            {revisions.length > 0 ? (
-              <div class="history-card-list">
-                {revisions.slice(0, 3).map((rev) => {
-                  const isCurrent = rev.version === diffTo;
-                  return (
-                    <button
-                      key={rev.version}
-                      type="button"
-                      class={`history-card-item${isCurrent ? " active" : ""}`}
-                      onClick={() => {
-                        if (rev.version > 1) {
-                          void handleRunDiff(rev.version - 1, rev.version);
-                        }
-                      }}
-                    >
-                      <span class="history-ver">v{rev.version}</span>
-                      <span>
-                        <div class="history-msg">{rev.message || rev.kind}</div>
-                        <div class="history-sub">
-                          {rev.actor ?? "system"} · {rev.change} · {formatRelativeTime(rev.at)}
-                        </div>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div class="muted" style={{ fontSize: "12px" }}>
-                v{concept.version}
-              </div>
-            )}
-          </section>
-
-          {/* Compact Diff + Restore / Tag actions */}
-          {diffResult && (
+        {/* Right sidebar (~320px): Properties, Linked from, History, Diff, Actions (shown in View/Edit) */}
+        {mode !== "history" && (
+          <aside class="concept-side-col">
+            {/* Properties */}
             <section class="concept-side-section">
               <div class="concept-side-heading">
-                <span>
-                  Diff v{diffResult.from} → v{diffResult.to}
-                </span>
+                <span>Properties</span>
               </div>
-              <DiffView
-                diff={diffResult}
-                compact
-                maxLines={4}
-                onShowFullDiff={() => setMode("history")}
-              />
-            </section>
-          )}
+              <div class="prop-list">
+                <div class="prop-row">
+                  <span class="prop-key">Type</span>
+                  <span class="prop-val">{concept.type}</span>
+                </div>
+                {concept.author && (
+                  <div class="prop-row">
+                    <span class="prop-key">Author</span>
+                    <span class="prop-val">
+                      <ActorPill actor={concept.author} />
+                    </span>
+                  </div>
+                )}
+                {graphNode && (
+                  <>
+                    <div class="prop-row">
+                      <span class="prop-key">Reads</span>
+                      <span class="prop-val">{graphNode.reads}</span>
+                    </div>
+                    {shouldShowSalienceBar(graphData, graphNode) && (
+                      <div class="prop-row">
+                        <span class="prop-key">Salience</span>
+                        <span class="salience-bar-row">
+                          <span class="salience-track">
+                            <span
+                              class="salience-fill"
+                              style={{
+                                width: formatSaliencePercent(graphNode.salience),
+                              }}
+                            />
+                          </span>
+                          <span class="mono" style={{ fontSize: "12px" }}>
+                            {formatSalienceValue(graphNode.salience)}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                  </>
+                )}
+                {concept.resource && (
+                  <div class="prop-row">
+                    <span class="prop-key">Resource</span>
+                    <span class="prop-val mono">{concept.resource}</span>
+                  </div>
+                )}
+                {concept.timestamp && (
+                  <div class="prop-row">
+                    <span class="prop-key">Timestamp</span>
+                    <span class="prop-val mono">{concept.timestamp}</span>
+                  </div>
+                )}
+                {extraEntries.map(([key, value]) => (
+                  <div key={key} class="prop-row">
+                    <span class="prop-key mono">{key}</span>
+                    <span class="prop-val mono">
+                      {typeof value === "string" ? value : JSON.stringify(value)}
+                    </span>
+                  </div>
+                ))}
+              </div>
 
-          {!readOnly && (
-            <div class="stack" style={{ gap: "8px" }}>
-              <div class="row">
-                {prevVersionForRestore !== undefined && !asOf && (
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    disabled={reverting}
-                    onClick={() => void handleRevertVersion(prevVersionForRestore)}
-                  >
-                    {reverting ? "Restoring..." : `Restore v${prevVersionForRestore}`}
-                  </button>
+              {concept.task && (
+                <div
+                  class="prop-list"
+                  style={{ borderTop: "1px solid var(--border)", paddingTop: "10px" }}
+                >
+                  <div class="prop-row">
+                    <span class="prop-key">Task state</span>
+                    <span class="prop-val">{concept.task.state}</span>
+                  </div>
+                  <div class="prop-row">
+                    <span class="prop-key">Assignee</span>
+                    <span class="prop-val mono">{concept.task.assignee ?? "anyone"}</span>
+                  </div>
+                  {concept.task.project && (
+                    <div class="prop-row">
+                      <span class="prop-key">Project</span>
+                      <Link href={projectHref(concept.task.project)} class="prop-val mono">
+                        {concept.task.project}
+                      </Link>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {concept.project && (
+                <div
+                  class="prop-list"
+                  style={{ borderTop: "1px solid var(--border)", paddingTop: "10px" }}
+                >
+                  <div class="prop-row">
+                    <span class="prop-key">Project</span>
+                    <span class="prop-val">{concept.project.state}</span>
+                  </div>
+                  <div class="prop-row">
+                    <span class="prop-key">Kinds</span>
+                    <span class="prop-val mono">{concept.project.kinds.join(" → ")}</span>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Backlinks: Linked from N */}
+            <section class="concept-side-section">
+              <div class="concept-side-heading">
+                <span>Linked from {concept.backlinks?.length ?? 0}</span>
+                <Link
+                  href={graphHref({ center: concept.id, depth: 2 })}
+                  style={{ fontSize: "12px" }}
+                >
+                  Graph →
+                </Link>
+              </div>
+              {concept.backlinks && concept.backlinks.length > 0 ? (
+                <div class="stack" style={{ gap: "4px" }}>
+                  {(showAllBacklinks ? concept.backlinks : concept.backlinks.slice(0, 5)).map(
+                    (id) => {
+                      const weight = backlinkWeights.get(id);
+                      const rightLabel = id.startsWith("tasks/")
+                        ? "task"
+                        : weight !== undefined
+                          ? weight.toFixed(1)
+                          : "";
+                      return (
+                        <div key={id} class="backlink-row">
+                          <Link
+                            href={conceptHref(id)}
+                            class="mono"
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {id}
+                          </Link>
+                          {rightLabel && <span class="backlink-weight">{rightLabel}</span>}
+                        </div>
+                      );
+                    },
+                  )}
+                  {concept.backlinks.length > 5 && (
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      style={{
+                        padding: "1px 0",
+                        fontSize: "11.5px",
+                        color: "var(--accent-link)",
+                        justifyContent: "flex-start",
+                      }}
+                      onClick={() => setShowAllBacklinks((v) => !v)}
+                    >
+                      {showAllBacklinks
+                        ? "Show fewer"
+                        : `Show all ${concept.backlinks.length} backlinks`}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div class="muted" style={{ fontSize: "12px" }}>
+                  No concepts link here yet.
+                </div>
+              )}
+
+              <div class="space-between" style={{ fontSize: "12px", alignItems: "flex-start" }}>
+                {concept.links.length > 0 ? (
+                  <details style={{ fontSize: "12px", minWidth: 0 }}>
+                    <summary class="muted" style={{ cursor: "pointer" }}>
+                      Outbound ({concept.links.length})
+                    </summary>
+                    <div class="stack" style={{ gap: "4px", marginTop: "6px" }}>
+                      {concept.links.map((id) => (
+                        <Link key={id} href={conceptHref(id)} class="mono">
+                          {id}
+                        </Link>
+                      ))}
+                    </div>
+                  </details>
+                ) : (
+                  <span />
                 )}
                 <button
                   type="button"
-                  class="btn btn-sm"
-                  disabled={Boolean(asOf)}
-                  title={
-                    asOf
-                      ? "Tags apply to the current desk state (return to latest first)"
-                      : "Tag the current desk state"
-                  }
-                  onClick={() => setShowTagForm((v) => !v)}
+                  class="btn btn-ghost btn-sm"
+                  style={{ padding: "0", fontSize: "12px" }}
+                  onClick={() => setShowLocalGraph((v) => !v)}
                 >
-                  Tag current state
+                  {showLocalGraph ? "Hide mini graph" : "Mini graph"}
+                </button>
+              </div>
+              {showLocalGraph && (
+                <div>
+                  <LocalGraphPanel
+                    api={api}
+                    conceptId={concept.id}
+                    isDark={isDark}
+                    onNavigate={(id) => navigateTo(conceptHref(id))}
+                  />
+                </div>
+              )}
+            </section>
+
+            {/* History card list */}
+            <section class="concept-side-section">
+              <div class="concept-side-heading">
+                <span>History</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  style={{ padding: 0, fontSize: "12px", color: "var(--accent-link)" }}
+                  onClick={() => switchToHistory()}
+                >
+                  {formatVersionCount(revisionCount)}
                 </button>
               </div>
 
-              {showTagForm && !asOf && (
-                <form
-                  class="card stack"
-                  style={{ padding: "10px", gap: "8px" }}
-                  onSubmit={handleCreateTag}
-                >
-                  <div class="muted" style={{ fontSize: "11.5px" }}>
-                    Tags the current desk state
-                    {latestRevision ? ` (${latestRevision.change})` : ""}.
-                  </div>
-                  <div class="row" style={{ flexWrap: "nowrap" }}>
-                    <input
-                      class="input mono"
-                      style={{ fontSize: "12px", padding: "5px 8px" }}
-                      placeholder="e.g. before-q2"
-                      aria-label="Tag name"
-                      value={tagName}
-                      onInput={(e) => setTagName(e.currentTarget.value)}
-                      required
-                    />
-                    <button
-                      type="submit"
-                      class="btn btn-primary btn-sm"
-                      disabled={tagging || tagName.trim() === ""}
-                    >
-                      {tagging ? "..." : "Tag"}
-                    </button>
-                  </div>
-                </form>
+              {revisions.length > 0 ? (
+                <div class="history-card-list">
+                  {revisions.slice(0, 3).map((rev, idx) => {
+                    const isCurrent = rev.version === diffTo;
+                    const prevRev = revisions[idx + 1];
+                    return (
+                      <button
+                        key={rev.version}
+                        type="button"
+                        class={`history-card-item${isCurrent ? " active" : ""}`}
+                        onClick={() => {
+                          if (prevRev) {
+                            void handleRunDiff(prevRev.version, rev.version);
+                          }
+                        }}
+                      >
+                        <span class="history-ver">v{rev.version}</span>
+                        <span class="history-card-body">
+                          <div class="history-msg">{rev.message || rev.kind}</div>
+                          <div class="history-sub history-sub-pills">
+                            <ActorPill actor={rev.actor} />
+                            <span>{formatRelativeTime(rev.at)}</span>
+                          </div>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div class="muted" style={{ fontSize: "12px" }}>
+                  v{concept.version}
+                </div>
               )}
-            </div>
-          )}
-        </aside>
+            </section>
+
+            {/* Compact Diff + Restore / Tag actions */}
+            {diffResult && (
+              <section class="concept-side-section">
+                <div class="concept-side-heading">
+                  <span>
+                    Diff v{diffResult.from} → v{diffResult.to}
+                  </span>
+                </div>
+                <DiffView
+                  diff={diffResult}
+                  compact
+                  maxLines={4}
+                  onShowFullDiff={() => switchToHistory()}
+                />
+              </section>
+            )}
+
+            {!readOnly && (
+              <div class="stack" style={{ gap: "8px" }}>
+                <div class="row">
+                  {prevVersionForSidebarRestore !== undefined && !asOf && (
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={reverting}
+                      onClick={() =>
+                        switchToHistory({
+                          from: prevVersionForSidebarRestore,
+                          to: latestVersion,
+                          confirmRestore: prevVersionForSidebarRestore,
+                        })
+                      }
+                    >
+                      Restore v{prevVersionForSidebarRestore}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={Boolean(asOf)}
+                    title={
+                      asOf
+                        ? "Tags apply to the current desk state (return to latest first)"
+                        : "Tag the current desk state"
+                    }
+                    onClick={() => setShowTagForm((v) => !v)}
+                  >
+                    Tag current state
+                  </button>
+                </div>
+
+                {showTagForm && !asOf && (
+                  <form
+                    class="card stack"
+                    style={{ padding: "10px", gap: "8px" }}
+                    onSubmit={handleCreateTag}
+                  >
+                    <div class="muted" style={{ fontSize: "11.5px" }}>
+                      Tags the current desk state
+                      {latestRevision ? ` (${latestRevision.change})` : ""}.
+                    </div>
+                    <div class="row" style={{ flexWrap: "nowrap" }}>
+                      <input
+                        class="input mono"
+                        style={{ fontSize: "12px", padding: "5px 8px" }}
+                        placeholder="e.g. before-q2"
+                        aria-label="Tag name"
+                        value={tagName}
+                        onInput={(e) => setTagName(e.currentTarget.value)}
+                        required
+                      />
+                      <button
+                        type="submit"
+                        class="btn btn-primary btn-sm"
+                        disabled={tagging || tagName.trim() === ""}
+                      >
+                        {tagging ? "..." : "Tag"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+          </aside>
+        )}
       </div>
     </div>
   );

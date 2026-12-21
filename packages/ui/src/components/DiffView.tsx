@@ -1,11 +1,26 @@
 import type { PhrasingContent, Root, RootContent } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { ComponentChildren } from "preact";
-import type { DiffOutput } from "../lib/types.js";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import {
+  buildSplitDisplayItems,
+  collapseUnchangedContext,
+  type ParsedDiffLine,
+  parseUnifiedPatch,
+} from "../lib/diff.js";
+import type { DiffOutput, FieldChange } from "../lib/types.js";
 
 export interface DiffViewProps {
   diff: DiffOutput;
   compact?: boolean;
+  /** Display mode for full diff view (defaults to `"unified"`). */
+  mode?: "unified" | "split";
+  /** Omit the built-in top header bar when the parent renders its own diff card header. */
+  hideHeader?: boolean;
+  /** Optional left column header label in Split mode. */
+  leftLabel?: string;
+  /** Optional right column header label in Split mode. */
+  rightLabel?: string;
   /** Optional cap on displayed compact diff rows, with a footer link to view the rest. */
   maxLines?: number;
   onShowFullDiff?: () => void;
@@ -171,86 +186,199 @@ export function buildCompactDiffLines(patch: string, contextLines = 1): CompactD
   return out;
 }
 
-export function DiffView({ diff, compact = false, maxLines, onShowFullDiff }: DiffViewProps) {
-  const allLines = diff.patch === "" ? [] : diff.patch.split("\n");
-  const rawCompactRows = compact ? buildCompactDiffLines(diff.patch, 1) : [];
+function formatScalarValue(value: unknown): string {
+  if (value === undefined || value === null) return "—";
+  if (typeof value === "string") return value === "" ? '""' : value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
 
-  // Trim leading/trailing ellipsis and blank-only context lines in compact cards so the
-  // card opens cleanly on the first real change without a stray blank header band.
-  let start = 0;
-  while (
-    start < rawCompactRows.length &&
-    (rawCompactRows[start]?.kind === "ellipsis" ||
-      (rawCompactRows[start]?.kind === "context" && rawCompactRows[start]?.text.trim() === ""))
-  ) {
-    start++;
-  }
-  let end = rawCompactRows.length;
-  while (
-    end > start &&
-    (rawCompactRows[end - 1]?.kind === "ellipsis" ||
-      (rawCompactRows[end - 1]?.kind === "context" && rawCompactRows[end - 1]?.text.trim() === ""))
-  ) {
-    end--;
-  }
-  const trimmedCompactRows = rawCompactRows.slice(start, end);
-
-  let compactRows = trimmedCompactRows;
-  let hiddenCount = 0;
-  if (compact && maxLines !== undefined && trimmedCompactRows.length > maxLines) {
-    let sliceEnd = maxLines;
-    while (sliceEnd > 1 && trimmedCompactRows[sliceEnd - 1]?.kind === "ellipsis") {
-      sliceEnd--;
-    }
-    compactRows = trimmedCompactRows.slice(0, sliceEnd);
-    hiddenCount = trimmedCompactRows
-      .slice(sliceEnd)
-      .filter((r) => r.kind === "add" || r.kind === "del").length;
-    if (hiddenCount === 0) {
-      hiddenCount = trimmedCompactRows.length - sliceEnd;
+function FrontmatterChip({ change }: { change: FieldChange }) {
+  if (Array.isArray(change.from) || Array.isArray(change.to)) {
+    const fromItems = Array.isArray(change.from) ? change.from.map(String) : [];
+    const toItems = Array.isArray(change.to) ? change.to.map(String) : [];
+    const removed = fromItems.filter((item) => !toItems.includes(item));
+    const added = toItems.filter((item) => !fromItems.includes(item));
+    if (removed.length > 0 || added.length > 0) {
+      return (
+        <span class="fm-chip">
+          <span>{change.field}:</span>
+          {removed.map((item) => (
+            <span key={`rem-${item}`} class="fm-del">
+              −{item}
+            </span>
+          ))}
+          {added.map((item) => (
+            <span key={`add-${item}`} class="fm-add">
+              +{item}
+            </span>
+          ))}
+        </span>
+      );
     }
   }
 
   return (
-    <div class={`diff-view${compact ? " diff-compact" : ""}`}>
-      {!compact && (
-        <div class="diff-header">
-          <strong>
-            Diff v{diff.from} → v{diff.to}
-          </strong>
-        </div>
-      )}
+    <span class="fm-chip">
+      <span>{change.field}:</span>
+      <span class="fm-del">{formatScalarValue(change.from)}</span>
+      <span aria-hidden="true">→</span>
+      <span class="fm-add">{formatScalarValue(change.to)}</span>
+    </span>
+  );
+}
 
-      {diff.frontmatter.length > 0 && (
-        <div class="diff-frontmatter">
-          {!compact && <div class="diff-section-title">Frontmatter changes</div>}
-          <table class="diff-fm-table">
-            <thead>
-              <tr>
-                <th>Field</th>
-                <th>Before (v{diff.from})</th>
-                <th>After (v{diff.to})</th>
-              </tr>
-            </thead>
-            <tbody>
-              {diff.frontmatter.map((change) => (
-                <tr key={change.field}>
-                  <td class="mono">{change.field}</td>
-                  <td class="diff-del mono">
-                    {change.from === undefined ? "—" : JSON.stringify(change.from)}
-                  </td>
-                  <td class="diff-add mono">
-                    {change.to === undefined ? "—" : JSON.stringify(change.to)}
-                  </td>
+function UnifiedLineRow({ line }: { line: ParsedDiffLine }) {
+  const cls =
+    line.kind === "add" ? "diff-row is-add" : line.kind === "del" ? "diff-row is-del" : "diff-row";
+  const sign = line.kind === "add" ? "+" : line.kind === "del" ? "−" : " ";
+  const mobileLn = line.newLine ?? line.oldLine;
+  return (
+    <div class={cls}>
+      <span class="diff-ln diff-ln-old">{line.oldLine ?? ""}</span>
+      <span class="diff-ln diff-ln-new">{line.newLine ?? ""}</span>
+      <span class="diff-ln diff-ln-mobile">{mobileLn ?? ""}</span>
+      <span class="diff-sign" aria-hidden="true">
+        {sign}
+      </span>
+      <span class="diff-code">{line.text || " "}</span>
+    </div>
+  );
+}
+
+function SplitLineRow({
+  left,
+  right,
+}: {
+  left: ParsedDiffLine | null;
+  right: ParsedDiffLine | null;
+}) {
+  const leftCls = !left ? "is-empty" : left.kind === "del" ? "is-del" : "";
+  const rightCls = !right ? "is-empty" : right.kind === "add" ? "is-add" : "";
+  return (
+    <div class="split-row">
+      <div class={`split-cell${leftCls ? ` ${leftCls}` : ""}`}>
+        <span class="diff-ln">{left?.oldLine ?? ""}</span>
+        <span class="diff-sign" aria-hidden="true">
+          {left?.kind === "del" ? "−" : " "}
+        </span>
+        <span class="diff-code">{left ? left.text || " " : " "}</span>
+      </div>
+      <div class={`split-cell${rightCls ? ` ${rightCls}` : ""}`}>
+        <span class="diff-ln">{right?.newLine ?? ""}</span>
+        <span class="diff-sign" aria-hidden="true">
+          {right?.kind === "add" ? "+" : " "}
+        </span>
+        <span class="diff-code">{right ? right.text || " " : " "}</span>
+      </div>
+    </div>
+  );
+}
+
+export function DiffView({
+  diff,
+  compact = false,
+  mode = "unified",
+  hideHeader = false,
+  leftLabel,
+  rightLabel,
+  maxLines,
+  onShowFullDiff,
+}: DiffViewProps) {
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  useEffect(() => {
+    setExpandedIds(new Set());
+  }, [diff.id, diff.from, diff.to, diff.patch]);
+
+  const parsedLines = useMemo(
+    () => (compact ? [] : parseUnifiedPatch(diff.patch)),
+    [compact, diff.patch],
+  );
+  const displayItems = useMemo(() => collapseUnchangedContext(parsedLines), [parsedLines]);
+  const splitItems = useMemo(
+    () => (mode === "split" ? buildSplitDisplayItems(displayItems) : []),
+    [mode, displayItems],
+  );
+
+  const expandGroup = (id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  };
+
+  if (compact) {
+    const rawCompactRows = buildCompactDiffLines(diff.patch, 1);
+
+    // Trim leading/trailing ellipsis and blank-only context lines in compact cards so the
+    // card opens cleanly on the first real change without a stray blank header band.
+    let start = 0;
+    while (
+      start < rawCompactRows.length &&
+      (rawCompactRows[start]?.kind === "ellipsis" ||
+        (rawCompactRows[start]?.kind === "context" && rawCompactRows[start]?.text.trim() === ""))
+    ) {
+      start++;
+    }
+    let end = rawCompactRows.length;
+    while (
+      end > start &&
+      (rawCompactRows[end - 1]?.kind === "ellipsis" ||
+        (rawCompactRows[end - 1]?.kind === "context" &&
+          rawCompactRows[end - 1]?.text.trim() === ""))
+    ) {
+      end--;
+    }
+    const trimmedCompactRows = rawCompactRows.slice(start, end);
+
+    let compactRows = trimmedCompactRows;
+    let hiddenCount = 0;
+    if (maxLines !== undefined && trimmedCompactRows.length > maxLines) {
+      let sliceEnd = maxLines;
+      while (sliceEnd > 1 && trimmedCompactRows[sliceEnd - 1]?.kind === "ellipsis") {
+        sliceEnd--;
+      }
+      compactRows = trimmedCompactRows.slice(0, sliceEnd);
+      hiddenCount = trimmedCompactRows
+        .slice(sliceEnd)
+        .filter((r) => r.kind === "add" || r.kind === "del").length;
+      if (hiddenCount === 0) {
+        hiddenCount = trimmedCompactRows.length - sliceEnd;
+      }
+    }
+
+    return (
+      <div class="diff-view diff-compact">
+        {diff.frontmatter.length > 0 && (
+          <div class="diff-frontmatter">
+            <table class="diff-fm-table">
+              <thead>
+                <tr>
+                  <th>Field</th>
+                  <th>Before (v{diff.from})</th>
+                  <th>After (v{diff.to})</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+              </thead>
+              <tbody>
+                {diff.frontmatter.map((change) => (
+                  <tr key={change.field}>
+                    <td class="mono">{change.field}</td>
+                    <td class="diff-del mono">
+                      {change.from === undefined ? "—" : JSON.stringify(change.from)}
+                    </td>
+                    <td class="diff-add mono">
+                      {change.to === undefined ? "—" : JSON.stringify(change.to)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
 
-      {compact ? (
-        compactRows.length > 0 ? (
+        {compactRows.length > 0 ? (
           <>
             <div class="diff-compact-body">
               {compactRows.map((row, idx) => {
@@ -297,31 +425,98 @@ export function DiffView({ diff, compact = false, maxLines, onShowFullDiff }: Di
         ) : (
           diff.frontmatter.length === 0 && (
             <p class="muted" style={{ margin: "8px 10px", fontSize: "12px" }}>
-              No differences between these versions.
+              No differences between v{diff.from} and v{diff.to}.
             </p>
           )
-        )
-      ) : allLines.length > 0 ? (
-        <pre class="diff-patch">
-          {allLines.map((line, idx) => {
-            let cls = "diff-line";
-            if (line.startsWith("+++") || line.startsWith("---")) cls += " diff-meta";
-            else if (line.startsWith("@@")) cls += " diff-hunk";
-            else if (line.startsWith("+")) cls += " diff-add";
-            else if (line.startsWith("-")) cls += " diff-del";
-            return (
-              <div key={idx} class={cls}>
-                {line || " "}
-              </div>
-            );
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div class={hideHeader ? "diff-view diff-view-embedded" : "diff-view"}>
+      {!hideHeader && (
+        <div class="diff-header">
+          <strong>
+            Diff v{diff.from} → v{diff.to}
+          </strong>
+        </div>
+      )}
+
+      {diff.frontmatter.length > 0 && (
+        <div class="fm-strip" data-testid="diff-frontmatter-strip">
+          <span class="fm-label">
+            Frontmatter · {diff.frontmatter.length}{" "}
+            {diff.frontmatter.length === 1 ? "change" : "changes"}
+          </span>
+          {diff.frontmatter.map((change) => (
+            <FrontmatterChip key={change.field} change={change} />
+          ))}
+        </div>
+      )}
+
+      {parsedLines.length === 0 ? (
+        <div class="diff-empty-state" data-testid="diff-empty-state">
+          {diff.frontmatter.length === 0
+            ? `No differences between v${diff.from} and v${diff.to}.`
+            : `Body unchanged between v${diff.from} and v${diff.to}.`}
+        </div>
+      ) : mode === "split" ? (
+        <div class="diff-body" data-diff-mode="split">
+          <div class="split-head">
+            <div class="split-head-cell">
+              <span class="mono">{leftLabel ?? `v${diff.from}`}</span>
+              <span>Before</span>
+            </div>
+            <div class="split-head-cell">
+              <span class="mono">{rightLabel ?? `v${diff.to}`}</span>
+              <span>After</span>
+            </div>
+          </div>
+          {splitItems.map((item, idx) => {
+            if (item.type === "collapsed") {
+              if (expandedIds.has(item.id)) {
+                return item.lines.map((line, lIdx) => (
+                  <SplitLineRow key={`${item.id}-${lIdx}`} left={line} right={line} />
+                ));
+              }
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  class="diff-expand-row"
+                  onClick={() => expandGroup(item.id)}
+                >
+                  ⋯ Show {item.count} unchanged {item.count === 1 ? "line" : "lines"}
+                </button>
+              );
+            }
+            return <SplitLineRow key={`s-${idx}`} left={item.left} right={item.right} />;
           })}
-        </pre>
+        </div>
       ) : (
-        diff.frontmatter.length === 0 && (
-          <p class="muted" style={{ margin: "10px 12px", fontSize: "12px" }}>
-            No differences between these versions.
-          </p>
-        )
+        <div class="diff-body" data-diff-mode="unified">
+          {displayItems.map((item, idx) => {
+            if (item.type === "collapsed") {
+              if (expandedIds.has(item.id)) {
+                return item.lines.map((line, lIdx) => (
+                  <UnifiedLineRow key={`${item.id}-${lIdx}`} line={line} />
+                ));
+              }
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  class="diff-expand-row"
+                  onClick={() => expandGroup(item.id)}
+                >
+                  ⋯ Show {item.count} unchanged {item.count === 1 ? "line" : "lines"}
+                </button>
+              );
+            }
+            return <UnifiedLineRow key={`u-${idx}`} line={item.line} />;
+          })}
+        </div>
       )}
     </div>
   );
