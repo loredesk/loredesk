@@ -201,6 +201,29 @@ export function IconHistory({ size = 16, class: cls }: IconProps) {
   );
 }
 
+export function IconAgents({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <rect x="2.5" y="4.5" width="11" height="8" rx="2" />
+      <path d="M8 2.2v2.3" />
+      <circle cx="6" cy="8.5" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="8.5" r="0.9" fill="currentColor" stroke="none" />
+      <path d="M6.2 10.8h3.6" />
+    </svg>
+  );
+}
+
 export function IconClockAlert({ size = 15, class: cls }: IconProps) {
   return (
     <svg

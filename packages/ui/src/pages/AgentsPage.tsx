@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks"
 import { IconClockAlert, IconMenu, IconMoon, IconSun } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { useMobileNav } from "../components/MobileNavContext.js";
+import { deriveUnifiedAgentStatuses, type UnifiedAgentStatus } from "../lib/agent-status.js";
 import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { agentsHref, navigateTo, tasksHref } from "../lib/router.js";
 import type {
+  ActorSummary,
   AgentCoordinationItem,
   AgentCoordinationResponse,
   AgentCoordinationStatus,
   ClaimedTaskSnapshot,
+  TaskListItem,
   WaitingChain,
 } from "../lib/types.js";
 
@@ -64,6 +67,9 @@ export interface AgentsPageProps {
   readOnly?: boolean;
   isDark: boolean;
   onToggleTheme: () => void;
+  currentActor?: string;
+  actors?: readonly ActorSummary[];
+  shellTasks?: readonly TaskListItem[];
   onCoordinationChanged?: (snapshot: AgentCoordinationResponse) => void;
 }
 
@@ -147,6 +153,9 @@ export function AgentsPage({
   readOnly = false,
   isDark,
   onToggleTheme,
+  currentActor,
+  actors = [],
+  shellTasks = [],
   onCoordinationChanged,
 }: AgentsPageProps) {
   const mobileNav = useMobileNav();
@@ -604,19 +613,42 @@ export function AgentsPage({
     return projects.size;
   }, [agents]);
 
+  const unifiedStatuses = useMemo(
+    () =>
+      deriveUnifiedAgentStatuses({
+        coordination: data,
+        actors,
+        tasks: shellTasks,
+        ...(currentActor ? { currentActor } : {}),
+      }),
+    [data, actors, shellTasks, currentActor],
+  );
+
+  const unifiedByActor = useMemo(() => {
+    const map = new Map<string, UnifiedAgentStatus>();
+    for (const item of unifiedStatuses) {
+      map.set(item.actorId, item);
+    }
+    return map;
+  }, [unifiedStatuses]);
+
   const statusCounts = useMemo(() => {
     const counts = { all: agents.length, stale: 0, working: 0, blocked: 0, idle: 0 };
-    for (const ag of agents) counts[ag.status] += 1;
+    for (const ag of agents) {
+      const effective = unifiedByActor.get(ag.actor_id)?.status ?? ag.status;
+      counts[effective] += 1;
+    }
     return counts;
-  }, [agents]);
+  }, [agents, unifiedByActor]);
 
   const visibleAgents = useMemo(() => {
     return agents.filter((ag) => {
       if (agentQueryFilter && ag.actor_id !== agentQueryFilter) return false;
-      if (statusFilter !== "all" && ag.status !== statusFilter) return false;
+      const effective = unifiedByActor.get(ag.actor_id)?.status ?? ag.status;
+      if (statusFilter !== "all" && effective !== statusFilter) return false;
       return true;
     });
-  }, [agents, agentQueryFilter, statusFilter]);
+  }, [agents, agentQueryFilter, statusFilter, unifiedByActor]);
 
   const humanChainsCount = useMemo(
     () => waitingChains.filter((c) => chainRootKind(c, staleTaskIds) === "human").length,
@@ -929,19 +961,29 @@ export function AgentsPage({
             ) : (
               <div class="agents-list" data-testid="agents-list">
                 {visibleAgents.map((ag: AgentCoordinationItem) => {
-                  const statusLabel = ag.status === "stale" ? "stale claim" : ag.status;
+                  const unified = unifiedByActor.get(ag.actor_id);
+                  const effectiveStatus = unified?.status ?? ag.status;
+                  const statusLabel =
+                    unified?.label ??
+                    (ag.status === "stale"
+                      ? "Stale claim"
+                      : ag.status === "blocked"
+                        ? "Blocked"
+                        : ag.status === "working"
+                          ? "Working"
+                          : "Idle");
                   return (
                     <article
                       key={ag.actor_id}
-                      class={`agents-card${ag.status === "stale" ? " is-stale" : ""}`}
+                      class={`agents-card${effectiveStatus === "stale" ? " is-stale" : ""}`}
                       data-testid={`agent-card-${ag.display_name}`}
                     >
                       <div class="agents-card-header">
                         <div class="agents-identity">
-                          <span class={`agent-dot agent-dot-${ag.status}`} />
+                          <span class={`agent-dot agent-dot-${effectiveStatus}`} />
                           <span class="agents-name">{ag.display_name}</span>
                           <span class="agents-actor-chip">{ag.actor_id}</span>
-                          <span class={`agents-status-badge status-${ag.status}`}>
+                          <span class={`agents-status-badge status-${effectiveStatus}`}>
                             {statusLabel}
                           </span>
                         </div>
@@ -952,13 +994,31 @@ export function AgentsPage({
                         </span>
                       </div>
 
+                      {unified?.primaryBlocker && (
+                        <div
+                          class="agent-blocker-row"
+                          data-testid={`agent-blocker-${ag.display_name}`}
+                        >
+                          <span class="muted">Blocked by:</span>
+                          <Link
+                            href={tasksHref(unified.primaryBlocker.id)}
+                            class="agent-blocker-link"
+                          >
+                            {unified.primaryBlocker.title}
+                          </Link>
+                          <Link href={tasksHref(unified.primaryBlocker.id)} class="btn btn-sm">
+                            Open blocker →
+                          </Link>
+                        </div>
+                      )}
+
                       {ag.claimed_tasks.length === 0 ? (
                         <div class="agents-idle-row">
                           No active claims
                           {ag.last_activity_at
                             ? ` · Last seen ${fmtRelativeIso(ag.last_activity_at, nowIso)}${ag.last_event_kind ? ` (${ag.last_event_kind})` : ""}`
                             : ""}
-                          {ag.waiting_on_count > 0
+                          {!unified?.primaryBlocker && ag.waiting_on_count > 0
                             ? ` · Waiting on ${ag.waiting_on_count} blocker${ag.waiting_on_count === 1 ? "" : "s"}`
                             : ""}
                         </div>

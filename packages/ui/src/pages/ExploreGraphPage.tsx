@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { IconPause, IconPlay, IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
+import { useIsMobile } from "../components/MobileNavContext.js";
 import { type SigmaCameraController, SigmaGraph } from "../components/SigmaGraph.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
@@ -89,6 +90,8 @@ export function ExploreGraphPage({
   initialSelect,
   initialMode,
 }: ExploreGraphPageProps) {
+  const isMobile = useIsMobile();
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [mode, setMode] = useState<GraphMode>(initialMode ?? "explore");
   const [limit, setLimit] = useState<number>(initialLimit ?? DEFAULT_LIMIT);
   const [centerNodeId, setCenterNodeId] = useState<string | undefined>(initialCenter);
@@ -1447,6 +1450,29 @@ export function ExploreGraphPage({
     );
   };
 
+  const activeMobileFilterCount = useMemo(() => {
+    let count = 0;
+    if (excludedFolders.length > 0) count += 1;
+    count += selectedTypes.length;
+    if (sizeBy !== "reads") count += 1;
+    if (!showTasks) count += 1;
+    if (!readOnly && !showDrafts) count += 1;
+    if (includeArchived) count += 1;
+    if (!showOrphans) count += 1;
+    return count;
+  }, [
+    excludedFolders.length,
+    selectedTypes.length,
+    sizeBy,
+    showTasks,
+    readOnly,
+    showDrafts,
+    includeArchived,
+    showOrphans,
+  ]);
+
+  const showFilterPanel = !isMobile || mobileFiltersOpen;
+
   return (
     <div class="explore-page">
       <TopBar
@@ -1473,209 +1499,243 @@ export function ExploreGraphPage({
                 Full desk graph
               </button>
             )}
-            <div class="segmented" role="toolbar" aria-label="Graph modes">
-              {GRAPH_MODES.map((m) => {
-                const disabled = m.id === "agent-view" && readOnly;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    class={`segmented-item${mode === m.id ? " active" : ""}`}
-                    data-testid={`graph-mode-${m.id}`}
-                    aria-pressed={mode === m.id}
-                    disabled={disabled}
-                    title={
-                      disabled ? "Sign in with an actor token to inspect Agent view" : undefined
-                    }
-                    onClick={() => switchMode(m.id)}
-                  >
-                    {m.label}
-                  </button>
-                );
-              })}
-            </div>
-          </>
-        }
-      />
-
-      <div class="explore-shell">
-        {/* Left filter panel */}
-        <aside class="explore-sidebar">
-          {error && <div class="banner banner-error">{error}</div>}
-
-          <div>
-            <div class="space-between" style={{ marginBottom: "8px" }}>
-              <span class="explore-section-title" style={{ marginBottom: 0 }}>
-                Color by folder
-              </span>
-              {excludedFolders.length > 0 && (
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  style={{ padding: "1px 6px", fontSize: "11px" }}
-                  onClick={() => setExcludedFolders([])}
-                >
-                  All
-                </button>
-              )}
-            </div>
-            <div class="folder-check-list">
-              {displayFolders.map((folder) => {
-                const checked = !excludedFolders.includes(folder);
-                const count = folderCounts[folder];
-                return (
-                  <label key={folder} class="folder-check-row">
-                    <span class="folder-check-left">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleFolderChecked(folder)}
-                      />
-                      <span
-                        class="swatch"
-                        style={{
-                          background:
-                            folderColorMap.get(folder) ?? folderColor(folder, undefined, isDark),
-                        }}
-                      />
-                      <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {folderLabel(folder)}
-                      </span>
-                    </span>
-                    {count !== undefined && <span class="folder-check-count">{count}</span>}
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <label for="explore-size-by" class="explore-section-title" style={{ display: "block" }}>
-              Size by
-            </label>
-            <select
-              id="explore-size-by"
-              class="select"
-              value={sizeBy}
-              onChange={(e) => setSizeBy(e.currentTarget.value as GraphSizeMetric)}
-            >
-              <option value="reads">Reads</option>
-              <option value="degree">Degree (links)</option>
-            </select>
-          </div>
-
-          <div>
-            <div class="explore-section-title">Show</div>
-            <div class="show-check-list">
-              <label class="show-check-row">
-                <input
-                  type="checkbox"
-                  checked={showTasks}
-                  onChange={(e) => setShowTasks(e.currentTarget.checked)}
-                />
-                <span>Tasks linking to knowledge</span>
-              </label>
-              {!readOnly && (
-                <label class="show-check-row">
-                  <input
-                    type="checkbox"
-                    checked={showDrafts}
-                    onChange={(e) => setShowDrafts(e.currentTarget.checked)}
-                  />
-                  <span>Drafts</span>
-                </label>
-              )}
-              <label class="show-check-row">
-                <input
-                  type="checkbox"
-                  checked={includeArchived}
-                  onChange={(e) => setIncludeArchived(e.currentTarget.checked)}
-                />
-                <span>Archived</span>
-              </label>
-              <label class="show-check-row">
-                <input
-                  type="checkbox"
-                  checked={showOrphans}
-                  onChange={(e) => setShowOrphans(e.currentTarget.checked)}
-                />
-                <span>Orphans</span>
-              </label>
-            </div>
-          </div>
-
-          {(data?.types.length ?? 0) > 1 && (
-            <div>
-              <div class="space-between" style={{ marginBottom: "8px" }}>
-                <span class="explore-section-title" style={{ marginBottom: 0 }}>
-                  Types
-                </span>
-                {selectedTypes.length > 0 && (
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    style={{ padding: "1px 6px", fontSize: "11px" }}
-                    onClick={() => setSelectedTypes([])}
-                  >
-                    Clear
-                  </button>
-                )}
-              </div>
-              <div class="row" style={{ gap: "5px" }}>
-                {(data?.types ?? []).map((type) => {
-                  const active = selectedTypes.includes(type);
+            {!isMobile && (
+              <div class="segmented" role="toolbar" aria-label="Graph modes">
+                {GRAPH_MODES.map((m) => {
+                  const disabled = m.id === "agent-view" && readOnly;
                   return (
                     <button
-                      key={type}
+                      key={m.id}
                       type="button"
-                      class={`filter-pill${active ? " active" : ""}`}
-                      onClick={() => toggleType(type)}
+                      class={`segmented-item${mode === m.id ? " active" : ""}`}
+                      data-testid={`graph-mode-${m.id}`}
+                      aria-pressed={mode === m.id}
+                      disabled={disabled}
+                      title={
+                        disabled ? "Sign in with an actor token to inspect Agent view" : undefined
+                      }
+                      onClick={() => switchMode(m.id)}
                     >
-                      {type}
+                      {m.label}
                     </button>
                   );
                 })}
               </div>
-            </div>
-          )}
+            )}
+          </>
+        }
+      />
 
-          <div class="explore-legend-footer">
-            {mode === "explore" && (
-              <>
-                <div>Node size: {sizeBy}</div>
-                <div>Line width: link weight</div>
-                <div>Dashed ring: orphan</div>
-              </>
+      {isMobile && (
+        <div class="graph-mobile-bar" data-testid="graph-mobile-bar">
+          <select
+            class="select graph-mobile-mode-select"
+            aria-label="Graph view mode"
+            value={mode}
+            onChange={(e) => switchMode(e.currentTarget.value as GraphMode)}
+          >
+            {GRAPH_MODES.map((m) => (
+              <option key={m.id} value={m.id} disabled={m.id === "agent-view" && readOnly}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            class="btn graph-mobile-filters-btn"
+            data-testid="graph-mobile-filters-toggle"
+            aria-expanded={mobileFiltersOpen}
+            onClick={() => setMobileFiltersOpen((v) => !v)}
+          >
+            {activeMobileFilterCount > 0 ? `Filters (${activeMobileFilterCount}) ▾` : "Filters ▾"}
+          </button>
+        </div>
+      )}
+
+      <div class="explore-shell">
+        {/* Left filter panel (collapsible on mobile <= 860px) */}
+        {showFilterPanel && (
+          <aside class={`explore-sidebar${isMobile ? " explore-sidebar-mobile" : ""}`}>
+            {error && <div class="banner banner-error">{error}</div>}
+
+            <div>
+              <div class="space-between" style={{ marginBottom: "8px" }}>
+                <span class="explore-section-title" style={{ marginBottom: 0 }}>
+                  Color by folder
+                </span>
+                {excludedFolders.length > 0 && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    style={{ padding: "1px 6px", fontSize: "11px" }}
+                    onClick={() => setExcludedFolders([])}
+                  >
+                    All
+                  </button>
+                )}
+              </div>
+              <div class="folder-check-list">
+                {displayFolders.map((folder) => {
+                  const checked = !excludedFolders.includes(folder);
+                  const count = folderCounts[folder];
+                  return (
+                    <label key={folder} class="folder-check-row">
+                      <span class="folder-check-left">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleFolderChecked(folder)}
+                        />
+                        <span
+                          class="swatch"
+                          style={{
+                            background:
+                              folderColorMap.get(folder) ?? folderColor(folder, undefined, isDark),
+                          }}
+                        />
+                        <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {folderLabel(folder)}
+                        </span>
+                      </span>
+                      {count !== undefined && <span class="folder-check-count">{count}</span>}
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label
+                for="explore-size-by"
+                class="explore-section-title"
+                style={{ display: "block" }}
+              >
+                Size by
+              </label>
+              <select
+                id="explore-size-by"
+                class="select"
+                value={sizeBy}
+                onChange={(e) => setSizeBy(e.currentTarget.value as GraphSizeMetric)}
+              >
+                <option value="reads">Reads</option>
+                <option value="degree">Degree (links)</option>
+              </select>
+            </div>
+
+            <div>
+              <div class="explore-section-title">Show</div>
+              <div class="show-check-list">
+                <label class="show-check-row">
+                  <input
+                    type="checkbox"
+                    checked={showTasks}
+                    onChange={(e) => setShowTasks(e.currentTarget.checked)}
+                  />
+                  <span>Tasks linking to knowledge</span>
+                </label>
+                {!readOnly && (
+                  <label class="show-check-row">
+                    <input
+                      type="checkbox"
+                      checked={showDrafts}
+                      onChange={(e) => setShowDrafts(e.currentTarget.checked)}
+                    />
+                    <span>Drafts</span>
+                  </label>
+                )}
+                <label class="show-check-row">
+                  <input
+                    type="checkbox"
+                    checked={includeArchived}
+                    onChange={(e) => setIncludeArchived(e.currentTarget.checked)}
+                  />
+                  <span>Archived</span>
+                </label>
+                <label class="show-check-row">
+                  <input
+                    type="checkbox"
+                    checked={showOrphans}
+                    onChange={(e) => setShowOrphans(e.currentTarget.checked)}
+                  />
+                  <span>Orphans</span>
+                </label>
+              </div>
+            </div>
+
+            {(data?.types.length ?? 0) > 1 && (
+              <div>
+                <div class="space-between" style={{ marginBottom: "8px" }}>
+                  <span class="explore-section-title" style={{ marginBottom: 0 }}>
+                    Types
+                  </span>
+                  {selectedTypes.length > 0 && (
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm"
+                      style={{ padding: "1px 6px", fontSize: "11px" }}
+                      onClick={() => setSelectedTypes([])}
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div class="row" style={{ gap: "5px" }}>
+                  {(data?.types ?? []).map((type) => {
+                    const active = selectedTypes.includes(type);
+                    return (
+                      <button
+                        key={type}
+                        type="button"
+                        class={`filter-pill${active ? " active" : ""}`}
+                        onClick={() => toggleType(type)}
+                      >
+                        {type}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
-            {mode === "last-night" && (
-              <>
-                <div>Emerald: added · Blue: updated</div>
-                <div>Amber/Rose: weight boosted/decayed</div>
-                <div>Slate: archived · Dim: untouched</div>
-              </>
-            )}
-            {mode === "health" && (
-              <>
-                <div>Amber ring: orphan</div>
-                <div>Violet: small island</div>
-                <div>Rose: duplicate candidate</div>
-              </>
-            )}
-            {mode === "agent-view" && (
-              <>
-                <div>Emerald: write access</div>
-                <div>Blue: read-only access</div>
-                <div>Muted red: hidden (none)</div>
-              </>
-            )}
-            {mode === "heat" && (
-              <>
-                <div>Color &amp; size: usage heat ({heatWindow})</div>
-                <div>Slate (cold) → Red (hot)</div>
-              </>
-            )}
-          </div>
-        </aside>
+
+            <div class="explore-legend-footer">
+              {mode === "explore" && (
+                <>
+                  <div>Node size: {sizeBy}</div>
+                  <div>Line width: link weight</div>
+                  <div>Dashed ring: orphan</div>
+                </>
+              )}
+              {mode === "last-night" && (
+                <>
+                  <div>Emerald: added · Blue: updated</div>
+                  <div>Amber/Rose: weight boosted/decayed</div>
+                  <div>Slate: archived · Dim: untouched</div>
+                </>
+              )}
+              {mode === "health" && (
+                <>
+                  <div>Amber ring: orphan</div>
+                  <div>Violet: small island</div>
+                  <div>Rose: duplicate candidate</div>
+                </>
+              )}
+              {mode === "agent-view" && (
+                <>
+                  <div>Emerald: write access</div>
+                  <div>Blue: read-only access</div>
+                  <div>Muted red: hidden (none)</div>
+                </>
+              )}
+              {mode === "heat" && (
+                <>
+                  <div>Color &amp; size: usage heat ({heatWindow})</div>
+                  <div>Slate (cold) → Red (hot)</div>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
 
         {/* Center WebGL canvas + overlay + timeline */}
         <div class="explore-stage">
@@ -1846,8 +1906,7 @@ export function ExploreGraphPage({
 
               <select
                 aria-label="Replay speed"
-                class="select"
-                style={{ width: "auto", padding: "3px 6px", fontSize: "11.5px" }}
+                class="select timeline-speed-select"
                 value={String(playSpeedMs)}
                 onChange={(e) => setPlaySpeedMs(Number(e.currentTarget.value))}
               >

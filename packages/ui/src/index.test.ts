@@ -20,6 +20,7 @@ import {
 } from "./lib/api.js";
 import {
   buildTimelineTicks,
+  formatChangeLabel,
   isValidActorId,
   priorityLabel,
   stripMarkdownSnippet,
@@ -648,5 +649,37 @@ describe("@loredesk/ui", () => {
     expect(formatSalienceValue(0.5)).toBe("0.50");
     expect(formatSalienceValue(-0.5)).toBe("0.00");
     expect(formatSalienceValue(1.5)).toBe("1.00");
+  });
+
+  it("formats desk change labels without raw 'write change' strings", () => {
+    expect(formatChangeLabel({ kind: "write" })).toEqual({ title: "Updated page" });
+    expect(formatChangeLabel({ kind: "write", message: "write change" })).toEqual({
+      title: "Updated page",
+    });
+    expect(formatChangeLabel({ kind: "create" })).toEqual({ title: "Created page" });
+    expect(formatChangeLabel({ kind: "delete" })).toEqual({ title: "Archived page" });
+    expect(formatChangeLabel({ kind: "archive" })).toEqual({ title: "Archived page" });
+    expect(formatChangeLabel({ kind: "revert", reverts: "c-42" })).toEqual({
+      title: "Restored before c-42",
+    });
+    expect(formatChangeLabel({ kind: "revert" })).toEqual({ title: "Restored version" });
+    expect(formatChangeLabel({ kind: "tag" })).toEqual({ title: "Tagged desk state" });
+    expect(
+      formatChangeLabel({
+        kind: "task",
+        message: "propose closure for task tasks/t-pwo4v2",
+      }),
+    ).toEqual({
+      title: "Proposed task closure",
+      targetId: "tasks/t-pwo4v2",
+    });
+    expect(
+      formatChangeLabel({
+        kind: "write",
+        message: "Clarified Enterprise pricing tiers",
+      }),
+    ).toEqual({
+      title: "Clarified Enterprise pricing tiers",
+    });
   });
 });

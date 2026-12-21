@@ -1,11 +1,13 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PendingClosuresCard, ProposedClosureBanner } from "../components/ClosureProposalViews.js";
-import { IconCheck, IconClockAlert, IconMoon, IconSun } from "../components/Icons.js";
+import { IconCheck, IconClockAlert, IconMoon } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
+import { useIsMobile } from "../components/MobileNavContext.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
+import { deriveUnifiedAgentStatuses, type UnifiedAgentStatus } from "../lib/agent-status.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatClockTime,
@@ -19,7 +21,6 @@ import {
 } from "../lib/format.js";
 import {
   buildQuickReplyChips,
-  deriveAgentPulse,
   extractTaskOptions,
   filterInboxTasks,
   findTaskById,
@@ -49,6 +50,7 @@ export interface MyTasksPageProps {
   pendingSleepCount?: number;
   isDark?: boolean;
   onToggleTheme?: () => void;
+  unifiedAgentStatuses?: UnifiedAgentStatus[];
   onTasksChanged?: () => void;
 }
 
@@ -152,10 +154,10 @@ export function MyTasksPage({
   selectedId,
   readOnly = false,
   pendingSleepCount = 0,
-  isDark = false,
-  onToggleTheme,
+  unifiedAgentStatuses,
   onTasksChanged,
 }: MyTasksPageProps) {
+  const isMobile = useIsMobile();
   const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
   const [allTasks, setAllTasks] = useState<TaskListItem[]>([]);
@@ -208,6 +210,7 @@ export function MyTasksPage({
   const [commentText, setCommentText] = useState("");
   const [showReassign, setShowReassign] = useState(false);
   const [reassignTo, setReassignTo] = useState("");
+  const [otherActionsOpen, setOtherActionsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
   // Live clock for wait-duration badges
@@ -526,15 +529,26 @@ export function MyTasksPage({
     [allTasks, hiddenInboxIds],
   );
 
-  const agentPulse = useMemo(
-    () => deriveAgentPulse(actors, effectiveTasksForPulse, readOnly ? undefined : api.actor),
-    [actors, effectiveTasksForPulse, readOnly, api.actor],
+  const resolvedAgentStatuses = useMemo(
+    () =>
+      unifiedAgentStatuses ??
+      deriveUnifiedAgentStatuses({
+        actors,
+        tasks: effectiveTasksForPulse,
+        ...(readOnly ? {} : { currentActor: api.actor }),
+      }),
+    [unifiedAgentStatuses, actors, effectiveTasksForPulse, readOnly, api.actor],
   );
 
   const decisionOptions = useMemo(() => {
     const explicit = extractTaskOptions(selectedConcept?.extra);
     return explicit.length > 0 ? explicit : ["Approve", "Decline"];
   }, [selectedConcept?.extra]);
+
+  // Reset inline other-actions disclosure whenever selected task changes
+  useEffect(() => {
+    setOtherActionsOpen(false);
+  }, [selectedTask?.id]);
 
   // Load selected task concept (links + extra) and activity events
   useEffect(() => {
@@ -926,6 +940,7 @@ export function MyTasksPage({
     selectedTask.lease_owner === api.actor;
 
   const isFinished = selectedTask !== undefined && isFinishedTask(selectedTask);
+  const hasPendingClosure = Boolean(selectedTask?.proposed_closure);
 
   const canClaim =
     selectedTask !== undefined &&
@@ -1043,6 +1058,28 @@ export function MyTasksPage({
     }
   };
 
+  const handleReplyWithoutClosing = async (e: TargetedEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!selectedTask || busy) return;
+    const trimmed = noteText.trim();
+    if (!trimmed) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setAnswerSent(false);
+    try {
+      await api.updateTask(selectedTask.id, { comment: trimmed });
+      setNoteText("");
+      setNotice("Reply posted without closing.");
+      const ev = await api.listEvents({ concept_id: selectedTask.id, limit: 50 });
+      setEvents([...ev.events].reverse());
+    } catch (err: unknown) {
+      setError(formatErr(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleComment = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!selectedTask) return;
@@ -1130,1131 +1167,1257 @@ export function MyTasksPage({
     return rel === "now" ? "Last unblocked just now" : `Last unblocked ${rel} ago`;
   }, [lastResolvedMeta, doneTasks, api.actor, nowMs]);
 
-  const topbarActions = onToggleTheme ? (
-    <button
-      type="button"
-      class="topbar-theme-btn"
-      aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
-      onClick={onToggleTheme}
-    >
-      {isDark ? <IconSun size={16} /> : <IconMoon size={16} />}
-      <span class="topbar-theme-label">{isDark ? "Light" : "Dark"}</span>
-    </button>
-  ) : undefined;
-
   const activeToastMessage = pendingUndo?.message ?? confirmToast?.message ?? null;
+  const isInboxRoute =
+    typeof window !== "undefined" &&
+    (window.location.pathname === "/inbox" || window.location.pathname.startsWith("/inbox/"));
+  const showMobileDetail =
+    isMobile &&
+    Boolean(selectedId && selectedTask) &&
+    !(isInboxRoute && tab === "needs_you" && !readOnly);
+
+  const renderTaskDetailContent = () => {
+    if (!selectedTask) {
+      return (
+        <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
+          {readOnly
+            ? "Select a task to inspect its details and activity."
+            : "Select a task to inspect, answer, comment, or reassign."}
+        </div>
+      );
+    }
+
+    return (
+      <div class="task-detail-inner">
+        {showDeepLinkResolvedBanner && (
+          <div class="inbox-resolved-banner" role="status" data-testid="deep-link-resolved-banner">
+            <IconCheck size={15} />
+            <span>{formatResolvedBanner(selectedTask, nowMs)}</span>
+          </div>
+        )}
+
+        <div class="task-detail-crumb">
+          <div class="row" style={{ gap: "6px" }}>
+            <span class="mono">{selectedTask.id}</span>
+            {selectedTask.project && (
+              <>
+                <span>·</span>
+                <Link href={projectHref(selectedTask.project)}>
+                  {projectRecord?.title ?? selectedTask.project}
+                </Link>
+              </>
+            )}
+            <span>·</span>
+            <span>{capitalize(selectedTask.kind)}</span>
+          </div>
+          <Link href={conceptHref(selectedTask.id)} class="btn btn-ghost btn-sm">
+            Open concept
+          </Link>
+        </div>
+
+        <h2 class="task-detail-title">{selectedTask.title ?? selectedTask.id}</h2>
+
+        <div class="chip-row">
+          <span class="meta-chip">
+            <span class="meta-chip-label">State</span>
+            <strong>{capitalize(selectedTask.state)}</strong>
+          </span>
+          <span class="meta-chip">
+            <span class="meta-chip-label">Assignee</span>
+            <strong class={selectedTask.assignee === api.actor ? "" : "mono"}>
+              {selectedTask.assignee === api.actor ? "You" : (selectedTask.assignee ?? "Anyone")}
+            </strong>
+          </span>
+          {selectedTask.due && (
+            <span class="meta-chip">
+              <span class="meta-chip-label">Due</span>
+              <strong>{formatDueDate(selectedTask.due, nowMs)}</strong>
+            </span>
+          )}
+          <span class="meta-chip">
+            <span class="meta-chip-label">Created by</span>
+            <strong
+              class="mono"
+              style={
+                selectedTask.created_by.startsWith("agent:")
+                  ? { color: "var(--accent-text)" }
+                  : undefined
+              }
+            >
+              {selectedTask.created_by}
+            </strong>
+          </span>
+          {selectedTask.lease_owner && selectedTask.state === "claimed" && (
+            <span class="meta-chip">
+              <span class="meta-chip-label">Lease</span>
+              <strong class="mono">{selectedTask.lease_owner}</strong>
+            </span>
+          )}
+        </div>
+
+        <ProposedClosureBanner
+          task={selectedTask}
+          api={api}
+          readOnly={readOnly}
+          nowMs={nowMs}
+          onChanged={handleClosureChanged}
+        />
+
+        {!readOnly && !isFinished && hasPendingClosure && (
+          <div class="task-other-actions" data-testid="task-other-actions">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm task-other-actions-toggle"
+              aria-expanded={otherActionsOpen}
+              onClick={() => setOtherActionsOpen((v) => !v)}
+            >
+              {otherActionsOpen ? "Hide other actions ▴" : "Other actions ▾"}
+            </button>
+            {otherActionsOpen && (
+              <div class="task-other-actions-panel">
+                <form class="stack" style={{ gap: "10px" }} onSubmit={handleReplyWithoutClosing}>
+                  <div class="field" style={{ marginBottom: 0 }}>
+                    <label for="task-other-note-input">Note for the agent</label>
+                    <textarea
+                      id="task-other-note-input"
+                      class="textarea"
+                      style={{ minHeight: "64px" }}
+                      placeholder="Add context or feedback without closing the task..."
+                      value={noteText}
+                      disabled={busy}
+                      onInput={(e) => setNoteText(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="decision-actions">
+                    <button type="submit" class="btn" disabled={busy || noteText.trim() === ""}>
+                      Reply without closing
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy}
+                      onClick={() => setShowReassign((v) => !v)}
+                    >
+                      Reassign
+                    </button>
+                    {selectedTask.state === "open" && canClaim && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        disabled={busy}
+                        onClick={handleClaim}
+                      >
+                        Claim
+                      </button>
+                    )}
+                    {isClaimedByMe && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        disabled={busy}
+                        onClick={handleRelease}
+                      >
+                        Release claim
+                      </button>
+                    )}
+                    {canCompleteOrCancel && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        style={{ color: "var(--danger)" }}
+                        disabled={busy}
+                        onClick={handleCancel}
+                      >
+                        Cancel task
+                      </button>
+                    )}
+                  </div>
+                  {showReassign && (
+                    <div
+                      class="row"
+                      style={{
+                        borderTop: "1px solid var(--border)",
+                        paddingTop: "12px",
+                        flexWrap: "nowrap",
+                      }}
+                    >
+                      <input
+                        id="task-other-reassign-input"
+                        class="input mono"
+                        list="loredesk-actors-list-other"
+                        placeholder="human:patryk or agent:sales"
+                        value={reassignTo}
+                        disabled={busy}
+                        onInput={(e) => setReassignTo(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
+                          }
+                        }}
+                      />
+                      <datalist id="loredesk-actors-list-other">
+                        {actors.map((a) => (
+                          <option key={a.id} value={a.id} />
+                        ))}
+                      </datalist>
+                      <button
+                        type="button"
+                        class="btn"
+                        disabled={busy || reassignTo.trim() === ""}
+                        onClick={(e) =>
+                          void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
+                        }
+                      >
+                        Apply
+                      </button>
+                    </div>
+                  )}
+                </form>
+              </div>
+            )}
+          </div>
+        )}
+
+        {selectedTask.blocks && (
+          <div class="blocking-callout">
+            <span class="blocking-callout-left">
+              <IconClockAlert size={16} />
+              <span>
+                <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
+                {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is blocked
+                until you answer.
+              </span>
+            </span>
+            <Link href={tasksHref(selectedTask.blocks)} class="blocking-callout-id">
+              {shortTaskId(selectedTask.blocks)}
+            </Link>
+          </div>
+        )}
+
+        <div>
+          <Markdown source={selectedTask.body} conceptId={selectedTask.id} />
+        </div>
+
+        {selectedTask.result && (
+          <div class="banner banner-success">
+            <strong>Answer / Result</strong>
+            <div style={{ marginTop: "6px" }}>
+              <Markdown source={selectedTask.result} conceptId={selectedTask.id} />
+            </div>
+          </div>
+        )}
+
+        {linkedMeta.length > 0 && (
+          <div class="linked-knowledge-section">
+            <div class="section-micro-label">Linked knowledge</div>
+            <div class="linked-chips">
+              {linkedMeta.map((item) => (
+                <Link key={item.id} href={conceptHref(item.id)} class="linked-chip">
+                  <span>{item.id}</span>
+                  {item.status === "draft" ? (
+                    <span class="badge badge-draft">draft</span>
+                  ) : (
+                    item.version !== undefined && (
+                      <span class="linked-chip-ver">v{item.version}</span>
+                    )
+                  )}
+                </Link>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Rule enforcement notices */}
+        {!readOnly && !isFinished && isAssignedToOther && (
+          <div class="banner banner-warn">
+            Assigned to <span class="mono">{selectedTask.assignee}</span> — only the assignee can
+            claim, complete, or cancel this task.
+          </div>
+        )}
+        {!readOnly && !isFinished && !isAssignedToOther && isClaimedByOther && (
+          <div class="banner banner-warn">
+            Currently claimed by <span class="mono">{selectedTask.lease_owner}</span>.
+          </div>
+        )}
+        {!isFinished && !selectedTask.ready && (
+          <div class="banner banner-warn">
+            Waiting on unfinished dependencies:{" "}
+            {selectedTask.depends_on.map((dep, idx) => (
+              <span key={dep}>
+                {idx > 0 ? ", " : ""}
+                <Link href={conceptHref(dep)} class="mono">
+                  {dep}
+                </Link>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Decision card (shown only when there is no active proposed closure) */}
+        {!readOnly && !isFinished && !hasPendingClosure && (
+          <form class="decision-card" onSubmit={handleAnswerSubmit}>
+            <div class="decision-heading">Your decision</div>
+
+            <div class="decision-options">
+              {decisionOptions.map((opt) => {
+                const active = selectedOption === opt;
+                return (
+                  <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
+                    <input
+                      type="radio"
+                      name="task-decision"
+                      class="decision-radio-native"
+                      value={opt}
+                      checked={active}
+                      disabled={busy}
+                      onChange={() => setSelectedOption(opt)}
+                    />
+                    <span class="decision-radio" aria-hidden="true" />
+                    <span>{opt}</span>
+                  </label>
+                );
+              })}
+            </div>
+
+            <div class="field" style={{ marginBottom: 0 }}>
+              <label for="task-answer-input">Note for the agent</label>
+              <textarea
+                id="task-answer-input"
+                class="textarea"
+                style={{ minHeight: "64px" }}
+                placeholder="Add context or instructions for the agent..."
+                value={noteText}
+                disabled={
+                  busy ||
+                  !canCompleteOrCancel ||
+                  selectedTask.state === "blocked" ||
+                  !selectedTask.ready
+                }
+                onInput={(e) => setNoteText(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void submitAnswer();
+                  }
+                }}
+              />
+            </div>
+
+            <div class="decision-footer">
+              <div class="decision-actions">
+                <button type="submit" class="btn btn-primary" disabled={busy || !canSubmitDecision}>
+                  Send answer
+                </button>
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={busy}
+                  onClick={() => setShowReassign((v) => !v)}
+                >
+                  Reassign
+                </button>
+                {selectedTask.state === "open" && canClaim && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={handleClaim}
+                  >
+                    Claim
+                  </button>
+                )}
+                {isClaimedByMe && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={handleRelease}
+                  >
+                    Release claim
+                  </button>
+                )}
+                {canCompleteOrCancel && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    style={{ color: "var(--danger)" }}
+                    disabled={busy}
+                    onClick={handleCancel}
+                  >
+                    Cancel task
+                  </button>
+                )}
+              </div>
+              <span class="decision-hint">
+                {selectedTask.blocks && (
+                  <>
+                    <span class="decision-hint-text">
+                      Unblocks {shortTaskId(selectedTask.blocks)}
+                    </span>
+                    <span class="decision-hint-sep" aria-hidden="true">
+                      ·
+                    </span>
+                  </>
+                )}
+                <span class="kbd-group" title="Shortcut: ⌘ + Enter">
+                  <kbd class="kbd-chip">⌘</kbd>
+                  <kbd class="kbd-chip">Enter</kbd>
+                </span>
+              </span>
+            </div>
+
+            {showReassign && (
+              <div
+                class="row"
+                style={{
+                  borderTop: "1px solid var(--border)",
+                  paddingTop: "12px",
+                  flexWrap: "nowrap",
+                }}
+              >
+                <input
+                  id="task-reassign-input"
+                  class="input mono"
+                  list="loredesk-actors-list"
+                  placeholder="human:patryk or agent:sales"
+                  value={reassignTo}
+                  disabled={busy}
+                  onInput={(e) => setReassignTo(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
+                    }
+                  }}
+                />
+                <datalist id="loredesk-actors-list">
+                  {actors.map((a) => (
+                    <option key={a.id} value={a.id} />
+                  ))}
+                </datalist>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  disabled={busy || reassignTo.trim() === ""}
+                  onClick={(e) =>
+                    void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
+                  }
+                >
+                  Apply
+                </button>
+              </div>
+            )}
+          </form>
+        )}
+
+        {/* Activity & Comment */}
+        <div class="activity-section">
+          <div class="section-micro-label">Activity</div>
+          {eventsError ? (
+            <div class="banner banner-error" role="alert" data-testid="task-events-error">
+              Could not load activity. {eventsError}
+            </div>
+          ) : events.length === 0 ? (
+            <div class="muted" style={{ fontSize: "12.5px" }}>
+              No recorded activity yet.
+            </div>
+          ) : (
+            <div class="activity-list">
+              {events.map((ev) => (
+                <div key={ev.seq} class="activity-row">
+                  <span class="activity-left">
+                    <span
+                      class={`activity-dot${ev.kind === "task.created" || ev.kind === "task.done" ? " activity-dot-accent" : ""}`}
+                    />
+                    <span>
+                      <span
+                        class="mono"
+                        style={{
+                          color: ev.actor?.startsWith("agent:")
+                            ? "var(--accent-text)"
+                            : "var(--text)",
+                        }}
+                      >
+                        {ev.actor ?? "system"}
+                      </span>{" "}
+                      {describeEvent(ev)}
+                    </span>
+                  </span>
+                  <span class="activity-time">{formatClockTime(ev.at)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!readOnly && (
+            <form
+              class="row"
+              style={{ marginTop: "8px", flexWrap: "nowrap" }}
+              onSubmit={handleComment}
+            >
+              <input
+                id="task-comment-input"
+                class="input"
+                placeholder="Add a comment..."
+                aria-label="Add a comment"
+                value={commentText}
+                disabled={busy}
+                onInput={(e) => setCommentText(e.currentTarget.value)}
+              />
+              <button type="submit" class="btn" disabled={busy || commentText.trim() === ""}>
+                Comment
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div class="tasks-page">
       <TopBar
         breadcrumbs={[{ label: deskName, href: "/" }, { label: readOnly ? "Tasks" : "My tasks" }]}
-        actions={topbarActions}
       />
 
-      <div class="tasks-header-band">
-        <div class="tasks-title-line">
-          <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
-          <span class="tasks-subline">
-            {loadError ? (
-              "Tasks unavailable"
-            ) : readOnly ? (
-              `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
-            ) : sortedNeedsYou.length > 0 ? (
-              <>
-                <strong>{sortedNeedsYou.length} waiting</strong>
-                {blockingCount > 0
-                  ? ` · ${blockingCount} blocking ${blockingCount === 1 ? "agent" : "agents"}`
-                  : ""}
-              </>
-            ) : (
-              "Inbox zero · all agents unblocked"
-            )}
-          </span>
-        </div>
-
-        <div class="underline-tabs" role="tablist" aria-label="Task views">
-          {!readOnly && (
-            <>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "needs_you"}
-                class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
-                onClick={() => handleTabChange("needs_you")}
-              >
-                Needs you{" "}
-                <span class="underline-tab-count">
-                  {tabCountsUnknown ? "–" : sortedNeedsYou.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "waiting_on_agents"}
-                class={`underline-tab${tab === "waiting_on_agents" ? " active" : ""}`}
-                onClick={() => handleTabChange("waiting_on_agents")}
-              >
-                Waiting on agents{" "}
-                <span class="underline-tab-count">
-                  {tabCountsUnknown ? "–" : waitingOnAgentsTasks.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "created_by_me"}
-                class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
-                onClick={() => handleTabChange("created_by_me")}
-              >
-                Created by me{" "}
-                <span class="underline-tab-count">
-                  {tabCountsUnknown ? "–" : createdByMeTasks.length}
-                </span>
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "done"}
-            class={`underline-tab${tab === "done" ? " active" : ""}`}
-            onClick={() => handleTabChange("done")}
-          >
-            Done
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "all"}
-            class={`underline-tab${tab === "all" ? " active" : ""}`}
-            onClick={() => handleTabChange("all")}
-          >
-            All <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTasks.length}</span>
-          </button>
-        </div>
-      </div>
-
-      {(error || notice) && (
-        <div class="tasks-alerts-band">
-          {error && (
-            <div class="banner banner-error" role="alert">
-              {error}
-            </div>
-          )}
-          {notice && (
-            <div
-              class={`banner banner-success${answerSent ? " ld-banner-motion" : ""}`}
-              role="status"
+      {showMobileDetail && selectedTask ? (
+        <>
+          <div class="mobile-detail-backbar" data-testid="task-mobile-backbar">
+            <button
+              type="button"
+              class="btn btn-ghost mobile-back-btn"
+              onClick={() => {
+                lastInternalSelectRef.current = undefined;
+                setActiveId(undefined);
+                navigateTo("/tasks");
+              }}
             >
-              {answerSent && <TurningPages key={notice} mode="once" size={24} />}
-              <span>{notice}</span>
+              ← Back to tasks
+            </button>
+            <span class="mono muted">{shortTaskId(selectedTask.id)}</span>
+          </div>
+
+          {(error || notice) && (
+            <div class="tasks-alerts-band">
+              {error && (
+                <div class="banner banner-error" role="alert">
+                  {error}
+                </div>
+              )}
+              {notice && (
+                <div
+                  class={`banner banner-success${answerSent ? " ld-banner-motion" : ""}`}
+                  role="status"
+                >
+                  {answerSent && <TurningPages key={notice} mode="once" size={24} />}
+                  <span>{notice}</span>
+                </div>
+              )}
             </div>
           )}
-        </div>
-      )}
 
-      {tab === "needs_you" && !readOnly ? (
-        <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
-          <div class="inbox-stream">
-            {!loading && !loadError && (
-              <PendingClosuresCard
-                proposals={pendingClosures}
-                api={api}
-                readOnly={readOnly}
-                nowMs={nowMs}
-                onSelectTask={openTaskDetail}
-                onChanged={handleClosureChanged}
-              />
-            )}
-
-            {!loading && !loadError && regularNeedsYou.length > 0 && (
-              <div class="inbox-filter-strip">
-                <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
-                  <button
-                    type="button"
-                    class={`inbox-filter-pill${inboxFilter === "all" ? " active" : ""}`}
-                    aria-pressed={inboxFilter === "all"}
-                    onClick={() => setInboxFilter("all")}
-                  >
-                    <span>All</span>
-                    <span class="inbox-pill-count">{regularNeedsYou.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class={`inbox-filter-pill${inboxFilter === "approvals" ? " active" : ""}`}
-                    aria-pressed={inboxFilter === "approvals"}
-                    onClick={() => setInboxFilter("approvals")}
-                  >
-                    <span>Approvals</span>
-                    <span class="inbox-pill-count">{approvalCount}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class={`inbox-filter-pill${inboxFilter === "questions" ? " active" : ""}`}
-                    aria-pressed={inboxFilter === "questions"}
-                    onClick={() => setInboxFilter("questions")}
-                  >
-                    <span>Questions</span>
-                    <span class="inbox-pill-count">{questionCount}</span>
-                  </button>
-                </fieldset>
-
-                {pendingSleepCount > 0 && (
-                  <Link href={sleepHref()} class="inbox-brief-chip" data-testid="inbox-brief-chip">
-                    <IconMoon size={14} />
-                    <span>Brief · {pendingSleepCount}</span>
-                  </Link>
-                )}
-              </div>
-            )}
-
-            {loading ? (
-              <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
-                <TurningPages mode="loop" size={24} />
-                <span>Loading tasks...</span>
-              </div>
-            ) : loadError ? (
-              <div class="banner banner-error" role="alert" data-testid="tasks-load-error">
-                Could not load tasks. {loadError}
-              </div>
-            ) : sortedNeedsYou.length === 0 && pendingUndo !== null ? (
-              <div class="inbox-empty-card" data-testid="inbox-pending-commit">
-                <div class="inbox-empty-icon-tile" aria-hidden="true">
-                  <IconCheck size={22} />
-                </div>
-                <h2 class="inbox-empty-title">All caught up</h2>
-                <p class="inbox-empty-subtitle">
-                  Saving your last decision for{" "}
-                  <span class="mono">{pendingUndo.task.created_by}</span>. Tap Undo below to cancel.
-                </p>
-              </div>
-            ) : sortedNeedsYou.length === 0 ? (
-              <div class="inbox-empty-card" data-testid="inbox-zero">
-                <div class="inbox-empty-icon-tile" aria-hidden="true">
-                  <IconCheck size={22} />
-                </div>
-                <h2 class="inbox-empty-title">Inbox zero — all agents unblocked</h2>
-                <p class="inbox-empty-subtitle">
-                  No open decisions waiting on <span class="mono">{api.actor}</span>.
-                  {lastResolvedText ? ` ${lastResolvedText}.` : ""}
-                </p>
-
-                {agentPulse.length > 0 && (
-                  <section class="inbox-agent-pulse-box" aria-label="Agent pulse">
-                    {agentPulse.map((ag) => (
-                      <div key={ag.id} class="inbox-agent-pulse-row">
-                        <span class={`inbox-status-dot ${ag.status}`} />
-                        <span class="mono">{ag.id}</span>
-                        <span class="inbox-agent-pulse-status">{ag.label}</span>
-                      </div>
-                    ))}
-                  </section>
-                )}
-
-                <div class="inbox-empty-links">
-                  <Link href="/projects" class="btn inbox-empty-link-btn">
-                    Projects
-                  </Link>
-                  <Link href="/" class="btn inbox-empty-link-btn">
-                    Knowledge
-                  </Link>
-                  <Link href={sleepHref()} class="btn inbox-empty-link-btn">
-                    {pendingSleepCount > 0
-                      ? `Morning brief · ${pendingSleepCount}`
-                      : "Morning brief"}
-                  </Link>
-                </div>
-
-                {allTasks.length === 0 && (
-                  <div class="tasks-empty-tip">
-                    Tip: import GitHub issues with{" "}
-                    <span class="mono">loredesk import --from github owner/repo</span>
-                  </div>
-                )}
-              </div>
-            ) : regularNeedsYou.length === 0 ? null : filteredNeedsYou.length === 0 ? (
-              <div class="inbox-empty-card">
-                <h2 class="inbox-empty-title">No matching items</h2>
-                <p class="inbox-empty-subtitle">
-                  Clear the filter to see all {regularNeedsYou.length} waiting items.
-                </p>
-                <button
-                  type="button"
-                  class="btn inbox-action-btn"
-                  onClick={() => setInboxFilter("all")}
-                >
-                  Show all ({regularNeedsYou.length})
-                </button>
-              </div>
-            ) : (
-              <div class="inbox-list">
-                {filteredNeedsYou.map((task) => {
-                  const cached = conceptCache[task.id];
-                  const taskOpts = optionsMap.get(task.id);
-                  const kind = isApprovalTask(task, taskOpts);
-                  const { approveLabel, rejectLabel } = getApprovalActionLabels(taskOpts);
-                  const wait = formatWaitDuration(task.updated_at, task.priority, nowMs);
-                  const isDeepLinked =
-                    deepLinkedId !== undefined && matchesTaskId(task.id, deepLinkedId);
-                  const isSelected = selectedInboxTask?.id === task.id;
-                  const isReplyOpen = replyOpenId === task.id;
-                  const isExpanded = Boolean(expandedContextIds[task.id]);
-                  const draft = replyDrafts[task.id] ?? "";
-                  const taskProject = task.project ? projectMap.get(task.project) : undefined;
-                  const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
-                  const cardLinks = cached
-                    ? [...new Set(cached.links)].filter(
-                        (id) => id !== task.id && id !== task.project,
-                      )
-                    : [];
-                  const questionPreview = stripMarkdownSnippet(task.body);
-                  const quickChips = buildQuickReplyChips(cached?.extra);
-                  const canCompleteNow = task.ready && task.state !== "blocked";
-
-                  return (
-                    <article
-                      key={task.id}
-                      data-testid="inbox-card"
-                      data-task-id={task.id}
-                      class={`inbox-card${isSelected ? " selected" : ""}${isDeepLinked ? " deep-linked" : ""}`}
-                      onClick={(e) => {
-                        const target = e.target as HTMLElement | null;
-                        if (target?.closest("button, textarea, input, a")) return;
-                        selectTask(task.id);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                          e.preventDefault();
-                          selectTask(task.id);
-                        }
-                      }}
-                    >
-                      {/* Row 1: Waiting context header */}
-                      <div class="inbox-card-top">
-                        <div class="inbox-card-agent-group">
-                          <span
-                            class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
-                            aria-hidden="true"
-                          />
-                          <span class="inbox-agent-id">{task.created_by}</span>
-                          <span
-                            class={`inbox-wait-badge${wait.urgency === "warn" ? " warn" : wait.urgency === "urgent" ? " urgent" : ""}`}
-                          >
-                            {wait.label}
-                          </span>
-                          {isDeepLinked && (
-                            <span class="inbox-notif-badge" data-testid="from-notification-badge">
-                              From notification
-                            </span>
-                          )}
-                        </div>
-                        <span class="inbox-task-id">{shortTaskId(task.id)}</span>
-                      </div>
-
-                      {/* Row 2: Project & blocking context strip */}
-                      {(task.project || task.blocks || task.due) && (
-                        <div class="inbox-card-context-row">
-                          {task.project && (
-                            <span class="inbox-project-chip">
-                              {taskProject?.title ?? task.project}
-                            </span>
-                          )}
-                          {task.blocks && (
-                            <span class="inbox-blocking-chip">
-                              Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
-                              {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
-                            </span>
-                          )}
-                          {task.due && (
-                            <span class="inbox-due-chip">Due {formatDueDate(task.due, nowMs)}</span>
-                          )}
-                        </div>
-                      )}
-
-                      {/* Row 3: Question / decision prompt */}
-                      <h2 class="inbox-card-title">{task.title ?? task.id}</h2>
-
-                      {!isExpanded && questionPreview && (
-                        <p class="inbox-card-question clamped">{questionPreview}</p>
-                      )}
-
-                      {isExpanded && (
-                        <div class="inbox-context-extra">
-                          <div class="inbox-context-markdown">
-                            <Markdown source={task.body} conceptId={task.id} />
-                          </div>
-                          {cardLinks.length > 0 && (
-                            <div class="inbox-linked-chips">
-                              {cardLinks.map((linkId) => (
-                                <Link
-                                  key={linkId}
-                                  href={conceptHref(linkId)}
-                                  class="inbox-linked-chip"
-                                >
-                                  {linkId}
-                                </Link>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {!canCompleteNow && (
-                        <div class="inbox-dep-note">
-                          Waiting on dependencies before this task can be completed.
-                        </div>
-                      )}
-
-                      {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
-                      {!isReplyOpen ? (
-                        <>
-                          <button
-                            type="button"
-                            class="inbox-context-toggle"
-                            aria-expanded={isExpanded}
-                            onClick={() => toggleExpandContext(task)}
-                          >
-                            {isExpanded ? "Hide context" : "Show context & links"}
-                          </button>
-
-                          <div class="inbox-card-actions">
-                            {kind === "approval" ? (
-                              <>
-                                <button
-                                  type="button"
-                                  class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
-                                  disabled={busy || !canCompleteNow}
-                                  onClick={() => triggerQuickAction(task, "approve", approveLabel)}
-                                >
-                                  <span>{approveLabel}</span>
-                                  <span class="inbox-kbd-hint" aria-hidden="true">
-                                    a
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn inbox-action-btn inbox-btn-grow"
-                                  disabled={busy || !canCompleteNow}
-                                  onClick={() => openInlineReply(task.id)}
-                                >
-                                  <span>Answer</span>
-                                  <span class="inbox-kbd-hint" aria-hidden="true">
-                                    r
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn inbox-action-btn inbox-btn-danger-outline"
-                                  disabled={busy || !canCompleteNow}
-                                  onClick={() => triggerQuickAction(task, "reject", rejectLabel)}
-                                >
-                                  <span>{rejectLabel}</span>
-                                </button>
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
-                                  disabled={busy || !canCompleteNow}
-                                  onClick={() => openInlineReply(task.id)}
-                                >
-                                  <span>Answer</span>
-                                  <span class="inbox-kbd-hint" aria-hidden="true">
-                                    r
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn inbox-action-btn inbox-btn-muted-outline"
-                                  disabled={busy}
-                                  onClick={() => triggerQuickAction(task, "dismiss")}
-                                >
-                                  <span>Dismiss</span>
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </>
-                      ) : (
-                        <div class="inbox-reply-composer" data-testid="inbox-reply-composer">
-                          <div class="inbox-quick-chips-label">Quick replies (1 tap)</div>
-                          <div class="inbox-quick-chips">
-                            {quickChips.map((chip) => {
-                              const active = draft === chip;
-                              return (
-                                <button
-                                  key={chip}
-                                  type="button"
-                                  class={`inbox-quick-chip${active ? " active" : ""}`}
-                                  aria-pressed={active}
-                                  onClick={() => {
-                                    setReplyDrafts((prev) => ({ ...prev, [task.id]: chip }));
-                                    focusReplyTextarea(task.id);
-                                  }}
-                                >
-                                  {chip}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <textarea
-                            class="inbox-reply-textarea"
-                            data-reply-textarea={task.id}
-                            aria-label={`Answer for ${task.created_by}`}
-                            placeholder={`Type your answer for ${task.created_by}…`}
-                            value={draft}
-                            disabled={busy}
-                            onInput={(e) => {
-                              const val = e.currentTarget.value;
-                              setReplyDrafts((prev) => ({ ...prev, [task.id]: val }));
-                            }}
-                            onKeyDown={(e) => {
-                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                                e.preventDefault();
-                                void submitInlineReply(task);
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                setReplyOpenId(null);
-                              }
-                            }}
-                          />
-                          <div class="inbox-composer-footer">
-                            <button
-                              type="button"
-                              class="btn btn-primary inbox-action-btn inbox-btn-grow"
-                              disabled={busy || draft.trim() === "" || !canCompleteNow}
-                              onClick={() => void submitInlineReply(task)}
-                            >
-                              <span>Send &amp; unblock</span>
-                              <span class="inbox-kbd-hint" aria-hidden="true">
-                                ⌘↵
-                              </span>
-                            </button>
-                            <button
-                              type="button"
-                              class="btn inbox-action-btn"
-                              disabled={busy}
-                              onClick={() => setReplyOpenId(null)}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Desktop Right Context Rail (>= 1180px) */}
-          <aside class="inbox-context-rail" aria-label="Selected task context">
-            {selectedInboxTask ? (
-              <div class="inbox-rail-card">
-                <div class="inbox-rail-heading">
-                  <span>Selected context</span>
-                  <span class="mono">{shortTaskId(selectedInboxTask.id)}</span>
-                </div>
-
-                <div class="inbox-rail-body">
-                  <Markdown source={selectedInboxTask.body} conceptId={selectedInboxTask.id} />
-                </div>
-
-                {linkedMeta.length > 0 && (
-                  <div class="inbox-linked-chips">
-                    {linkedMeta.map((item) => (
-                      <Link key={item.id} href={conceptHref(item.id)} class="inbox-linked-chip">
-                        <span>{item.id}</span>
-                        {item.version !== undefined && (
-                          <span class="linked-chip-ver">v{item.version}</span>
-                        )}
-                      </Link>
-                    ))}
-                  </div>
-                )}
-
-                <dl class="inbox-rail-dl">
-                  <dt>Requested by</dt>
-                  <dd>{selectedInboxTask.created_by}</dd>
-                  {selectedInboxTask.project && (
-                    <>
-                      <dt>Project</dt>
-                      <dd>
-                        <Link href={projectHref(selectedInboxTask.project)}>
-                          {selectedInboxProject?.title ?? selectedInboxTask.project}
-                        </Link>
-                      </dd>
-                    </>
-                  )}
-                  {selectedInboxTask.blocks && (
-                    <>
-                      <dt>Blocks</dt>
-                      <dd>
-                        <Link href={tasksHref(selectedInboxTask.blocks)}>
-                          {shortTaskId(selectedInboxTask.blocks)}
-                          {selectedInboxBlocked?.title ? ` · ${selectedInboxBlocked.title}` : ""}
-                        </Link>
-                      </dd>
-                    </>
-                  )}
-                  <dt>Deep link</dt>
-                  <dd>{tasksHref(selectedInboxTask.id)}</dd>
-                </dl>
-
-                <div class="inbox-rail-actions">
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void handleCopyDeepLink(selectedInboxTask.id)}
-                  >
-                    {copiedLinkId === selectedInboxTask.id ? "Copied link" : "Copy deep link"}
-                  </button>
-                  <Link href={conceptHref(selectedInboxTask.id)} class="btn btn-ghost btn-sm">
-                    Open concept
-                  </Link>
-                </div>
-
-                {events.length > 0 && (
-                  <div class="inbox-rail-activity">
-                    <div class="inbox-rail-heading">Activity</div>
-                    <div class="inbox-rail-activity-list">
-                      {events.slice(0, 6).map((ev) => (
-                        <div key={ev.seq} class="inbox-rail-activity-row">
-                          <span class="inbox-rail-activity-text">
-                            <span class="mono">{ev.actor ?? "system"}</span> {describeEvent(ev)}
-                          </span>
-                          <span class="inbox-rail-activity-time">{formatClockTime(ev.at)}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div class="inbox-rail-card">
-                <div class="inbox-rail-heading">Queue status</div>
-                <dl class="inbox-rail-dl">
-                  <dt>Waiting</dt>
-                  <dd>0</dd>
-                  <dt>Blocking</dt>
-                  <dd>0</dd>
-                  <dt>Agents</dt>
-                  <dd>{agentPulse.length}</dd>
-                </dl>
-              </div>
-            )}
-
-            {agentPulse.length > 0 && (
-              <div class="inbox-rail-card">
-                <div class="inbox-rail-heading">Agent pulse</div>
-                <div class="inbox-rail-agents">
-                  {agentPulse.map((ag) => (
-                    <div key={ag.id} class="inbox-agent-pulse-row">
-                      <span class={`inbox-status-dot ${ag.status}`} />
-                      <span class="mono">{ag.id}</span>
-                      <span class="inbox-agent-pulse-status">{ag.label}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div class="inbox-rail-card">
-              <div class="inbox-rail-heading">Keyboard shortcuts</div>
-              <dl class="inbox-shortcut-grid">
-                <dt>j / k</dt>
-                <dd>Next / previous card</dd>
-                <dt>a</dt>
-                <dd>1-tap approve</dd>
-                <dt>r</dt>
-                <dd>Open inline reply</dd>
-                <dt>x</dt>
-                <dd>Reject / dismiss</dd>
-                <dt>⌘↵</dt>
-                <dd>Send &amp; unblock</dd>
-                <dt>Esc</dt>
-                <dd>Close reply</dd>
-                <dt>z</dt>
-                <dd>Undo last action</dd>
-              </dl>
-            </div>
-          </aside>
-        </div>
+          <div class="task-detail-col task-detail-mobile-view">{renderTaskDetailContent()}</div>
+        </>
       ) : (
-        <div class="tasks-split">
-          {/* Left column: task cards */}
-          <div class="tasks-list-col">
-            {loading ? (
-              <div class="muted ld-loading-state" style={{ padding: "12px 4px", fontSize: "13px" }}>
-                <TurningPages mode="loop" size={24} />
-                <span>Loading tasks...</span>
-              </div>
-            ) : loadError ? (
-              <div
-                class="banner banner-error"
-                role="alert"
-                data-testid="tasks-load-error"
-                style={{ margin: "4px" }}
-              >
-                Could not load tasks. {loadError}
-              </div>
-            ) : tabTasks.length === 0 ? (
-              <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
-                <div>No tasks in this view.</div>
-                {!readOnly && allTasks.length === 0 && (
-                  <div class="tasks-empty-tip">
-                    Tip: import GitHub issues with{" "}
-                    <span class="mono">loredesk import --from github owner/repo</span>
-                  </div>
+        <>
+          <div class="tasks-header-band">
+            <div class="tasks-title-line">
+              <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
+              <span class="tasks-subline">
+                {loadError ? (
+                  "Tasks unavailable"
+                ) : readOnly ? (
+                  `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
+                ) : sortedNeedsYou.length > 0 ? (
+                  <>
+                    <strong>{sortedNeedsYou.length} waiting</strong>
+                    {blockingCount > 0
+                      ? ` · ${blockingCount} blocking ${blockingCount === 1 ? "agent" : "agents"}`
+                      : ""}
+                  </>
+                ) : (
+                  "Inbox zero · all agents unblocked"
                 )}
-              </div>
-            ) : (
-              tabTasks.map((t) => {
-                const pill = priorityPillInfo(t);
-                return (
+              </span>
+            </div>
+
+            <div class="underline-tabs" role="tablist" aria-label="Task views">
+              {!readOnly && (
+                <>
                   <button
-                    key={t.id}
                     type="button"
-                    class={`task-card${selectedTask?.id === t.id ? " selected" : ""}`}
-                    onClick={() => selectTask(t.id)}
+                    role="tab"
+                    aria-selected={tab === "needs_you"}
+                    class={`underline-tab${tab === "needs_you" ? " active" : ""}`}
+                    onClick={() => handleTabChange("needs_you")}
                   >
-                    <div class="task-card-top">
-                      <span class="task-card-top-left">
-                        <span class={pill.cls}>{pill.label}</span>
-                        <span class="task-card-id">{shortTaskId(t.id)}</span>
-                      </span>
-                      <span class="task-card-time">{formatListTime(t.updated_at, nowMs)}</span>
-                    </div>
-                    <div class="task-card-title">{t.title ?? t.id}</div>
-                    <div class="task-card-meta">
-                      <span class="task-card-creator">{t.created_by}</span>
-                      {t.blocks && (
-                        <>
-                          <span>·</span>
-                          <span>blocks 1 task</span>
-                        </>
-                      )}
-                      {t.due && (
-                        <>
-                          <span>·</span>
-                          <span>due {formatDueDate(t.due, nowMs)}</span>
-                        </>
-                      )}
-                      {!t.ready && t.state === "open" && (
-                        <>
-                          <span>·</span>
-                          <span>waiting</span>
-                        </>
-                      )}
-                      {t.state !== "open" && (
-                        <>
-                          <span>·</span>
-                          <span>{t.state}</span>
-                        </>
-                      )}
-                    </div>
+                    Needs you{" "}
+                    <span class="underline-tab-count">
+                      {tabCountsUnknown ? "–" : sortedNeedsYou.length}
+                    </span>
                   </button>
-                );
-              })
-            )}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "waiting_on_agents"}
+                    class={`underline-tab${tab === "waiting_on_agents" ? " active" : ""}`}
+                    onClick={() => handleTabChange("waiting_on_agents")}
+                  >
+                    Waiting on agents{" "}
+                    <span class="underline-tab-count">
+                      {tabCountsUnknown ? "–" : waitingOnAgentsTasks.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "created_by_me"}
+                    class={`underline-tab${tab === "created_by_me" ? " active" : ""}`}
+                    onClick={() => handleTabChange("created_by_me")}
+                  >
+                    Created by me{" "}
+                    <span class="underline-tab-count">
+                      {tabCountsUnknown ? "–" : createdByMeTasks.length}
+                    </span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "done"}
+                class={`underline-tab${tab === "done" ? " active" : ""}`}
+                onClick={() => handleTabChange("done")}
+              >
+                Done
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "all"}
+                class={`underline-tab${tab === "all" ? " active" : ""}`}
+                onClick={() => handleTabChange("all")}
+              >
+                All{" "}
+                <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTasks.length}</span>
+              </button>
+            </div>
           </div>
 
-          {/* Right column: selected task detail */}
-          <div class="task-detail-col">
-            {!selectedTask ? (
-              <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
-                {readOnly
-                  ? "Select a task to inspect its details and activity."
-                  : "Select a task to inspect, answer, comment, or reassign."}
-              </div>
-            ) : (
-              <div class="task-detail-inner">
-                {showDeepLinkResolvedBanner && (
-                  <div
-                    class="inbox-resolved-banner"
-                    role="status"
-                    data-testid="deep-link-resolved-banner"
-                  >
-                    <IconCheck size={15} />
-                    <span>{formatResolvedBanner(selectedTask, nowMs)}</span>
-                  </div>
-                )}
-
-                <div class="task-detail-crumb">
-                  <div class="row" style={{ gap: "6px" }}>
-                    <span class="mono">{selectedTask.id}</span>
-                    {selectedTask.project && (
-                      <>
-                        <span>·</span>
-                        <Link href={projectHref(selectedTask.project)}>
-                          {projectRecord?.title ?? selectedTask.project}
-                        </Link>
-                      </>
-                    )}
-                    <span>·</span>
-                    <span>{capitalize(selectedTask.kind)}</span>
-                  </div>
-                  <Link href={conceptHref(selectedTask.id)} class="btn btn-ghost btn-sm">
-                    Open concept
-                  </Link>
+          {(error || notice) && (
+            <div class="tasks-alerts-band">
+              {error && (
+                <div class="banner banner-error" role="alert">
+                  {error}
                 </div>
-
-                <h2 class="task-detail-title">{selectedTask.title ?? selectedTask.id}</h2>
-
-                <div class="chip-row">
-                  <span class="meta-chip">
-                    <span class="meta-chip-label">State</span>
-                    <strong>{capitalize(selectedTask.state)}</strong>
-                  </span>
-                  <span class="meta-chip">
-                    <span class="meta-chip-label">Assignee</span>
-                    <strong class={selectedTask.assignee === api.actor ? "" : "mono"}>
-                      {selectedTask.assignee === api.actor
-                        ? "You"
-                        : (selectedTask.assignee ?? "Anyone")}
-                    </strong>
-                  </span>
-                  {selectedTask.due && (
-                    <span class="meta-chip">
-                      <span class="meta-chip-label">Due</span>
-                      <strong>{formatDueDate(selectedTask.due, nowMs)}</strong>
-                    </span>
-                  )}
-                  <span class="meta-chip">
-                    <span class="meta-chip-label">Created by</span>
-                    <strong
-                      class="mono"
-                      style={
-                        selectedTask.created_by.startsWith("agent:")
-                          ? { color: "var(--accent-text)" }
-                          : undefined
-                      }
-                    >
-                      {selectedTask.created_by}
-                    </strong>
-                  </span>
-                  {selectedTask.lease_owner && selectedTask.state === "claimed" && (
-                    <span class="meta-chip">
-                      <span class="meta-chip-label">Lease</span>
-                      <strong class="mono">{selectedTask.lease_owner}</strong>
-                    </span>
-                  )}
+              )}
+              {notice && (
+                <div
+                  class={`banner banner-success${answerSent ? " ld-banner-motion" : ""}`}
+                  role="status"
+                >
+                  {answerSent && <TurningPages key={notice} mode="once" size={24} />}
+                  <span>{notice}</span>
                 </div>
+              )}
+            </div>
+          )}
 
-                <ProposedClosureBanner
-                  task={selectedTask}
-                  api={api}
-                  readOnly={readOnly}
-                  nowMs={nowMs}
-                  onChanged={handleClosureChanged}
-                />
-
-                {selectedTask.blocks && (
-                  <div class="blocking-callout">
-                    <span class="blocking-callout-left">
-                      <IconClockAlert size={16} />
-                      <span>
-                        <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
-                        {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is
-                        blocked until you answer.
-                      </span>
-                    </span>
-                    <Link href={tasksHref(selectedTask.blocks)} class="blocking-callout-id">
-                      {shortTaskId(selectedTask.blocks)}
-                    </Link>
-                  </div>
+          {tab === "needs_you" && !readOnly ? (
+            <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
+              <div class="inbox-stream">
+                {!loading && !loadError && (
+                  <PendingClosuresCard
+                    proposals={pendingClosures}
+                    api={api}
+                    readOnly={readOnly}
+                    nowMs={nowMs}
+                    onSelectTask={openTaskDetail}
+                    onChanged={handleClosureChanged}
+                  />
                 )}
 
-                <div>
-                  <Markdown source={selectedTask.body} conceptId={selectedTask.id} />
-                </div>
-
-                {selectedTask.result && (
-                  <div class="banner banner-success">
-                    <strong>Answer / Result</strong>
-                    <div style={{ marginTop: "6px" }}>
-                      <Markdown source={selectedTask.result} conceptId={selectedTask.id} />
-                    </div>
-                  </div>
-                )}
-
-                {linkedMeta.length > 0 && (
-                  <div class="linked-knowledge-section">
-                    <div class="section-micro-label">Linked knowledge</div>
-                    <div class="linked-chips">
-                      {linkedMeta.map((item) => (
-                        <Link key={item.id} href={conceptHref(item.id)} class="linked-chip">
-                          <span>{item.id}</span>
-                          {item.status === "draft" ? (
-                            <span class="badge badge-draft">draft</span>
-                          ) : (
-                            item.version !== undefined && (
-                              <span class="linked-chip-ver">v{item.version}</span>
-                            )
-                          )}
-                        </Link>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Rule enforcement notices */}
-                {!readOnly && !isFinished && isAssignedToOther && (
-                  <div class="banner banner-warn">
-                    Assigned to <span class="mono">{selectedTask.assignee}</span> — only the
-                    assignee can claim, complete, or cancel this task.
-                  </div>
-                )}
-                {!readOnly && !isFinished && !isAssignedToOther && isClaimedByOther && (
-                  <div class="banner banner-warn">
-                    Currently claimed by <span class="mono">{selectedTask.lease_owner}</span>.
-                  </div>
-                )}
-                {!isFinished && !selectedTask.ready && (
-                  <div class="banner banner-warn">
-                    Waiting on unfinished dependencies:{" "}
-                    {selectedTask.depends_on.map((dep, idx) => (
-                      <span key={dep}>
-                        {idx > 0 ? ", " : ""}
-                        <Link href={conceptHref(dep)} class="mono">
-                          {dep}
-                        </Link>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {/* Decision card */}
-                {!readOnly && !isFinished && (
-                  <form class="decision-card" onSubmit={handleAnswerSubmit}>
-                    <div class="decision-heading">Your decision</div>
-
-                    <div class="decision-options">
-                      {decisionOptions.map((opt) => {
-                        const active = selectedOption === opt;
-                        return (
-                          <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
-                            <input
-                              type="radio"
-                              name="task-decision"
-                              class="decision-radio-native"
-                              value={opt}
-                              checked={active}
-                              disabled={busy}
-                              onChange={() => setSelectedOption(opt)}
-                            />
-                            <span class="decision-radio" aria-hidden="true" />
-                            <span>{opt}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
-
-                    <div class="field" style={{ marginBottom: 0 }}>
-                      <label for="task-answer-input">Note for the agent</label>
-                      <textarea
-                        id="task-answer-input"
-                        class="textarea"
-                        style={{ minHeight: "64px" }}
-                        placeholder="Add context or instructions for the agent..."
-                        value={noteText}
-                        disabled={
-                          busy ||
-                          !canCompleteOrCancel ||
-                          selectedTask.state === "blocked" ||
-                          !selectedTask.ready
-                        }
-                        onInput={(e) => setNoteText(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                            e.preventDefault();
-                            void submitAnswer();
-                          }
-                        }}
-                      />
-                    </div>
-
-                    <div class="decision-footer">
-                      <div class="decision-actions">
-                        <button
-                          type="submit"
-                          class="btn btn-primary"
-                          disabled={busy || !canSubmitDecision}
-                        >
-                          Send answer
-                        </button>
-                        <button
-                          type="button"
-                          class="btn"
-                          disabled={busy}
-                          onClick={() => setShowReassign((v) => !v)}
-                        >
-                          Reassign
-                        </button>
-                        {selectedTask.state === "open" && canClaim && (
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            disabled={busy}
-                            onClick={handleClaim}
-                          >
-                            Claim
-                          </button>
-                        )}
-                        {isClaimedByMe && (
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            disabled={busy}
-                            onClick={handleRelease}
-                          >
-                            Release claim
-                          </button>
-                        )}
-                        {canCompleteOrCancel && (
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-sm"
-                            style={{ color: "var(--danger)" }}
-                            disabled={busy}
-                            onClick={handleCancel}
-                          >
-                            Cancel task
-                          </button>
-                        )}
-                      </div>
-                      <span class="decision-hint">
-                        {selectedTask.blocks && (
-                          <>
-                            <span class="decision-hint-text">
-                              Unblocks {shortTaskId(selectedTask.blocks)}
-                            </span>
-                            <span class="decision-hint-sep" aria-hidden="true">
-                              ·
-                            </span>
-                          </>
-                        )}
-                        <span class="kbd-group" title="Shortcut: ⌘ + Enter">
-                          <kbd class="kbd-chip">⌘</kbd>
-                          <kbd class="kbd-chip">Enter</kbd>
-                        </span>
-                      </span>
-                    </div>
-
-                    {showReassign && (
-                      <div
-                        class="row"
-                        style={{
-                          borderTop: "1px solid var(--border)",
-                          paddingTop: "12px",
-                          flexWrap: "nowrap",
-                        }}
+                {!loading && !loadError && regularNeedsYou.length > 0 && (
+                  <div class="inbox-filter-strip">
+                    <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
+                      <button
+                        type="button"
+                        class={`inbox-filter-pill${inboxFilter === "all" ? " active" : ""}`}
+                        aria-pressed={inboxFilter === "all"}
+                        onClick={() => setInboxFilter("all")}
                       >
-                        <input
-                          id="task-reassign-input"
-                          class="input mono"
-                          list="loredesk-actors-list"
-                          placeholder="human:patryk or agent:sales"
-                          value={reassignTo}
-                          disabled={busy}
-                          onInput={(e) => setReassignTo(e.currentTarget.value)}
+                        <span>All</span>
+                        <span class="inbox-pill-count">{regularNeedsYou.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={`inbox-filter-pill${inboxFilter === "approvals" ? " active" : ""}`}
+                        aria-pressed={inboxFilter === "approvals"}
+                        onClick={() => setInboxFilter("approvals")}
+                      >
+                        <span>Approvals</span>
+                        <span class="inbox-pill-count">{approvalCount}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={`inbox-filter-pill${inboxFilter === "questions" ? " active" : ""}`}
+                        aria-pressed={inboxFilter === "questions"}
+                        onClick={() => setInboxFilter("questions")}
+                      >
+                        <span>Questions</span>
+                        <span class="inbox-pill-count">{questionCount}</span>
+                      </button>
+                    </fieldset>
+
+                    {pendingSleepCount > 0 && (
+                      <Link
+                        href={sleepHref()}
+                        class="inbox-brief-chip"
+                        data-testid="inbox-brief-chip"
+                      >
+                        <IconMoon size={14} />
+                        <span>Brief · {pendingSleepCount}</span>
+                      </Link>
+                    )}
+                  </div>
+                )}
+
+                {loading ? (
+                  <div
+                    class="muted ld-loading-state"
+                    style={{ padding: "12px 4px", fontSize: "13px" }}
+                  >
+                    <TurningPages mode="loop" size={24} />
+                    <span>Loading tasks...</span>
+                  </div>
+                ) : loadError ? (
+                  <div class="banner banner-error" role="alert" data-testid="tasks-load-error">
+                    Could not load tasks. {loadError}
+                  </div>
+                ) : sortedNeedsYou.length === 0 && pendingUndo !== null ? (
+                  <div class="inbox-empty-card" data-testid="inbox-pending-commit">
+                    <div class="inbox-empty-icon-tile" aria-hidden="true">
+                      <IconCheck size={22} />
+                    </div>
+                    <h2 class="inbox-empty-title">All caught up</h2>
+                    <p class="inbox-empty-subtitle">
+                      Saving your last decision for{" "}
+                      <span class="mono">{pendingUndo.task.created_by}</span>. Tap Undo below to
+                      cancel.
+                    </p>
+                  </div>
+                ) : sortedNeedsYou.length === 0 ? (
+                  <div class="inbox-empty-card" data-testid="inbox-zero">
+                    <div class="inbox-empty-icon-tile" aria-hidden="true">
+                      <IconCheck size={22} />
+                    </div>
+                    <h2 class="inbox-empty-title">Inbox zero — all agents unblocked</h2>
+                    <p class="inbox-empty-subtitle">
+                      No open decisions waiting on <span class="mono">{api.actor}</span>.
+                      {lastResolvedText ? ` ${lastResolvedText}.` : ""}
+                    </p>
+
+                    <div class="inbox-empty-links">
+                      <Link href="/agents" class="btn inbox-empty-link-btn">
+                        View agents →
+                      </Link>
+                      <Link href="/projects" class="btn inbox-empty-link-btn">
+                        Projects
+                      </Link>
+                      <Link href="/" class="btn inbox-empty-link-btn">
+                        Knowledge
+                      </Link>
+                      <Link href={sleepHref()} class="btn inbox-empty-link-btn">
+                        {pendingSleepCount > 0
+                          ? `Morning brief · ${pendingSleepCount}`
+                          : "Morning brief"}
+                      </Link>
+                    </div>
+
+                    {allTasks.length === 0 && (
+                      <div class="tasks-empty-tip">
+                        Tip: import GitHub issues with{" "}
+                        <span class="mono">loredesk import --from github owner/repo</span>
+                      </div>
+                    )}
+                  </div>
+                ) : regularNeedsYou.length === 0 ? null : filteredNeedsYou.length === 0 ? (
+                  <div class="inbox-empty-card">
+                    <h2 class="inbox-empty-title">No matching items</h2>
+                    <p class="inbox-empty-subtitle">
+                      Clear the filter to see all {regularNeedsYou.length} waiting items.
+                    </p>
+                    <button
+                      type="button"
+                      class="btn inbox-action-btn"
+                      onClick={() => setInboxFilter("all")}
+                    >
+                      Show all ({regularNeedsYou.length})
+                    </button>
+                  </div>
+                ) : (
+                  <div class="inbox-list">
+                    {filteredNeedsYou.map((task) => {
+                      const cached = conceptCache[task.id];
+                      const taskOpts = optionsMap.get(task.id);
+                      const kind = isApprovalTask(task, taskOpts);
+                      const { approveLabel, rejectLabel } = getApprovalActionLabels(taskOpts);
+                      const wait = formatWaitDuration(task.updated_at, task.priority, nowMs);
+                      const isDeepLinked =
+                        deepLinkedId !== undefined && matchesTaskId(task.id, deepLinkedId);
+                      const isSelected = selectedInboxTask?.id === task.id;
+                      const isReplyOpen = replyOpenId === task.id;
+                      const isExpanded = Boolean(expandedContextIds[task.id]);
+                      const draft = replyDrafts[task.id] ?? "";
+                      const taskProject = task.project ? projectMap.get(task.project) : undefined;
+                      const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
+                      const cardLinks = cached
+                        ? [...new Set(cached.links)].filter(
+                            (id) => id !== task.id && id !== task.project,
+                          )
+                        : [];
+                      const questionPreview = stripMarkdownSnippet(task.body);
+                      const quickChips = buildQuickReplyChips(cached?.extra);
+                      const canCompleteNow = task.ready && task.state !== "blocked";
+
+                      return (
+                        <article
+                          key={task.id}
+                          data-testid="inbox-card"
+                          data-task-id={task.id}
+                          class={`inbox-card${isSelected ? " selected" : ""}${isDeepLinked ? " deep-linked" : ""}`}
+                          onClick={(e) => {
+                            const target = e.target as HTMLElement | null;
+                            if (target?.closest("button, textarea, input, a")) return;
+                            selectTask(task.id);
+                          }}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") {
+                            if (
+                              e.target === e.currentTarget &&
+                              (e.key === "Enter" || e.key === " ")
+                            ) {
                               e.preventDefault();
-                              void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
+                              selectTask(task.id);
                             }
                           }}
-                        />
-                        <datalist id="loredesk-actors-list">
-                          {actors.map((a) => (
-                            <option key={a.id} value={a.id} />
-                          ))}
-                        </datalist>
-                        <button
-                          type="button"
-                          class="btn btn-primary"
-                          disabled={busy || reassignTo.trim() === ""}
-                          onClick={(e) =>
-                            void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
-                          }
                         >
-                          Apply
-                        </button>
+                          {/* Row 1: Waiting context header */}
+                          <div class="inbox-card-top">
+                            <div class="inbox-card-agent-group">
+                              <span
+                                class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
+                                aria-hidden="true"
+                              />
+                              <span class="inbox-agent-id">{task.created_by}</span>
+                              <span
+                                class={`inbox-wait-badge${wait.urgency === "warn" ? " warn" : wait.urgency === "urgent" ? " urgent" : ""}`}
+                              >
+                                {wait.label}
+                              </span>
+                              {isDeepLinked && (
+                                <span
+                                  class="inbox-notif-badge"
+                                  data-testid="from-notification-badge"
+                                >
+                                  From notification
+                                </span>
+                              )}
+                            </div>
+                            <span class="inbox-task-id">{shortTaskId(task.id)}</span>
+                          </div>
+
+                          {/* Row 2: Project & blocking context strip */}
+                          {(task.project || task.blocks || task.due) && (
+                            <div class="inbox-card-context-row">
+                              {task.project && (
+                                <span class="inbox-project-chip">
+                                  {taskProject?.title ?? task.project}
+                                </span>
+                              )}
+                              {task.blocks && (
+                                <span class="inbox-blocking-chip">
+                                  Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
+                                  {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
+                                </span>
+                              )}
+                              {task.due && (
+                                <span class="inbox-due-chip">
+                                  Due {formatDueDate(task.due, nowMs)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Row 3: Question / decision prompt */}
+                          <h2 class="inbox-card-title">{task.title ?? task.id}</h2>
+
+                          {!isExpanded && questionPreview && (
+                            <p class="inbox-card-question clamped">{questionPreview}</p>
+                          )}
+
+                          {isExpanded && (
+                            <div class="inbox-context-extra">
+                              <div class="inbox-context-markdown">
+                                <Markdown source={task.body} conceptId={task.id} />
+                              </div>
+                              {cardLinks.length > 0 && (
+                                <div class="inbox-linked-chips">
+                                  {cardLinks.map((linkId) => (
+                                    <Link
+                                      key={linkId}
+                                      href={conceptHref(linkId)}
+                                      class="inbox-linked-chip"
+                                    >
+                                      {linkId}
+                                    </Link>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {!canCompleteNow && (
+                            <div class="inbox-dep-note">
+                              Waiting on dependencies before this task can be completed.
+                            </div>
+                          )}
+
+                          {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
+                          {!isReplyOpen ? (
+                            <>
+                              <button
+                                type="button"
+                                class="inbox-context-toggle"
+                                aria-expanded={isExpanded}
+                                onClick={() => toggleExpandContext(task)}
+                              >
+                                {isExpanded ? "Hide context" : "Show context & links"}
+                              </button>
+
+                              <div class="inbox-card-actions">
+                                {kind === "approval" ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
+                                      disabled={busy || !canCompleteNow}
+                                      onClick={() =>
+                                        triggerQuickAction(task, "approve", approveLabel)
+                                      }
+                                    >
+                                      <span>{approveLabel}</span>
+                                      <span class="inbox-kbd-hint" aria-hidden="true">
+                                        a
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn inbox-action-btn inbox-btn-grow"
+                                      disabled={busy || !canCompleteNow}
+                                      onClick={() => openInlineReply(task.id)}
+                                    >
+                                      <span>Answer</span>
+                                      <span class="inbox-kbd-hint" aria-hidden="true">
+                                        r
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn inbox-action-btn inbox-btn-danger-outline"
+                                      disabled={busy || !canCompleteNow}
+                                      onClick={() =>
+                                        triggerQuickAction(task, "reject", rejectLabel)
+                                      }
+                                    >
+                                      <span>{rejectLabel}</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
+                                      disabled={busy || !canCompleteNow}
+                                      onClick={() => openInlineReply(task.id)}
+                                    >
+                                      <span>Answer</span>
+                                      <span class="inbox-kbd-hint" aria-hidden="true">
+                                        r
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn inbox-action-btn inbox-btn-muted-outline"
+                                      disabled={busy}
+                                      onClick={() => triggerQuickAction(task, "dismiss")}
+                                    >
+                                      <span>Dismiss</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            <div class="inbox-reply-composer" data-testid="inbox-reply-composer">
+                              <div class="inbox-quick-chips-label">Quick replies (1 tap)</div>
+                              <div class="inbox-quick-chips">
+                                {quickChips.map((chip) => {
+                                  const active = draft === chip;
+                                  return (
+                                    <button
+                                      key={chip}
+                                      type="button"
+                                      class={`inbox-quick-chip${active ? " active" : ""}`}
+                                      aria-pressed={active}
+                                      onClick={() => {
+                                        setReplyDrafts((prev) => ({ ...prev, [task.id]: chip }));
+                                        focusReplyTextarea(task.id);
+                                      }}
+                                    >
+                                      {chip}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                              <textarea
+                                class="inbox-reply-textarea"
+                                data-reply-textarea={task.id}
+                                aria-label={`Answer for ${task.created_by}`}
+                                placeholder={`Type your answer for ${task.created_by}…`}
+                                value={draft}
+                                disabled={busy}
+                                onInput={(e) => {
+                                  const val = e.currentTarget.value;
+                                  setReplyDrafts((prev) => ({ ...prev, [task.id]: val }));
+                                }}
+                                onKeyDown={(e) => {
+                                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                    e.preventDefault();
+                                    void submitInlineReply(task);
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setReplyOpenId(null);
+                                  }
+                                }}
+                              />
+                              <div class="inbox-composer-footer">
+                                <button
+                                  type="button"
+                                  class="btn btn-primary inbox-action-btn inbox-btn-grow"
+                                  disabled={busy || draft.trim() === "" || !canCompleteNow}
+                                  onClick={() => void submitInlineReply(task)}
+                                >
+                                  <span>Send &amp; unblock</span>
+                                  <span class="inbox-kbd-hint" aria-hidden="true">
+                                    ⌘↵
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn inbox-action-btn"
+                                  disabled={busy}
+                                  onClick={() => setReplyOpenId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Desktop Right Context Rail (>= 1180px) */}
+              <aside class="inbox-context-rail" aria-label="Selected task context">
+                {selectedInboxTask ? (
+                  <div class="inbox-rail-card">
+                    <div class="inbox-rail-heading">
+                      <span>Selected context</span>
+                      <span class="mono">{shortTaskId(selectedInboxTask.id)}</span>
+                    </div>
+
+                    <div class="inbox-rail-body">
+                      <Markdown source={selectedInboxTask.body} conceptId={selectedInboxTask.id} />
+                    </div>
+
+                    {linkedMeta.length > 0 && (
+                      <div class="inbox-linked-chips">
+                        {linkedMeta.map((item) => (
+                          <Link key={item.id} href={conceptHref(item.id)} class="inbox-linked-chip">
+                            <span>{item.id}</span>
+                            {item.version !== undefined && (
+                              <span class="linked-chip-ver">v{item.version}</span>
+                            )}
+                          </Link>
+                        ))}
                       </div>
                     )}
-                  </form>
-                )}
 
-                {/* Activity & Comment */}
-                <div class="activity-section">
-                  <div class="section-micro-label">Activity</div>
-                  {eventsError ? (
-                    <div class="banner banner-error" role="alert" data-testid="task-events-error">
-                      Could not load activity. {eventsError}
-                    </div>
-                  ) : events.length === 0 ? (
-                    <div class="muted" style={{ fontSize: "12.5px" }}>
-                      No recorded activity yet.
-                    </div>
-                  ) : (
-                    <div class="activity-list">
-                      {events.map((ev) => (
-                        <div key={ev.seq} class="activity-row">
-                          <span class="activity-left">
-                            <span
-                              class={`activity-dot${ev.kind === "task.created" || ev.kind === "task.done" ? " activity-dot-accent" : ""}`}
-                            />
-                            <span>
-                              <span
-                                class="mono"
-                                style={{
-                                  color: ev.actor?.startsWith("agent:")
-                                    ? "var(--accent-text)"
-                                    : "var(--text)",
-                                }}
-                              >
-                                {ev.actor ?? "system"}
-                              </span>{" "}
-                              {describeEvent(ev)}
-                            </span>
-                          </span>
-                          <span class="activity-time">{formatClockTime(ev.at)}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                    <dl class="inbox-rail-dl">
+                      <dt>Requested by</dt>
+                      <dd>{selectedInboxTask.created_by}</dd>
+                      {selectedInboxTask.project && (
+                        <>
+                          <dt>Project</dt>
+                          <dd>
+                            <Link href={projectHref(selectedInboxTask.project)}>
+                              {selectedInboxProject?.title ?? selectedInboxTask.project}
+                            </Link>
+                          </dd>
+                        </>
+                      )}
+                      {selectedInboxTask.blocks && (
+                        <>
+                          <dt>Blocks</dt>
+                          <dd>
+                            <Link href={tasksHref(selectedInboxTask.blocks)}>
+                              {shortTaskId(selectedInboxTask.blocks)}
+                              {selectedInboxBlocked?.title
+                                ? ` · ${selectedInboxBlocked.title}`
+                                : ""}
+                            </Link>
+                          </dd>
+                        </>
+                      )}
+                      <dt>Deep link</dt>
+                      <dd>{tasksHref(selectedInboxTask.id)}</dd>
+                    </dl>
 
-                  {!readOnly && (
-                    <form
-                      class="row"
-                      style={{ marginTop: "8px", flexWrap: "nowrap" }}
-                      onSubmit={handleComment}
-                    >
-                      <input
-                        id="task-comment-input"
-                        class="input"
-                        placeholder="Add a comment..."
-                        aria-label="Add a comment"
-                        value={commentText}
-                        disabled={busy}
-                        onInput={(e) => setCommentText(e.currentTarget.value)}
-                      />
+                    <div class="inbox-rail-actions">
                       <button
-                        type="submit"
-                        class="btn"
-                        disabled={busy || commentText.trim() === ""}
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => void handleCopyDeepLink(selectedInboxTask.id)}
                       >
-                        Comment
+                        {copiedLinkId === selectedInboxTask.id ? "Copied link" : "Copy deep link"}
                       </button>
-                    </form>
-                  )}
-                </div>
+                      <Link href={conceptHref(selectedInboxTask.id)} class="btn btn-ghost btn-sm">
+                        Open concept
+                      </Link>
+                    </div>
+
+                    {events.length > 0 && (
+                      <div class="inbox-rail-activity">
+                        <div class="inbox-rail-heading">Activity</div>
+                        <div class="inbox-rail-activity-list">
+                          {events.slice(0, 6).map((ev) => (
+                            <div key={ev.seq} class="inbox-rail-activity-row">
+                              <span class="inbox-rail-activity-text">
+                                <span class="mono">{ev.actor ?? "system"}</span> {describeEvent(ev)}
+                              </span>
+                              <span class="inbox-rail-activity-time">{formatClockTime(ev.at)}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div class="inbox-rail-card">
+                    <div class="inbox-rail-heading">Queue status</div>
+                    <dl class="inbox-rail-dl">
+                      <dt>Waiting</dt>
+                      <dd>0</dd>
+                      <dt>Blocking</dt>
+                      <dd>0</dd>
+                      <dt>Agents</dt>
+                      <dd>{resolvedAgentStatuses.length}</dd>
+                    </dl>
+                  </div>
+                )}
+              </aside>
+            </div>
+          ) : (
+            <div class="tasks-split">
+              {/* Left column: task cards */}
+              <div class="tasks-list-col">
+                {loading ? (
+                  <div
+                    class="muted ld-loading-state"
+                    style={{ padding: "12px 4px", fontSize: "13px" }}
+                  >
+                    <TurningPages mode="loop" size={24} />
+                    <span>Loading tasks...</span>
+                  </div>
+                ) : loadError ? (
+                  <div
+                    class="banner banner-error"
+                    role="alert"
+                    data-testid="tasks-load-error"
+                    style={{ margin: "4px" }}
+                  >
+                    Could not load tasks. {loadError}
+                  </div>
+                ) : tabTasks.length === 0 ? (
+                  <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
+                    <div>No tasks in this view.</div>
+                    {!readOnly && allTasks.length === 0 && (
+                      <div class="tasks-empty-tip">
+                        Tip: import GitHub issues with{" "}
+                        <span class="mono">loredesk import --from github owner/repo</span>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  tabTasks.map((t) => {
+                    const pill = priorityPillInfo(t);
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        class={`task-card${selectedTask?.id === t.id ? " selected" : ""}`}
+                        onClick={() => selectTask(t.id)}
+                      >
+                        <div class="task-card-top">
+                          <span class="task-card-top-left">
+                            <span class={pill.cls}>{pill.label}</span>
+                            <span class="task-card-id">{shortTaskId(t.id)}</span>
+                          </span>
+                          <span class="task-card-time">{formatListTime(t.updated_at, nowMs)}</span>
+                        </div>
+                        <div class="task-card-title">{t.title ?? t.id}</div>
+                        <div class="task-card-meta">
+                          <span class="task-card-creator">{t.created_by}</span>
+                          {t.blocks && (
+                            <>
+                              <span>·</span>
+                              <span>blocks 1 task</span>
+                            </>
+                          )}
+                          {t.due && (
+                            <>
+                              <span>·</span>
+                              <span>due {formatDueDate(t.due, nowMs)}</span>
+                            </>
+                          )}
+                          {!t.ready && t.state === "open" && (
+                            <>
+                              <span>·</span>
+                              <span>waiting</span>
+                            </>
+                          )}
+                          {t.state !== "open" && (
+                            <>
+                              <span>·</span>
+                              <span>{t.state}</span>
+                            </>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
               </div>
-            )}
-          </div>
-        </div>
+
+              {/* Right column: selected task detail (hidden on mobile master view) */}
+              {!isMobile && <div class="task-detail-col">{renderTaskDetailContent()}</div>}
+            </div>
+          )}
+        </>
       )}
 
       {/* Flat inline Undo / Confirmation Toast (0 box-shadow, 0 gradient) */}

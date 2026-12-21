@@ -513,39 +513,20 @@ export function MorningBriefPage({
   const lastRun = brief?.last_run ?? null;
 
   const topbarActions =
-    brief === null ? undefined : viewState === "pending" ? (
-      <>
-        <button
-          type="button"
-          class="btn"
-          disabled={runningSleep}
-          onClick={() => void handleRunSleep()}
-          data-testid="brief-run-sleep-btn"
-        >
-          {runningSleep ? "Running sleep..." : "Run sleep now"}
-        </button>
-        {safePending > 0 && (
-          <button
-            type="button"
-            class="btn btn-primary"
-            disabled={bulkBusy || busyId !== null}
-            onClick={() => void handleApproveSafe()}
-            data-testid="brief-approve-safe-btn"
-          >
-            {bulkBusy ? "Approving..." : `Approve safe (${safePending})`}
-          </button>
-        )}
-      </>
-    ) : viewState === "clean" ? (
+    brief === null ? undefined : viewState === "pending" && safePending > 0 ? (
       <button
         type="button"
-        class="btn"
-        disabled={runningSleep}
-        onClick={() => void handleRunSleep()}
-        data-testid="brief-run-sleep-btn"
+        class="btn btn-primary"
+        disabled={bulkBusy || busyId !== null}
+        onClick={() => void handleApproveSafe()}
+        data-testid="brief-approve-safe-btn"
       >
-        {runningSleep ? "Running sleep..." : "Run sleep now"}
+        {bulkBusy ? "Approving..." : `Approve safe (${safePending})`}
       </button>
+    ) : lastRun ? (
+      <Link href={graphHref({ mode: "last-night" })} class="btn">
+        View in Graph
+      </Link>
     ) : undefined;
 
   const filterTabs: { key: BriefFilterKey; label: string; count: number }[] = brief
@@ -624,7 +605,7 @@ export function MorningBriefPage({
           </div>
         )}
 
-        {isConfiguredView && vaultAllowed && (
+        {brief && isConfiguredView && (
           <>
             <section
               class="vault-brief-bar"
@@ -638,46 +619,53 @@ export function MorningBriefPage({
                     Sleep Mode
                     {configuredSummaryParts.length > 0
                       ? ` · ${configuredSummaryParts.join(" · ")}`
-                      : ""}
+                      : " · Active"}
                   </span>
                 </div>
-                <div class="vault-brief-bar-pills">
-                  {sleepCred?.env_override.active ? (
-                    <span class="vault-pill vault-pill-warn" data-testid="vault-env-override-pill">
-                      <IconBolt size={13} />
-                      <span>{formatEnvOverridePill(sleepCred.env_override.vars)}</span>
-                    </span>
-                  ) : sleepCred?.stored_in_vault ? (
-                    <span class="vault-pill vault-pill-success" data-testid="vault-stored-pill">
-                      <IconLock size={13} />
-                      <span>{formatSleepVaultPill(sleepCred, vaultStatus)}</span>
-                    </span>
-                  ) : null}
-                </div>
+                {vaultAllowed && (
+                  <div class="vault-brief-bar-pills">
+                    {sleepCred?.env_override.active ? (
+                      <span
+                        class="vault-pill vault-pill-warn"
+                        data-testid="vault-env-override-pill"
+                      >
+                        <IconBolt size={13} />
+                        <span>{formatEnvOverridePill(sleepCred.env_override.vars)}</span>
+                      </span>
+                    ) : sleepCred?.stored_in_vault ? (
+                      <span class="vault-pill vault-pill-success" data-testid="vault-stored-pill">
+                        <IconLock size={13} />
+                        <span>{formatSleepVaultPill(sleepCred, vaultStatus)}</span>
+                      </span>
+                    ) : null}
+                  </div>
+                )}
               </div>
               <div class="vault-actions-row">
+                {vaultAllowed && (
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    aria-expanded={configureOpen}
+                    onClick={() => setConfigureOpen((prev) => !prev)}
+                    data-testid="vault-bar-configure-btn"
+                  >
+                    {configureOpen ? "Hide config" : "Configure"}
+                  </button>
+                )}
                 <button
                   type="button"
-                  class="btn btn-primary btn-sm"
+                  class={viewState === "pending" ? "btn btn-sm" : "btn btn-primary btn-sm"}
                   disabled={runningSleep}
                   onClick={() => void handleRunSleep()}
-                  data-testid="vault-bar-run-sleep-btn"
+                  data-testid="run-sleep-primary"
                 >
-                  {runningSleep ? "Running sleep…" : "Run sleep pass now"}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  aria-expanded={configureOpen}
-                  onClick={() => setConfigureOpen((prev) => !prev)}
-                  data-testid="vault-bar-configure-btn"
-                >
-                  {configureOpen ? "Hide config" : "Configure"}
+                  {runningSleep ? "Running sleep…" : "Run sleep now"}
                 </button>
               </div>
             </section>
 
-            {configureOpen && (
+            {vaultAllowed && configureOpen && (
               <section
                 class="brief-state-card vault-inline-config-card"
                 aria-label="Configure Sleep Mode LLM"
@@ -693,6 +681,64 @@ export function MorningBriefPage({
                   onCancel={() => setConfigureOpen(false)}
                   showSettingsLink
                   showRemoveControl
+                />
+              </section>
+            )}
+          </>
+        )}
+
+        {brief && viewState === "unconfigured" && (
+          <>
+            <section
+              class="vault-brief-bar"
+              aria-label="Sleep Mode configuration status"
+              data-testid="vault-brief-bar"
+            >
+              <div class="vault-brief-bar-meta">
+                <div class="vault-brief-bar-line">
+                  <span class="vault-dot vault-dot-idle" aria-hidden="true" />
+                  <span>Sleep Mode not configured</span>
+                </div>
+              </div>
+              <div class="vault-actions-row">
+                {vaultAllowed ? (
+                  <button
+                    type="button"
+                    class={configureOpen ? "btn btn-sm" : "btn btn-primary btn-sm"}
+                    aria-expanded={configureOpen}
+                    onClick={() => setConfigureOpen((prev) => !prev)}
+                    data-testid="vault-bar-configure-btn"
+                  >
+                    {configureOpen ? "Hide configuration" : "Configure Sleep Mode"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    class="btn btn-primary btn-sm"
+                    aria-expanded={cliExpanded}
+                    onClick={() => setCliExpanded((prev) => !prev)}
+                    data-testid="vault-bar-configure-btn"
+                  >
+                    Configure Sleep Mode
+                  </button>
+                )}
+              </div>
+            </section>
+
+            {vaultAllowed && configureOpen && (
+              <section
+                class="brief-state-card vault-inline-config-card"
+                aria-label="Configure Sleep Mode LLM"
+                data-testid="vault-inline-config-panel"
+              >
+                <SleepLlmForm
+                  api={api}
+                  credential={sleepCred}
+                  vaultStatus={vaultStatus}
+                  mode="setup"
+                  onSaved={handleVaultSaved}
+                  onCancel={() => setConfigureOpen(false)}
+                  onDraftChange={setCliDraft}
                 />
               </section>
             )}
@@ -1020,27 +1066,21 @@ export function MorningBriefPage({
               {lastRun?.report_id && (
                 <button
                   type="button"
-                  class="btn btn-primary"
+                  class="btn"
                   onClick={() => navigateTo(conceptHref(lastRun.report_id as string))}
                 >
                   Open Dream journal
                 </button>
               )}
-              <button
-                type="button"
-                class={lastRun?.report_id ? "btn" : "btn btn-primary"}
-                onClick={() => navigateTo(graphHref({ mode: "last-night" }))}
-              >
-                View in Graph (Last night)
-              </button>
-              <button
-                type="button"
-                class="btn"
-                disabled={runningSleep}
-                onClick={() => void handleRunSleep()}
-              >
-                {runningSleep ? "Running sleep..." : "Run sleep now"}
-              </button>
+              {lastRun ? (
+                <Link href={graphHref({ mode: "last-night" })} class="btn">
+                  View in Graph (Last night)
+                </Link>
+              ) : (
+                <span class="muted" style={{ fontSize: "12.5px" }}>
+                  CLI tip: <code class="mono">loredesk sleep run</code>
+                </span>
+              )}
             </div>
           </section>
         )}
@@ -1056,26 +1096,14 @@ export function MorningBriefPage({
                 <IconMoon size={16} />
               </div>
               <div>
-                <h1 class="brief-state-title">Sleep Mode isn&apos;t configured yet</h1>
+                <h1 class="brief-state-title">No brief yet</h1>
                 <p class="brief-state-desc">
-                  Runs locally to detect duplicate concepts, conflicting decisions, scratchpad
-                  notes, and stale pages. Every change lands here as a proposal — human-verified
-                  facts are never overwritten automatically.
+                  Sleep Mode reviews recent concepts overnight and proposes links, summaries, and
+                  cleanups. Every change lands here as a proposal — human-verified facts are never
+                  overwritten automatically.
                 </p>
               </div>
             </div>
-
-            {vaultAllowed && (
-              <SleepLlmForm
-                api={api}
-                credential={sleepCred}
-                vaultStatus={vaultStatus}
-                mode="setup"
-                onSaved={handleVaultSaved}
-                onDraftChange={setCliDraft}
-                showRunDisabled
-              />
-            )}
 
             <div class="vault-cli-disclosure">
               <button
@@ -1090,7 +1118,7 @@ export function MorningBriefPage({
                 ) : (
                   <IconChevronRight size={15} />
                 )}
-                <span>Prefer CLI / env vars?</span>
+                <span>Prefer CLI / env vars? (loredesk sleep run)</span>
               </button>
 
               {(cliExpanded || !vaultAllowed) && (

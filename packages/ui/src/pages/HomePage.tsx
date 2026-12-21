@@ -1,12 +1,13 @@
 import type { TargetedEvent } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { IconMoon, IconSearch } from "../components/Icons.js";
+import { IconCheck, IconMoon } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { OnboardingChecklist } from "../components/OnboardingChecklist.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
+  formatChangeLabel,
   formatRelativeTimeLong,
   shortPriorityLabel,
   shortTaskId,
@@ -26,7 +27,16 @@ export interface HomePageProps {
   initialQuery: string;
   initialFolder: string;
   readOnly?: boolean;
+  pendingClosuresCount?: number;
   onOrientLoaded?: (orient: OrientOutput) => void;
+}
+
+const CONCEPT_SLUG_RE = /^[a-z0-9][a-z0-9-_]*(?:\/[a-z0-9][a-z0-9-_]*)+$/;
+
+function actorPillClass(actorId: string): string {
+  if (actorId.startsWith("agent:")) return "actor-pill actor-pill-agent";
+  if (actorId.startsWith("human:")) return "actor-pill actor-pill-human";
+  return "actor-pill actor-pill-system";
 }
 
 export function HomePage({
@@ -35,6 +45,7 @@ export function HomePage({
   initialQuery,
   initialFolder,
   readOnly = false,
+  pendingClosuresCount = 0,
   onOrientLoaded,
 }: HomePageProps) {
   const [orient, setOrient] = useState<OrientOutput | null>(null);
@@ -257,20 +268,15 @@ export function HomePage({
             : [{ label: deskName, href: "/" }, { label: "Knowledge" }]
         }
         actions={
-          <>
-            <Link href="/graph" class="btn">
-              Explore graph
-            </Link>
-            {!readOnly && (
-              <button
-                type="button"
-                class="btn btn-primary"
-                onClick={() => setShowNewConcept((v) => !v)}
-              >
-                {showNewConcept ? "Cancel" : "New concept"}
-              </button>
-            )}
-          </>
+          !readOnly ? (
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={() => setShowNewConcept((v) => !v)}
+            >
+              {showNewConcept ? "Cancel" : "New concept"}
+            </button>
+          ) : undefined
         }
       />
 
@@ -286,6 +292,30 @@ export function HomePage({
           </div>
 
           {error && <div class="banner banner-error">{error}</div>}
+
+          {!readOnly && pendingClosuresCount > 0 && (
+            <section
+              class="brief-home-banner"
+              role="status"
+              aria-label="Pending task closures"
+              data-testid="home-pending-closures-banner"
+            >
+              <span class="brief-home-banner-main">
+                <IconCheck size={15} />
+                <span>
+                  <strong>Pending closures</strong>{" "}
+                  <span class="nav-badge">{pendingClosuresCount}</span>
+                  {" · "}
+                  {pendingClosuresCount === 1
+                    ? "1 task waiting for your approval"
+                    : `${pendingClosuresCount} tasks waiting for your approval`}
+                </span>
+              </span>
+              <Link href="/tasks" class="btn btn-sm">
+                Review →
+              </Link>
+            </section>
+          )}
 
           {!readOnly && orient?.sleep_brief && orient.sleep_brief.pending_proposals > 0 && (
             <section
@@ -397,78 +427,91 @@ export function HomePage({
                 />
               )}
 
-              {/* Search card */}
-              <div class="card stack" style={{ padding: "14px 16px" }}>
-                <div class="row">
-                  <div style={{ position: "relative", flex: 1, minWidth: "200px" }}>
-                    <span class="sidebar-search-icon" style={{ left: "10px", top: "10px" }}>
-                      <IconSearch size={14} />
-                    </span>
-                    <input
-                      type="search"
-                      class="input"
-                      style={{ paddingLeft: "32px" }}
-                      placeholder="Search concepts, titles, tags, bodies..."
-                      aria-label="Search knowledge"
-                      value={query}
-                      onInput={(e) => setQuery(e.currentTarget.value)}
-                    />
+              {/* Active search results header (only rendered when a query is active) */}
+              {query.trim() !== "" && (
+                <div
+                  class="card stack"
+                  style={{ padding: "14px 16px" }}
+                  data-testid="home-search-results"
+                >
+                  <div class="space-between" style={{ gap: "10px", flexWrap: "wrap" }}>
+                    <div class="row" style={{ gap: "8px" }}>
+                      <strong>
+                        Results for “{query.trim()}”
+                        {hits !== null && !searching ? ` (${hits.length})` : ""}
+                      </strong>
+                      {selectedFolder && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => setSelectedFolder("")}
+                        >
+                          Folder: {selectedFolder}/ ×
+                        </button>
+                      )}
+                    </div>
+                    <div class="row" style={{ gap: "10px" }}>
+                      {!readOnly && (
+                        <label class="row" style={{ fontSize: "12.5px", cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={includeDrafts}
+                            onChange={(e) => setIncludeDrafts(e.currentTarget.checked)}
+                          />
+                          Include drafts
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onClick={() => {
+                          setQuery("");
+                          navigateTo(
+                            selectedFolder ? `/?under=${encodeURIComponent(selectedFolder)}` : "/",
+                          );
+                        }}
+                      >
+                        Clear
+                      </button>
+                    </div>
                   </div>
-                  {!readOnly && (
-                    <label class="row" style={{ fontSize: "12.5px", cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={includeDrafts}
-                        onChange={(e) => setIncludeDrafts(e.currentTarget.checked)}
-                      />
-                      Include drafts
-                    </label>
+
+                  {searching && <div class="muted">Searching...</div>}
+                  {searchError && !searching && (
+                    <div class="banner banner-error" role="alert" data-testid="home-search-error">
+                      Search failed. {searchError}
+                    </div>
                   )}
-                  {selectedFolder && (
-                    <button type="button" class="btn btn-sm" onClick={() => setSelectedFolder("")}>
-                      Folder: {selectedFolder}/ ×
-                    </button>
+                  {hits !== null && !searching && (
+                    <div>
+                      {hits.length === 0 ? (
+                        <div class="muted">No matching concepts.</div>
+                      ) : (
+                        <div>
+                          {hits.map((hit) => (
+                            <div key={hit.id} class="list-item">
+                              <div class="space-between">
+                                <Link href={conceptHref(hit.id)} style={{ fontWeight: 600 }}>
+                                  {hit.title ?? hit.id}
+                                </Link>
+                                <span class="badge badge-policy">{hit.type}</span>
+                              </div>
+                              <div class="mono muted" style={{ fontSize: "12px" }}>
+                                {hit.id}
+                              </div>
+                              {hit.snippet && (
+                                <div style={{ fontSize: "13px", color: "var(--ink-secondary)" }}>
+                                  {stripMarkdownSnippet(hit.snippet)}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
-
-                {searching && <div class="muted">Searching...</div>}
-                {searchError && !searching && (
-                  <div class="banner banner-error" role="alert" data-testid="home-search-error">
-                    Search failed. {searchError}
-                  </div>
-                )}
-                {hits !== null && !searching && (
-                  <div>
-                    <div class="muted" style={{ fontSize: "12px", marginBottom: "6px" }}>
-                      {hits.length} result{hits.length === 1 ? "" : "s"} for “{query.trim()}”
-                    </div>
-                    {hits.length === 0 ? (
-                      <div class="muted">No matching concepts.</div>
-                    ) : (
-                      <div>
-                        {hits.map((hit) => (
-                          <div key={hit.id} class="list-item">
-                            <div class="space-between">
-                              <Link href={conceptHref(hit.id)} style={{ fontWeight: 600 }}>
-                                {hit.title ?? hit.id}
-                              </Link>
-                              <span class="badge badge-policy">{hit.type}</span>
-                            </div>
-                            <div class="mono muted" style={{ fontSize: "12px" }}>
-                              {hit.id}
-                            </div>
-                            {hit.snippet && (
-                              <div style={{ fontSize: "13px", color: "var(--ink-secondary)" }}>
-                                {stripMarkdownSnippet(hit.snippet)}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              )}
 
               <div class="home-grid">
                 {/* Left: Knowledge sections + selected folder */}
@@ -641,18 +684,44 @@ export function HomePage({
                       </div>
                     ) : orient && orient.recent_changes.length > 0 ? (
                       <div>
-                        {orient.recent_changes.map((ch) => (
-                          <div key={ch.id} class="list-item">
-                            <div class="space-between">
-                              <span style={{ fontWeight: 500 }}>{ch.title || ch.id}</span>
-                              <span class="badge badge-neutral mono">{ch.id}</span>
+                        {orient.recent_changes.map((ch) => {
+                          const formatted = formatChangeLabel({ kind: "write", message: ch.title });
+                          const targetId =
+                            formatted.targetId ??
+                            (CONCEPT_SLUG_RE.test(ch.title.trim()) ? ch.title.trim() : undefined);
+                          const href = targetId
+                            ? targetId.startsWith("tasks/")
+                              ? tasksHref(targetId)
+                              : conceptHref(targetId)
+                            : "/history";
+                          const slugDisplay = targetId
+                            ? targetId.startsWith("tasks/")
+                              ? shortTaskId(targetId)
+                              : targetId
+                            : ch.id;
+                          return (
+                            <div key={ch.id} class="list-item">
+                              <div class="space-between" style={{ gap: "8px" }}>
+                                <Link href={href} class="recent-change-link">
+                                  {formatted.title}
+                                </Link>
+                                <span
+                                  class="mono muted"
+                                  style={{ fontSize: "11.5px", flexShrink: 0 }}
+                                >
+                                  {slugDisplay}
+                                </span>
+                              </div>
+                              <div
+                                class="space-between muted"
+                                style={{ fontSize: "11.5px", marginTop: "4px" }}
+                              >
+                                <span class={actorPillClass(ch.author)}>{ch.author}</span>
+                                <span>{formatRelativeTimeLong(ch.at)}</span>
+                              </div>
                             </div>
-                            <div class="space-between muted" style={{ fontSize: "11.5px" }}>
-                              <span class="mono">{ch.author}</span>
-                              <span>{formatRelativeTimeLong(ch.at)}</span>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     ) : (
                       <div class="muted" style={{ fontSize: "13px" }}>

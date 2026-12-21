@@ -17,6 +17,7 @@ import { ProjectFilterBar } from "../components/ProjectFilterBar.js";
 import { ProjectRoadmapView } from "../components/ProjectRoadmapView.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
+import { deriveUnifiedAgentStatuses, type UnifiedAgentStatus } from "../lib/agent-status.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatLeaseRemaining,
@@ -52,6 +53,7 @@ export interface ProjectDetailPageProps {
   api: ApiClient;
   projectId: string;
   readOnly?: boolean;
+  unifiedAgentStatuses?: UnifiedAgentStatus[];
   onTasksChanged?: () => void;
 }
 
@@ -214,6 +216,7 @@ export function ProjectDetailPage({
   api,
   projectId,
   readOnly = false,
+  unifiedAgentStatuses,
   onTasksChanged,
 }: ProjectDetailPageProps) {
   const [project, setProject] = useState<Concept | null>(null);
@@ -647,25 +650,49 @@ export function ProjectDetailPage({
     };
   }, [tree, filteredTree, tasks.length, view, roadmap, hasActiveFilters]);
 
-  // Agents active on this project
+  // Agents active on this project (derived from unified canonical statuses)
   const projectAgents = useMemo(() => {
-    const map = new Map<string, { id: string; status: "working" | "idle"; task?: TaskListItem }>();
+    const fallbackUnified =
+      unifiedAgentStatuses ??
+      deriveUnifiedAgentStatuses({
+        tasks: allDeskTasks.length > 0 ? allDeskTasks : tasks,
+        ...(readOnly ? {} : { currentActor: api.actor }),
+      });
+    const byId = new Map<string, UnifiedAgentStatus>();
+    for (const item of fallbackUnified) {
+      byId.set(item.actorId, item);
+    }
+
+    const projectAgentIds = new Set<string>();
+    const claimedProjectTaskByAgent = new Map<string, TaskListItem>();
     for (const t of tasks) {
-      const candidates = [t.lease_owner, t.assignee].filter(
-        (a): a is string => typeof a === "string" && a.startsWith("agent:"),
-      );
-      for (const ag of candidates) {
-        const existing = map.get(ag);
-        const isClaimedHere = t.state === "claimed" && (t.lease_owner === ag || t.assignee === ag);
-        if (isClaimedHere) {
-          map.set(ag, { id: ag, status: "working", task: t });
-        } else if (!existing) {
-          map.set(ag, { id: ag, status: "idle" });
+      for (const candidate of [t.lease_owner, t.assignee, t.created_by]) {
+        if (typeof candidate === "string" && candidate.startsWith("agent:")) {
+          projectAgentIds.add(candidate);
+          if (t.state === "claimed" && (t.lease_owner === candidate || t.assignee === candidate)) {
+            claimedProjectTaskByAgent.set(candidate, t);
+          }
         }
       }
     }
-    return [...map.values()].sort((a, b) => a.id.localeCompare(b.id));
-  }, [tasks]);
+
+    return [...projectAgentIds]
+      .map((id) => {
+        const unified = byId.get(id);
+        const claimedTask = claimedProjectTaskByAgent.get(id);
+        const status: UnifiedAgentStatus = unified ?? {
+          actorId: id,
+          displayName: stripActorPrefix(id),
+          status: claimedTask ? "working" : "idle",
+          label: claimedTask ? "Working" : "Idle",
+          shortLabel: claimedTask ? "working" : "idle",
+          waitingOnYou: false,
+          blockerCount: 0,
+        };
+        return { status, task: claimedTask };
+      })
+      .sort((a, b) => a.status.actorId.localeCompare(b.status.actorId));
+  }, [tasks, allDeskTasks, unifiedAgentStatuses, readOnly, api.actor]);
 
   const renderTaskStatusIcon = (t: TaskListItem) => {
     const blocker = blockerByTarget.get(t.id);
@@ -1325,28 +1352,32 @@ export function ProjectDetailPage({
               {projectAgents.length > 0 && (
                 <div class="project-side-section">
                   <div class="project-side-title">Agents on this project</div>
-                  {projectAgents.map((ag) => {
-                    const rem = ag.task?.lease_until
-                      ? formatLeaseRemaining(ag.task.lease_until)
+                  {projectAgents.map(({ status: agStatus, task: agTask }) => {
+                    const rem = agTask?.lease_until
+                      ? formatLeaseRemaining(agTask.lease_until)
                       : null;
                     return (
-                      <div key={ag.id} class="project-side-row">
+                      <div
+                        key={agStatus.actorId}
+                        class="project-side-row"
+                        data-testid={`project-agent-${agStatus.displayName}`}
+                      >
                         <span class="row" style={{ gap: "7px", flexWrap: "nowrap", minWidth: 0 }}>
-                          <span class={`agent-dot agent-dot-${ag.status}`} />
+                          <span class={`agent-dot agent-dot-${agStatus.status}`} />
                           <span
                             class="mono"
                             style={{ fontSize: "12px", color: "var(--accent-text)" }}
                           >
-                            {ag.id}
+                            {agStatus.actorId}
                           </span>
                         </span>
                         <span
                           class="mono muted"
                           style={{ fontSize: "11.5px", whiteSpace: "nowrap" }}
                         >
-                          {ag.task
-                            ? `${shortTaskId(ag.task.id)}${rem ? ` · ${rem.replace(" left", "")}` : ""}`
-                            : "idle"}
+                          {agStatus.status === "working" && agTask
+                            ? `${agStatus.label} · ${shortTaskId(agTask.id)}${rem ? ` · ${rem.replace(" left", "")}` : ""}`
+                            : agStatus.label}
                         </span>
                       </div>
                     );
