@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow synthetic generic-api-key fixtures in TypeScript test files while keeping all provider-specific rules enforced everywhere."
+targetRules = ["generic-api-key"]
+paths = ['''\.test\.ts$''']
