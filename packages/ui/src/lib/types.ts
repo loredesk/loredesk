@@ -308,6 +308,9 @@ export interface HistoryEntry {
   deleted: boolean;
   status?: ConceptStatus;
   title?: string;
+  additions?: number;
+  deletions?: number;
+  verified_by?: string;
 }
 
 export interface FieldChange {
@@ -337,6 +340,7 @@ export interface ChangeSummary {
   kind: "write" | "import" | "revert" | "sleep" | "task";
   message?: string;
   reverts?: string;
+  concepts?: { id: string; version: number }[];
 }
 
 export interface ProjectTaskCounts {

@@ -116,6 +116,9 @@ export interface HistoryEntry {
   deleted: boolean;
   status?: ConceptStatus;
   title?: string;
+  additions?: number;
+  deletions?: number;
+  verified_by?: string;
 }
 
 export interface FieldChange {

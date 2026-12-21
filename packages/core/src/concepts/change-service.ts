@@ -54,7 +54,15 @@ import {
   readAuthorOfRevision,
   resolveAsOf,
 } from "./asof.js";
-import { appendRevision, decodeMeta, loadRevisionState, sameState } from "./revisions.js";
+import {
+  appendRevision,
+  countBodyLineDiff,
+  decodeMeta,
+  extractVerifiedBy,
+  loadRevisionState,
+  reconstructRevisionBodies,
+  sameState,
+} from "./revisions.js";
 import {
   computeTaskRollup,
   currentTaskFields,
@@ -949,23 +957,26 @@ export class ChangeService {
   }
 
   async #loadVisibleHistoryRows(id: string, acl: AclView) {
-    const rows = await this.#storage.all<{
+    const allRowsAsc = await this.#storage.all<{
       version: number;
       change_id: number;
       snapshot: string | null;
+      body_hash: string | null;
+      body_delta: Uint8Array | null;
       at: string;
       actor: string | null;
       kind: string;
       message: string | null;
     }>(
-      `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, c.kind, c.message
+      `SELECT r.version, r.change_id, r.snapshot, r.body_hash, r.body_delta,
+              c.at, c.actor, c.kind, c.message
        FROM concept_revisions r JOIN changes c ON c.id = r.change_id
        WHERE r.concept_id = ? ORDER BY r.version ASC`,
       [id],
     );
-    const visible: typeof rows = [];
+    const visibleAsc: typeof allRowsAsc = [];
     let currentlyVisible = false;
-    for (const row of rows) {
+    for (const row of allRowsAsc) {
       if (row.snapshot !== null) {
         const meta = decodeMeta(row.snapshot);
         if (!canReadConceptState(acl, id, meta)) {
@@ -973,35 +984,41 @@ export class ChangeService {
           continue;
         }
         currentlyVisible = true;
-        visible.push(row);
+        visibleAsc.push(row);
       } else if (currentlyVisible) {
         currentlyVisible = false;
-        visible.push(row);
+        visibleAsc.push(row);
       }
     }
-    return visible;
+    return { allRowsAsc, visibleAsc };
   }
 
   /** Revisions of one concept, newest first. */
   async history(id: string, options: { acl?: AclView | null } = {}): Promise<HistoryEntry[]> {
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     if (acl === null) {
-      const rows = await this.#storage.all<{
+      const rowsAsc = await this.#storage.all<{
         version: number;
         change_id: number;
         snapshot: string | null;
+        body_hash: string | null;
+        body_delta: Uint8Array | null;
         at: string;
         actor: string | null;
         kind: string;
         message: string | null;
       }>(
-        `SELECT r.version, r.change_id, r.snapshot, c.at, c.actor, c.kind, c.message
+        `SELECT r.version, r.change_id, r.snapshot, r.body_hash, r.body_delta,
+                c.at, c.actor, c.kind, c.message
          FROM concept_revisions r JOIN changes c ON c.id = r.change_id
-         WHERE r.concept_id = ? ORDER BY r.version DESC`,
+         WHERE r.concept_id = ? ORDER BY r.version ASC`,
         [id],
       );
-      if (rows.length === 0) throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
-      return rows.map((row) => {
+      if (rowsAsc.length === 0)
+        throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
+      const bodies = await reconstructRevisionBodies(this.#storage, id, rowsAsc);
+      let prevBody: string | undefined;
+      const entriesAsc = rowsAsc.map((row) => {
         const entry: HistoryEntry = {
           version: row.version,
           change: formatChangeId(row.change_id),
@@ -1013,23 +1030,51 @@ export class ChangeService {
         if (row.message !== null) entry.message = row.message;
         if (row.snapshot !== null) {
           const meta = decodeMeta(row.snapshot);
+          const body = bodies.get(row.version) ?? "";
+          const { additions, deletions } = countBodyLineDiff(prevBody, body);
+          prevBody = body;
           entry.status = meta.status;
           if (meta.title !== undefined) entry.title = meta.title;
+          entry.additions = additions;
+          entry.deletions = deletions;
+          const verifiedBy = extractVerifiedBy(meta);
+          if (verifiedBy !== undefined) entry.verified_by = verifiedBy;
+        } else {
+          const { additions, deletions } = countBodyLineDiff(prevBody, undefined);
+          prevBody = undefined;
+          entry.additions = additions;
+          entry.deletions = deletions;
         }
         return entry;
       });
+      return entriesAsc.reverse();
     }
 
     if (!acl.canRead(id)) {
       throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
     }
-    const visibleAsc = await this.#loadVisibleHistoryRows(id, acl);
+    const { allRowsAsc, visibleAsc } = await this.#loadVisibleHistoryRows(id, acl);
     if (visibleAsc.length === 0) {
       throw new LoredeskError("NOT_FOUND", `${id} has no history`, { id });
     }
     const changeIds = [...new Set(visibleAsc.map((r) => r.change_id))];
-    const classified = await classifyChangesForAcl(this.#storage, changeIds, acl);
-    return visibleAsc.reverse().map((row) => {
+    const [classified, bodies] = await Promise.all([
+      classifyChangesForAcl(this.#storage, changeIds, acl),
+      reconstructRevisionBodies(this.#storage, id, allRowsAsc),
+    ]);
+    let bodyRedactor: AclBodyRedactor | undefined;
+    if (
+      hasReadOnlyAndHiddenRules(acl) &&
+      visibleAsc.some(
+        (r) =>
+          r.snapshot !== null &&
+          effectiveConceptStateAccess(acl, id, decodeMeta(r.snapshot)) === "read",
+      )
+    ) {
+      bodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl);
+    }
+    let prevBody: string | undefined;
+    const entriesAsc = visibleAsc.map((row) => {
       const entry: HistoryEntry = {
         version: row.version,
         change: formatChangeId(row.change_id),
@@ -1043,11 +1088,27 @@ export class ChangeService {
       }
       if (row.snapshot !== null) {
         const meta = decodeMeta(row.snapshot);
+        const rawBody = bodies.get(row.version) ?? "";
+        const effectiveState = bodyRedactor
+          ? bodyRedactor.redactStateIfReadOnly(id, { ...meta, body: rawBody })
+          : { ...meta, body: rawBody };
+        const { additions, deletions } = countBodyLineDiff(prevBody, effectiveState.body);
+        prevBody = effectiveState.body;
         entry.status = meta.status;
         if (meta.title !== undefined) entry.title = meta.title;
+        entry.additions = additions;
+        entry.deletions = deletions;
+        const verifiedBy = extractVerifiedBy(effectiveState);
+        if (verifiedBy !== undefined) entry.verified_by = verifiedBy;
+      } else {
+        const { additions, deletions } = countBodyLineDiff(prevBody, undefined);
+        prevBody = undefined;
+        entry.additions = additions;
+        entry.deletions = deletions;
       }
       return entry;
     });
+    return entriesAsc.reverse();
   }
 
   /** Frontmatter changes and a unified body diff between two versions. */
@@ -1062,7 +1123,7 @@ export class ChangeService {
       if (!acl.canRead(id)) {
         throw new LoredeskError("NOT_FOUND", `${id} has no version ${from}`, { id, from, to });
       }
-      const visibleAsc = await this.#loadVisibleHistoryRows(id, acl);
+      const { visibleAsc } = await this.#loadVisibleHistoryRows(id, acl);
       const visibleVersions = new Set(visibleAsc.map((r) => r.version));
       if (!visibleVersions.has(from) || !visibleVersions.has(to)) {
         throw new LoredeskError(
@@ -1116,7 +1177,7 @@ export class ChangeService {
   async revert(
     actor: string,
     target: string,
-    options: { log?: string; acl?: AclView | null } = {},
+    options: { log?: string; expected_version?: number; acl?: AclView | null } = {},
   ): Promise<RevertResult> {
     const actorRef = parseActorId(actor);
     const draftOnly = this.#agentWrites === "draft" && actorRef.kind === "agent";
@@ -1333,6 +1394,20 @@ export class ChangeService {
               id,
               target,
             });
+          }
+        }
+        if (options.expected_version !== undefined) {
+          const latestRow = await tx.get<{ v: number | null }>(
+            "SELECT MAX(version) AS v FROM concept_revisions WHERE concept_id = ?",
+            [id],
+          );
+          const currentVersion = latestRow?.v ?? 0;
+          if (currentVersion !== options.expected_version) {
+            throw new LoredeskError(
+              "CONFLICT",
+              `Concept '${id}' changed while viewing (expected v${options.expected_version}, now v${currentVersion})`,
+              { id, expected_version: options.expected_version, current_version: currentVersion },
+            );
           }
         }
         const restoredAuthor = await contentAuthorOfRevision(tx, id, targetVersion);
@@ -1617,6 +1692,30 @@ export class ChangeService {
       );
       const hasMore = rows.length > limit;
       const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const conceptsByChange = new Map<number, { id: string; version: number }[]>();
+      if (pageRows.length > 0) {
+        const placeholders = pageRows.map(() => "?").join(", ");
+        const revRows = await this.#storage.all<{
+          change_id: number;
+          concept_id: string;
+          version: number;
+        }>(
+          `SELECT change_id, concept_id, MAX(version) AS version
+           FROM concept_revisions
+           WHERE change_id IN (${placeholders})
+           GROUP BY change_id, concept_id
+           ORDER BY concept_id ASC`,
+          pageRows.map((r) => r.id),
+        );
+        for (const rev of revRows) {
+          let list = conceptsByChange.get(rev.change_id);
+          if (!list) {
+            list = [];
+            conceptsByChange.set(rev.change_id, list);
+          }
+          list.push({ id: rev.concept_id, version: rev.version });
+        }
+      }
       const changes = pageRows.map((row) => {
         const summary: ChangeSummary = {
           id: formatChangeId(row.id),
@@ -1626,6 +1725,8 @@ export class ChangeService {
         if (row.actor !== null) summary.actor = row.actor;
         if (row.message !== null) summary.message = row.message;
         if (row.reverts !== null) summary.reverts = formatChangeId(row.reverts);
+        const touched = conceptsByChange.get(row.id);
+        if (touched && touched.length > 0) summary.concepts = touched;
         return summary;
       });
       const last = changes[changes.length - 1];
@@ -1685,6 +1786,9 @@ export class ChangeService {
         }
         if (row.reverts !== null && (await eventCtx.isChangeVisible(row.reverts))) {
           summary.reverts = formatChangeId(row.reverts);
+        }
+        if (info.visibleConcepts.length > 0) {
+          summary.concepts = info.visibleConcepts.map((c) => ({ id: c.id, version: c.version }));
         }
         collected.push(summary);
         if (collected.length > limit) break;

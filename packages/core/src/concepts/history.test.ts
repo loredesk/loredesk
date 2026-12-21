@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createAclView } from "../acl/index.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
 import { applyEdit, computeEdit } from "./revisions.js";
 
@@ -342,5 +343,161 @@ describe("revision storage", () => {
       "SELECT COUNT(*) AS n FROM concept_revisions WHERE body_hash IS NOT NULL",
     );
     expect(keyframes).toEqual({ n: 100 });
+  });
+});
+
+describe("Issue #191: history line stats, change concepts, and revert expected_version", () => {
+  it("computes additions, deletions, and verified_by on history() including tombstones", async () => {
+    await desk.changes.write(A, {
+      id: "arch/vault",
+      type: "Doc",
+      body: "line 1\nline 2\nline 3",
+      log: "initial vault doc",
+    });
+    desk.clock.advance(HOUR);
+    await desk.changes.write(H, {
+      id: "arch/vault",
+      type: "Doc",
+      body: "line 1\nline 2 updated\nline 3\nline 4",
+      extra: { verified_by: "human:patryk" },
+      expected_version: 1,
+      log: "human review & update",
+    });
+    desk.clock.advance(HOUR);
+    await desk.changes.delete(H, { id: "arch/vault", expected_version: 2, log: "delete doc" });
+
+    const hist = await desk.changes.history("arch/vault");
+    expect(hist.map((r) => r.version)).toEqual([3, 2, 1]);
+
+    // v1: initial 3 lines -> +3, -0, unverified
+    const v1 = hist[2];
+    expect(v1?.additions).toBe(3);
+    expect(v1?.deletions).toBe(0);
+    expect(v1?.verified_by).toBeUndefined();
+
+    // v2: line 2 modified (+1/-1) and line 4 added (+1) -> +2, -1, verified_by populated
+    const v2 = hist[1];
+    expect(v2?.additions).toBe(2);
+    expect(v2?.deletions).toBe(1);
+    expect(v2?.verified_by).toBe("human:patryk");
+
+    // v3: tombstone after 4-line body -> +0, -4
+    const v3 = hist[0];
+    expect(v3?.deleted).toBe(true);
+    expect(v3?.additions).toBe(0);
+    expect(v3?.deletions).toBe(4);
+  });
+
+  it("respects ACL body redaction when computing history() additions/deletions", async () => {
+    await desk.changes.write(H, {
+      id: "secret/keys",
+      type: "Doc",
+      body: "top secret",
+    });
+    await desk.changes.write(H, {
+      id: "public/guide",
+      type: "Doc",
+      body: "Intro\nSee [secret](../secret/keys.md) for details.",
+    });
+    await desk.changes.write(H, {
+      id: "public/guide",
+      type: "Doc",
+      body: "Intro\nSee [secret](../secret/keys.md) for details.\nAdded public line.",
+      expected_version: 1,
+    });
+
+    const restrictedAcl = createAclView("agent:reader", [
+      { actor: "agent:reader", prefix: "secret/", access: "none" },
+      { actor: "agent:reader", prefix: "public/", access: "read" },
+    ]);
+
+    const hist = await desk.changes.history("public/guide", { acl: restrictedAcl });
+    expect(hist.map((r) => r.version)).toEqual([2, 1]);
+    expect(hist[1]?.additions).toBe(2);
+    expect(hist[1]?.deletions).toBe(0);
+    expect(hist[0]?.additions).toBe(1);
+    expect(hist[0]?.deletions).toBe(0);
+
+    // Hidden concept still returns NOT_FOUND
+    await expect(desk.changes.history("secret/keys", { acl: restrictedAcl })).rejects.toMatchObject(
+      { code: "NOT_FOUND" },
+    );
+  });
+
+  it("enforces optimistic concurrency via expected_version on append-only revert()", async () => {
+    await desk.changes.write(H, {
+      id: "arch/vault",
+      type: "Doc",
+      body: "v1 body",
+      log: "v1",
+    });
+    await desk.changes.write(A, {
+      id: "arch/vault",
+      type: "Doc",
+      body: "v2 agent body",
+      expected_version: 1,
+      log: "v2",
+    });
+    await desk.changes.write(A, {
+      id: "arch/vault",
+      type: "Doc",
+      body: "v3 agent body",
+      expected_version: 2,
+      log: "v3",
+    });
+
+    // Stale expected_version -> CONFLICT with current_version
+    await expect(
+      desk.changes.revert(H, "arch/vault@1", { expected_version: 2 }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      details: { id: "arch/vault", expected_version: 2, current_version: 3 },
+    });
+
+    // Matching expected_version -> append-only v4, history v1..v3 preserved intact
+    const reverted = await desk.changes.revert(H, "arch/vault@1", {
+      expected_version: 3,
+      log: "restore v1",
+    });
+    expect(reverted.reverted).toEqual([{ id: "arch/vault", version: 4, deleted: false }]);
+
+    const hist = await desk.changes.history("arch/vault");
+    expect(hist.map((r) => r.version)).toEqual([4, 3, 2, 1]);
+    expect(await body("arch/vault")).toBe("v1 body");
+    expect(await body("arch/vault", hist[1]?.change)).toBe("v3 agent body");
+  });
+
+  it("populates ChangeSummary.concepts in listChangesPage() and filters hidden concepts under ACL", async () => {
+    await desk.changes.writeBatch(
+      H,
+      [
+        { id: "public/a", type: "Doc", body: "a" },
+        { id: "secret/b", type: "Doc", body: "b" },
+      ],
+      { log: "mixed batch" },
+    );
+    await desk.changes.write(A, {
+      id: "public/a",
+      type: "Doc",
+      body: "a v2",
+      expected_version: 1,
+      log: "update public/a",
+    });
+
+    const fullPage = await desk.changes.listChangesPage({ limit: 10 });
+    expect(fullPage.changes[0]?.concepts).toEqual([{ id: "public/a", version: 2 }]);
+    expect(fullPage.changes[1]?.concepts).toEqual([
+      { id: "public/a", version: 1 },
+      { id: "secret/b", version: 1 },
+    ]);
+
+    const restrictedAcl = createAclView("agent:reader", [
+      { actor: "agent:reader", prefix: "secret/", access: "none" },
+      { actor: "agent:reader", prefix: "public/", access: "read" },
+    ]);
+    const filteredPage = await desk.changes.listChangesPage({ limit: 10 }, { acl: restrictedAcl });
+    expect(filteredPage.changes[0]?.concepts).toEqual([{ id: "public/a", version: 2 }]);
+    // Mixed change must only expose public/a and never leak secret/b
+    expect(filteredPage.changes[1]?.concepts).toEqual([{ id: "public/a", version: 1 }]);
   });
 });

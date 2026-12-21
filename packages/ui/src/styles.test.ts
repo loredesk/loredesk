@@ -68,4 +68,36 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(darkBlock).toContain("--graph-link-cross: #212330;");
     expect(darkBlock).toContain("--graph-link-highlight: #818cf8;");
   });
+
+  it("enforces zero CSS gradients and defines OKF diff & actor attribution tokens", () => {
+    const clean = stripCssComments(stylesCss);
+    expect(clean).not.toMatch(/\b(?:linear|radial|conic)-gradient\s*\(/i);
+
+    const rootBlock = clean.match(/:root\s*\{([^}]*)\}/)?.[1] ?? "";
+    const darkBlock = clean.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    // Light mode diff gutter & actor attribution tokens (Issue #191)
+    expect(rootBlock).toContain("--diff-add-gutter: #d6efdf;");
+    expect(rootBlock).toContain("--diff-del-gutter: #f9d8d8;");
+    expect(rootBlock).toContain("--agent-bg: #efeffd;");
+    expect(rootBlock).toContain("--agent-ink: #3b39b5;");
+    expect(rootBlock).toContain("--agent-border: #d0cff7;");
+    expect(rootBlock).toContain("--human-bg: #eef6f1;");
+    expect(rootBlock).toContain("--human-ink: #176b40;");
+    expect(rootBlock).toContain("--human-border: #c5e3d1;");
+
+    // Dark mode diff & actor attribution tokens (Issue #191)
+    expect(darkBlock).toContain("--diff-add-bg: rgba(16, 185, 129, 0.12);");
+    expect(darkBlock).toContain("--diff-add-gutter: rgba(16, 185, 129, 0.18);");
+    expect(darkBlock).toContain("--diff-add-ink: #6ee7b7;");
+    expect(darkBlock).toContain("--diff-del-bg: rgba(244, 63, 94, 0.12);");
+    expect(darkBlock).toContain("--diff-del-gutter: rgba(244, 63, 94, 0.18);");
+    expect(darkBlock).toContain("--diff-del-ink: #fda4af;");
+    expect(darkBlock).toContain("--agent-bg: rgba(91, 91, 214, 0.16);");
+    expect(darkBlock).toContain("--agent-ink: #b4b3ff;");
+    expect(darkBlock).toContain("--agent-border: rgba(124, 124, 245, 0.34);");
+    expect(darkBlock).toContain("--human-bg: rgba(31, 157, 92, 0.13);");
+    expect(darkBlock).toContain("--human-ink: #7ae5ab;");
+    expect(darkBlock).toContain("--human-border: rgba(31, 157, 92, 0.32);");
+  });
 });

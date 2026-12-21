@@ -759,6 +759,9 @@ export const HistoryEntrySchema = z.object({
   deleted: z.boolean(),
   status: ConceptStatusSchema.optional(),
   title: z.string().optional(),
+  additions: z.number().int().nonnegative().optional(),
+  deletions: z.number().int().nonnegative().optional(),
+  verified_by: z.string().optional(),
 });
 
 export const ConceptHistoryOutputSchema = z.object({
@@ -810,6 +813,11 @@ export const ChangesInputSchema = z.object({
     .describe("Maximum changes to return (default 50, max 200)"),
 });
 
+export const ChangeConceptRefSchema = z.object({
+  id: z.string(),
+  version: z.number().int().min(1),
+});
+
 export const ChangeSummarySchema = z.object({
   id: z.string(),
   at: z.string(),
@@ -817,6 +825,7 @@ export const ChangeSummarySchema = z.object({
   kind: ChangeKindSchema,
   message: z.string().optional(),
   reverts: z.string().optional(),
+  concepts: z.array(ChangeConceptRefSchema).optional(),
 });
 
 export const ChangesOutputSchema = z.object({
@@ -833,6 +842,14 @@ export const RevertToolInputSchema = z.object({
       "Change id ('c-<n>') to undo, or '<concept-id>@<version>' to restore one concept version",
     ),
   log: z.string().optional().describe("Optional one-line change note for log.md"),
+  expected_version: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      "Optional optimistic concurrency check: expected current latest version when reverting '<concept-id>@<version>'",
+    ),
 });
 
 export const RevertOutputSchema = z.object({
