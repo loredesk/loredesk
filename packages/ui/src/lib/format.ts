@@ -267,3 +267,85 @@ export function folderLabel(folder: string): string {
 export function isValidActorId(value: string): boolean {
   return /^(human|agent):[a-z0-9][a-z0-9-_]*$/.test(value.trim());
 }
+
+export interface FormattedChangeLabel {
+  title: string;
+  targetId?: string;
+}
+
+const PROPOSE_CLOSURE_RE = /^propose(?:d)?\s+closure\s+for\s+task\s+([^\s]+)(?:\s|$)/i;
+const APPROVE_CLOSURE_RE = /^approve(?:d)?\s+closure\s+for\s+task\s+([^\s]+)(?:\s|$)/i;
+const DISMISS_CLOSURE_RE = /^dismiss(?:ed)?\s+closure\s+for\s+task\s+([^\s]+)(?:\s|$)/i;
+const CONCEPT_ACTION_RE =
+  /^(?:create|update|publish draft|archive|delete)\s+([a-z0-9][a-z0-9-_]*(?:\/[a-z0-9][a-z0-9-_]*)+)(?:\s+from\s+UI)?$/i;
+
+/**
+ * Formats a desk ChangeSummary (or partial change metadata) into a readable human label
+ * instead of raw strings like `"write change"` or `"propose closure for task tasks/t-..."`.
+ */
+export function formatChangeLabel(ch: {
+  kind?: string;
+  message?: string;
+  reverts?: string;
+}): FormattedChangeLabel {
+  const kind = (ch.kind ?? "").trim().toLowerCase();
+  const raw = (ch.message ?? "").trim();
+
+  const proposeMatch = raw.match(PROPOSE_CLOSURE_RE);
+  if (proposeMatch?.[1]) {
+    return { title: "Proposed task closure", targetId: proposeMatch[1] };
+  }
+
+  const approveMatch = raw.match(APPROVE_CLOSURE_RE);
+  if (approveMatch?.[1]) {
+    return { title: "Approved task closure", targetId: approveMatch[1] };
+  }
+
+  const dismissMatch = raw.match(DISMISS_CLOSURE_RE);
+  if (dismissMatch?.[1]) {
+    return { title: "Dismissed task closure", targetId: dismissMatch[1] };
+  }
+
+  const lower = raw.toLowerCase();
+  const isGeneric =
+    raw === "" ||
+    lower === "write change" ||
+    lower === "change" ||
+    (kind !== "" && lower === `${kind} change`);
+
+  if (!isGeneric) {
+    const actionMatch = raw.match(CONCEPT_ACTION_RE);
+    if (actionMatch?.[1]) {
+      const targetId = actionMatch[1];
+      if (/^create\s+/i.test(raw)) return { title: "Created page", targetId };
+      if (/^publish draft\s+/i.test(raw)) return { title: "Published draft", targetId };
+      if (/^(?:archive|delete)\s+/i.test(raw)) return { title: "Archived page", targetId };
+      return { title: "Updated page", targetId };
+    }
+    return { title: raw };
+  }
+
+  switch (kind) {
+    case "write":
+      return { title: "Updated page" };
+    case "create":
+      return { title: "Created page" };
+    case "delete":
+    case "archive":
+      return { title: "Archived page" };
+    case "revert":
+      return {
+        title: ch.reverts ? `Restored before ${ch.reverts}` : "Restored version",
+      };
+    case "tag":
+      return { title: "Tagged desk state" };
+    case "task":
+      return { title: "Updated task" };
+    case "import":
+      return { title: "Imported knowledge" };
+    case "sleep":
+      return { title: "Sleep consolidation" };
+    default:
+      return { title: "Updated page" };
+  }
+}

@@ -9,6 +9,19 @@ export {
   type ProposedClosureBannerProps,
 } from "./components/ClosureProposalViews.js";
 export {
+  Markdown,
+  type MarkdownProps,
+  renderTextWithWikilinks,
+} from "./components/Markdown.js";
+export {
+  type CanonicalAgentStatus,
+  type DeriveUnifiedAgentStatusesInput,
+  deriveUnifiedAgentStatuses,
+  type UnifiedAgentActiveTask,
+  type UnifiedAgentBlocker,
+  type UnifiedAgentStatus,
+} from "./lib/agent-status.js";
+export {
   type ApiClient,
   ApiError,
   type CreateApiClientOptions,
@@ -21,6 +34,7 @@ export {
   parseRetryAfterSeconds,
   type SubscribeEventsOptions,
 } from "./lib/api.js";
+export { type FormattedChangeLabel, formatChangeLabel } from "./lib/format.js";
 export {
   type BuildExploreOptions,
   buildExploreGraph,

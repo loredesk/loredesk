@@ -4,9 +4,20 @@ import { Link } from "../components/Link.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
-import { formatRelativeTimeLong, formatTimestamp } from "../lib/format.js";
-import { graphHref } from "../lib/router.js";
+import {
+  formatChangeLabel,
+  formatRelativeTimeLong,
+  formatTimestamp,
+  shortTaskId,
+} from "../lib/format.js";
+import { conceptHref, graphHref, tasksHref } from "../lib/router.js";
 import type { ChangeSummary } from "../lib/types.js";
+
+function historyActorPillClass(actor?: string): string {
+  if (actor?.startsWith("agent:")) return "actor-pill actor-pill-agent";
+  if (actor?.startsWith("human:")) return "actor-pill actor-pill-human";
+  return "actor-pill actor-pill-system";
+}
 
 export interface HistoryPageProps {
   api: ApiClient;
@@ -199,44 +210,61 @@ export function HistoryPage({
             <div class="card muted">No changes recorded yet.</div>
           ) : (
             <div class="project-tree-card">
-              {changes.map((ch) => (
-                <div key={ch.id} class="tree-row" style={{ padding: "12px 16px" }}>
-                  <div class="stack" style={{ gap: "3px", minWidth: 0, flex: 1 }}>
-                    <div class="row" style={{ gap: "8px" }}>
-                      <span class="badge badge-policy mono">{ch.id}</span>
-                      <span class="badge badge-neutral">{ch.kind}</span>
-                      <strong style={{ fontSize: "13.5px" }}>
-                        {ch.message || `${ch.kind} change`}
-                      </strong>
-                      {ch.reverts && (
-                        <span class="muted mono" style={{ fontSize: "11.5px" }}>
-                          reverts {ch.reverts}
-                        </span>
+              {changes.map((ch) => {
+                const formatted = formatChangeLabel(ch);
+                const actorLabel = ch.actor ?? "system";
+                return (
+                  <div key={ch.id} class="tree-row" style={{ padding: "12px 16px" }}>
+                    <div class="stack" style={{ gap: "4px", minWidth: 0, flex: 1 }}>
+                      <div class="row" style={{ gap: "8px" }}>
+                        <span class="badge badge-policy mono">{ch.id}</span>
+                        <span class="badge badge-neutral">{ch.kind}</span>
+                        <strong style={{ fontSize: "13.5px" }}>{formatted.title}</strong>
+                        {formatted.targetId && (
+                          <Link
+                            href={
+                              formatted.targetId.startsWith("tasks/")
+                                ? tasksHref(formatted.targetId)
+                                : conceptHref(formatted.targetId)
+                            }
+                            class="mono muted"
+                            style={{ fontSize: "12px" }}
+                          >
+                            {formatted.targetId.startsWith("tasks/")
+                              ? shortTaskId(formatted.targetId)
+                              : formatted.targetId}
+                          </Link>
+                        )}
+                        {ch.reverts && (
+                          <span class="muted mono" style={{ fontSize: "11.5px" }}>
+                            reverts {ch.reverts}
+                          </span>
+                        )}
+                      </div>
+                      <div class="row muted" style={{ fontSize: "12px", gap: "8px" }}>
+                        <span class={historyActorPillClass(ch.actor)}>{actorLabel}</span>
+                        <span>·</span>
+                        <span title={formatTimestamp(ch.at)}>{formatRelativeTimeLong(ch.at)}</span>
+                      </div>
+                    </div>
+                    <div class="row" style={{ gap: "6px", flexShrink: 0 }}>
+                      <Link href={graphHref({ asOf: ch.id })} class="btn btn-sm">
+                        Graph as of
+                      </Link>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          disabled={revertingId !== null}
+                          onClick={() => void handleRevert(ch.id)}
+                        >
+                          {revertingId === ch.id ? "Reverting..." : "Revert"}
+                        </button>
                       )}
                     </div>
-                    <div class="row muted" style={{ fontSize: "12px", gap: "8px" }}>
-                      <span class="mono">{ch.actor ?? "system"}</span>
-                      <span>·</span>
-                      <span title={formatTimestamp(ch.at)}>{formatRelativeTimeLong(ch.at)}</span>
-                    </div>
                   </div>
-                  <div class="row" style={{ gap: "6px", flexShrink: 0 }}>
-                    <Link href={graphHref({ asOf: ch.id })} class="btn btn-sm">
-                      Graph as of
-                    </Link>
-                    {!readOnly && (
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        disabled={revertingId !== null}
-                        onClick={() => void handleRevert(ch.id)}
-                      >
-                        {revertingId === ch.id ? "Reverting..." : "Revert"}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 

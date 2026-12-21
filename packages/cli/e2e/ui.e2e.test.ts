@@ -1444,7 +1444,9 @@ describeUi("loredesk Web UI browser e2e", () => {
     });
     await desktopPage.locator(".inbox-context-rail").waitFor({ state: "visible" });
     await desktopPage.getByText("Selected context").waitFor({ state: "visible" });
-    await desktopPage.getByText("Keyboard shortcuts").waitFor({ state: "visible" });
+    expect(
+      await desktopPage.locator(".inbox-context-rail").getByText("Keyboard shortcuts").count(),
+    ).toBe(0);
     await assertVisualInvariants(desktopPage, false);
 
     // Keyboard shortcut 'r' opens inline composer, 'Escape' closes it

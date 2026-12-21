@@ -1,6 +1,7 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
+  IconAgents,
   IconClose,
   IconGraph,
   IconHistory,
@@ -23,14 +24,9 @@ import {
   nextMobileNavState,
 } from "./components/MobileNavContext.js";
 import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
+import { deriveUnifiedAgentStatuses } from "./lib/agent-status.js";
 import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
-import {
-  actorDisplayName,
-  actorInitials,
-  deriveDeskName,
-  isValidActorId,
-  stripActorPrefix,
-} from "./lib/format.js";
+import { actorDisplayName, actorInitials, deriveDeskName, isValidActorId } from "./lib/format.js";
 import { agentsHref, navigateTo, parseRoute, type Route, settingsHref } from "./lib/router.js";
 import type {
   ActorSummary,
@@ -137,65 +133,6 @@ function resolveInitialTheme(): ThemeMode {
   return "light";
 }
 
-interface AgentStatusInfo {
-  actorId: string;
-  displayName: string;
-  status: "stale" | "blocked" | "working" | "idle";
-  label: string;
-}
-
-function deriveAgentStatuses(
-  actors: ActorSummary[],
-  tasks: TaskListItem[],
-  currentActor: string,
-  coordination: AgentCoordinationResponse | null,
-): AgentStatusInfo[] {
-  if (coordination !== null) {
-    return coordination.agents.map((ag) => ({
-      actorId: ag.actor_id,
-      displayName: ag.display_name || stripActorPrefix(ag.actor_id),
-      status: ag.status,
-      label: ag.status === "stale" ? "stale" : ag.status === "blocked" ? "waiting" : ag.status,
-    }));
-  }
-  const agents = actors.filter((a) => a.kind === "agent" || a.id.startsWith("agent:"));
-  return agents.map((agent) => {
-    const blockedOnYou =
-      currentActor !== "" &&
-      tasks.some(
-        (t) =>
-          t.created_by === agent.id &&
-          t.assignee === currentActor &&
-          (t.state === "open" || t.state === "claimed" || t.state === "blocked"),
-      );
-    if (blockedOnYou) {
-      return {
-        actorId: agent.id,
-        displayName: stripActorPrefix(agent.id),
-        status: "blocked",
-        label: "blocked on you",
-      };
-    }
-    const working = tasks.some(
-      (t) => t.state === "claimed" && (t.lease_owner === agent.id || t.assignee === agent.id),
-    );
-    if (working) {
-      return {
-        actorId: agent.id,
-        displayName: stripActorPrefix(agent.id),
-        status: "working",
-        label: "working",
-      };
-    }
-    return {
-      actorId: agent.id,
-      displayName: stripActorPrefix(agent.id),
-      status: "idle",
-      label: "idle",
-    };
-  });
-}
-
 interface DeskShellProps {
   authMode: "local" | "token" | "public-read";
   readOnly?: boolean;
@@ -276,21 +213,32 @@ function DeskShell({
   const gPrefixRef = useRef<number>(0);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const drawerCloseRef = useRef<HTMLButtonElement>(null);
+  const focusSearchOnOpenRef = useRef(false);
   const mobileNavOpenRef = useRef(false);
   mobileNavOpenRef.current = mobileNavOpen;
 
   const closeMobileNav = useCallback(() => {
+    focusSearchOnOpenRef.current = false;
     setMobileNavOpen((open) => nextMobileNavState(open, { type: "close" }));
     menuTriggerRef.current?.focus();
   }, []);
 
   const dismissMobileNavOnNavigate = useCallback(() => {
+    focusSearchOnOpenRef.current = false;
     setMobileNavOpen((open) => nextMobileNavState(open, { type: "nav_click" }));
   }, []);
 
   const toggleMobileNav = useCallback(() => {
+    focusSearchOnOpenRef.current = false;
     setMobileNavOpen((open) => nextMobileNavState(open, { type: "toggle" }));
   }, []);
+
+  const openMobileSearch = useCallback(() => {
+    focusSearchOnOpenRef.current = true;
+    setMobileNavOpen((open) => nextMobileNavState(open, { type: "open" }));
+  }, []);
+
+  const isDark = theme === "dark";
 
   const mobileNavContextValue = useMemo(
     () => ({
@@ -298,9 +246,12 @@ function DeskShell({
       drawerId: MOBILE_NAV_DRAWER_ID,
       toggle: toggleMobileNav,
       close: closeMobileNav,
+      openSearch: openMobileSearch,
+      isDark,
+      onToggleTheme,
       triggerRef: menuTriggerRef,
     }),
-    [mobileNavOpen, toggleMobileNav, closeMobileNav],
+    [mobileNavOpen, toggleMobileNav, closeMobileNav, openMobileSearch, isDark, onToggleTheme],
   );
 
   const isAuthenticatedToken = token !== undefined && token !== "";
@@ -349,11 +300,19 @@ function DeskShell({
     document.body.classList.toggle("mobile-nav-open", mobileNavOpen);
     let frameId: number | undefined;
     if (mobileNavOpen) {
-      drawerCloseRef.current?.focus();
-      if (typeof window.requestAnimationFrame === "function") {
-        frameId = window.requestAnimationFrame(() => {
+      const targetFocus = () => {
+        if (focusSearchOnOpenRef.current) {
+          focusSearchOnOpenRef.current = false;
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        } else {
           drawerCloseRef.current?.focus();
-        });
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        frameId = window.requestAnimationFrame(targetFocus);
+      } else {
+        targetFocus();
       }
     }
     return () => {
@@ -567,9 +526,31 @@ function DeskShell({
     navigateTo(q ? `/?q=${encodeURIComponent(q)}` : "/");
   };
 
-  const agentStatuses = useMemo(
-    () => deriveAgentStatuses(actors, shellTasks, actor, coordinationSnapshot),
-    [actors, shellTasks, actor, coordinationSnapshot],
+  const unifiedAgentStatuses = useMemo(
+    () =>
+      deriveUnifiedAgentStatuses({
+        coordination: coordinationSnapshot,
+        actors,
+        tasks: shellTasks,
+        currentActor: actor,
+      }),
+    [coordinationSnapshot, actors, shellTasks, actor],
+  );
+  const agentsAttentionCount = useMemo(
+    () => unifiedAgentStatuses.filter((a) => a.status === "stale" || a.waitingOnYou).length,
+    [unifiedAgentStatuses],
+  );
+  const pendingClosuresCount = useMemo(
+    () =>
+      readOnly
+        ? 0
+        : shellTasks.filter(
+            (t) =>
+              t.assignee === actor &&
+              (t.state === "open" || t.state === "claimed" || t.state === "blocked") &&
+              Boolean(t.proposed_closure),
+          ).length,
+    [readOnly, shellTasks, actor],
   );
   const staleClaimsCount = coordinationSnapshot?.summary.stale_claims ?? 0;
 
@@ -577,7 +558,6 @@ function DeskShell({
   const currentDisplayName = actorDisplayName(actor, currentActorRecord?.name);
   const currentInitials = actorInitials(actor, currentActorRecord?.name);
 
-  const isDark = theme === "dark";
   const versionBadgeText = formatVersionBadge(serverVersion);
   const hasUndismissedUpdate =
     canShowUpdateUI &&
@@ -721,6 +701,23 @@ function DeskShell({
             </Link>
 
             <Link
+              href="/agents"
+              class={`sidebar-nav-link${route.page === "agents" ? " active" : ""}`}
+              data-testid="nav-agents"
+              onClick={dismissMobileNavOnNavigate}
+            >
+              <span class="sidebar-nav-icon">
+                <IconAgents size={16} />
+              </span>
+              <span class="sidebar-nav-label">Agents</span>
+              {agentsAttentionCount > 0 && (
+                <span class="nav-badge nav-badge-warn" data-testid="nav-agents-badge">
+                  {agentsAttentionCount}
+                </span>
+              )}
+            </Link>
+
+            <Link
               href="/history"
               class={`sidebar-nav-link${route.page === "history" ? " active" : ""}`}
               onClick={dismissMobileNavOnNavigate}
@@ -732,7 +729,7 @@ function DeskShell({
             </Link>
           </nav>
 
-          {(agentStatuses.length > 0 || route.page === "agents") && (
+          {(unifiedAgentStatuses.length > 0 || route.page === "agents") && (
             <div class="sidebar-section">
               <Link
                 href="/agents"
@@ -748,7 +745,7 @@ function DeskShell({
                 )}
               </Link>
               <div class="sidebar-agents-list">
-                {agentStatuses.map(({ actorId, displayName, status, label }) => {
+                {unifiedAgentStatuses.map(({ actorId, displayName, status, label, shortLabel }) => {
                   const isActiveAgent = route.page === "agents" && route.agent === actorId;
                   return (
                     <Link
@@ -762,11 +759,35 @@ function DeskShell({
                         <span class={`agent-dot agent-dot-${status}`} />
                         <span class="sidebar-agent-name">{displayName}</span>
                       </span>
-                      <span class="sidebar-agent-status">{label}</span>
+                      <span class="sidebar-agent-status">{shortLabel}</span>
                     </Link>
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {canShowUpdateUI && (
+            <div class="sidebar-settings-wrap">
+              <Link
+                href={settingsHref()}
+                class={`sidebar-nav-link sidebar-settings-link${route.page === "settings" ? " active" : ""}`}
+                data-testid="sidebar-settings-btn"
+                onClick={dismissMobileNavOnNavigate}
+              >
+                <span class="sidebar-nav-icon">
+                  <IconSettings size={16} />
+                </span>
+                <span class="sidebar-nav-label">Settings</span>
+                {hasUndismissedUpdate && (
+                  <span
+                    class="sidebar-settings-dot"
+                    data-testid="sidebar-settings-dot"
+                    role="img"
+                    aria-label="Update available"
+                  />
+                )}
+              </Link>
             </div>
           )}
 
@@ -890,29 +911,6 @@ function DeskShell({
                 </div>
               )}
 
-              {canShowUpdateUI && (
-                <button
-                  type="button"
-                  class={`sidebar-icon-btn${route.page === "settings" ? " active" : ""}`}
-                  title="Settings & Updates"
-                  aria-label="Settings and updates"
-                  data-testid="sidebar-settings-btn"
-                  onClick={() => {
-                    dismissMobileNavOnNavigate();
-                    navigateTo(settingsHref());
-                  }}
-                >
-                  <IconSettings size={14} />
-                  {hasUndismissedUpdate && (
-                    <span
-                      class="sidebar-settings-dot"
-                      data-testid="sidebar-settings-dot"
-                      aria-hidden="true"
-                    />
-                  )}
-                </button>
-              )}
-
               <button
                 type="button"
                 class="sidebar-icon-btn"
@@ -1001,6 +999,7 @@ function DeskShell({
               initialQuery={route.query}
               initialFolder={route.folder}
               readOnly={readOnly}
+              pendingClosuresCount={pendingClosuresCount}
               onOrientLoaded={handleOrientLoaded}
             />
           )}
@@ -1023,6 +1022,7 @@ function DeskShell({
               pendingSleepCount={pendingSleepCount}
               isDark={isDark}
               onToggleTheme={onToggleTheme}
+              unifiedAgentStatuses={unifiedAgentStatuses}
               onTasksChanged={refreshShell}
             />
           )}
@@ -1034,6 +1034,7 @@ function DeskShell({
               api={api}
               projectId={route.id}
               readOnly={readOnly}
+              unifiedAgentStatuses={unifiedAgentStatuses}
               onTasksChanged={refreshShell}
             />
           )}
@@ -1070,6 +1071,9 @@ function DeskShell({
             <SettingsPage
               api={api}
               deskName={deskName}
+              authMode={authMode}
+              actor={actor}
+              {...(serverVersion !== undefined ? { serverVersion } : {})}
               activeTab={route.tab ?? "general"}
               readOnly={readOnly}
               canShowUpdateUI={canShowUpdateUI}
@@ -1089,6 +1093,9 @@ function DeskShell({
               readOnly={readOnly}
               isDark={isDark}
               onToggleTheme={onToggleTheme}
+              currentActor={actor}
+              actors={actors}
+              shellTasks={shellTasks}
               onCoordinationChanged={setCoordinationSnapshot}
             />
           )}

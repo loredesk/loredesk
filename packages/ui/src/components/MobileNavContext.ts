@@ -1,5 +1,5 @@
 import { createContext, type RefObject } from "preact";
-import { useContext } from "preact/hooks";
+import { useContext, useEffect, useState } from "preact/hooks";
 
 export const MOBILE_NAV_BREAKPOINT_PX = 860;
 export const MOBILE_NAV_MEDIA_QUERY = `(max-width: ${MOBILE_NAV_BREAKPOINT_PX}px)`;
@@ -43,6 +43,9 @@ export interface MobileNavContextValue {
   drawerId: string;
   toggle: () => void;
   close: () => void;
+  openSearch?: () => void;
+  isDark?: boolean;
+  onToggleTheme?: () => void;
   triggerRef: RefObject<HTMLButtonElement | null>;
 }
 
@@ -50,4 +53,27 @@ export const MobileNavContext = createContext<MobileNavContextValue | null>(null
 
 export function useMobileNav(): MobileNavContextValue | null {
   return useContext(MobileNavContext);
+}
+
+/** Reactive matchMedia hook for the 860px mobile breakpoint. */
+export function useIsMobile(): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia(MOBILE_NAV_MEDIA_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia(MOBILE_NAV_MEDIA_QUERY);
+    setIsMobile(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
+
+  return isMobile;
 }

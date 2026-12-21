@@ -29,6 +29,7 @@ export interface ConceptPageProps {
   initialAsOf?: string;
   isDark?: boolean;
   readOnly?: boolean;
+  knownConceptIds?: ReadonlySet<string>;
 }
 
 type ConceptMode = "view" | "edit" | "history";
@@ -48,9 +49,13 @@ export function ConceptPage({
   initialAsOf,
   isDark = false,
   readOnly = false,
+  knownConceptIds: knownConceptIdsProp,
 }: ConceptPageProps) {
   const [concept, setConcept] = useState<Concept | null>(null);
   const [graphData, setGraphData] = useState<GraphOutput | null>(null);
+  const [fetchedKnownIds, setFetchedKnownIds] = useState<ReadonlySet<string> | undefined>(
+    undefined,
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -173,6 +178,31 @@ export function ConceptPage({
   useEffect(() => {
     void loadHistory();
   }, [loadHistory]);
+
+  // Non-blocking background lookup of concept IDs when wikilinks are present
+  useEffect(() => {
+    if (knownConceptIdsProp !== undefined) return;
+    const bodyText = concept?.body ?? "";
+    if (!bodyText.includes("[[")) return;
+    let alive = true;
+    const LIMIT = 500;
+    api
+      .listConcepts({ limit: LIMIT })
+      .then((res) => {
+        if (!alive) return;
+        if (res.concepts.length < LIMIT) {
+          setFetchedKnownIds(new Set(res.concepts.map((c) => c.id)));
+        }
+      })
+      .catch(() => {
+        // Non-blocking: fall back to default resolved styling
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api, concept?.body, knownConceptIdsProp]);
+
+  const effectiveKnownConceptIds = knownConceptIdsProp ?? fetchedKnownIds;
 
   // Close View as of popover on outside click
   useEffect(() => {
@@ -560,7 +590,13 @@ export function ConceptPage({
 
                 <hr class="concept-divider" />
 
-                <Markdown source={concept.body} conceptId={concept.id} />
+                <Markdown
+                  source={concept.body}
+                  conceptId={concept.id}
+                  {...(effectiveKnownConceptIds !== undefined
+                    ? { knownConceptIds: effectiveKnownConceptIds }
+                    : {})}
+                />
               </>
             )}
 
@@ -658,7 +694,13 @@ export function ConceptPage({
                   <div class="field" style={{ marginBottom: 0 }}>
                     <span class="field-label">Preview</span>
                     <div class="editor-preview">
-                      <Markdown source={editBody} conceptId={concept.id} />
+                      <Markdown
+                        source={editBody}
+                        conceptId={concept.id}
+                        {...(effectiveKnownConceptIds !== undefined
+                          ? { knownConceptIds: effectiveKnownConceptIds }
+                          : {})}
+                      />
                     </div>
                   </div>
                 </div>
