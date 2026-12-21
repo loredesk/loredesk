@@ -643,7 +643,7 @@ export function ConceptPage({
   const effectiveDiffMode: DiffDisplayMode = isMobileViewport ? "unified" : diffMode;
   const revisionCount = revisions.length || concept?.version || 1;
 
-  const topbarActions = concept ? (
+  const secondaryActions = concept ? (
     <>
       {!readOnly && concept.status === "draft" && !asOf && (
         <button
@@ -749,24 +749,36 @@ export function ConceptPage({
           History <span class="seg-count">({revisionCount})</span>
         </button>
       </div>
-
-      {!readOnly && !asOf && (
-        <button
-          type="button"
-          class={mode === "edit" ? "btn" : "btn btn-primary"}
-          onClick={() => {
-            if (mode === "edit") {
-              switchToView();
-            } else {
-              setMode("edit");
-              replaceUrlSilently(conceptHref(conceptId, { edit: true }));
-            }
-          }}
-        >
-          {mode === "edit" ? "Cancel edit" : "Edit"}
-        </button>
-      )}
     </>
+  ) : undefined;
+
+  const editAction =
+    concept && !readOnly && !asOf ? (
+      <button
+        type="button"
+        class={mode === "edit" ? "btn" : "btn btn-primary"}
+        onClick={() => {
+          if (mode === "edit") {
+            switchToView();
+          } else {
+            setMode("edit");
+            replaceUrlSilently(conceptHref(conceptId, { edit: true }));
+          }
+        }}
+      >
+        {mode === "edit" ? "Cancel edit" : "Edit"}
+      </button>
+    ) : undefined;
+
+  const topbarActions = concept ? (
+    isMobileViewport ? (
+      editAction
+    ) : (
+      <>
+        {secondaryActions}
+        {editAction}
+      </>
+    )
   ) : undefined;
 
   if (loading) {
@@ -802,6 +814,11 @@ export function ConceptPage({
   return (
     <div class="page-body-flush">
       <TopBar breadcrumbs={breadcrumbs} actions={topbarActions} />
+      {isMobileViewport && (
+        <div class="concept-mobile-actions" data-testid="concept-mobile-actions">
+          {secondaryActions}
+        </div>
+      )}
 
       <div
         class={

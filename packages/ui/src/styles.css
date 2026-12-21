@@ -11626,7 +11626,47 @@ button.date-chip:hover {
   flex-wrap: wrap;
 }
 
+.concept-mobile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+[data-theme="dark"] .concept-mobile-actions {
+  background: var(--bg-page);
+}
+
+@media (min-width: 861px) {
+  .concept-mobile-actions {
+    display: none;
+  }
+}
+
 @media (max-width: 860px) {
+  .concept-mobile-actions .btn,
+  .concept-mobile-actions .segmented-item {
+    min-height: 44px;
+  }
+
+  .concept-mobile-actions .concept-mode-tabs {
+    flex: 0 0 auto;
+  }
+
+  .concept-mobile-actions .asof-popover-wrap {
+    position: relative;
+  }
+
+  .concept-mobile-actions .asof-popover {
+    left: 0;
+    right: auto;
+    width: 280px;
+    max-width: calc(100vw - 24px);
+  }
+
   .concept-main-col-history {
     padding: 14px 12px 28px;
   }
@@ -11708,6 +11748,7 @@ button.date-chip:hover {
 
   .concept-mode-tabs .segmented-item {
     min-height: 44px;
+    white-space: nowrap;
   }
 }
 
