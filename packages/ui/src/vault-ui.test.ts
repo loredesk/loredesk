@@ -27,6 +27,13 @@ import type {
   VaultSleepLlmCredential,
   VaultStatus,
 } from "./lib/types.js";
+import {
+  DEFAULT_SIMPLIFIED_WEBHOOK_EVENTS,
+  sameUrlOrigin,
+  toggleWebhookEventSelection,
+  vaultBackendDetailDescription,
+  WEBHOOK_EVENT_CHOICES,
+} from "./lib/vault.js";
 
 describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
   it("defines all 4 Sleep Mode provider presets matching the UX spec", () => {
@@ -307,24 +314,105 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
     expect(vaultCss).not.toMatch(/gradient\s*\(/i);
     expect(vaultCss).not.toContain("--text-faint");
 
+    // Simplified vault layout classes
+    expect(vaultCss).toContain(".vault-strip");
+    expect(vaultCss).toContain(".vault-details");
+    expect(vaultCss).toContain(".cred-list");
+    expect(vaultCss).toContain(".cred-drawer");
+    expect(vaultCss).toContain(".vault-list-footer");
+
     // Code block wrapping rules
     expect(vaultCss).toContain(".code-pre");
     expect(vaultCss).toContain("white-space: pre-wrap;");
     expect(vaultCss).toContain("overflow-wrap: anywhere;");
     expect(vaultCss).toContain("word-break: break-word;");
 
-    // Mobile status dot stays inline on title line and webhook chips align cleanly
+    // Mobile status dot stays inline on title line (MorningBriefPage)
     expect(vaultCss).toContain(".vault-brief-bar-line");
     expect(vaultCss).toContain("flex-wrap: nowrap;");
     expect(vaultCss).toContain(".vault-brief-bar-line > .vault-dot");
-    expect(vaultCss).toContain(".cred-webhook-badges");
 
-    // Responsive 860px flex collapse & 640px mobile touch targets + 16px inputs
+    // Responsive collapse, flex: 0 0 auto, and mobile 44px / 16px controls
     expect(vaultCss).toContain("@media (max-width: 860px)");
+    expect(vaultCss).toContain("@media (max-width: 768px)");
     expect(vaultCss).toContain("flex: 0 0 auto;");
     expect(vaultCss).toContain("@media (max-width: 640px)");
     expect(vaultCss).toContain("min-height: 44px;");
     expect(vaultCss).toContain("font-size: 16px;");
+  });
+
+  it("verifies simplified vault helpers and VaultCredentialsSection UX invariants", () => {
+    // Backend short names & detail descriptions
+    const baseStatus: VaultStatus = {
+      ok: true,
+      cipher: "aes-256-gcm",
+      backend: "macos-keychain",
+      backend_label: "macOS Keychain",
+      vault_path_hint: "~/.loredesk/vault.enc",
+      vault_permissions: "0600",
+      outside_lore_db: true,
+      excluded_from_clone: true,
+      locked: false,
+    };
+    expect(vaultBackendShortName({ ...baseStatus, backend: "macos-keychain" })).toBe(
+      "macOS Keychain",
+    );
+    expect(vaultBackendShortName({ ...baseStatus, backend: "keyfile-0600" })).toBe("0600 keyfile");
+    expect(vaultBackendShortName({ ...baseStatus, backend: "env-key" })).toBe("Env master key");
+    expect(vaultBackendDetailDescription({ ...baseStatus, backend: "macos-keychain" })).toBe(
+      "macOS Keychain (falls back to owner-only 0600 keyfile)",
+    );
+    expect(vaultBackendDetailDescription({ ...baseStatus, backend: "linux-secret-service" })).toBe(
+      "Linux Secret Service (falls back to owner-only 0600 keyfile)",
+    );
+    expect(vaultBackendDetailDescription({ ...baseStatus, backend: "env-key" })).toBe(
+      "LOREDESK_VAULT_KEY environment variable",
+    );
+    expect(vaultBackendDetailDescription({ ...baseStatus, backend: "keyfile-0600" })).toBe(
+      "Owner-only 0600 keyfile",
+    );
+
+    // R2 URL origin helper
+    expect(sameUrlOrigin("https://api.openai.com/v1", "https://api.openai.com/v1/chat")).toBe(true);
+    expect(sameUrlOrigin("https://api.openai.com/v1", "http://127.0.0.1:49111/v1")).toBe(false);
+    expect(sameUrlOrigin("https://api.openai.com/v1", "not-a-url")).toBe(false);
+    expect(sameUrlOrigin(null, "https://api.openai.com/v1")).toBe(false);
+
+    // Webhook event checkboxes preserve existing custom events while toggling standard ones
+    expect(DEFAULT_SIMPLIFIED_WEBHOOK_EVENTS).toEqual(["sleep.completed", "task.escalated"]);
+    expect(WEBHOOK_EVENT_CHOICES.map((c) => c.value)).toContain("sleep.completed");
+    expect(WEBHOOK_EVENT_CHOICES.map((c) => c.value)).toContain("task.escalated");
+    const withCustom = toggleWebhookEventSelection(
+      ["sleep.completed", "custom.event"],
+      "task.escalated",
+      true,
+    );
+    expect(withCustom).toEqual(["sleep.completed", "custom.event", "task.escalated"]);
+    const afterUncheck = toggleWebhookEventSelection(withCustom, "sleep.completed", false);
+    expect(afterUncheck).toEqual(["custom.event", "task.escalated"]);
+
+    // Source invariants for simplified VaultCredentialsSection
+    const src = readFileSync(
+      new URL("./components/VaultCredentialsSection.tsx", import.meta.url),
+      "utf8",
+    );
+    // Details strip collapsed by default
+    expect(src).toContain("useState(false)");
+    expect(src).toContain('data-testid="vault-details-toggle"');
+    expect(src).toContain('data-testid="vault-details-drawer"');
+    expect(src).toContain("hidden={!detailsOpen}");
+    // Single-focus drawer state (one ActiveDrawer at a time)
+    expect(src).toContain("useState<ActiveDrawer>(null)");
+    expect(src).toContain('data-testid="drawer-sleep"');
+    expect(src).toContain('data-testid="drawer-embeddings"');
+    expect(src).toContain('data-testid="webhook-add-btn"');
+    // Remove lives inside drawer with inline confirm (no resting-row remove button)
+    expect(src).toContain("vault-btn-danger-ghost");
+    expect(src).toContain("Remove credential?");
+    expect(src).toContain("Remove webhook?");
+    // Webhook event checkboxes inside drawer
+    expect(src).toContain('type="checkbox"');
+    expect(src).toContain("WEBHOOK_EVENT_CHOICES");
   });
 
   it("never uses window.confirm() or modal-backdrop in vault/sleep UI components", () => {

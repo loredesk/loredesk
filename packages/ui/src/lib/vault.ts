@@ -98,6 +98,24 @@ export const DEFAULT_WEBHOOK_EVENT_OPTIONS: readonly string[] = [
   "task.created",
 ] as const;
 
+export interface WebhookEventChoice {
+  value: string;
+  label: string;
+}
+
+export const WEBHOOK_EVENT_CHOICES: readonly WebhookEventChoice[] = [
+  { value: "sleep.completed", label: "Morning brief ready" },
+  { value: "task.escalated", label: "Human task escalated" },
+  { value: "sleep.due", label: "Sleep due" },
+  { value: "task.blocked", label: "Task blocked" },
+  { value: "task.created", label: "Task created" },
+] as const;
+
+export const DEFAULT_SIMPLIFIED_WEBHOOK_EVENTS: readonly string[] = [
+  "sleep.completed",
+  "task.escalated",
+] as const;
+
 export function getSleepProviderPreset(provider: SleepProviderPreset): SleepProviderPresetConfig {
   return SLEEP_PROVIDER_PRESETS[provider];
 }
@@ -160,10 +178,47 @@ export function vaultBackendShortName(status: VaultStatus | null): string {
     case "linux-secret-service":
       return "Linux Secret Service";
     case "env-key":
-      return "Env key";
+      return "Env master key";
     case "keyfile-0600":
       return "0600 keyfile";
   }
+}
+
+export function vaultBackendDetailDescription(status: VaultStatus | null): string {
+  if (!status) return "Owner-only 0600 keyfile";
+  switch (status.backend) {
+    case "macos-keychain":
+      return "macOS Keychain (falls back to owner-only 0600 keyfile)";
+    case "linux-secret-service":
+      return "Linux Secret Service (falls back to owner-only 0600 keyfile)";
+    case "env-key":
+      return "LOREDESK_VAULT_KEY environment variable";
+    case "keyfile-0600":
+      return "Owner-only 0600 keyfile";
+  }
+}
+
+export function sameUrlOrigin(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = (a ?? "").trim();
+  const right = (b ?? "").trim();
+  if (!left || !right) return false;
+  try {
+    return new URL(left).origin === new URL(right).origin;
+  } catch {
+    return false;
+  }
+}
+
+export function toggleWebhookEventSelection(
+  current: readonly string[],
+  eventName: string,
+  checked: boolean,
+): string[] {
+  const exists = current.includes(eventName);
+  if (checked) {
+    return exists ? [...current] : [...current, eventName];
+  }
+  return current.filter((ev) => ev !== eventName);
 }
 
 export function formatEnvOverridePill(vars: readonly string[]): string {
