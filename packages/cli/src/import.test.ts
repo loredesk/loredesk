@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDesk } from "@loredesk/core";
@@ -364,6 +364,352 @@ describe("loredesk CLI import (--from markdown, agents-md, github, --prefix, --d
       } else {
         process.env.GITHUB_TOKEN = prevGithubToken;
       }
+    }
+  });
+});
+
+describe("loredesk CLI zero-flag import auto-detection, idempotency, and security", () => {
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  async function makeTempDir(prefix: string): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), prefix));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  it("imports single CLAUDE.md and AGENTS.md files without --from", async () => {
+    const base = await makeTempDir("loredesk-zero-agents-");
+    const dbPath = join(base, "lore.db");
+    const claudeFile = join(base, "CLAUDE.md");
+    const agentsFile = join(base, "AGENTS.md");
+    await writeFile(claudeFile, "# Claude Guidelines\n\nAlways run checks.\n");
+    await writeFile(agentsFile, "# Agent Rules\n\nKeep adapters thin.\n");
+
+    const res1 = await captureCli(["import", claudeFile, "--db", dbPath, "--json"]);
+    expect(res1.code).toBe(0);
+    const json1 = JSON.parse(res1.stdout) as { concepts: string[]; created: number };
+    expect(json1.created).toBe(1);
+    expect(json1.concepts).toEqual(["claude-md"]);
+
+    const res2 = await captureCli(["import", agentsFile, "--db", dbPath, "--json"]);
+    expect(res2.code).toBe(0);
+    const json2 = JSON.parse(res2.stdout) as { concepts: string[]; created: number };
+    expect(json2.created).toBe(1);
+    expect(json2.concepts).toEqual(["agents-md"]);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const read = await desk.changes.read({ ids: ["claude-md", "agents-md"] });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("claude-md")?.type).toBe("Guideline");
+      expect(byId.get("claude-md")?.tags).toContain("agent-instructions");
+      expect(byId.get("agents-md")?.type).toBe("Guideline");
+      expect(byId.get("agents-md")?.tags).toContain("agents");
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("imports single regular .md files (with and without frontmatter) without --from", async () => {
+    const base = await makeTempDir("loredesk-zero-single-md-");
+    const dbPath = join(base, "lore.db");
+    const plainFile = join(base, "Quick Note.md");
+    const fmFile = join(base, "Architecture Note.md");
+    await writeFile(plainFile, "# Quick Note\n\nPlain markdown body.\n");
+    await writeFile(
+      fmFile,
+      "---\ntype: Decision\ntitle: Core Architecture\ntags: [arch, core]\nowner: platform\n---\nDecision details.\n",
+    );
+
+    const res1 = await captureCli(["import", plainFile, "--db", dbPath, "--json"]);
+    expect(res1.code).toBe(0);
+    expect(JSON.parse(res1.stdout)).toMatchObject({
+      concepts: ["quick-note"],
+      created: 1,
+    });
+
+    const res2 = await captureCli(["import", fmFile, "--db", dbPath, "--json"]);
+    expect(res2.code).toBe(0);
+    expect(JSON.parse(res2.stdout)).toMatchObject({
+      concepts: ["architecture-note"],
+      created: 1,
+    });
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const read = await desk.changes.read({ ids: ["quick-note", "architecture-note"] });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("quick-note")?.title).toBe("Quick Note");
+      expect(byId.get("quick-note")?.body).toContain("Plain markdown body.");
+      expect(byId.get("architecture-note")?.type).toBe("Decision");
+      expect(byId.get("architecture-note")?.title).toBe("Core Architecture");
+      expect(byId.get("architecture-note")?.tags).toEqual(["arch", "core"]);
+      expect(byId.get("architecture-note")?.extra).toMatchObject({ owner: "platform" });
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("imports nested Markdown directories with relative links, %20 spaces, and untouched external/code links", async () => {
+    const base = await makeTempDir("loredesk-zero-md-dir-");
+    const docsDir = join(base, "docs");
+    const dbPath = join(base, "lore.db");
+    await mkdir(join(docsDir, "Guides"), { recursive: true });
+    await writeFile(
+      join(docsDir, "Overview.md"),
+      [
+        "# Overview",
+        "",
+        "Read [Setup Guide](Guides/Setup%20Guide.md) and [External](https://example.com/docs).",
+        "",
+        "Inline code stays raw: `[not a link](Guides/Setup%20Guide.md)`.",
+        "",
+        "```md",
+        "[fenced link](Guides/Setup%20Guide.md)",
+        "```",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(docsDir, "Guides", "Setup Guide.md"),
+      "# Setup Guide\n\nBack to [Overview](../Overview.md).\n",
+    );
+
+    const res = await captureCli(["import", docsDir, "--db", dbPath, "--json"]);
+    expect(res.code).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      concepts: string[];
+      created: number;
+      warnings: { code: string }[];
+    };
+    expect(parsed.created).toBe(2);
+    expect(parsed.concepts).toEqual(["guides/setup-guide", "overview"]);
+    expect(parsed.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const read = await desk.changes.read({ ids: ["overview", "guides/setup-guide"] });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      const overview = byId.get("overview");
+      expect(overview?.links).toEqual(["guides/setup-guide"]);
+      expect(overview?.body).toContain("[External](https://example.com/docs)");
+      expect(overview?.body).toContain("`[not a link](Guides/Setup%20Guide.md)`");
+      expect(overview?.body).toContain("[fenced link](Guides/Setup%20Guide.md)");
+      expect(byId.get("guides/setup-guide")?.links).toEqual(["overview"]);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("auto-detects and imports unpacked Notion exports with space, underscore, and hyphen 32-hex IDs", async () => {
+    const base = await makeTempDir("loredesk-zero-notion-");
+    const notionDir = join(base, "notion-export");
+    const dbPath = join(base, "lore.db");
+    const id1 = "0123456789abcdef0123456789abcdef";
+    const id2 = "11111111111111111111111111111111";
+    const id3 = "22222222222222222222222222222222";
+    const id4 = "33333333333333333333333333333333";
+
+    await mkdir(join(notionDir, `Team_Wiki_${id2}`), { recursive: true });
+    await writeFile(
+      join(notionDir, `Engineering Handbook ${id1}.md`),
+      [
+        "# Engineering Handbook",
+        "",
+        `See [Setup Guide](Team_Wiki_${id2}/Setup_Guide_${id3}.md) and [Deploy](Team_Wiki_${id2}/deploy-runbook-${id4}.md).`,
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      join(notionDir, `Team_Wiki_${id2}`, `Setup_Guide_${id3}.md`),
+      `# Setup Guide\n\nBack to [Handbook](../Engineering%20Handbook%20${id1}.md).\n`,
+    );
+    await writeFile(
+      join(notionDir, `Team_Wiki_${id2}`, `deploy-runbook-${id4}.md`),
+      `# Deploy Runbook\n\nFollow [Setup](Setup_Guide_${id3}.md).\n`,
+    );
+
+    const res = await captureCli(["import", notionDir, "--db", dbPath, "--json"]);
+    expect(res.code).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      concepts: string[];
+      created: number;
+      warnings: { code: string }[];
+    };
+    expect(parsed.created).toBe(3);
+    expect(parsed.concepts).toEqual([
+      "engineering-handbook",
+      "team_wiki/deploy-runbook",
+      "team_wiki/setup_guide",
+    ]);
+    expect(parsed.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const read = await desk.changes.read({ ids: parsed.concepts });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("engineering-handbook")?.links).toEqual([
+        "team_wiki/setup_guide",
+        "team_wiki/deploy-runbook",
+      ]);
+      expect(byId.get("team_wiki/setup_guide")?.links).toEqual(["engineering-handbook"]);
+      expect(byId.get("team_wiki/deploy-runbook")?.links).toEqual(["team_wiki/setup_guide"]);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("supports --dry-run (zero DB writes) and idempotent zero-flag re-runs with version bumps only on changes", async () => {
+    const base = await makeTempDir("loredesk-zero-idempotent-");
+    const docsDir = join(base, "docs");
+    const dbPath = join(base, "lore.db");
+    await mkdir(docsDir);
+    await writeFile(join(docsDir, "Alpha.md"), "# Alpha\n\nOriginal alpha.\n");
+    await writeFile(join(docsDir, "Beta.md"), "# Beta\n\nOriginal beta.\n");
+    await writeFile(join(docsDir, "logo.png"), "PNG");
+
+    // 1. Dry-run text + JSON verify 0 DB writes and accurate create/update/unchanged/skip counts
+    const dryText = await captureCli(["import", docsDir, "--dry-run", "--db", dbPath]);
+    expect(dryText.code).toBe(0);
+    expect(dryText.stdout).toContain("2 create, 0 update, 0 unchanged, 1 skip");
+    expect(dryText.stdout).toContain("(dry run — no changes written)");
+
+    const dryJson = await captureCli(["import", docsDir, "--dry-run", "--json", "--db", dbPath]);
+    expect(dryJson.code).toBe(0);
+    expect(JSON.parse(dryJson.stdout)).toMatchObject({
+      dry_run: true,
+      created: 2,
+      updated: 0,
+      unchanged: 0,
+      skipped_sources: [{ path: "logo.png", reason: "attachment (binary files are not imported)" }],
+    });
+
+    const deskBefore = await openDesk({ path: dbPath });
+    try {
+      expect(await deskBefore.storage.all("SELECT id FROM concepts")).toEqual([]);
+      expect(await deskBefore.storage.all("SELECT id FROM changes")).toEqual([]);
+    } finally {
+      await deskBefore.close();
+    }
+
+    // 2. First real import
+    const first = await captureCli(["import", docsDir, "--db", dbPath]);
+    expect(first.code).toBe(0);
+    expect(first.stdout).toContain("2 created, 0 updated, 0 unchanged, 0 skipped");
+
+    // 3. Second real import without --on-existing: strictly idempotent
+    const secondJson = await captureCli(["import", docsDir, "--db", dbPath, "--json"]);
+    expect(secondJson.code).toBe(0);
+    const parsedSecond = JSON.parse(secondJson.stdout) as {
+      created: number;
+      updated: number;
+      unchanged: number;
+      change?: string;
+    };
+    expect(parsedSecond.created).toBe(0);
+    expect(parsedSecond.updated).toBe(0);
+    expect(parsedSecond.unchanged).toBe(2);
+    expect(parsedSecond.change).toBeUndefined();
+
+    // 4. Modify one file, dry-run shows 0 create, 1 update, 1 unchanged, 1 skip
+    await writeFile(join(docsDir, "Alpha.md"), "# Alpha\n\nUpdated alpha content.\n");
+    const dryUpdate = await captureCli(["import", docsDir, "--dry-run", "--db", dbPath]);
+    expect(dryUpdate.code).toBe(0);
+    expect(dryUpdate.stdout).toContain("0 create, 1 update, 1 unchanged, 1 skip");
+
+    // 5. Real re-run updates only the modified file and increments version cleanly to 2
+    const third = await captureCli(["import", docsDir, "--db", dbPath, "--json"]);
+    expect(third.code).toBe(0);
+    const parsedThird = JSON.parse(third.stdout) as {
+      created: number;
+      updated: number;
+      unchanged: number;
+      change?: string;
+    };
+    expect(parsedThird.created).toBe(0);
+    expect(parsedThird.updated).toBe(1);
+    expect(parsedThird.unchanged).toBe(1);
+    expect(parsedThird.change).toBe("c-2");
+
+    const deskAfter = await openDesk({ path: dbPath });
+    try {
+      const read = await deskAfter.changes.read({ ids: ["alpha", "beta"] });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("alpha")?.version).toBe(2);
+      expect(byId.get("alpha")?.body).toContain("Updated alpha content.");
+      expect(byId.get("beta")?.version).toBe(1);
+    } finally {
+      await deskAfter.close();
+    }
+  });
+
+  it("enforces security boundaries: root symlink rejection, nested symlink skipping, .. link containment, malformed YAML, and empty files", async () => {
+    const base = await makeTempDir("loredesk-zero-sec-");
+    const outsideDir = join(base, "outside");
+    const docsDir = join(base, "docs");
+    const rootLink = join(base, "docs-symlink");
+    const dbPath = join(base, "lore.db");
+    await mkdir(outsideDir);
+    await mkdir(docsDir);
+
+    const secretMarker = "TOP_SECRET_OUTSIDE_CONTENT_NEVER_IMPORT";
+    await writeFile(join(outsideDir, "secret.md"), `# Secret\n\n${secretMarker}\n`);
+    await symlink(docsDir, rootLink);
+
+    // 1. Symlink root path rejected with exit code 1
+    const symRoot = await captureCli(["import", rootLink, "--db", dbPath]);
+    expect(symRoot.code).toBe(1);
+    expect(symRoot.stderr.toLowerCase()).toContain("symlink");
+
+    // 2. Symlink inside source dir pointing outside is skipped (secret never imported)
+    await symlink(join(outsideDir, "secret.md"), join(docsDir, "leaked.md"));
+    // 3. `..` path traversal in relative link never escapes source root
+    await writeFile(
+      join(docsDir, "Traversal.md"),
+      "# Traversal\n\nTry [escape](../../outside/secret.md) and [ok](Empty.md).\n",
+    );
+    // 4. Malformed YAML frontmatter + empty file handled safely without crashing or code execution
+    await writeFile(
+      join(docsDir, "Malformed.md"),
+      "---\ntitle: [unclosed: yaml: {:\n---\nBody with <script>globalThis.__importPwn = 1</script>.\n",
+    );
+    await writeFile(join(docsDir, "Empty.md"), "");
+
+    const res = await captureCli(["import", docsDir, "--db", dbPath, "--json"]);
+    expect(res.code).toBe(0);
+    expect((globalThis as Record<string, unknown>).__importPwn).toBeUndefined();
+
+    const parsed = JSON.parse(res.stdout) as {
+      concepts: string[];
+      skipped_sources: { path: string; reason: string }[];
+      warnings: { code: string; path: string }[];
+    };
+    expect(parsed.concepts).toEqual(["empty", "malformed", "traversal"]);
+    expect(parsed.skipped_sources).toEqual([{ path: "leaked.md", reason: "symlink not followed" }]);
+    expect(parsed.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "INVALID_FRONTMATTER", path: "Malformed.md" }),
+      ]),
+    );
+
+    const desk = await openDesk({ path: dbPath });
+    try {
+      const read = await desk.changes.read({ ids: parsed.concepts });
+      const serialized = JSON.stringify(read.concepts);
+      expect(serialized).not.toContain(secretMarker);
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("malformed")?.body).not.toContain("<script");
+      expect(byId.get("traversal")?.body).not.toContain("../../");
+      expect(byId.get("traversal")?.links).toContain("empty");
+      expect(byId.get("empty")?.title).toBe("Empty");
+    } finally {
+      await desk.close();
     }
   });
 });

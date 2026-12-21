@@ -4,7 +4,14 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { GraphService } from "../graph/graph-service.js";
 import { createTestDesk } from "../testing.js";
-import { convertNotion, convertObsidian, importFrom } from "./index.js";
+import {
+  convertNotion,
+  convertObsidian,
+  detectImportSource,
+  importFrom,
+  readSource,
+  stripNotionIdSuffix,
+} from "./index.js";
 import { buildTestZip } from "./test-zip.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/importers");
@@ -576,5 +583,151 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
     expect(confBody).toContain("[Safe](https://example.com/safe)");
     expect(confBody).not.toContain("javascript:");
     expect(confBody).not.toContain("evil.example");
+  });
+
+  it("strips Notion 32-hex suffixes with space, underscore, and hyphen separators while preserving bare 32-hex names", () => {
+    const hex = "0123456789abcdef0123456789abcdef";
+    const upperHex = "ABCDEF0123456789ABCDEF0123456789";
+
+    expect(stripNotionIdSuffix(`Setup Guide ${hex}`)).toEqual({
+      clean: "Setup Guide",
+      notionId: hex,
+    });
+    expect(stripNotionIdSuffix(`Setup_Guide_${hex}`)).toEqual({
+      clean: "Setup_Guide",
+      notionId: hex,
+    });
+    expect(stripNotionIdSuffix(`setup-guide-${upperHex}`)).toEqual({
+      clean: "setup-guide",
+      notionId: upperHex.toLowerCase(),
+    });
+    expect(stripNotionIdSuffix(`Setup Guide  __-- ${hex}`)).toEqual({
+      clean: "Setup Guide",
+      notionId: hex,
+    });
+
+    // Bare 32-hex or separator-only prefix must never be stripped.
+    expect(stripNotionIdSuffix(hex)).toEqual({ clean: hex });
+    expect(stripNotionIdSuffix(`---${hex}`)).toEqual({ clean: `---${hex}` });
+    expect(stripNotionIdSuffix(`___${hex}`)).toEqual({ clean: `___${hex}` });
+    expect(stripNotionIdSuffix(`   ${hex}`)).toEqual({ clean: hex });
+    // UUIDs with hyphens inside are not 32 contiguous hex chars.
+    expect(stripNotionIdSuffix("Export-12345678-1234-1234-1234-123456789abc")).toEqual({
+      clean: "Export-12345678-1234-1234-1234-123456789abc",
+    });
+  });
+
+  it("enforces readSource maxDepth and skips deeply nested directories cleanly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-maxdepth-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(join(dir, "a", "b", "c"), { recursive: true });
+    await writeFile(join(dir, "root.md"), "# Root\n");
+    await writeFile(join(dir, "a", "level1.md"), "# Level 1\n");
+    await writeFile(join(dir, "a", "b", "level2.md"), "# Level 2\n");
+    await writeFile(join(dir, "a", "b", "c", "level3.md"), "# Level 3\n");
+
+    const read = await readSource(dir, { maxDepth: 2 });
+    expect(read.files.map((f) => f.path)).toEqual(["a/b/level2.md", "a/level1.md", "root.md"]);
+    expect(read.skipped).toEqual([
+      { path: "a/b/c", reason: "directory depth limit exceeded (max 2)" },
+    ]);
+  });
+
+  it("auto-detects import sources across single files, folders, zips, and rejects symlinks", async () => {
+    const base = await mkdtemp(join(tmpdir(), "loredesk-detect-"));
+    cleanups.push(() => rm(base, { recursive: true, force: true }));
+    const hex = "0123456789abcdef0123456789abcdef";
+
+    // Single agent instruction files
+    const claudePath = join(base, "CLAUDE.md");
+    const agentsPath = join(base, "AGENTS.md");
+    const cursorRulesPath = join(base, ".cursorrules");
+    const copilotPath = join(base, "copilot-instructions.md");
+    await writeFile(claudePath, "# Claude\n");
+    await writeFile(agentsPath, "# Agents\n");
+    await writeFile(cursorRulesPath, "Always test.\n");
+    await writeFile(copilotPath, "# Copilot\n");
+    expect(await detectImportSource(claudePath)).toBe("agents-md");
+    expect(await detectImportSource(agentsPath)).toBe("agents-md");
+    expect(await detectImportSource(cursorRulesPath)).toBe("agents-md");
+    expect(await detectImportSource(copilotPath)).toBe("agents-md");
+
+    // Plain single .md and .markdown files
+    const plainMd = join(base, "notes.md");
+    const plainMarkdown = join(base, "guide.markdown");
+    await writeFile(plainMd, "# Notes\n");
+    await writeFile(plainMarkdown, "# Guide\n");
+    expect(await detectImportSource(plainMd)).toBe("markdown");
+    expect(await detectImportSource(plainMarkdown)).toBe("markdown");
+
+    // Unsupported single file extension
+    const txtPath = join(base, "readme.txt");
+    await writeFile(txtPath, "plain text");
+    await expect(detectImportSource(txtPath)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    // Missing path and NUL byte
+    await expect(detectImportSource(join(base, "does-not-exist"))).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+    await expect(detectImportSource(`${base}\0bad`)).rejects.toMatchObject({
+      code: "INVALID_INPUT",
+    });
+
+    // Zip files: Notion vs Markdown
+    const notionZipPath = join(base, "notion.zip");
+    await writeFile(notionZipPath, buildTestZip([{ name: `Home_${hex}.md`, data: "# Home\n" }]));
+    expect(await detectImportSource(notionZipPath)).toBe("notion");
+
+    const mdZipPath = join(base, "docs.zip");
+    await writeFile(mdZipPath, buildTestZip([{ name: "Guide.md", data: "# Guide\n" }]));
+    expect(await detectImportSource(mdZipPath)).toBe("markdown");
+
+    // Markdown folder (uppercase / spaces / no frontmatter)
+    const mdDir = join(base, "md-folder");
+    await mkdir(mdDir);
+    await writeFile(join(mdDir, "Getting Started.md"), "# Getting Started\n");
+    expect(await detectImportSource(mdDir)).toBe("markdown");
+
+    // Markdown folder with lowercase concept-id filenames but NO OKF frontmatter
+    const plainLowerDir = join(base, "plain-lower");
+    await mkdir(plainLowerDir);
+    await writeFile(join(plainLowerDir, "overview.md"), "# Overview\n\nNo frontmatter here.\n");
+    expect(await detectImportSource(plainLowerDir)).toBe("markdown");
+
+    // Notion export folders (space, underscore, hyphen 32-hex)
+    for (const [label, fileName] of [
+      ["space", `Handbook ${hex}.md`],
+      ["underscore", `Handbook_${hex}.md`],
+      ["hyphen", `handbook-${hex}.md`],
+    ] as const) {
+      const notionDir = join(base, `notion-${label}`);
+      await mkdir(notionDir);
+      await writeFile(join(notionDir, fileName), "# Handbook\n");
+      expect(await detectImportSource(notionDir)).toBe("notion");
+    }
+
+    // Obsidian vault (.obsidian directory)
+    const obsDir = join(base, "obs-vault");
+    await mkdir(join(obsDir, ".obsidian"), { recursive: true });
+    await writeFile(join(obsDir, "Welcome.md"), "# Welcome\n");
+    expect(await detectImportSource(obsDir)).toBe("obsidian");
+
+    // OKF bundle with index.md
+    const okfIndexDir = join(base, "okf-index");
+    await mkdir(okfIndexDir);
+    await writeFile(join(okfIndexDir, "index.md"), "# Index\n");
+    await writeFile(join(okfIndexDir, "pricing.md"), "---\ntype: Policy\n---\nBody\n");
+    expect(await detectImportSource(okfIndexDir)).toBe("okf");
+
+    // OKF bundle without index.md, detected via type: frontmatter
+    const okfFmDir = join(base, "okf-fm");
+    await mkdir(okfFmDir);
+    await writeFile(join(okfFmDir, "pricing.md"), "---\ntype: Policy\ntitle: Pricing\n---\nBody\n");
+    expect(await detectImportSource(okfFmDir)).toBe("okf");
+
+    // Symlink root rejection
+    const linkPath = join(base, "symlink-docs");
+    await symlink(mdDir, linkPath);
+    await expect(detectImportSource(linkPath)).rejects.toMatchObject({ code: "INVALID_INPUT" });
   });
 });

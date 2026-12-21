@@ -62,6 +62,7 @@ export {
   parseCsvBounded,
   sanitizeCsvTableCell,
 } from "./csv.js";
+export { detectImportSource } from "./detect.js";
 export { convertGitHubIssues, fetchGitHubIssues, parseGitHubRepoRef } from "./github.js";
 export {
   elementText,
@@ -105,6 +106,7 @@ export {
   type ImportFromResult,
   type ImportProvenance,
   type ImportSourceFormat,
+  MAX_SOURCE_DEPTH,
   MAX_SOURCE_ENTRIES,
   MAX_SOURCE_FILE_BYTES,
   MAX_SOURCE_FILES,
