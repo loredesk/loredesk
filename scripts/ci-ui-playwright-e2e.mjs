@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Web UI Playwright E2E test: boots a local Loredesk server against an isolated
 // temp database and encrypted vault, seeds a runtime canary secret, visits the
-// main UI views in headless Chromium, verifies vault masking, and asserts zero
+// main UI views in headless Chromium, verifies vault masking, exercises the
+// Pending closures / Proposed resolution approval flow, and asserts zero
 // console/page errors and zero secret leaks in DOM or API responses.
 //
 // Usage: node scripts/ci-ui-playwright-e2e.mjs
@@ -390,6 +391,223 @@ async function main() {
       }
     }
 
+    // Pending closures / Proposed resolution E2E flow
+    console.log("ui-playwright-e2e: verifying Pending closures / Proposed resolution flow...");
+    const reviewer = "human:e2e-reviewer";
+    const agentHeaders = {
+      Origin: baseUrl,
+      "Content-Type": "application/json",
+      "x-loredesk-actor": "agent:e2e-coder",
+    };
+
+    const createTaskRes = await fetch(`${baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        title: "E2E: approve pending closure",
+        body: "Created by ci-ui-playwright-e2e",
+        assignee: reviewer,
+      }),
+    });
+    const createTaskText = await createTaskRes.text();
+    assert.ok(
+      createTaskRes.status === 200 || createTaskRes.status === 201,
+      `Expected POST /api/v1/tasks to return 200 or 201, got ${createTaskRes.status}: ${createTaskText}`,
+    );
+    const createTaskJson = JSON.parse(createTaskText);
+    const taskId = createTaskJson.id ?? createTaskJson.task?.id;
+    assert.ok(
+      typeof taskId === "string" && taskId.length > 0,
+      `Expected task id from POST /api/v1/tasks, got: ${createTaskText}`,
+    );
+
+    const encodedTaskId = taskId
+      .split("/")
+      .map((segment) => encodeURIComponent(segment))
+      .join("/");
+    const resolutionSummary = `E2E resolution: verified closure flow ${randomBytes(3).toString("hex")}`;
+
+    const proposeRes = await fetch(`${baseUrl}/api/v1/tasks/${encodedTaskId}/propose-closure`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        result: resolutionSummary,
+        comment: "Proposed by E2E agent",
+      }),
+    });
+    const proposeText = await proposeRes.text();
+    assert.equal(
+      proposeRes.status,
+      200,
+      `Expected POST /api/v1/tasks/${encodedTaskId}/propose-closure to return 200, got ${proposeRes.status}: ${proposeText}`,
+    );
+    const proposeJson = JSON.parse(proposeText);
+    assert.equal(
+      proposeJson.state,
+      "open",
+      `Expected proposed task state to remain "open", got ${String(proposeJson.state)}`,
+    );
+    assert.equal(
+      proposeJson.proposed_closure?.result,
+      resolutionSummary,
+      `Expected proposed_closure.result to match resolutionSummary, got ${proposeText}`,
+    );
+
+    const checkDomForCanary = async (label) => {
+      const snapshot = await page.evaluate(() => ({
+        html: document.documentElement.innerHTML,
+        text: document.body?.textContent ?? "",
+      }));
+      assert.ok(snapshot.text.trim().length > 0, `${label} rendered an empty body`);
+      if (snapshot.html.includes(canarySecret)) {
+        leaks.push(`${label}: documentElement.innerHTML leaked canary secret`);
+      }
+      if (snapshot.text.includes(canarySecret)) {
+        leaks.push(`${label}: document.body.textContent leaked canary secret`);
+      }
+    };
+
+    const reviewerTasksUrl = `${baseUrl}/tasks?as=${encodeURIComponent(reviewer)}`;
+    await page.goto(reviewerTasksUrl, { waitUntil: "networkidle" });
+
+    const card = page.locator('[data-testid="pending-closures-card"]');
+    await card.waitFor({ state: "visible", timeout: 10_000 });
+    const cardText = (await card.textContent()) ?? "";
+    assert.ok(
+      cardText.includes("Pending closures"),
+      `Expected pending-closures-card to contain "Pending closures", got: ${cardText}`,
+    );
+    const countText = (
+      (await page.locator('[data-testid="pending-closures-count"]').textContent()) ?? ""
+    ).trim();
+    assert.equal(countText, "1", `Expected pending-closures-count to be "1", got "${countText}"`);
+
+    const row = card.locator(`.closure-row-wrap[data-task-id="${taskId}"]`);
+    assert.equal(
+      await row.count(),
+      1,
+      `Expected exactly 1 closure row for ${taskId}, got ${await row.count()}`,
+    );
+    const rowText = (await row.textContent()) ?? "";
+    assert.ok(
+      rowText.includes(resolutionSummary),
+      `Expected closure row to contain "${resolutionSummary}", got: ${rowText}`,
+    );
+    await checkDomForCanary(`Pending closures (${reviewerTasksUrl})`);
+
+    // Proposed resolution banner is rendered on the task detail view.
+    await row.locator(".closure-task-link").click();
+    const proposalBanner = page.locator('[aria-label="Proposed resolution"]');
+    await proposalBanner.waitFor({ state: "visible", timeout: 10_000 });
+    await page.waitForFunction(
+      () => document.body?.textContent?.includes("Proposed resolution") ?? false,
+      undefined,
+      { timeout: 10_000 },
+    );
+    const bannerText = (await proposalBanner.textContent()) ?? "";
+    assert.ok(
+      bannerText.includes("Proposed resolution"),
+      `Expected Proposed resolution banner text to include "Proposed resolution", got: ${bannerText}`,
+    );
+    assert.ok(
+      bannerText.includes(resolutionSummary),
+      `Expected Proposed resolution banner to contain "${resolutionSummary}", got: ${bannerText}`,
+    );
+    await checkDomForCanary(`Proposed resolution detail (${taskId})`);
+
+    // Return to the reviewer's tasks view and approve from the Pending closures card.
+    await page.goto(reviewerTasksUrl, { waitUntil: "networkidle" });
+    await card.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(
+      await row.count(),
+      1,
+      `Expected closure row for ${taskId} after navigating back, got ${await row.count()}`,
+    );
+    await checkDomForCanary(`Pending closures before approve (${reviewerTasksUrl})`);
+
+    await row.getByRole("button", { name: "Approve", exact: true }).click();
+    await card.waitFor({ state: "detached", timeout: 10_000 });
+    assert.equal(
+      await page.locator('[data-testid="pending-closures-card"]').count(),
+      0,
+      "Expected pending-closures-card to be removed after approval",
+    );
+
+    // Confirm persisted task state via REST:
+    // GET /api/v1/tasks/{id}/proposal returns { id, state, assignee?, proposed_closure: ProposedClosure | null }
+    // and GET /api/v1/concepts/{id} returns the full task concept { id, ..., task: { state, result?, proposed_closure?, ... } }.
+    const reviewerHeaders = { "x-loredesk-actor": reviewer };
+    const proposalCheckRes = await fetch(`${baseUrl}/api/v1/tasks/${encodedTaskId}/proposal`, {
+      headers: reviewerHeaders,
+    });
+    const proposalCheckText = await proposalCheckRes.text();
+    assert.equal(
+      proposalCheckRes.status,
+      200,
+      `Expected GET /api/v1/tasks/${encodedTaskId}/proposal to return 200, got ${proposalCheckRes.status}: ${proposalCheckText}`,
+    );
+    const proposalCheckJson = JSON.parse(proposalCheckText);
+    assert.equal(
+      proposalCheckJson.state,
+      "done",
+      `Expected approved task state to be "done", got ${String(proposalCheckJson.state)}`,
+    );
+    assert.equal(
+      proposalCheckJson.proposed_closure,
+      null,
+      `Expected proposed_closure to be null after approval, got ${proposalCheckText}`,
+    );
+
+    const conceptCheckRes = await fetch(`${baseUrl}/api/v1/concepts/${encodedTaskId}`, {
+      headers: reviewerHeaders,
+    });
+    const conceptCheckText = await conceptCheckRes.text();
+    assert.equal(
+      conceptCheckRes.status,
+      200,
+      `Expected GET /api/v1/concepts/${encodedTaskId} to return 200, got ${conceptCheckRes.status}: ${conceptCheckText}`,
+    );
+    const conceptCheckJson = JSON.parse(conceptCheckText);
+    assert.equal(
+      conceptCheckJson.task?.state,
+      "done",
+      `Expected concept task.state to be "done", got ${String(conceptCheckJson.task?.state)}`,
+    );
+    assert.equal(
+      conceptCheckJson.task?.proposed_closure ?? null,
+      null,
+      `Expected concept task.proposed_closure to be absent/null after approval, got ${conceptCheckText}`,
+    );
+    assert.equal(
+      conceptCheckJson.task?.result,
+      resolutionSummary,
+      `Expected concept task.result to match approved resolutionSummary, got ${conceptCheckText}`,
+    );
+
+    const hasProposalRes = await fetch(`${baseUrl}/api/v1/tasks?has_proposal=true`, {
+      headers: reviewerHeaders,
+    });
+    const hasProposalText = await hasProposalRes.text();
+    assert.equal(
+      hasProposalRes.status,
+      200,
+      `Expected GET /api/v1/tasks?has_proposal=true to return 200, got ${hasProposalRes.status}: ${hasProposalText}`,
+    );
+    const hasProposalJson = JSON.parse(hasProposalText);
+    assert.ok(
+      Array.isArray(hasProposalJson.tasks),
+      `Expected { tasks: [...] } from GET /api/v1/tasks?has_proposal=true, got ${hasProposalText}`,
+    );
+    assert.equal(
+      hasProposalJson.tasks.some((t) => t.id === taskId),
+      false,
+      `Expected ${taskId} not to appear in GET /api/v1/tasks?has_proposal=true after approval`,
+    );
+
+    console.log(
+      `ui-playwright-e2e: Pending closures flow ok — approved ${taskId}, state=done, card removed`,
+    );
+
     await Promise.all(pendingResponseChecks);
     await context.close();
 
@@ -406,7 +624,7 @@ async function main() {
     assert.deepEqual(leaks, [], `Canary secret leak(s) detected: ${JSON.stringify(leaks)}`);
 
     console.log(
-      `ui-playwright-e2e: ok — verified ${views.length} views, ${vaultResponsesChecked} vault API response(s), 0 leaks, 0 errors`,
+      `ui-playwright-e2e: ok — verified ${views.length} views, Pending closures / Proposed resolution flow, ${vaultResponsesChecked} vault API response(s), 0 leaks, 0 errors`,
     );
   } finally {
     await browser?.close();
