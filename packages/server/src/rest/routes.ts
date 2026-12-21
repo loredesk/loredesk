@@ -32,6 +32,7 @@ import {
   ListConceptsQuerySchema,
   ListEventsQuerySchema,
   ListTasksQuerySchema,
+  LocalVaultStore,
   LoredeskError,
   mapError,
   ProjectCreateInputSchema,
@@ -69,6 +70,7 @@ import {
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
   WebhookCreateInputSchema,
+  type WebhookDnsLookup,
   WebhookPatchInputSchema,
   WebhookReplyInputSchema,
   WebhookReplyOutputSchema,
@@ -93,6 +95,7 @@ import {
   type SleepRunner,
 } from "./sleep-redact.js";
 import { createTarGz } from "./tar.js";
+import { registerVaultRoutes } from "./vault-routes.js";
 
 export interface RegisterRestOptions {
   desk: Desk;
@@ -103,6 +106,12 @@ export interface RegisterRestOptions {
   sleepRunner?: SleepRunner;
   webhookTestSender?: WebhookTestSender;
   env?: Record<string, string | undefined>;
+  allowLocalVault?: boolean;
+  vault?: LocalVaultStore;
+  vaultPath?: string;
+  sleepTestFetch?: typeof globalThis.fetch;
+  sleepTestLookup?: WebhookDnsLookup;
+  sleepTestAllowPrivate?: boolean;
 }
 
 const MAX_IMPORT_ARCHIVE_BYTES = 10 * 1024 * 1024;
@@ -331,7 +340,13 @@ function setNoStore(c: Context): void {
 }
 
 function isAdminRestRoute(method: string, path: string): boolean {
-  if (path === "/api/v1/webhooks" || path.startsWith("/api/v1/webhooks/")) {
+  if (
+    path === "/api/v1/webhooks" ||
+    path.startsWith("/api/v1/webhooks/") ||
+    path === "/api/v1/vault" ||
+    path.startsWith("/api/v1/vault/") ||
+    path === "/api/v1/sleep/test"
+  ) {
     return true;
   }
   if (
@@ -371,8 +386,40 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         clock: desk.clock,
       }).sendTest(target));
   const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
-  const isSleeperConfigured = (): boolean =>
-    sleepRunner !== undefined ? sleepRunner.isConfigured() : isSleeperConfiguredFromEnv(routeEnv);
+  const allowLocalVault = options.allowLocalVault === true;
+  const explicitVault: LocalVaultStore | undefined = allowLocalVault
+    ? (options.vault ??
+      (options.vaultPath !== undefined
+        ? new LocalVaultStore({ vaultPath: options.vaultPath, env: routeEnv, clock: desk.clock })
+        : routeEnv.LOREDESK_VAULT_PATH?.trim()
+          ? new LocalVaultStore({ env: routeEnv, clock: desk.clock })
+          : undefined))
+    : undefined;
+  let lazyVault: LocalVaultStore | undefined = explicitVault;
+  const getVault = (): LocalVaultStore => {
+    if (!allowLocalVault) {
+      throw new LoredeskError("FORBIDDEN", "Local vault is disabled on this server instance.");
+    }
+    if (lazyVault === undefined) {
+      lazyVault = new LocalVaultStore({ env: routeEnv, clock: desk.clock });
+    }
+    return lazyVault;
+  };
+  const isSleeperConfigured = async (): Promise<boolean> => {
+    if (sleepRunner !== undefined) {
+      if (await sleepRunner.isConfigured()) return true;
+    } else if (isSleeperConfiguredFromEnv(routeEnv)) {
+      return true;
+    }
+    if (allowLocalVault && explicitVault !== undefined) {
+      try {
+        return (await explicitVault.resolveSleepConfig(routeEnv)) !== null;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
   let sleepRunInFlight = false;
 
   const actorOptions = {
@@ -502,7 +549,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       return c.json(
         await desk.inbox.orient(principal.actor, {
           acl,
-          sleeperConfigured: isSleeperConfigured(),
+          sleeperConfigured: await isSleeperConfigured(),
         }),
       );
     } catch (error) {
@@ -1609,7 +1656,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const result = await desk.sleep.brief({
         ...stripUndefined(query),
         acl,
-        sleeperConfigured: isSleeperConfigured(),
+        sleeperConfigured: await isSleeperConfigured(),
       });
       return c.json(result);
     } catch (error) {
@@ -1666,7 +1713,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   // POST /api/v1/sleep/run (409 SLEEP_IN_PROGRESS, 422 SLEEPER_NOT_CONFIGURED, strict secret redaction)
   app.post("/api/v1/sleep/run", async (c) => {
     setNoStore(c);
-    const secrets = collectServerSleepSecrets(routeEnv);
+    const vaultSecrets =
+      allowLocalVault && explicitVault !== undefined
+        ? await explicitVault.collectVaultSecrets(routeEnv)
+        : [];
+    const secrets = collectServerSleepSecrets(routeEnv, vaultSecrets);
     const redactMappedError = (err: unknown): Response => {
       if (err instanceof LoredeskError) {
         const code = err.code === "SLEEP_RUNNING" ? "SLEEP_IN_PROGRESS" : err.code;
@@ -1724,7 +1775,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         );
       }
 
-      if (!isSleeperConfigured() || sleepRunner === undefined) {
+      if (!(await isSleeperConfigured()) || sleepRunner === undefined) {
         throw new LoredeskError(
           "SLEEPER_NOT_CONFIGURED",
           "Sleep Mode is not configured. Set LOREDESK_SLEEP_BASE_URL or OPENAI_API_KEY / ANTHROPIC_API_KEY and run via the Loredesk server or 'npx loredesk sleep run'.",
@@ -1761,6 +1812,24 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     } catch (error) {
       return redactMappedError(error);
     }
+  });
+
+  // Local Encrypted Vault & Connection Test endpoints (/api/v1/vault/*, /api/v1/sleep/test)
+  registerVaultRoutes(app, {
+    desk,
+    authMode,
+    defaultActor,
+    allowLocalVault,
+    getVault,
+    env: routeEnv,
+    ...(options.resolveBearerToken !== undefined
+      ? { resolveBearerToken: options.resolveBearerToken }
+      : {}),
+    ...(options.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
+    ...(options.sleepTestLookup !== undefined ? { sleepTestLookup: options.sleepTestLookup } : {}),
+    ...(options.sleepTestAllowPrivate !== undefined
+      ? { sleepTestAllowPrivate: options.sleepTestAllowPrivate }
+      : {}),
   });
 
   // POST /api/v1/webhooks (unrestricted human admins only; signing secret returned once)

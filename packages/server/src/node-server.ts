@@ -10,6 +10,7 @@ import {
   type Desk,
   type EmbeddingProvider,
   hasReadRestrictions,
+  LocalVaultStore,
   openDesk,
   parseActorId,
   type SleepConfig,
@@ -91,6 +92,17 @@ export interface StartNodeServerOptions {
   stderr?: (text: string) => void;
   /** Optional local sleep runner callback for POST /api/v1/sleep/run. */
   sleepRunner?: SleepRunner;
+  /**
+   * Enable local encrypted vault endpoints (`/api/v1/vault/*`, `/api/v1/sleep/test`) and local
+   * filesystem vault loading. Defaults to `authMode === "local"` (explicitly enabled by `loredesk serve`).
+   */
+  allowLocalVault?: boolean;
+  /** Optional encrypted local credentials vault instance (ignored when `allowLocalVault` is false). */
+  vault?: LocalVaultStore;
+  /** Optional path to the encrypted local vault file (ignored when `allowLocalVault` is false). */
+  vaultPath?: string;
+  /** Optional injectable fetch implementation for /api/v1/sleep/test and vault credential test endpoints. */
+  sleepTestFetch?: typeof globalThis.fetch;
   /**
    * Enable local Web UI self-upgrade endpoints (`GET /api/system/update`, `POST /api/system/upgrade`).
    * Defaults to `authMode === "local"` (never enabled in `public-read` or non-loopback `token` mode unless explicitly opted in).
@@ -261,12 +273,26 @@ export async function startNodeServer(
         })
       : undefined);
 
+  const allowLocalVault =
+    options.allowLocalVault !== undefined ? options.allowLocalVault : authMode === "local";
+  const vault = allowLocalVault
+    ? (options.vault ??
+      new LocalVaultStore({
+        ...(options.vaultPath !== undefined ? { vaultPath: options.vaultPath } : {}),
+        env,
+        clock: desk.clock,
+      }))
+    : undefined;
+
   const app = createApp({
     desk,
     dbPath,
     authMode,
     version: MCP_SERVER_VERSION,
     allowSelfUpgrade,
+    allowLocalVault,
+    ...(vault !== undefined ? { vault } : {}),
+    ...(options.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
     ...(systemUpdate !== undefined ? { systemUpdate } : {}),
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),

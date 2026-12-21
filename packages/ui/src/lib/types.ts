@@ -896,3 +896,164 @@ export interface SystemUpgradeResponse {
   target_version: string;
   install_method: InstallMethod;
 }
+
+export type VaultKeyBackendKind =
+  "macos-keychain" | "linux-secret-service" | "env-key" | "keyfile-0600";
+
+export type SleepProviderPreset = "ollama" | "openai" | "anthropic" | "custom";
+export type VaultSleepProvider = SleepProviderPreset;
+
+export type AutoSleepInterval = "manual" | "12h" | "24h" | "7d";
+export type VaultAutoSleepInterval = AutoSleepInterval;
+
+export type VaultWebhookChannel = "slack" | "discord" | "generic";
+export type VaultCredentialMutationKind = "sleep_llm" | "embeddings_api" | "webhook";
+
+export interface VaultStatus {
+  ok: true;
+  cipher: "aes-256-gcm";
+  backend: VaultKeyBackendKind;
+  backend_label: string;
+  vault_path_hint: string;
+  vault_permissions: "0600";
+  outside_lore_db: true;
+  excluded_from_clone: true;
+  locked: boolean;
+}
+
+export interface VaultEnvOverride {
+  active: boolean;
+  vars: string[];
+}
+
+export interface VaultSleepLlmCredential {
+  kind: "sleep_llm";
+  configured: boolean;
+  stored_in_vault: boolean;
+  provider: SleepProviderPreset | null;
+  base_url: string | null;
+  model: string | null;
+  requires_secret: boolean;
+  masked_hint: string | null;
+  auto_sleep_interval: AutoSleepInterval | null;
+  updated_at: string | null;
+  env_override: VaultEnvOverride;
+}
+
+export interface VaultEmbeddingsApiCredential {
+  kind: "embeddings_api";
+  configured: boolean;
+  stored_in_vault: boolean;
+  provider: string | null;
+  base_url: string | null;
+  model: string | null;
+  requires_secret: boolean;
+  masked_hint: string | null;
+  updated_at: string | null;
+  env_override: VaultEnvOverride;
+}
+
+export interface VaultWebhookMetadata {
+  id: string;
+  label: string;
+  channel: VaultWebhookChannel;
+  masked_url: string;
+  masked_hint: string | null;
+  events: string[];
+  updated_at: string;
+}
+
+export interface VaultWebhooksCredential {
+  kind: "webhooks";
+  configured: boolean;
+  items: VaultWebhookMetadata[];
+  env_override: VaultEnvOverride;
+}
+
+export interface VaultWebhookUpsertResponse extends VaultWebhooksCredential {
+  webhook: VaultWebhookMetadata;
+}
+
+export type VaultCredentialMetadata =
+  VaultSleepLlmCredential | VaultEmbeddingsApiCredential | VaultWebhooksCredential;
+
+export interface VaultCredentialsResponse {
+  credentials: VaultCredentialMetadata[];
+}
+
+export interface VaultPutSleepLlmInput {
+  provider: SleepProviderPreset;
+  base_url: string;
+  model: string;
+  secret?: string;
+  keep_existing_secret?: boolean;
+  auto_sleep_interval?: AutoSleepInterval;
+}
+
+export interface VaultPutEmbeddingsApiInput {
+  provider: string;
+  base_url?: string;
+  model: string;
+  secret?: string;
+  keep_existing_secret?: boolean;
+}
+
+export interface VaultPutWebhookInput {
+  id?: string;
+  label: string;
+  channel?: VaultWebhookChannel;
+  url?: string;
+  keep_existing_url?: boolean;
+  keep_existing_secret?: boolean;
+  events?: string[];
+}
+
+export interface VaultDeleteCredentialResponse {
+  removed: boolean;
+  kind: VaultCredentialMutationKind;
+  id?: string;
+}
+
+export interface SleepTestInput {
+  provider?: SleepProviderPreset;
+  base_url?: string;
+  model?: string;
+  secret?: string;
+  use_saved_secret?: boolean;
+}
+
+export interface EmbeddingsTestInput {
+  provider?: string;
+  base_url?: string;
+  model?: string;
+  secret?: string;
+  use_saved_secret?: boolean;
+}
+
+export type SleepTestResponse =
+  | {
+      ok: true;
+      model: string;
+      latency_ms: number;
+    }
+  | {
+      ok: false;
+      status_code?: number;
+      error: string;
+    };
+
+export type WebhookTestResponse =
+  | {
+      ok: true;
+      id: string;
+      masked_url: string;
+      status_code: number;
+      latency_ms: number;
+    }
+  | {
+      ok: false;
+      id: string;
+      masked_url: string;
+      status_code?: number;
+      error: string;
+    };

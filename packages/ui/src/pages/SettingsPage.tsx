@@ -7,8 +7,10 @@ import {
   IconRefresh,
 } from "../components/Icons.js";
 import { TopBar } from "../components/TopBar.js";
+import { VaultCredentialsSection } from "../components/VaultCredentialsSection.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
+import { navigateTo, type SettingsTab, settingsHref } from "../lib/router.js";
 import type { AgentCoordinationResponse, InstallMethod, SystemUpdateInfo } from "../lib/types.js";
 
 export const JUST_UPGRADED_STORAGE_KEY = "loredesk.justUpgraded";
@@ -20,6 +22,8 @@ const RECONNECT_TIMEOUT_SECONDS = 60;
 export interface SettingsPageProps {
   api: ApiClient;
   deskName?: string;
+  activeTab?: SettingsTab;
+  readOnly?: boolean;
   canShowUpdateUI: boolean;
   updateInfo: SystemUpdateInfo | null;
   onUpdateInfoChange: (info: SystemUpdateInfo | null) => void;
@@ -136,6 +140,8 @@ function CommandBlock({ command }: { command: string }) {
 export function SettingsPage({
   api,
   deskName = "Loredesk",
+  activeTab = "general",
+  readOnly = false,
   canShowUpdateUI,
   updateInfo,
   onUpdateInfoChange,
@@ -367,11 +373,58 @@ export function SettingsPage({
     .filter((ag) => ag.claimed_tasks.length > 0)
     .map((ag) => ag.actor_id);
 
-  if (!canShowUpdateUI) {
-    return (
-      <div class="page-body-flush">
-        <TopBar breadcrumbs={[{ label: deskName, href: "/" }, { label: "Settings" }]} />
-        <div class="settings-page">
+  const info = updateInfo;
+  const effectiveError = localError ?? info?.error ?? null;
+  const isUpgradingFlow = upgradePhase !== "idle";
+  const isManualUpgrade = Boolean(info?.update_available && !info.can_self_upgrade);
+  const isSelfUpgradeAvailable = Boolean(info?.update_available && info.can_self_upgrade);
+  const hasErrorState = Boolean(!isUpgradingFlow && effectiveError !== null);
+  const displayTarget = targetVersion ?? info?.latest_version ?? "";
+
+  const activeBreadcrumbLabel =
+    activeTab === "credentials" ? "Credentials / Vault" : "General & Updates";
+
+  const handleSelectTab = (tab: SettingsTab) => {
+    if (tab === activeTab) return;
+    navigateTo(settingsHref(tab));
+  };
+
+  return (
+    <div class="page-body-flush">
+      <TopBar
+        breadcrumbs={[
+          { label: deskName, href: "/" },
+          { label: "Settings" },
+          { label: activeBreadcrumbLabel },
+        ]}
+      />
+      <div class="settings-page">
+        <div class="settings-tabs-bar" role="tablist" aria-label="Settings sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "general"}
+            class={`settings-tab-btn${activeTab === "general" ? " active" : ""}`}
+            onClick={() => handleSelectTab("general")}
+            data-testid="settings-tab-general"
+          >
+            General &amp; Updates
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "credentials"}
+            class={`settings-tab-btn${activeTab === "credentials" ? " active" : ""}`}
+            onClick={() => handleSelectTab("credentials")}
+            data-testid="settings-tab-credentials"
+          >
+            Credentials / Vault
+          </button>
+        </div>
+
+        {activeTab === "credentials" ? (
+          <VaultCredentialsSection api={api} readOnly={readOnly} />
+        ) : !canShowUpdateUI ? (
           <section class="update-card" data-testid="settings-restricted">
             <div class="update-card-header">
               <div>
@@ -382,360 +435,356 @@ export function SettingsPage({
               </div>
             </div>
           </section>
-        </div>
-      </div>
-    );
-  }
-
-  const info = updateInfo;
-  const effectiveError = localError ?? info?.error ?? null;
-  const isUpgradingFlow = upgradePhase !== "idle";
-  const isManualUpgrade = Boolean(info?.update_available && !info.can_self_upgrade);
-  const isSelfUpgradeAvailable = Boolean(info?.update_available && info.can_self_upgrade);
-  const hasErrorState = Boolean(!isUpgradingFlow && effectiveError !== null);
-  const displayTarget = targetVersion ?? info?.latest_version ?? "";
-
-  return (
-    <div class="page-body-flush">
-      <TopBar
-        breadcrumbs={[
-          { label: deskName, href: "/" },
-          { label: "Settings" },
-          { label: "Version & Updates" },
-        ]}
-      />
-      <div class="settings-page">
-        {justUpgradedVersion && (
-          <div class="update-success-banner" role="status" data-testid="update-success-banner">
-            <span>
-              Updated to <strong class="mono">v{justUpgradedVersion}</strong>
-              {" · "}
-              <a
-                href={`https://github.com/loredesk/loredesk/releases/tag/v${justUpgradedVersion}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="update-banner-link"
-              >
-                Release notes ↗
-              </a>
-            </span>
-            {onDismissJustUpgraded && (
-              <button type="button" class="btn btn-sm" onClick={onDismissJustUpgraded}>
-                Dismiss
-              </button>
-            )}
-          </div>
-        )}
-
-        <section class="update-card" data-testid="update-card">
-          {isUpgradingFlow ? (
-            <>
-              <div class="update-card-header">
-                <div>
-                  <h1 class="update-card-title">
-                    Upgrading to {displayTarget ? `v${displayTarget}` : "latest"}
-                  </h1>
-                  <p class="update-card-desc">
-                    Do not close your terminal while the local server restarts.
-                  </p>
-                </div>
-                <span class="update-pill update-pill-info" data-testid="update-status-pill">
-                  {upgradePhase === "installing"
-                    ? "Installing…"
-                    : upgradePhase === "restarting"
-                      ? "Restarting…"
-                      : "Reconnecting…"}
+        ) : (
+          <>
+            {justUpgradedVersion && (
+              <div class="update-success-banner" role="status" data-testid="update-success-banner">
+                <span>
+                  Updated to <strong class="mono">v{justUpgradedVersion}</strong>
+                  {" · "}
+                  <a
+                    href={`https://github.com/loredesk/loredesk/releases/tag/v${justUpgradedVersion}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="update-banner-link"
+                  >
+                    Release notes ↗
+                  </a>
                 </span>
-              </div>
-
-              <div class="update-steps" role="status" aria-live="polite" data-testid="update-steps">
-                <div
-                  class={`update-step-item ${
-                    upgradePhase === "installing" ? "step-active" : "step-done"
-                  }`}
-                >
-                  <div class="update-step-left">
-                    <span class="update-step-icon" aria-hidden="true">
-                      {upgradePhase === "installing" ? "•" : "✓"}
-                    </span>
-                    <span class="update-step-label">
-                      Installing <span class="mono">loredesk@{displayTarget || "latest"}</span>
-                    </span>
-                  </div>
-                  <span class="update-step-meta mono">
-                    {upgradePhase === "installing" ? "In progress" : "Done"}
-                  </span>
-                </div>
-
-                <div
-                  class={`update-step-item ${
-                    upgradePhase === "installing"
-                      ? "step-pending"
-                      : upgradePhase === "restarting"
-                        ? "step-active"
-                        : "step-done"
-                  }`}
-                >
-                  <div class="update-step-left">
-                    <span class="update-step-icon" aria-hidden="true">
-                      {upgradePhase === "reconnecting"
-                        ? "✓"
-                        : upgradePhase === "restarting"
-                          ? "•"
-                          : "2"}
-                    </span>
-                    <span class="update-step-label">Restarting local server</span>
-                  </div>
-                  <span class="update-step-meta mono">
-                    {upgradePhase === "reconnecting"
-                      ? "Done"
-                      : upgradePhase === "restarting"
-                        ? "In progress"
-                        : "Pending"}
-                  </span>
-                </div>
-
-                <div
-                  class={`update-step-item ${
-                    upgradePhase === "reconnecting" ? "step-active" : "step-pending"
-                  }`}
-                >
-                  <div class="update-step-left">
-                    <span class="update-step-icon" aria-hidden="true">
-                      {upgradePhase === "reconnecting" ? "•" : "3"}
-                    </span>
-                    <span class="update-step-label">Waiting for server to come back…</span>
-                  </div>
-                  <span class="update-step-meta mono" data-testid="update-elapsed">
-                    Elapsed: {formatElapsed(elapsedSeconds)}
-                  </span>
-                </div>
-              </div>
-
-              {reconnectTimedOut && (
-                <div class="update-confirm-bar" role="status" data-testid="update-timeout-box">
-                  <p class="update-confirm-title">Still waiting for the local server…</p>
-                  <p class="update-confirm-body">
-                    The restart is taking longer than expected. Check your terminal logs for any
-                    messages, or reload this page once Loredesk is listening again.
-                  </p>
-                  <div class="update-confirm-actions">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      onClick={() => window.location.reload()}
-                    >
-                      Reload manually
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <div class="update-card-header">
-                <div>
-                  <h1 class="update-card-title">Version &amp; Updates</h1>
-                  <p class="update-card-desc">
-                    Local Loredesk server &amp; Web UI version management.
-                  </p>
-                </div>
-
-                {hasErrorState ? (
-                  <span class="update-pill update-pill-error" data-testid="update-status-pill">
-                    {info?.status === "failed" ? "Upgrade failed" : "Check failed"}
-                  </span>
-                ) : isManualUpgrade && info ? (
-                  <span class="update-pill update-pill-neutral" data-testid="update-status-pill">
-                    {manualMethodBadge(info.install_method)}
-                  </span>
-                ) : isSelfUpgradeAvailable ? (
-                  <span class="update-pill update-pill-accent" data-testid="update-status-pill">
-                    Update available
-                  </span>
-                ) : (
-                  <span class="update-pill update-pill-success" data-testid="update-status-pill">
-                    Up to date
-                  </span>
+                {onDismissJustUpgraded && (
+                  <button type="button" class="btn btn-sm" onClick={onDismissJustUpgraded}>
+                    Dismiss
+                  </button>
                 )}
               </div>
+            )}
 
-              {info && (
-                <div class="update-version-row">
-                  <span class="update-ver-chip mono" data-testid="update-current-version">
-                    v{info.current_version}
-                  </span>
-                  {info.update_available && info.latest_version && (
-                    <>
-                      <span class="update-ver-arrow" aria-hidden="true">
-                        →
-                      </span>
-                      <span
-                        class="update-ver-chip update-ver-chip-new mono"
-                        data-testid="update-latest-version"
-                      >
-                        v{info.latest_version}
-                      </span>
-                    </>
-                  )}
-                  {info.update_available && info.release_url && (
-                    <a
-                      href={info.release_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="update-release-link"
-                    >
-                      <span>Release notes</span>
-                      <IconExternalLink size={12} />
-                    </a>
-                  )}
-                </div>
-              )}
-
-              {info && (
-                <div class="update-meta-row">
-                  <span>
-                    Install method:{" "}
-                    <strong class="mono update-meta-strong">{info.install_method}</strong>
-                  </span>
-                  {info.checked_at && (
-                    <>
-                      <span class="update-meta-sep" aria-hidden="true">
-                        ·
-                      </span>
-                      <span>Last checked {formatRelativeTimeLong(info.checked_at)}</span>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {hasErrorState && effectiveError && (
-                <div class="update-error-box" role="alert" data-testid="update-error-box">
-                  <div class="update-error-title">
-                    {classifyErrorTitle(info?.status ?? "idle", effectiveError)}
+            <section class="update-card" data-testid="update-card">
+              {isUpgradingFlow ? (
+                <>
+                  <div class="update-card-header">
+                    <div>
+                      <h1 class="update-card-title">
+                        Upgrading to {displayTarget ? `v${displayTarget}` : "latest"}
+                      </h1>
+                      <p class="update-card-desc">
+                        Do not close your terminal while the local server restarts.
+                      </p>
+                    </div>
+                    <span class="update-pill update-pill-info" data-testid="update-status-pill">
+                      {upgradePhase === "installing"
+                        ? "Installing…"
+                        : upgradePhase === "restarting"
+                          ? "Restarting…"
+                          : "Reconnecting…"}
+                    </span>
                   </div>
-                  <div class="update-error-detail">{effectiveError}</div>
-                </div>
-              )}
 
-              {isManualUpgrade && info && (
-                <p class="update-manual-note">{manualMethodExplanation(info.install_method)}</p>
-              )}
-
-              {(isManualUpgrade || hasErrorState) && info?.recommended_command && (
-                <CommandBlock command={info.recommended_command} />
-              )}
-
-              <div class="update-actions">
-                {hasErrorState ? (
-                  <>
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={checking}
-                      onClick={() => {
-                        if (info?.status === "failed" && info.can_self_upgrade) {
-                          void handleConfirmUpgrade();
-                        } else {
-                          void handleCheckForUpdates();
-                        }
-                      }}
+                  <div
+                    class="update-steps"
+                    role="status"
+                    aria-live="polite"
+                    data-testid="update-steps"
+                  >
+                    <div
+                      class={`update-step-item ${
+                        upgradePhase === "installing" ? "step-active" : "step-done"
+                      }`}
                     >
-                      <IconRefresh size={14} />
-                      <span>{info?.status === "failed" ? "Retry upgrade" : "Retry"}</span>
-                    </button>
-                    {info?.status === "failed" && (
+                      <div class="update-step-left">
+                        <span class="update-step-icon" aria-hidden="true">
+                          {upgradePhase === "installing" ? "•" : "✓"}
+                        </span>
+                        <span class="update-step-label">
+                          Installing <span class="mono">loredesk@{displayTarget || "latest"}</span>
+                        </span>
+                      </div>
+                      <span class="update-step-meta mono">
+                        {upgradePhase === "installing" ? "In progress" : "Done"}
+                      </span>
+                    </div>
+
+                    <div
+                      class={`update-step-item ${
+                        upgradePhase === "installing"
+                          ? "step-pending"
+                          : upgradePhase === "restarting"
+                            ? "step-active"
+                            : "step-done"
+                      }`}
+                    >
+                      <div class="update-step-left">
+                        <span class="update-step-icon" aria-hidden="true">
+                          {upgradePhase === "reconnecting"
+                            ? "✓"
+                            : upgradePhase === "restarting"
+                              ? "•"
+                              : "2"}
+                        </span>
+                        <span class="update-step-label">Restarting local server</span>
+                      </div>
+                      <span class="update-step-meta mono">
+                        {upgradePhase === "reconnecting"
+                          ? "Done"
+                          : upgradePhase === "restarting"
+                            ? "In progress"
+                            : "Pending"}
+                      </span>
+                    </div>
+
+                    <div
+                      class={`update-step-item ${
+                        upgradePhase === "reconnecting" ? "step-active" : "step-pending"
+                      }`}
+                    >
+                      <div class="update-step-left">
+                        <span class="update-step-icon" aria-hidden="true">
+                          {upgradePhase === "reconnecting" ? "•" : "3"}
+                        </span>
+                        <span class="update-step-label">Waiting for server to come back…</span>
+                      </div>
+                      <span class="update-step-meta mono" data-testid="update-elapsed">
+                        Elapsed: {formatElapsed(elapsedSeconds)}
+                      </span>
+                    </div>
+                  </div>
+
+                  {reconnectTimedOut && (
+                    <div class="update-confirm-bar" role="status" data-testid="update-timeout-box">
+                      <p class="update-confirm-title">Still waiting for the local server…</p>
+                      <p class="update-confirm-body">
+                        The restart is taking longer than expected. Check your terminal logs for any
+                        messages, or reload this page once Loredesk is listening again.
+                      </p>
+                      <div class="update-confirm-actions">
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          onClick={() => window.location.reload()}
+                        >
+                          Reload manually
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div class="update-card-header">
+                    <div>
+                      <h1 class="update-card-title">Version &amp; Updates</h1>
+                      <p class="update-card-desc">
+                        Local Loredesk server &amp; Web UI version management.
+                      </p>
+                    </div>
+
+                    {hasErrorState ? (
+                      <span class="update-pill update-pill-error" data-testid="update-status-pill">
+                        {info?.status === "failed" ? "Upgrade failed" : "Check failed"}
+                      </span>
+                    ) : isManualUpgrade && info ? (
+                      <span
+                        class="update-pill update-pill-neutral"
+                        data-testid="update-status-pill"
+                      >
+                        {manualMethodBadge(info.install_method)}
+                      </span>
+                    ) : isSelfUpgradeAvailable ? (
+                      <span class="update-pill update-pill-accent" data-testid="update-status-pill">
+                        Update available
+                      </span>
+                    ) : (
+                      <span
+                        class="update-pill update-pill-success"
+                        data-testid="update-status-pill"
+                      >
+                        Up to date
+                      </span>
+                    )}
+                  </div>
+
+                  {info && (
+                    <div class="update-version-row">
+                      <span class="update-ver-chip mono" data-testid="update-current-version">
+                        v{info.current_version}
+                      </span>
+                      {info.update_available && info.latest_version && (
+                        <>
+                          <span class="update-ver-arrow" aria-hidden="true">
+                            →
+                          </span>
+                          <span
+                            class="update-ver-chip update-ver-chip-new mono"
+                            data-testid="update-latest-version"
+                          >
+                            v{info.latest_version}
+                          </span>
+                        </>
+                      )}
+                      {info.update_available && info.release_url && (
+                        <a
+                          href={info.release_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="update-release-link"
+                        >
+                          <span>Release notes</span>
+                          <IconExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {info && (
+                    <div class="update-meta-row">
+                      <span>
+                        Install method:{" "}
+                        <strong class="mono update-meta-strong">{info.install_method}</strong>
+                      </span>
+                      {info.checked_at && (
+                        <>
+                          <span class="update-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>Last checked {formatRelativeTimeLong(info.checked_at)}</span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {hasErrorState && effectiveError && (
+                    <div class="update-error-box" role="alert" data-testid="update-error-box">
+                      <div class="update-error-title">
+                        {classifyErrorTitle(info?.status ?? "idle", effectiveError)}
+                      </div>
+                      <div class="update-error-detail">{effectiveError}</div>
+                    </div>
+                  )}
+
+                  {isManualUpgrade && info && (
+                    <p class="update-manual-note">{manualMethodExplanation(info.install_method)}</p>
+                  )}
+
+                  {(isManualUpgrade || hasErrorState) && info?.recommended_command && (
+                    <CommandBlock command={info.recommended_command} />
+                  )}
+
+                  <div class="update-actions">
+                    {hasErrorState ? (
+                      <>
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          disabled={checking}
+                          onClick={() => {
+                            if (info?.status === "failed" && info.can_self_upgrade) {
+                              void handleConfirmUpgrade();
+                            } else {
+                              void handleCheckForUpdates();
+                            }
+                          }}
+                        >
+                          <IconRefresh size={14} />
+                          <span>{info?.status === "failed" ? "Retry upgrade" : "Retry"}</span>
+                        </button>
+                        {info?.status === "failed" && (
+                          <button
+                            type="button"
+                            class="btn"
+                            disabled={checking}
+                            onClick={() => void handleCheckForUpdates()}
+                          >
+                            <span>{checking ? "Checking…" : "Check for updates"}</span>
+                          </button>
+                        )}
+                      </>
+                    ) : isSelfUpgradeAvailable ? (
+                      <>
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          data-testid="upgrade-restart-btn"
+                          onClick={() => setConfirmOpen((prev) => !prev)}
+                        >
+                          <IconArrowUp size={14} />
+                          <span>Upgrade &amp; restart</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn"
+                          disabled={checking}
+                          onClick={() => void handleCheckForUpdates()}
+                        >
+                          <IconRefresh size={14} />
+                          <span>{checking ? "Checking…" : "Check for updates"}</span>
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
                         class="btn"
                         disabled={checking}
+                        data-testid="check-updates-btn"
                         onClick={() => void handleCheckForUpdates()}
                       >
+                        <IconRefresh size={14} />
                         <span>{checking ? "Checking…" : "Check for updates"}</span>
                       </button>
                     )}
-                  </>
-                ) : isSelfUpgradeAvailable ? (
-                  <>
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      data-testid="upgrade-restart-btn"
-                      onClick={() => setConfirmOpen((prev) => !prev)}
-                    >
-                      <IconArrowUp size={14} />
-                      <span>Upgrade &amp; restart</span>
-                    </button>
-                    <button
-                      type="button"
-                      class="btn"
-                      disabled={checking}
-                      onClick={() => void handleCheckForUpdates()}
-                    >
-                      <IconRefresh size={14} />
-                      <span>{checking ? "Checking…" : "Check for updates"}</span>
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    class="btn"
-                    disabled={checking}
-                    data-testid="check-updates-btn"
-                    onClick={() => void handleCheckForUpdates()}
-                  >
-                    <IconRefresh size={14} />
-                    <span>{checking ? "Checking…" : "Check for updates"}</span>
-                  </button>
-                )}
-              </div>
-
-              {confirmOpen && isSelfUpgradeAvailable && info?.latest_version && (
-                <section
-                  class="update-confirm-bar"
-                  aria-label="Confirm upgrade and restart"
-                  data-testid="update-confirm-bar"
-                >
-                  <p class="update-confirm-title">Restart local Loredesk server?</p>
-                  <p class="update-confirm-body">
-                    Loredesk will install <span class="mono">loredesk@{info.latest_version}</span>{" "}
-                    via <span class="mono">{info.install_method}</span> and restart locally
-                    (~5–15s). This page will reconnect automatically.
-                  </p>
-                  {activeClaimsCount > 0 && (
-                    <div class="update-confirm-agents" data-testid="update-active-claims-warning">
-                      <span class="agent-dot agent-dot-blocked" aria-hidden="true" />
-                      <span>
-                        {activeClaimsCount} active agent{" "}
-                        {activeClaimsCount === 1 ? "claim" : "claims"} in progress
-                        {activeAgentIds.length > 0 ? ` (${activeAgentIds.join(", ")})` : ""} —
-                        agents will resume once the server is back.
-                      </span>
-                    </div>
-                  )}
-                  <div class="update-confirm-actions">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      data-testid="confirm-upgrade-btn"
-                      onClick={() => void handleConfirmUpgrade()}
-                    >
-                      Confirm upgrade &amp; restart
-                    </button>
-                    <button
-                      type="button"
-                      class="btn"
-                      data-testid="cancel-upgrade-btn"
-                      onClick={() => setConfirmOpen(false)}
-                    >
-                      Cancel
-                    </button>
                   </div>
-                </section>
+
+                  {confirmOpen && isSelfUpgradeAvailable && info?.latest_version && (
+                    <section
+                      class="update-confirm-bar"
+                      aria-label="Confirm upgrade and restart"
+                      data-testid="update-confirm-bar"
+                    >
+                      <p class="update-confirm-title">Restart local Loredesk server?</p>
+                      <p class="update-confirm-body">
+                        Loredesk will install{" "}
+                        <span class="mono">loredesk@{info.latest_version}</span> via{" "}
+                        <span class="mono">{info.install_method}</span> and restart locally
+                        (~5–15s). This page will reconnect automatically.
+                      </p>
+                      {activeClaimsCount > 0 && (
+                        <div
+                          class="update-confirm-agents"
+                          data-testid="update-active-claims-warning"
+                        >
+                          <span class="agent-dot agent-dot-blocked" aria-hidden="true" />
+                          <span>
+                            {activeClaimsCount} active agent{" "}
+                            {activeClaimsCount === 1 ? "claim" : "claims"} in progress
+                            {activeAgentIds.length > 0 ? ` (${activeAgentIds.join(", ")})` : ""} —
+                            agents will resume once the server is back.
+                          </span>
+                        </div>
+                      )}
+                      <div class="update-confirm-actions">
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          data-testid="confirm-upgrade-btn"
+                          onClick={() => void handleConfirmUpgrade()}
+                        >
+                          Confirm upgrade &amp; restart
+                        </button>
+                        <button
+                          type="button"
+                          class="btn"
+                          data-testid="cancel-upgrade-btn"
+                          onClick={() => setConfirmOpen(false)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </section>
+                  )}
+                </>
               )}
-            </>
-          )}
-        </section>
+            </section>
+          </>
+        )}
       </div>
     </div>
   );

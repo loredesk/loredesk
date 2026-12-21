@@ -5,6 +5,7 @@ import type {
   Concept,
   ConceptListItem,
   DiffOutput,
+  EmbeddingsTestInput,
   EventItem,
   GraphAgentViewOutput,
   GraphHealthFixInput,
@@ -28,6 +29,8 @@ import type {
   SleepRejectOutput,
   SleepRevertOutput,
   SleepRunOutput,
+  SleepTestInput,
+  SleepTestResponse,
   SystemUpdateInfo,
   SystemUpgradeResponse,
   TagOutput,
@@ -40,6 +43,17 @@ import type {
   TaskStatusFilter,
   TaskUpdateInput,
   TaskUpdateOutput,
+  VaultCredentialMutationKind,
+  VaultCredentialsResponse,
+  VaultDeleteCredentialResponse,
+  VaultEmbeddingsApiCredential,
+  VaultPutEmbeddingsApiInput,
+  VaultPutSleepLlmInput,
+  VaultPutWebhookInput,
+  VaultSleepLlmCredential,
+  VaultStatus,
+  VaultWebhookUpsertResponse,
+  WebhookTestResponse,
   WriteConceptInput,
   WriteConceptOutput,
 } from "./types.js";
@@ -270,6 +284,29 @@ export interface ApiClient {
     focus?: string[];
     max_items?: number;
   }): Promise<SleepRunOutput>;
+  getVaultStatus(): Promise<VaultStatus>;
+  getVaultCredentials(): Promise<VaultCredentialsResponse>;
+  putVaultCredential(
+    kind: "sleep_llm",
+    body: VaultPutSleepLlmInput,
+  ): Promise<VaultSleepLlmCredential>;
+  putVaultCredential(
+    kind: "embeddings_api",
+    body: VaultPutEmbeddingsApiInput,
+  ): Promise<VaultEmbeddingsApiCredential>;
+  putVaultCredential(
+    kind: "webhook",
+    body: VaultPutWebhookInput,
+  ): Promise<VaultWebhookUpsertResponse>;
+  putVaultCredential(
+    kind: VaultCredentialMutationKind,
+    body: VaultPutSleepLlmInput | VaultPutEmbeddingsApiInput | VaultPutWebhookInput,
+  ): Promise<VaultSleepLlmCredential | VaultEmbeddingsApiCredential | VaultWebhookUpsertResponse>;
+  deleteVaultCredential(kind: VaultCredentialMutationKind): Promise<VaultDeleteCredentialResponse>;
+  deleteVaultWebhook(id: string): Promise<VaultDeleteCredentialResponse>;
+  testSleepConnection(body?: SleepTestInput): Promise<SleepTestResponse>;
+  testEmbeddingsCredential(body?: EmbeddingsTestInput): Promise<SleepTestResponse>;
+  testWebhookCredential(id: string): Promise<WebhookTestResponse>;
 }
 
 export interface CreateApiClientOptions {
@@ -769,5 +806,47 @@ export function createApiClient(
       request<SleepRunOutput>("POST", "/api/v1/sleep/run", {
         body: input,
       }),
+
+    getVaultStatus: () => request<VaultStatus>("GET", "/api/v1/vault/status"),
+
+    getVaultCredentials: () =>
+      request<VaultCredentialsResponse>("GET", "/api/v1/vault/credentials"),
+
+    putVaultCredential: ((
+      kind: VaultCredentialMutationKind,
+      body: VaultPutSleepLlmInput | VaultPutEmbeddingsApiInput | VaultPutWebhookInput,
+    ) =>
+      request<VaultSleepLlmCredential | VaultEmbeddingsApiCredential | VaultWebhookUpsertResponse>(
+        "PUT",
+        `/api/v1/vault/credentials/${encodeURIComponent(kind)}`,
+        { body },
+      )) as ApiClient["putVaultCredential"],
+
+    deleteVaultCredential: (kind) =>
+      request<VaultDeleteCredentialResponse>(
+        "DELETE",
+        `/api/v1/vault/credentials/${encodeURIComponent(kind)}`,
+      ),
+
+    deleteVaultWebhook: (id) =>
+      request<VaultDeleteCredentialResponse>(
+        "DELETE",
+        `/api/v1/vault/credentials/webhook/${encodeURIComponent(id)}`,
+      ),
+
+    testSleepConnection: (body = {}) =>
+      request<SleepTestResponse>("POST", "/api/v1/sleep/test", { body }),
+
+    testEmbeddingsCredential: (body = {}) =>
+      request<SleepTestResponse>("POST", "/api/v1/vault/credentials/embeddings_api/test", {
+        body,
+      }),
+
+    testWebhookCredential: (id) =>
+      request<WebhookTestResponse>(
+        "POST",
+        `/api/v1/vault/credentials/webhook/${encodeURIComponent(id)}/test`,
+        { body: {} },
+      ),
   };
 }

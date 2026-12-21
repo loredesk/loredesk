@@ -1070,6 +1070,8 @@ function DeskShell({
             <SettingsPage
               api={api}
               deskName={deskName}
+              activeTab={route.tab ?? "general"}
+              readOnly={readOnly}
               canShowUpdateUI={canShowUpdateUI}
               updateInfo={updateInfo}
               onUpdateInfoChange={setUpdateInfo}

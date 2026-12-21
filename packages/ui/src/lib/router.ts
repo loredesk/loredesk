@@ -2,6 +2,8 @@ import type { GraphMode } from "./types.js";
 
 const VALID_GRAPH_MODES = new Set<string>(["last-night", "health", "agent-view", "heat"]);
 
+export type SettingsTab = "general" | "credentials";
+
 export type Route =
   | { page: "home"; query: string; folder: string }
   | { page: "concept"; id: string; edit: boolean; asOf?: string }
@@ -19,7 +21,7 @@ export type Route =
     }
   | { page: "history" }
   | { page: "sleep" }
-  | { page: "settings" }
+  | { page: "settings"; tab?: SettingsTab }
   | {
       page: "agents";
       view?: "overview" | "chains";
@@ -112,6 +114,10 @@ export function parseRoute(pathname: string, search: string): Route {
   }
 
   if (clean === "/settings") {
+    const rawTab = params.get("tab")?.trim().toLowerCase();
+    if (rawTab === "credentials" || rawTab === "general") {
+      return { page: "settings", tab: rawTab };
+    }
     return { page: "settings" };
   }
 
@@ -171,8 +177,8 @@ export function sleepHref(): string {
   return "/sleep";
 }
 
-export function settingsHref(): string {
-  return "/settings";
+export function settingsHref(tab?: SettingsTab): string {
+  return tab === "credentials" ? "/settings?tab=credentials" : "/settings";
 }
 
 export function agentsHref(opts?: {

@@ -426,6 +426,8 @@ describe("error mapping", () => {
       expect(status).toBeGreaterThanOrEqual(400);
       if (code === "EMBEDDINGS_NOT_CONFIGURED") {
         expect(status).toBe(503);
+      } else if (code === "VAULT_ERROR") {
+        expect(status).toBe(500);
       } else {
         expect(status).toBeLessThan(500);
       }

@@ -3,10 +3,12 @@ import {
   hasReadRestrictions,
   hasWriteRestrictions,
   isSleeperConfiguredFromEnv,
+  LocalVaultStore,
   LoredeskError,
   mapError,
   parseActorId,
   SystemUpgradeInputSchema,
+  type WebhookDnsLookup,
 } from "@loredesk/core";
 import { type Context, Hono, type Next } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -88,6 +90,21 @@ export interface CreateAppOptions {
   webhookTestSender?: WebhookTestSender;
   /** Optional environment map for sleeper configuration detection and secret redaction. */
   env?: Record<string, string | undefined>;
+  /**
+   * Enable local encrypted vault endpoints (`/api/v1/vault/*`, `/api/v1/sleep/test`) and local
+   * filesystem vault loading. Defaults to `false` (fail-closed for hosted / Cloud / Workers).
+   */
+  allowLocalVault?: boolean;
+  /** Optional encrypted local credentials vault instance (ignored when `allowLocalVault` is false). */
+  vault?: LocalVaultStore;
+  /** Optional path to the encrypted local vault file (ignored when `allowLocalVault` is false). */
+  vaultPath?: string;
+  /** Optional injectable fetch implementation for /api/v1/sleep/test and vault credential test endpoints. */
+  sleepTestFetch?: typeof globalThis.fetch;
+  /** Optional injectable DNS lookup for SSRF checks on /api/v1/sleep/test and vault test endpoints. */
+  sleepTestLookup?: WebhookDnsLookup;
+  /** Optional override permitting private/CGNAT IPs in /api/v1/sleep/test (metadata/link-local always blocked). */
+  sleepTestAllowPrivate?: boolean;
   /**
    * Enable local Web UI self-upgrade endpoints (`GET /api/system/update`, `POST /api/system/upgrade`).
    * Defaults to `false`. Never enabled in `public-read`, hosted/Cloud, or Worker environments.
@@ -382,10 +399,26 @@ export function createApp(options: CreateAppOptions): Hono {
     }
   });
 
+  const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
+  const allowLocalVault = options.allowLocalVault === true;
+  const explicitVault: LocalVaultStore | undefined = allowLocalVault
+    ? (options.vault ??
+      (options.vaultPath !== undefined
+        ? new LocalVaultStore({
+            vaultPath: options.vaultPath,
+            env: routeEnv,
+            clock: options.desk.clock,
+          })
+        : routeEnv.LOREDESK_VAULT_PATH?.trim()
+          ? new LocalVaultStore({ env: routeEnv, clock: options.desk.clock })
+          : undefined))
+    : undefined;
+
   registerRestRoutes(app, {
     desk: options.desk,
     defaultActor,
     authMode,
+    allowLocalVault,
     ...(options.version !== undefined ? { version: options.version } : {}),
     ...(effectiveResolveBearerToken !== undefined
       ? { resolveBearerToken: effectiveResolveBearerToken }
@@ -395,22 +428,37 @@ export function createApp(options: CreateAppOptions): Hono {
       ? { webhookTestSender: options.webhookTestSender }
       : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
+    ...(explicitVault !== undefined ? { vault: explicitVault } : {}),
+    ...(options.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
+    ...(options.sleepTestLookup !== undefined ? { sleepTestLookup: options.sleepTestLookup } : {}),
+    ...(options.sleepTestAllowPrivate !== undefined
+      ? { sleepTestAllowPrivate: options.sleepTestAllowPrivate }
+      : {}),
   });
 
   if (mcpEnabled) {
-    const mcpSleeperConfigured = (): boolean =>
-      options.sleepRunner !== undefined
-        ? options.sleepRunner.isConfigured()
-        : isSleeperConfiguredFromEnv(
-            options.env ?? (typeof process !== "undefined" ? process.env : {}),
-          );
-    app.all("/mcp", (c) => {
+    const mcpSleeperConfigured = async (): Promise<boolean> => {
+      if (options.sleepRunner !== undefined) {
+        if (await options.sleepRunner.isConfigured()) return true;
+      } else if (isSleeperConfiguredFromEnv(routeEnv)) {
+        return true;
+      }
+      if (explicitVault !== undefined) {
+        try {
+          return (await explicitVault.resolveSleepConfig(routeEnv)) !== null;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+    app.all("/mcp", async (c) => {
       const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
       return handleMcpHttpRequest(c.req.raw, {
         desk: options.desk,
         defaultActor,
         authMode,
-        sleeperConfigured: mcpSleeperConfigured(),
+        sleeperConfigured: await mcpSleeperConfigured(),
         ...(options.version !== undefined ? { version: options.version } : {}),
         ...(effectiveResolveBearerToken !== undefined
           ? { resolveBearerToken: effectiveResolveBearerToken }

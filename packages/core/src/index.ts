@@ -857,6 +857,7 @@ export {
   type TaskUpdateInput,
   type TaskUpdateResult,
 } from "./tasks/types.js";
+export * from "./vault/index.js";
 export {
   assertSafeWebhookUrl,
   type ClaimedWebhookDelivery,
