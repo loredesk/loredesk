@@ -127,6 +127,8 @@ export interface CallToolOptions {
   scopes?: readonly string[];
   /** Optional override for whether a sleep LLM runner/provider is configured. */
   sleeperConfigured?: boolean;
+  /** Optional base URL used to build Web UI links (e.g. `task_propose_done`). */
+  uiBaseUrl?: string;
 }
 
 /**
@@ -277,6 +279,13 @@ export async function callTool(
     case "task_handoff": {
       const input = TOOL_CONTRACTS.task_handoff.input.parse(args);
       return desk.tasks.taskHandoff(actor, stripUndefined(input), { acl });
+    }
+    case "task_propose_done": {
+      const input = TOOL_CONTRACTS.task_propose_done.input.parse(args);
+      return desk.tasks.taskProposeDone(actor, stripUndefined(input), {
+        acl,
+        ...(options.uiBaseUrl !== undefined ? { uiBaseUrl: options.uiBaseUrl } : {}),
+      });
     }
     case "inbox": {
       const input = TOOL_CONTRACTS.inbox.input.parse(args);

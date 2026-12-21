@@ -25,8 +25,13 @@ import {
   OrientInputSchema,
   ProjectCreateInputSchema,
   ProjectListInputSchema,
+  ProposedClosureSchema,
   ReadInputSchema,
   RestSleepPatchBodySchema,
+  RestTaskApproveClosureBodySchema,
+  RestTaskDismissClosureBodySchema,
+  RestTaskDoneBodySchema,
+  RestTaskProposeClosureBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -43,9 +48,15 @@ import {
   SleepEndOutputSchema,
   stripUndefined,
   TagInputSchema,
+  TaskApproveClosureOutputSchema,
   TaskClaimInputSchema,
+  TaskCompleteHumanOutputSchema,
   TaskCreateInputSchema,
+  TaskDismissClosureOutputSchema,
   TaskListInputSchema,
+  TaskProposalResponseSchema,
+  TaskProposeDoneInputSchema,
+  TaskProposeDoneOutputSchema,
   TaskUpdateInputSchema,
   TOOL_CONTRACTS,
   TOOL_NAMES,
@@ -53,7 +64,7 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 25 tools from docs/spec.md in order", () => {
+  it("defines exactly the 26 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
@@ -69,6 +80,7 @@ describe("MCP tool contracts", () => {
       "task_update",
       "agent_coordination",
       "task_handoff",
+      "task_propose_done",
       "inbox",
       "scratch",
       "history",
@@ -82,6 +94,77 @@ describe("MCP tool contracts", () => {
       "sleep_review",
     ]);
     expect(Object.keys(TOOL_CONTRACTS)).toEqual([...TOOL_NAMES]);
+  });
+
+  it("validates task closure proposal contracts (Issue #184)", () => {
+    const proposal = ProposedClosureSchema.parse({
+      result: "Drafted changelog",
+      comment: "Ready to tag",
+      proposed_by: "agent:coder",
+      proposed_at: "2026-12-21T12:00:00.000Z",
+    });
+    expect(proposal.proposed_by).toBe("agent:coder");
+    expect(() => TaskProposeDoneInputSchema.parse({ id: "tasks/t-123456", result: "" })).toThrow(
+      z.ZodError,
+    );
+    expect(
+      TaskProposeDoneOutputSchema.parse({
+        id: "tasks/t-123456",
+        state: "open",
+        proposed_closure: proposal,
+        version: 2,
+        cli_hint: "loredesk task approve tasks/t-123456",
+        ui_url: "http://127.0.0.1:4747/tasks?selected=tasks/t-123456",
+      }).proposed_closure.result,
+    ).toBe("Drafted changelog");
+    expect(RestTaskProposeClosureBodySchema.parse({ result: "Done", comment: "Check it" })).toEqual(
+      { result: "Done", comment: "Check it" },
+    );
+    expect(RestTaskApproveClosureBodySchema.parse({ result: "Edited", comment: "LGTM" })).toEqual({
+      result: "Edited",
+      comment: "LGTM",
+    });
+    expect(
+      TaskApproveClosureOutputSchema.parse({
+        id: "tasks/t-123456",
+        state: "done",
+        result: "Edited",
+        comment: "LGTM",
+        approved_by: "human:patryk",
+        proposed_by: "agent:coder",
+        version: 3,
+      }).approved_by,
+    ).toBe("human:patryk");
+    expect(RestTaskDismissClosureBodySchema.parse({ reason: "Needs more tests" })).toEqual({
+      reason: "Needs more tests",
+    });
+    expect(
+      TaskDismissClosureOutputSchema.parse({
+        id: "tasks/t-123456",
+        state: "open",
+        dismissed_by: "human:patryk",
+        proposed_by: "agent:coder",
+        version: 3,
+      }).state,
+    ).toBe("open");
+    expect(RestTaskDoneBodySchema.parse({})).toEqual({});
+    expect(
+      TaskCompleteHumanOutputSchema.parse({
+        id: "tasks/t-123456",
+        state: "done",
+        result: "Done",
+        completed_by: "human:patryk",
+        version: 2,
+      }).completed_by,
+    ).toBe("human:patryk");
+    expect(
+      TaskProposalResponseSchema.parse({
+        id: "tasks/t-123456",
+        state: "open",
+        assignee: "human:patryk",
+        proposed_closure: null,
+      }).proposed_closure,
+    ).toBeNull();
   });
 
   it("matches the checked-in MCP tool list and JSON Schema snapshot", () => {

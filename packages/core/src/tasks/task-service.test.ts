@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createAclView } from "../acl/index.js";
+import { createDesk } from "../desk.js";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
 import { jsonExtractText } from "../storage/dialect.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
@@ -2195,5 +2196,348 @@ describe("task_update on_behalf_of", () => {
       on_behalf_of: HUMAN,
     });
     expect(done.state).toBe("done");
+  });
+});
+
+describe("task closure proposals & human completion (Issue #184)", () => {
+  it("proposes closure on a human:* task without changing state or lease, round-trips OKF frontmatter, and filters via has_proposal", async () => {
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Review release notes",
+      body: "Check changelog before tagging",
+      assignee: HUMAN,
+    });
+    const agentTask = await tasks.taskCreate(AGENT, {
+      title: "Run CI",
+      body: "Verify tests",
+      assignee: AGENT,
+    });
+
+    const proposed = await tasks.taskProposeDone(
+      AGENT,
+      {
+        id: humanTask.id,
+        result: "Drafted v0.7.1 release notes; all tests pass.",
+        comment: "Ready to tag once approved.",
+      },
+      { uiBaseUrl: "http://127.0.0.1:4848/" },
+    );
+
+    expect(proposed.id).toBe(humanTask.id);
+    expect(proposed.state).toBe("open");
+    expect(proposed.version).toBe(2);
+    expect(proposed.cli_hint).toBe(`loredesk task approve ${humanTask.id}`);
+    expect(proposed.ui_url).toBe(`http://127.0.0.1:4848/tasks?selected=${humanTask.id}`);
+    expect(proposed.proposed_closure).toEqual({
+      result: "Drafted v0.7.1 release notes; all tests pass.",
+      comment: "Ready to tag once approved.",
+      proposed_by: AGENT,
+      proposed_at: desk.clock.now(),
+    });
+
+    // Reading the task exposes proposed_closure while state stays open, and OKF frontmatter round-trips it
+    const [concept] = (await desk.changes.read({ ids: [humanTask.id] })).concepts;
+    expect(concept?.task?.state).toBe("open");
+    expect(concept?.task?.proposed_closure).toEqual(proposed.proposed_closure);
+    if (!concept) throw new Error("missing concept");
+    const parsedDoc = parseConceptFile(serializeConceptFile(conceptToDocument(concept))).document;
+    expect(parsedDoc.task?.proposed_closure).toEqual(proposed.proposed_closure);
+
+    // getTaskProposal returns the active proposal (and null on tasks without one)
+    const fetched = await tasks.getTaskProposal(humanTask.id);
+    expect(fetched).toEqual({
+      id: humanTask.id,
+      state: "open",
+      assignee: HUMAN,
+      proposed_closure: proposed.proposed_closure,
+    });
+    const empty = await tasks.getTaskProposal(agentTask.id);
+    expect(empty.proposed_closure).toBeNull();
+
+    // listTasks supports has_proposal filter and includes proposed_closure
+    const withProposals = await tasks.listTasks({ has_proposal: true });
+    expect(withProposals.map((t) => t.id)).toEqual([humanTask.id]);
+    expect(withProposals[0]?.proposed_closure).toEqual(proposed.proposed_closure);
+
+    const withoutProposals = await tasks.listTasks({ has_proposal: false });
+    expect(withoutProposals.map((t) => t.id)).toEqual([agentTask.id]);
+    expect(withoutProposals[0]?.proposed_closure).toBeUndefined();
+
+    // Anonymous publicRead strips proposed_closure and returns [] for has_proposal: true
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    expect(await fullDesk.publicRead.listTasks({ has_proposal: true })).toEqual([]);
+    const publicList = await fullDesk.publicRead.listTasks({});
+    expect(publicList.find((t) => t.id === humanTask.id)?.proposed_closure).toBeUndefined();
+    const publicReadRes = await fullDesk.publicRead.read({ ids: [humanTask.id] });
+    expect(publicReadRes.concepts[0]?.task?.proposed_closure).toBeUndefined();
+
+    // task.done_proposed appears in human's inbox
+    const inboxSvc = new InboxService({
+      storage: desk.storage,
+      changes: desk.changes,
+      clock: desk.clock,
+    });
+    const inbox = await inboxSvc.inbox(HUMAN, { since: 0 });
+    const proposedEvt = inbox.events.find((e) => e.kind === "task.done_proposed");
+    expect(proposedEvt?.concept_id).toBe(humanTask.id);
+    expect(proposedEvt?.summary).toContain("proposed completing");
+
+    // task_update remains strictly fail-closed for agent:* without on_behalf_of
+    expect(
+      await errorCode(() =>
+        tasks.taskUpdate(AGENT, { id: humanTask.id, state: "done", result: "bypass" }),
+      ),
+    ).toBe("NOT_ASSIGNED_TO_YOU");
+  });
+
+  it("rejects taskProposeDone on non-human tasks, empty result, and finished tasks", async () => {
+    const unassigned = await tasks.taskCreate(AGENT, { title: "Unassigned", body: "x" });
+    const agentOwned = await tasks.taskCreate(AGENT, {
+      title: "Agent owned",
+      body: "x",
+      assignee: AGENT,
+    });
+    const humanTask = await tasks.taskCreate(AGENT, {
+      title: "Human task",
+      body: "x",
+      assignee: HUMAN,
+    });
+
+    expect(
+      await errorCode(() => tasks.taskProposeDone(AGENT, { id: unassigned.id, result: "ok" })),
+    ).toBe("INVALID_INPUT");
+    expect(
+      await errorCode(() => tasks.taskProposeDone(AGENT, { id: agentOwned.id, result: "ok" })),
+    ).toBe("INVALID_INPUT");
+    expect(
+      await errorCode(() => tasks.taskProposeDone(AGENT, { id: humanTask.id, result: "   " })),
+    ).toBe("INVALID_INPUT");
+
+    await tasks.taskCompleteHuman(HUMAN, { id: humanTask.id, result: "Already done" });
+    expect(
+      await errorCode(() => tasks.taskProposeDone(AGENT, { id: humanTask.id, result: "late" })),
+    ).toBe("INVALID_TRANSITION");
+  });
+
+  it("approves closure proposal with default or edited result/comment and triggers post-completion side effects", async () => {
+    const parent = await tasks.taskCreate(AGENT, {
+      title: "Blocked agent parent",
+      body: "Waiting on human decision",
+      assignee: AGENT,
+    });
+    const blocker = await tasks.taskCreate(AGENT, {
+      title: "Approve migration policy",
+      body: "Please approve",
+      assignee: HUMAN,
+      blocks: parent.id,
+      due: "2026-12-21",
+      recur: "FREQ=DAILY;COUNT=2",
+    });
+
+    await tasks.taskProposeDone(AGENT, {
+      id: blocker.id,
+      result: "Policy verified in docs/security.md",
+      comment: "Please confirm",
+    });
+
+    // Fail-closed for agent:* and other humans
+    expect(await errorCode(() => tasks.taskApproveClosure(AGENT, { id: blocker.id }))).toBe(
+      "NOT_ASSIGNED_TO_YOU",
+    );
+    expect(await errorCode(() => tasks.taskApproveClosure("human:other", { id: blocker.id }))).toBe(
+      "NOT_ASSIGNED_TO_YOU",
+    );
+    expect(
+      await errorCode(() => tasks.taskApproveClosure(HUMAN, { id: blocker.id, result: "   " })),
+    ).toBe("INVALID_INPUT");
+
+    const approved = await tasks.taskApproveClosure(HUMAN, {
+      id: blocker.id,
+      result: "Approved policy with note",
+      comment: "Signed off by Patryk",
+    });
+    expect(approved).toMatchObject({
+      id: blocker.id,
+      state: "done",
+      result: "Approved policy with note",
+      comment: "Signed off by Patryk",
+      approved_by: HUMAN,
+      proposed_by: AGENT,
+      unblocked_parent: parent.id,
+    });
+
+    // Proposal is cleared on completion
+    const read = await desk.changes.read({ ids: [blocker.id] });
+    expect(read.concepts[0]?.task?.state).toBe("done");
+    expect(read.concepts[0]?.task?.result).toBe("Approved policy with note");
+    expect(read.concepts[0]?.task?.proposed_closure).toBeUndefined();
+
+    // Parent unblocked and recurrence spawned
+    const parentRead = await desk.changes.read({ ids: [parent.id] });
+    expect(parentRead.concepts[0]?.task?.state).toBe("open");
+    const allTasks = await tasks.listTasks({});
+    expect(
+      allTasks.some((t) => t.title === "Approve migration policy" && t.id !== blocker.id),
+    ).toBe(true);
+
+    // Events recorded: task.closure_approved, task.done, task.commented
+    const events = await desk.storage.all<{ kind: string; actor: string }>(
+      "SELECT kind, actor FROM events WHERE concept_id = ? ORDER BY seq",
+      [blocker.id],
+    );
+    expect(events.map((e) => e.kind)).toContain("task.done_proposed");
+    expect(events.map((e) => e.kind)).toContain("task.closure_approved");
+    expect(events.map((e) => e.kind)).toContain("task.done");
+    expect(events.map((e) => e.kind)).toContain("task.commented");
+  });
+
+  it("dismisses closure proposal while keeping task open/claimed and lease intact", async () => {
+    const task = await tasks.taskCreate(AGENT, {
+      title: "Verify vault backup",
+      body: "Check backup",
+      assignee: HUMAN,
+    });
+    await tasks.taskClaim(HUMAN, { id: task.id });
+    await tasks.taskProposeDone(AGENT, {
+      id: task.id,
+      result: "Backup verified",
+    });
+
+    // Fail-closed for agent:* and other human
+    expect(await errorCode(() => tasks.taskDismissClosure(AGENT, { id: task.id }))).toBe(
+      "NOT_ASSIGNED_TO_YOU",
+    );
+    expect(await errorCode(() => tasks.taskDismissClosure("human:other", { id: task.id }))).toBe(
+      "NOT_ASSIGNED_TO_YOU",
+    );
+
+    const dismissed = await tasks.taskDismissClosure(HUMAN, {
+      id: task.id,
+      reason: "Missing restore test",
+    });
+    expect(dismissed).toMatchObject({
+      id: task.id,
+      state: "claimed",
+      dismissed_by: HUMAN,
+      proposed_by: AGENT,
+    });
+
+    // Lease stays intact and proposal is gone
+    const read = await desk.changes.read({ ids: [task.id] });
+    expect(read.concepts[0]?.task?.state).toBe("claimed");
+    expect(read.concepts[0]?.task?.lease_owner).toBe(HUMAN);
+    expect(read.concepts[0]?.task?.proposed_closure).toBeUndefined();
+
+    // Second dismiss fails with INVALID_TRANSITION
+    expect(await errorCode(() => tasks.taskDismissClosure(HUMAN, { id: task.id }))).toBe(
+      "INVALID_TRANSITION",
+    );
+  });
+
+  it("completes open or claimed tasks via taskCompleteHuman (with or without pending proposal)", async () => {
+    const openTask = await tasks.taskCreate(AGENT, {
+      title: "Direct human completion",
+      body: "Do it",
+      assignee: HUMAN,
+    });
+    const proposedTask = await tasks.taskCreate(AGENT, {
+      title: "Proposed human completion",
+      body: "Do it",
+      assignee: HUMAN,
+    });
+    await tasks.taskProposeDone(AGENT, {
+      id: proposedTask.id,
+      result: "Agent summary result",
+    });
+
+    // Fail-closed for agent:*
+    expect(await errorCode(() => tasks.taskCompleteHuman(AGENT, { id: openTask.id }))).toBe(
+      "NOT_ASSIGNED_TO_YOU",
+    );
+
+    const done1 = await tasks.taskCompleteHuman(HUMAN, { id: openTask.id });
+    expect(done1).toMatchObject({
+      id: openTask.id,
+      state: "done",
+      result: "Done",
+      completed_by: HUMAN,
+    });
+    expect(done1.proposed_by).toBeUndefined();
+
+    const done2 = await tasks.taskCompleteHuman(HUMAN, { id: proposedTask.id });
+    expect(done2).toMatchObject({
+      id: proposedTask.id,
+      state: "done",
+      result: "Agent summary result",
+      completed_by: HUMAN,
+      proposed_by: AGENT,
+    });
+
+    // task.closure_approved was emitted when completing a task with pending proposal
+    const events = await desk.storage.all<{ kind: string }>(
+      "SELECT kind FROM events WHERE concept_id = ?",
+      [proposedTask.id],
+    );
+    expect(events.map((e) => e.kind)).toContain("task.closure_approved");
+  });
+
+  it("rejects approving or completing a blocked task and clears proposed_closure on cancel", async () => {
+    const main = await tasks.taskCreate(AGENT, {
+      title: "Main human task",
+      body: "Wait for sub-question",
+      assignee: HUMAN,
+    });
+    await tasks.taskCreate(AGENT, {
+      title: "Blocking sub-question",
+      body: "Need info",
+      assignee: HUMAN,
+      blocks: main.id,
+    });
+    await tasks.taskProposeDone(AGENT, { id: main.id, result: "Tentative" });
+
+    expect(await errorCode(() => tasks.taskApproveClosure(HUMAN, { id: main.id }))).toBe(
+      "INVALID_TRANSITION",
+    );
+    expect(await errorCode(() => tasks.taskCompleteHuman(HUMAN, { id: main.id }))).toBe(
+      "INVALID_TRANSITION",
+    );
+
+    // Cancelling via taskUpdate clears proposed_closure
+    await tasks.taskUpdate(HUMAN, { id: main.id, state: "cancelled" });
+    const afterCancel = await desk.changes.read({ ids: [main.id] });
+    expect(afterCancel.concepts[0]?.task?.proposed_closure).toBeUndefined();
+  });
+
+  it("redacts proposed_closure.result and comment for read-only ACL actors when body redaction is enabled", async () => {
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    await fullDesk.actors.addActor("agent:reader", { name: "Reader" });
+    await fullDesk.changes.write(HUMAN, {
+      id: "secret/keys",
+      type: "Note",
+      title: "Secret Keys",
+      body: "Top secret",
+    });
+    await fullDesk.acl.set("agent:reader", "", "read");
+    await fullDesk.acl.set("agent:reader", "secret/", "none");
+    await fullDesk.acl.setBodyRedaction(true);
+    const readerAcl = await fullDesk.acl.viewFor("agent:reader");
+
+    const task = await fullDesk.tasks.taskCreate(AGENT, {
+      title: "Audit keys",
+      body: "Check docs",
+      assignee: HUMAN,
+    });
+    await fullDesk.tasks.taskProposeDone(AGENT, {
+      id: task.id,
+      result: "Checked [Secret](../secret/keys.md) ok",
+      comment: "Ref secret/keys done",
+    });
+
+    const proposalRes = await fullDesk.tasks.getTaskProposal(task.id, { acl: readerAcl });
+    expect(proposalRes.proposed_closure?.result).not.toContain("secret/keys");
+    expect(proposalRes.proposed_closure?.comment).not.toContain("secret/keys");
+
+    const listed = await fullDesk.tasks.listTasks({ has_proposal: true }, { acl: readerAcl });
+    expect(listed[0]?.proposed_closure?.result).not.toContain("secret/keys");
+    expect(listed[0]?.proposed_closure?.comment).not.toContain("secret/keys");
   });
 });

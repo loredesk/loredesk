@@ -268,6 +268,7 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
       desk: embedded.desk,
       actor: effectiveActor,
       authenticated: token !== undefined,
+      uiBaseUrl: process.env.LOREDESK_URL?.trim() || "http://127.0.0.1:4747",
     });
     await server.connect(transport);
   } catch (error) {

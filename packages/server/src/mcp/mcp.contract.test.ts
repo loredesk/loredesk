@@ -59,13 +59,15 @@ async function callErr(client: Client, name: string, args: Record<string, unknow
 async function connectInMemory(
   desk: ReturnType<typeof createDesk>,
   actor: string,
-  options: { authenticated?: boolean } = {},
+  options: { authenticated?: boolean; scopes?: readonly string[]; uiBaseUrl?: string } = {},
 ): Promise<{ client: Client; close: () => Promise<void> }> {
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const server = createMcpServer({
     desk,
     actor,
     ...(options.authenticated !== undefined ? { authenticated: options.authenticated } : {}),
+    ...(options.scopes !== undefined ? { scopes: options.scopes } : {}),
+    ...(options.uiBaseUrl !== undefined ? { uiBaseUrl: options.uiBaseUrl } : {}),
   });
   const client = new Client({ name: "contract-test", version: "0.1.0" });
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -2017,5 +2019,91 @@ describe("MCP contract tests", () => {
     // Unrestricted owner sees secret/internal-token-ttl in orient.key_concepts
     const ownerOrient = await callOk(owner.client, "orient", {});
     expect(ownerOrient.key_concepts?.map((k) => k.id)).toContain("secret/internal-token-ttl");
+  });
+
+  it("supports task_propose_done over HTTP & in-memory MCP, enforces mcp:write scope, and keeps task_update strictly fail-closed (Issue #184)", async () => {
+    const clock = createFakeClock("2026-12-21T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:patryk", { name: "Patryk" });
+    const agent = await desk.actors.addActor("agent:coder", { name: "Coder", withToken: true });
+    const created = await desk.tasks.taskCreate("agent:coder", {
+      title: "Sign off v0.7.1 release notes",
+      body: "Verify changelog",
+      assignee: "human:patryk",
+    });
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const httpClient = new Client({ name: "http-agent", version: "0.1.0" });
+    await httpClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: { headers: { authorization: `Bearer ${agent.token as string}` } },
+      }),
+    );
+    cleanups.push(() => httpClient.close());
+
+    // 1. Fail-closed regression: agent:* calling task_update(state: "done") on human:* task without on_behalf_of -> NOT_ASSIGNED_TO_YOU
+    const deniedDone = await callErr(httpClient, "task_update", {
+      id: created.id,
+      state: "done",
+      result: "Attempted direct close",
+    });
+    expect(deniedDone.error.code).toBe("NOT_ASSIGNED_TO_YOU");
+
+    // 2. task_propose_done succeeds, leaves state open, and builds ui_url from the HTTP request origin
+    const proposed = await callOk(httpClient, "task_propose_done", {
+      id: created.id,
+      result: "Drafted changelog; 148 tests pass.",
+      comment: "Ready to tag",
+    });
+    expect(proposed.id).toBe(created.id);
+    expect(proposed.state).toBe("open");
+    expect(proposed.proposed_closure).toEqual({
+      result: "Drafted changelog; 148 tests pass.",
+      comment: "Ready to tag",
+      proposed_by: "agent:coder",
+      proposed_at: "2026-12-21T12:00:00.000Z",
+    });
+    expect(proposed.cli_hint).toBe(`loredesk task approve ${created.id}`);
+    expect(proposed.ui_url).toBe(`${server.url}/tasks?selected=${created.id}`);
+
+    // 3. task_list(has_proposal: true) exposes proposed_closure
+    const listed = await callOk(httpClient, "task_list", { has_proposal: true });
+    expect(listed.tasks.map((t) => t.id)).toEqual([created.id]);
+    expect(listed.tasks[0]?.proposed_closure).toEqual(proposed.proposed_closure);
+
+    // 4. Read-only OAuth scope cannot call task_propose_done (requires mcp:write)
+    const readOnlyAgent = await connectInMemory(desk, "agent:coder", {
+      authenticated: true,
+      scopes: ["mcp:read"],
+    });
+    cleanups.push(() => readOnlyAgent.close());
+    const scopeDenied = await callErr(readOnlyAgent.client, "task_propose_done", {
+      id: created.id,
+      result: "Should be blocked by scope",
+    });
+    expect(scopeDenied.error.code).toBe("FORBIDDEN");
+
+    // 5. Existing on_behalf_of behavior (#179) still works when explicitly provided and clears proposed_closure
+    const doneOnBehalf = await callOk(httpClient, "task_update", {
+      id: created.id,
+      state: "done",
+      result: "Confirmed verbally by Patryk",
+      on_behalf_of: "human:patryk",
+    });
+    expect(doneOnBehalf.state).toBe("done");
+    const afterRead = await callOk(httpClient, "read", { ids: [created.id] });
+    expect(afterRead.concepts[0]?.task?.proposed_closure).toBeUndefined();
   });
 });

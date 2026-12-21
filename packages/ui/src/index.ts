@@ -1,5 +1,14 @@
 export { App } from "./App.js";
 export {
+  type ClosureStatusNotice,
+  formatClosureRelativeTime,
+  isStaleClosureError,
+  PendingClosuresCard,
+  type PendingClosuresCardProps,
+  ProposedClosureBanner,
+  type ProposedClosureBannerProps,
+} from "./components/ClosureProposalViews.js";
+export {
   type ApiClient,
   ApiError,
   type CreateApiClientOptions,

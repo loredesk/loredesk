@@ -11,6 +11,7 @@ import {
   ANONYMOUS_ACL_ACTOR,
   createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
+  type Desk,
   detectWebhookChannel,
   exportBundle,
   hashActorToken,
@@ -26,6 +27,9 @@ import {
   openDesk,
   parseActorId,
   parseSleepDuration,
+  type RestTaskApproveClosureBody,
+  type RestTaskDismissClosureBody,
+  type RestTaskDoneBody,
   type RestTaskHandoffBody,
   type RetentionStatus,
   type RetentionSummary,
@@ -33,6 +37,9 @@ import {
   type SearchInput,
   type SleepStatus,
   stripUndefined,
+  type TaskApproveClosureOutput,
+  type TaskCompleteHumanOutput,
+  type TaskDismissClosureOutput,
   type TaskHandoffResult,
   type ToolOutput,
   validateAclAccess,
@@ -208,6 +215,9 @@ export function formatHelp(): string {
     "  loredesk tasks [--mine]       Show open and claimed tasks",
     "  loredesk agents status        Show active agents, claimed tasks, stale claims, and waiting_on chains (--stale-hours, --project, --json)",
     "  loredesk task handoff <id>    Atomically reassign or release a task lease (--to <actor> | --release, --note, --expect-owner, --expect-version, --json)",
+    "  loredesk task done <id>       Complete an open or claimed task as a human:* actor (--result <text>, --as human:<name>, --db | --url, --json)",
+    "  loredesk task approve <id>    Approve an agent-proposed task closure and mark done (--result <text>, --note <text>, --as human:<name>, --db | --url, --json)",
+    "  loredesk task dismiss <id>    Dismiss a pending closure proposal while keeping the task open (--reason <text>, --as human:<name>, --db | --url, --json)",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
@@ -243,8 +253,10 @@ export function formatHelp(): string {
     "  --sleep-max-ops <n>           Max staged ops per sleep cycle (LOREDESK_SLEEP_MAX_OPS, default 200)",
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
-    "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, `write`, `agents status`, or `task handoff` (LOREDESK_URL)",
-    "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, or `write` (LOREDESK_TOKEN)",
+    "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, `write`, `agents status`, or `task` (LOREDESK_URL)",
+    "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, `write`, or `task` (LOREDESK_TOKEN)",
+    "  --result <text>               Completion result for `task done` or override for `task approve`",
+    "  --reason <text>               Dismissal reason for `task dismiss`",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, gemini-cli; comma-separated)",
     "  --print                       Print client setup snippets without modifying config files (with `connect`)",
@@ -531,6 +543,53 @@ function formatSearchText(result: ToolOutput<"search">): string {
     }
   }
   return `${lines.join("\n")}\n`;
+}
+
+async function resolveHumanTaskActor(
+  desk: Desk,
+  id: string,
+  explicitActor: string | undefined,
+): Promise<string> {
+  if (explicitActor !== undefined && explicitActor.trim() !== "") {
+    const parsed = parseActorId(explicitActor.trim());
+    if (parsed.kind !== "human") {
+      throw new Error(
+        `This command requires a human:* actor, got '${parsed.id}'. Pass --as human:<name>.`,
+      );
+    }
+    return parsed.id;
+  }
+
+  const taskRow = await desk.storage.get<{ assignee: string | null }>(
+    "SELECT assignee FROM tasks WHERE concept_id = ?",
+    [id],
+  );
+  if (taskRow?.assignee !== null && taskRow?.assignee !== undefined) {
+    try {
+      const parsed = parseActorId(taskRow.assignee);
+      if (parsed.kind === "human") {
+        return parsed.id;
+      }
+    } catch {
+      // Fall through to registered human actor lookup.
+    }
+  }
+
+  const humans = await desk.storage.all<{ id: string }>(
+    "SELECT id FROM actors WHERE id LIKE 'human:%' ORDER BY id",
+  );
+  if (humans.length === 1 && humans[0] !== undefined) {
+    return humans[0].id;
+  }
+  if (humans.length === 0) {
+    throw new Error(
+      "Could not resolve a human:* actor: no human actors are registered in this desk. Pass --as human:<name>.",
+    );
+  }
+  const candidates = humans.map((h) => h.id).join(", ");
+  throw new Error(
+    `Could not uniquely resolve a human:* actor (found: ${candidates}). Pass --as human:<name>.`,
+  );
 }
 
 function createRemoteClient(config: CliConfig) {
@@ -1979,81 +2038,235 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
       case "task": {
         const sub = positionals[0];
-        if (sub !== "handoff") {
-          throw new Error(
-            'Usage: loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--db <path> | --url <url>] [--json]',
-          );
-        }
-        const rawId = positionals[1];
-        if (!rawId || positionals.length > 2) {
-          throw new Error(
-            'Usage: loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--json]',
-          );
-        }
-        const hasTo = flags.to !== undefined && flags.to.trim() !== "";
-        if ((hasTo && flags.release) || (!hasTo && !flags.release)) {
-          throw new Error(
-            "Specify exactly one of --to <actor> or --release for `loredesk task handoff`",
-          );
-        }
-        const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
-        const body: RestTaskHandoffBody = flags.release
-          ? { action: "release", to_actor: null }
-          : { action: "reassign", to_actor: flags.to?.trim() ?? "" };
-        if (flags.note !== undefined && flags.note.trim() !== "") {
-          body.note = flags.note.trim();
-        }
-        if (flags.expectOwner !== undefined) {
-          const trimmed = flags.expectOwner.trim();
-          body.expected_lease_owner =
-            trimmed === "" || trimmed.toLowerCase() === "null" ? null : trimmed;
-        }
-        if (flags.expectVersion !== undefined) {
-          body.expected_version = flags.expectVersion;
-        }
-        if (flags.leaseSeconds !== undefined) {
-          body.lease_seconds = flags.leaseSeconds;
-        }
-
-        let result: TaskHandoffResult;
-        if (config.url !== undefined) {
-          const client = createRemoteClient(config);
-          result = await client.handoffTask(id, body);
-        } else {
-          const actor = parseActorId(defaultActor).id;
-          let localResult: TaskHandoffResult | undefined;
-          await runWithDesk(
-            config,
-            async (desk) => {
-              const acl = await desk.acl.viewFor(actor);
-              localResult = await desk.tasks.taskHandoff(
-                actor,
-                { id, ...stripUndefined(body) },
-                { acl },
-              );
-            },
-            io.env ?? process.env,
-          );
-          if (!localResult) {
-            throw new Error("Failed to execute task handoff");
+        if (sub === "handoff") {
+          const rawId = positionals[1];
+          if (!rawId || positionals.length > 2) {
+            throw new Error(
+              'Usage: loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-owner <actor>] [--expect-version <n>] [--json]',
+            );
           }
-          result = localResult;
-        }
+          const hasTo = flags.to !== undefined && flags.to.trim() !== "";
+          if ((hasTo && flags.release) || (!hasTo && !flags.release)) {
+            throw new Error(
+              "Specify exactly one of --to <actor> or --release for `loredesk task handoff`",
+            );
+          }
+          const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
+          const body: RestTaskHandoffBody = flags.release
+            ? { action: "release", to_actor: null }
+            : { action: "reassign", to_actor: flags.to?.trim() ?? "" };
+          if (flags.note !== undefined && flags.note.trim() !== "") {
+            body.note = flags.note.trim();
+          }
+          if (flags.expectOwner !== undefined) {
+            const trimmed = flags.expectOwner.trim();
+            body.expected_lease_owner =
+              trimmed === "" || trimmed.toLowerCase() === "null" ? null : trimmed;
+          }
+          if (flags.expectVersion !== undefined) {
+            body.expected_version = flags.expectVersion;
+          }
+          if (flags.leaseSeconds !== undefined) {
+            body.lease_seconds = flags.leaseSeconds;
+          }
 
-        if (flags.json) {
-          io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+          let result: TaskHandoffResult;
+          if (config.url !== undefined) {
+            const client = createRemoteClient(config);
+            result = await client.handoffTask(id, body);
+          } else {
+            const actor = parseActorId(defaultActor).id;
+            let localResult: TaskHandoffResult | undefined;
+            await runWithDesk(
+              config,
+              async (desk) => {
+                const acl = await desk.acl.viewFor(actor);
+                localResult = await desk.tasks.taskHandoff(
+                  actor,
+                  { id, ...stripUndefined(body) },
+                  { acl },
+                );
+              },
+              io.env ?? process.env,
+            );
+            if (!localResult) {
+              throw new Error("Failed to execute task handoff");
+            }
+            result = localResult;
+          }
+
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return 0;
+          }
+          if (result.action === "reassign") {
+            io.stdout(
+              `Handed off ${result.id} from ${result.previous_lease_owner ?? "unassigned"} to ${result.lease_owner} (v${result.version})\n`,
+            );
+          } else {
+            io.stdout(
+              `Released ${result.id} from ${result.previous_lease_owner ?? "unassigned"} back to open queue (v${result.version})\n`,
+            );
+          }
           return 0;
         }
-        if (result.action === "reassign") {
+
+        if (sub === "done") {
+          const rawId = positionals[1];
+          if (!rawId || positionals.length > 2) {
+            throw new Error(
+              'Usage: loredesk task done <id> [--result "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]',
+            );
+          }
+          const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
+          const body: RestTaskDoneBody = {};
+          if (flags.result !== undefined) {
+            body.result = flags.result;
+          }
+
+          let result: TaskCompleteHumanOutput;
+          if (config.url !== undefined) {
+            const client = createRemoteClient(config);
+            result = await client.completeTaskHuman(id, body);
+          } else {
+            let localResult: TaskCompleteHumanOutput | undefined;
+            await runWithDesk(
+              config,
+              async (desk) => {
+                const actor = await resolveHumanTaskActor(desk, id, config.actor);
+                const acl = await desk.acl.viewFor(actor);
+                localResult = await desk.tasks.taskCompleteHuman(
+                  actor,
+                  { id, ...stripUndefined(body) },
+                  { acl },
+                );
+              },
+              io.env ?? process.env,
+            );
+            if (!localResult) {
+              throw new Error("Failed to complete task");
+            }
+            result = localResult;
+          }
+
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return 0;
+          }
           io.stdout(
-            `Handed off ${result.id} from ${result.previous_lease_owner ?? "unassigned"} to ${result.lease_owner} (v${result.version})\n`,
+            `Completed ${result.id} as ${result.completed_by} (v${result.version}): ${result.result}\n`,
           );
-        } else {
-          io.stdout(
-            `Released ${result.id} from ${result.previous_lease_owner ?? "unassigned"} back to open queue (v${result.version})\n`,
-          );
+          if (result.unblocked_parent !== undefined) {
+            io.stdout(`Unblocked ${result.unblocked_parent}\n`);
+          }
+          return 0;
         }
-        return 0;
+
+        if (sub === "approve") {
+          const rawId = positionals[1];
+          if (!rawId || positionals.length > 2) {
+            throw new Error(
+              'Usage: loredesk task approve <id> [--result "..."] [--note "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]',
+            );
+          }
+          const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
+          const body: RestTaskApproveClosureBody = {};
+          if (flags.result !== undefined) {
+            body.result = flags.result;
+          }
+          if (flags.note !== undefined) {
+            body.comment = flags.note;
+          }
+
+          let result: TaskApproveClosureOutput;
+          if (config.url !== undefined) {
+            const client = createRemoteClient(config);
+            result = await client.approveTaskClosure(id, body);
+          } else {
+            let localResult: TaskApproveClosureOutput | undefined;
+            await runWithDesk(
+              config,
+              async (desk) => {
+                const actor = await resolveHumanTaskActor(desk, id, config.actor);
+                const acl = await desk.acl.viewFor(actor);
+                localResult = await desk.tasks.taskApproveClosure(
+                  actor,
+                  { id, ...stripUndefined(body) },
+                  { acl },
+                );
+              },
+              io.env ?? process.env,
+            );
+            if (!localResult) {
+              throw new Error("Failed to approve task closure");
+            }
+            result = localResult;
+          }
+
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return 0;
+          }
+          io.stdout(
+            `Approved ${result.id} (proposed by ${result.proposed_by}, approved by ${result.approved_by}, v${result.version}): ${result.result}\n`,
+          );
+          if (result.unblocked_parent !== undefined) {
+            io.stdout(`Unblocked ${result.unblocked_parent}\n`);
+          }
+          return 0;
+        }
+
+        if (sub === "dismiss") {
+          const rawId = positionals[1];
+          if (!rawId || positionals.length > 2) {
+            throw new Error(
+              'Usage: loredesk task dismiss <id> [--reason "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]',
+            );
+          }
+          const id = rawId.startsWith("tasks/") ? rawId : `tasks/${rawId}`;
+          const body: RestTaskDismissClosureBody = {};
+          if (flags.reason !== undefined) {
+            body.reason = flags.reason;
+          }
+
+          let result: TaskDismissClosureOutput;
+          if (config.url !== undefined) {
+            const client = createRemoteClient(config);
+            result = await client.dismissTaskClosure(id, body);
+          } else {
+            let localResult: TaskDismissClosureOutput | undefined;
+            await runWithDesk(
+              config,
+              async (desk) => {
+                const actor = await resolveHumanTaskActor(desk, id, config.actor);
+                const acl = await desk.acl.viewFor(actor);
+                localResult = await desk.tasks.taskDismissClosure(
+                  actor,
+                  { id, ...stripUndefined(body) },
+                  { acl },
+                );
+              },
+              io.env ?? process.env,
+            );
+            if (!localResult) {
+              throw new Error("Failed to dismiss task closure");
+            }
+            result = localResult;
+          }
+
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return 0;
+          }
+          io.stdout(
+            `Dismissed closure proposal on ${result.id} (proposed by ${result.proposed_by}, dismissed by ${result.dismissed_by}, state=${result.state}, v${result.version})\n`,
+          );
+          return 0;
+        }
+
+        throw new Error(
+          'Usage: loredesk task <handoff|done|approve|dismiss> <id> [options]\n  loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--json]\n  loredesk task done <id> [--result "..."] [--as human:<name>] [--json]\n  loredesk task approve <id> [--result "..."] [--note "..."] [--as human:<name>] [--json]\n  loredesk task dismiss <id> [--reason "..."] [--as human:<name>] [--json]',
+        );
       }
 
       case "actor": {

@@ -3,4 +3,4 @@
  * immediately know the core Loredesk workflow.
  */
 export const MCP_SERVER_INSTRUCTIONS: string =
-  "Start every session with the `orient` tool to load workspace context, your open tasks, and your inbox cursor. Call `task_claim` before working on a task and keep progress or completion updated with `task_update`. To ask a human a question, create a blocking task with `task_create` assigned to the human and pick up the answer from `inbox`.";
+  "Start every session with the `orient` tool to load workspace context, your open tasks, and your inbox cursor. Call `task_claim` before working on a task and keep progress or completion updated with `task_update`. To ask a human a question, create a blocking task with `task_create` assigned to the human and pick up the answer from `inbox`. For tasks assigned to a human, call `task_propose_done` to propose closure for human approval instead of closing them directly.";

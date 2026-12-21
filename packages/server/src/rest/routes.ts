@@ -47,7 +47,11 @@ import {
   RestSleepProposalRejectBodySchema,
   RestSleepProposalRevertBodySchema,
   RestSleepRunBodySchema,
+  RestTaskApproveClosureBodySchema,
+  RestTaskDismissClosureBodySchema,
+  RestTaskDoneBodySchema,
   RestTaskHandoffBodySchema,
+  RestTaskProposeClosureBodySchema,
   RestTaskUpdateBodySchema,
   RestWriteBodySchema,
   RevertInputSchema,
@@ -803,6 +807,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         q: nonEmptyParam(url.searchParams.get("q")),
         overdue: parseBoolParam(url.searchParams.get("overdue") ?? undefined),
         has_due_date: parseBoolParam(url.searchParams.get("has_due_date") ?? undefined),
+        has_proposal: parseBoolParam(url.searchParams.get("has_proposal") ?? undefined),
         due_before: nonEmptyParam(url.searchParams.get("due_before")),
         due_after: nonEmptyParam(url.searchParams.get("due_after")),
       });
@@ -848,6 +853,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         q: nonEmptyParam(url.searchParams.get("q")),
         overdue: parseBoolParam(url.searchParams.get("overdue") ?? undefined),
         has_due_date: parseBoolParam(url.searchParams.get("has_due_date") ?? undefined),
+        has_proposal: parseBoolParam(url.searchParams.get("has_proposal") ?? undefined),
         due_before: nonEmptyParam(url.searchParams.get("due_before")),
         due_after: nonEmptyParam(url.searchParams.get("due_after")),
         kind: nonEmptyParam(url.searchParams.get("kind")),
@@ -863,6 +869,22 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const acl = await resolvePrincipalAcl(principal, desk);
       const tasks = await desk.tasks.listTasks(stripUndefined(query), { acl });
       return c.json({ tasks });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // GET /api/v1/tasks/{id}/proposal
+  app.get("/api/v1/tasks/*", async (c) => {
+    try {
+      const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
+      if (!rawTail.endsWith("/proposal") || rawTail.length <= "/proposal".length) {
+        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      }
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const id = normalizeTaskIdParam(rawTail.slice(0, -"/proposal".length));
+      return c.json(await desk.tasks.getTaskProposal(id, { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -901,23 +923,92 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/tasks/{id}/handoff
+  // POST /api/v1/tasks/{id}/(handoff|propose-closure|approve-closure|dismiss-closure|done)
   app.post("/api/v1/tasks/*", async (c) => {
     try {
       const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
-      if (!rawTail.endsWith("/handoff") || rawTail.length <= "/handoff".length) {
-        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      if (rawTail.endsWith("/handoff") && rawTail.length > "/handoff".length) {
+        const principal = await actorPrincipalOf(c);
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/handoff".length));
+        const body = RestTaskHandoffBodySchema.parse(await parseJsonBody(c.req.raw));
+        const result = await desk.tasks.taskHandoff(
+          principal.actor,
+          { id, ...stripUndefined(body) },
+          { acl },
+        );
+        return c.json(result);
       }
-      const principal = await actorPrincipalOf(c);
-      const acl = await resolvePrincipalAcl(principal, desk);
-      const id = normalizeTaskIdParam(rawTail.slice(0, -"/handoff".length));
-      const body = RestTaskHandoffBodySchema.parse(await parseJsonBody(c.req.raw));
-      const result = await desk.tasks.taskHandoff(
-        principal.actor,
-        { id, ...stripUndefined(body) },
-        { acl },
-      );
-      return c.json(result);
+      if (rawTail.endsWith("/propose-closure") && rawTail.length > "/propose-closure".length) {
+        const principal = await actorPrincipalOf(c);
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/propose-closure".length));
+        const body = RestTaskProposeClosureBodySchema.parse(await parseJsonBody(c.req.raw));
+        const result = await desk.tasks.taskProposeDone(
+          principal.actor,
+          { id, ...stripUndefined(body) },
+          { acl, uiBaseUrl: new URL(c.req.url).origin },
+        );
+        return c.json(result);
+      }
+      if (rawTail.endsWith("/approve-closure") && rawTail.length > "/approve-closure".length) {
+        const principal = await actorPrincipalOf(c);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/approve-closure".length));
+        if (parseActorId(principal.actor).kind !== "human") {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            "Only human actors can approve a proposed task closure",
+            { id, actor: principal.actor },
+          );
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const body = RestTaskApproveClosureBodySchema.parse(await parseJsonBody(c.req.raw, true));
+        const result = await desk.tasks.taskApproveClosure(
+          principal.actor,
+          { id, ...stripUndefined(body) },
+          { acl },
+        );
+        return c.json(result);
+      }
+      if (rawTail.endsWith("/dismiss-closure") && rawTail.length > "/dismiss-closure".length) {
+        const principal = await actorPrincipalOf(c);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/dismiss-closure".length));
+        if (parseActorId(principal.actor).kind !== "human") {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            "Only human actors can dismiss a proposed task closure",
+            { id, actor: principal.actor },
+          );
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const body = RestTaskDismissClosureBodySchema.parse(await parseJsonBody(c.req.raw, true));
+        const result = await desk.tasks.taskDismissClosure(
+          principal.actor,
+          { id, ...stripUndefined(body) },
+          { acl },
+        );
+        return c.json(result);
+      }
+      if (rawTail.endsWith("/done") && rawTail.length > "/done".length) {
+        const principal = await actorPrincipalOf(c);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/done".length));
+        if (parseActorId(principal.actor).kind !== "human") {
+          throw new LoredeskError(
+            "NOT_ASSIGNED_TO_YOU",
+            "Only human actors can complete a task with task done",
+            { id, actor: principal.actor },
+          );
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const body = RestTaskDoneBodySchema.parse(await parseJsonBody(c.req.raw, true));
+        const result = await desk.tasks.taskCompleteHuman(
+          principal.actor,
+          { id, ...stripUndefined(body) },
+          { acl },
+        );
+        return c.json(result);
+      }
+      throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
     } catch (error) {
       return errorResponse(c, error);
     }

@@ -1,5 +1,6 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { PendingClosuresCard, ProposedClosureBanner } from "../components/ClosureProposalViews.js";
 import { IconCheck, IconClockAlert, IconMoon, IconSun } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
@@ -121,6 +122,12 @@ function describeEvent(ev: EventItem): string {
     }
     case "task.done":
       return "marked this task done";
+    case "task.done_proposed":
+      return "proposed closure";
+    case "task.closure_approved":
+      return "approved proposed closure";
+    case "task.closure_dismissed":
+      return "dismissed proposed closure";
     case "task.cancelled":
       return "cancelled this task";
     case "task.ready":
@@ -327,6 +334,16 @@ export function MyTasksPage({
     [rawNeedsYouTasks, deepLinkedId],
   );
 
+  const pendingClosures = useMemo(
+    () => sortedNeedsYou.filter((t) => Boolean(t.proposed_closure)),
+    [sortedNeedsYou],
+  );
+
+  const regularNeedsYou = useMemo(
+    () => sortedNeedsYou.filter((t) => !t.proposed_closure),
+    [sortedNeedsYou],
+  );
+
   const optionsMap = useMemo(() => {
     const map = new Map<string, string[]>();
     for (const [id, concept] of Object.entries(conceptCache)) {
@@ -338,19 +355,19 @@ export function MyTasksPage({
 
   const approvalCount = useMemo(
     () =>
-      sortedNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "approval").length,
-    [sortedNeedsYou, optionsMap],
+      regularNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "approval").length,
+    [regularNeedsYou, optionsMap],
   );
 
   const questionCount = useMemo(
     () =>
-      sortedNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "question").length,
-    [sortedNeedsYou, optionsMap],
+      regularNeedsYou.filter((t) => isApprovalTask(t, optionsMap.get(t.id)) === "question").length,
+    [regularNeedsYou, optionsMap],
   );
 
   const filteredNeedsYou = useMemo(
-    () => filterInboxTasks(sortedNeedsYou, inboxFilter, optionsMap),
-    [sortedNeedsYou, inboxFilter, optionsMap],
+    () => filterInboxTasks(regularNeedsYou, inboxFilter, optionsMap),
+    [regularNeedsYou, inboxFilter, optionsMap],
   );
 
   const blockingCount = useMemo(
@@ -415,8 +432,12 @@ export function MyTasksPage({
     if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
       handledExternalDeepLinkRef.current = selectedId;
       if (!readOnly && found.assignee === api.actor && isActiveTask(found)) {
-        setTab("needs_you");
-        setInboxFilter("all");
+        if (found.proposed_closure) {
+          setTab("all");
+        } else {
+          setTab("needs_you");
+          setInboxFilter("all");
+        }
       } else if (isFinishedTask(found)) {
         setTab(readOnly ? "all" : "done");
       } else if (
@@ -600,6 +621,19 @@ export function MyTasksPage({
     setShowReassign(false);
     navigateTo(tasksHref(id), true);
   }, []);
+
+  const openTaskDetail = useCallback(
+    (id: string) => {
+      selectTask(id);
+      setTab("all");
+    },
+    [selectTask],
+  );
+
+  const handleClosureChanged = useCallback(async () => {
+    await loadTasks({ silent: true });
+    onTasksChanged?.();
+  }, [loadTasks, onTasksChanged]);
 
   const handleTabChange = useCallback(
     (nextTab: TaskTab) => {
@@ -1062,7 +1096,9 @@ export function MyTasksPage({
 
   const selectedInboxTask =
     tab === "needs_you"
-      ? (filteredNeedsYou.find((t) => t.id === selectedTask?.id) ?? filteredNeedsYou[0])
+      ? (filteredNeedsYou.find((t) => t.id === selectedTask?.id) ??
+        filteredNeedsYou[0] ??
+        pendingClosures[0])
       : undefined;
 
   const selectedInboxProject = selectedInboxTask?.project
@@ -1220,7 +1256,18 @@ export function MyTasksPage({
       {tab === "needs_you" && !readOnly ? (
         <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
           <div class="inbox-stream">
-            {!loading && !loadError && sortedNeedsYou.length > 0 && (
+            {!loading && !loadError && (
+              <PendingClosuresCard
+                proposals={pendingClosures}
+                api={api}
+                readOnly={readOnly}
+                nowMs={nowMs}
+                onSelectTask={openTaskDetail}
+                onChanged={handleClosureChanged}
+              />
+            )}
+
+            {!loading && !loadError && regularNeedsYou.length > 0 && (
               <div class="inbox-filter-strip">
                 <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
                   <button
@@ -1230,7 +1277,7 @@ export function MyTasksPage({
                     onClick={() => setInboxFilter("all")}
                   >
                     <span>All</span>
-                    <span class="inbox-pill-count">{sortedNeedsYou.length}</span>
+                    <span class="inbox-pill-count">{regularNeedsYou.length}</span>
                   </button>
                   <button
                     type="button"
@@ -1325,18 +1372,18 @@ export function MyTasksPage({
                   </div>
                 )}
               </div>
-            ) : filteredNeedsYou.length === 0 ? (
+            ) : regularNeedsYou.length === 0 ? null : filteredNeedsYou.length === 0 ? (
               <div class="inbox-empty-card">
                 <h2 class="inbox-empty-title">No matching items</h2>
                 <p class="inbox-empty-subtitle">
-                  Clear the filter to see all {sortedNeedsYou.length} waiting items.
+                  Clear the filter to see all {regularNeedsYou.length} waiting items.
                 </p>
                 <button
                   type="button"
                   class="btn inbox-action-btn"
                   onClick={() => setInboxFilter("all")}
                 >
-                  Show all ({sortedNeedsYou.length})
+                  Show all ({regularNeedsYou.length})
                 </button>
               </div>
             ) : (
@@ -1895,6 +1942,14 @@ export function MyTasksPage({
                     </span>
                   )}
                 </div>
+
+                <ProposedClosureBanner
+                  task={selectedTask}
+                  api={api}
+                  readOnly={readOnly}
+                  nowMs={nowMs}
+                  onChanged={handleClosureChanged}
+                />
 
                 {selectedTask.blocks && (
                   <div class="blocking-callout">
