@@ -79,12 +79,14 @@ export const MAX_SOURCE_FILES = 20_000;
 export const MAX_SOURCE_ENTRIES = MAX_SOURCE_FILES * 2;
 export const MAX_SOURCE_TOTAL_BYTES = 256 * 1024 * 1024;
 export const MAX_SOURCE_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_SOURCE_DEPTH = 32;
 
 export interface SourceLimits {
   maxFiles?: number;
   maxEntries?: number;
   maxTotalBytes?: number;
   maxFileBytes?: number;
+  maxDepth?: number;
 }
 
 export interface SourceFile {

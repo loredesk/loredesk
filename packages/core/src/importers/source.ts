@@ -2,6 +2,7 @@ import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { LoredeskError } from "../errors.js";
 import {
+  MAX_SOURCE_DEPTH,
   MAX_SOURCE_FILE_BYTES,
   MAX_SOURCE_FILES,
   MAX_SOURCE_TOTAL_BYTES,
@@ -232,6 +233,7 @@ export async function readSource(
   const maxFiles = limits.maxFiles ?? MAX_SOURCE_FILES;
   const maxFileBytes = limits.maxFileBytes ?? MAX_SOURCE_FILE_BYTES;
   const maxTotalBytes = limits.maxTotalBytes ?? MAX_SOURCE_TOTAL_BYTES;
+  const maxDepth = limits.maxDepth ?? MAX_SOURCE_DEPTH;
 
   let rootStat: Awaited<ReturnType<typeof lstat>>;
   try {
@@ -288,7 +290,7 @@ export async function readSource(
     totalBytes: 0,
   };
 
-  const walk = async (currentDir: string, prefix: string): Promise<void> => {
+  const walk = async (currentDir: string, prefix: string, depth: number): Promise<void> => {
     const names = await readdir(currentDir);
     names.sort(comparePaths);
     for (const name of names) {
@@ -309,6 +311,13 @@ export async function readSource(
       }
 
       if (info.isDirectory()) {
+        if (depth >= maxDepth) {
+          skipped.push({
+            path: relPath,
+            reason: `directory depth limit exceeded (max ${maxDepth})`,
+          });
+          continue;
+        }
         let dirReal: string;
         try {
           dirReal = await realpath(fullPath);
@@ -320,7 +329,7 @@ export async function readSource(
           skipped.push({ path: relPath, reason: "path escapes source root" });
           continue;
         }
-        await walk(fullPath, relPath);
+        await walk(fullPath, relPath, depth + 1);
         continue;
       }
 
@@ -328,7 +337,7 @@ export async function readSource(
     }
   };
 
-  await walk(sourcePath, "");
+  await walk(sourcePath, "", 0);
   files.sort((a, b) => comparePaths(a.path, b.path));
   skipped.sort(compareSkipped);
   const label = basename(resolve(sourcePath)) || sourcePath;

@@ -12,6 +12,7 @@ import {
   createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
   type Desk,
+  detectImportSource,
   detectWebhookChannel,
   exportBundle,
   hashActorToken,
@@ -194,7 +195,7 @@ export function formatHelp(): string {
     "  loredesk version [--check]    Show Loredesk version (or check npm registry for updates with --check)",
     "  loredesk upgrade [<version>]  Upgrade global Loredesk install (or print manual command for npx/docker/source)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
-    "  loredesk import [<path>]      Import OKF, --from markdown|agents-md|obsidian|notion|confluence|github (--prefix, --state, --dry-run)",
+    "  loredesk import [<path>]      Auto-detect and import Markdown files, CLAUDE.md/AGENTS.md, Markdown folders, Notion exports, Obsidian vaults, or OKF bundles (--from, --on-existing, --prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, GitHub repo (github:owner/repo[@ref][/subpath]), archive, or dir [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
@@ -274,7 +275,8 @@ export function formatHelp(): string {
     "  --list-templates              List all available starter templates for `init` without creating a database",
     "  --allow-private               Allow loopback/private HTTP(S) targets for `clone` (LOREDESK_CLONE_ALLOW_PRIVATE=1; metadata/link-local stay blocked)",
     "  --force                       Allow `clone` into a non-empty desk (or force `embed` reindex)",
-    "  --from <source>               Import source format: okf (default) | markdown | agents-md | obsidian | notion | confluence | github",
+    "  --from <source>               Override auto-detected import format: okf | markdown | agents-md | obsidian | notion | confluence | github (auto-detected when omitted)",
+    "  --on-existing <strategy>      Existing concept policy: update (idempotent default for import) | skip (default for clone) | error",
     "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
     "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
     "  --github-token <token>        GitHub token for `--from github` (or set GITHUB_TOKEN; never uses --token or LOREDESK_TOKEN)",
@@ -451,8 +453,11 @@ function waitForShutdown(signal?: AbortSignal, watchStdin = false): Promise<void
   });
 }
 
-function parseOnExisting(raw: string | undefined): ImportExistingStrategy {
-  if (raw === undefined) return "skip";
+function parseOnExisting(
+  raw: string | undefined,
+  defaultStrategy: ImportExistingStrategy = "skip",
+): ImportExistingStrategy {
+  if (raw === undefined) return defaultStrategy;
   if (raw === "skip" || raw === "update" || raw === "error") return raw;
   throw new Error(`Invalid --on-existing value: '${raw}' (expected skip, update, or error)`);
 }
@@ -1793,14 +1798,14 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       }
 
       case "import": {
-        const from = flags.from ?? "okf";
-        const sourcePath = positionals[0] ?? (from === "agents-md" ? "." : undefined);
+        const sourcePath = positionals[0] ?? (flags.from === "agents-md" ? "." : undefined);
         if (!sourcePath) {
           throw new Error(
-            "Usage: loredesk import <path> [--from okf|markdown|agents-md|obsidian|notion|confluence|github] [--prefix <path>] [--state open|closed|all] [--dry-run]",
+            "Usage: loredesk import <path> [--from okf|markdown|agents-md|obsidian|notion|confluence|github] [--on-existing update|skip|error] [--prefix <path>] [--state open|closed|all] [--dry-run] (auto-detects source format when --from is omitted)",
           );
         }
-        const onExisting = parseOnExisting(flags.onExisting);
+        const from = flags.from ?? (await detectImportSource(sourcePath));
+        const onExisting = parseOnExisting(flags.onExisting, "update");
         const env = io.env ?? process.env;
         const formatImportOutput = (
           result: ImportResult & { skipped_sources?: { path: string; reason: string }[] },
@@ -1831,7 +1836,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           } else {
             const changeText = result.change ? ` (${result.change})` : "";
             io.stdout(
-              `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
+              `Imported ${result.concepts.length} concept(s) (${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged, ${result.skipped.length} skipped${sectionText})${changeText}.\n`,
             );
           }
           for (const item of result.skipped_sources ?? []) {
@@ -1897,7 +1902,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           );
         }
         assertDbPathUsable(config.dbPath, { allowMissingParent: false });
-        const onExisting = parseOnExisting(flags.onExisting);
+        const onExisting = parseOnExisting(flags.onExisting, "skip");
         const env = io.env ?? process.env;
 
         const resolved = await resolveCloneSource(source, {

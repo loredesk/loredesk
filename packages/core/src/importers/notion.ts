@@ -32,11 +32,18 @@ function isWhitespaceChar(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
 }
 
+function isNotionSeparatorChar(ch: string | undefined): boolean {
+  return isWhitespaceChar(ch) || ch === "_" || ch === "-";
+}
+
 function isHexCharCode(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
 }
 
-/** Strips Notion's trailing ` <32-hex>` identifier from a file or folder name in O(1) time. */
+/**
+ * Strips Notion's trailing 32-char hex identifier preceded by whitespace, `_`, or `-`
+ * from a file or folder name without regex (never strips bare 32-hex names).
+ */
 export function stripNotionIdSuffix(name: string): { clean: string; notionId?: string } {
   if (name.length >= 34) {
     const hexStart = name.length - 32;
@@ -47,9 +54,9 @@ export function stripNotionIdSuffix(name: string): { clean: string; notionId?: s
         break;
       }
     }
-    if (allHex && isWhitespaceChar(name[hexStart - 1])) {
+    if (allHex && isNotionSeparatorChar(name[hexStart - 1])) {
       let sepStart = hexStart - 1;
-      while (sepStart > 0 && isWhitespaceChar(name[sepStart - 1])) sepStart--;
+      while (sepStart > 0 && isNotionSeparatorChar(name[sepStart - 1])) sepStart--;
       const prefix = name.slice(0, sepStart).trim();
       const notionId = name.slice(hexStart).toLowerCase();
       if (prefix !== "") {
