@@ -609,3 +609,123 @@ export function IconArrowUp({ size = 14, class: cls }: IconProps) {
     </svg>
   );
 }
+
+export function IconKey({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <circle cx="5.5" cy="8" r="3" />
+      <path d="M8.5 8h5.5M11.8 8v2.2M14 8v1.6" />
+    </svg>
+  );
+}
+
+export function IconEye({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" />
+      <circle cx="8" cy="8" r="1.8" />
+    </svg>
+  );
+}
+
+export function IconEyeOff({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M2.2 2.2l11.6 11.6" />
+      <path d="M6.4 4.2A6.5 6.5 0 0 1 8 4c3.8 0 6.2 4 6.2 4a11 11 0 0 1-2.1 2.5" />
+      <path d="M4.1 5.6A11 11 0 0 0 1.8 8s2.4 4 6.2 4c.9 0 1.7-.2 2.4-.5" />
+    </svg>
+  );
+}
+
+export function IconBolt({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M9 1.8L3.4 9h4.2L7 14.2 12.6 7H8.4L9 1.8Z" />
+    </svg>
+  );
+}
+
+export const IconZap = IconBolt;
+
+export function IconChevronDown({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M4.2 6.2L8 10l3.8-3.8" />
+    </svg>
+  );
+}
+
+export function IconChevronRight({ size = 16, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.4"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M6.2 4.2L10 8l-3.8 3.8" />
+    </svg>
+  );
+}

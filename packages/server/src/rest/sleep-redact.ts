@@ -19,7 +19,7 @@ export interface SleepRunnerResult {
 }
 
 export interface SleepRunner {
-  isConfigured(): boolean;
+  isConfigured(): boolean | Promise<boolean>;
   run(ctx: SleepRunnerContext): Promise<SleepRunnerResult>;
 }
 
@@ -102,6 +102,7 @@ function extractUrlSecrets(target: Set<string>, rawUrl: string | undefined): voi
  */
 export function collectServerSleepSecrets(
   env: Record<string, string | undefined> = typeof process !== "undefined" ? process.env : {},
+  extraSecrets: readonly string[] = [],
 ): string[] {
   const secrets = new Set<string>();
   const directVars = [
@@ -111,6 +112,9 @@ export function collectServerSleepSecrets(
     "XAI_API_KEY",
     "LOREDESK_LLM_API_KEY",
     "LOREDESK_SLEEP_API_KEY",
+    "LOREDESK_EMBEDDING_API_KEY",
+    "LOREDESK_EMBEDDINGS_API_KEY",
+    "LOREDESK_VAULT_KEY",
     "LOREDESK_TOKEN",
     "LOREDESK_ADMIN_TOKEN",
     "GITHUB_TOKEN",
@@ -122,11 +126,17 @@ export function collectServerSleepSecrets(
   const urlVars = [
     "LOREDESK_SLEEP_BASE_URL",
     "LOREDESK_LLM_BASE_URL",
+    "LOREDESK_EMBEDDING_BASE_URL",
     "LOREDESK_URL",
     "OLLAMA_HOST",
   ];
   for (const name of urlVars) {
     extractUrlSecrets(secrets, env[name]);
+  }
+
+  for (const secret of extraSecrets) {
+    addSecret(secrets, secret, 3);
+    extractUrlSecrets(secrets, secret);
   }
 
   return [...secrets].sort((a, b) => b.length - a.length);

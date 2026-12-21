@@ -31,6 +31,7 @@ export const ERROR_CODES = [
   "INVALID_SCHEDULE",
   "CYCLE_DETECTED",
   "NOT_READY",
+  "VAULT_ERROR",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

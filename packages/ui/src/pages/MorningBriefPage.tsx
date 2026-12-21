@@ -1,17 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { IconMoon } from "../components/Icons.js";
+import {
+  IconBolt,
+  IconChevronDown,
+  IconChevronRight,
+  IconLock,
+  IconMoon,
+} from "../components/Icons.js";
 import { Link } from "../components/Link.js";
+import { SleepLlmForm } from "../components/SleepLlmForm.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
-import { type ApiClient, formatApiError } from "../lib/api.js";
+import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
 import { copyTextToClipboard } from "../lib/onboarding.js";
 import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
 import type {
   SleepBriefOutput,
+  SleepProviderPreset,
   SleepReviewProposal,
   SleepReviewProposalKind,
+  VaultSleepLlmCredential,
+  VaultStatus,
 } from "../lib/types.js";
+import {
+  buildSleepCliExportCommand,
+  findSleepLlmCredential,
+  formatAutoSleepLabel,
+  formatEnvOverridePill,
+  formatProviderDisplayName,
+  formatSleepVaultPill,
+} from "../lib/vault.js";
 
 export interface MorningBriefPageProps {
   api: ApiClient;
@@ -51,10 +69,7 @@ const FILTER_LABELS: Record<BriefFilterKey, string> = {
   archive: "Archive",
 };
 
-const SETUP_STEP_1_CMD =
-  'export LOREDESK_SLEEP_BASE_URL="http://localhost:11434/v1"\nexport LOREDESK_SLEEP_MODEL="llama3.1"';
 const SETUP_STEP_2_CMD = "npx loredesk sleep run";
-const SLEEP_DOCS_URL = "https://github.com/loredesk/loredesk/blob/main/docs/spec.md#sleep-mode";
 
 /** Resolves which of the 3 Morning Brief states to display. */
 export function resolveBriefViewState(brief: SleepBriefOutput): BriefViewState {
@@ -145,6 +160,20 @@ export function MorningBriefPage({
   const [runningSleep, setRunningSleep] = useState(false);
   const [toast, setToast] = useState<BriefToastState | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [sleepCred, setSleepCred] = useState<VaultSleepLlmCredential | null>(null);
+  const [vaultAllowed, setVaultAllowed] = useState(false);
+  const [configureOpen, setConfigureOpen] = useState(false);
+  const [cliExpanded, setCliExpanded] = useState(false);
+  const [cliDraft, setCliDraft] = useState<{
+    provider: SleepProviderPreset;
+    baseUrl: string;
+    model: string;
+  }>({
+    provider: "ollama",
+    baseUrl: "http://localhost:11434/v1",
+    model: "llama3.1",
+  });
 
   const initialExpandDoneRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -154,6 +183,30 @@ export function MorningBriefPage({
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
     };
   }, []);
+
+  const loadVaultState = useCallback(async () => {
+    if (readOnly) {
+      setVaultAllowed(false);
+      setVaultStatus(null);
+      setSleepCred(null);
+      return;
+    }
+    try {
+      const [status, creds] = await Promise.all([api.getVaultStatus(), api.getVaultCredentials()]);
+      setVaultStatus(status);
+      setSleepCred(findSleepLlmCredential(creds));
+      setVaultAllowed(true);
+    } catch (err: unknown) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setVaultAllowed(false);
+        setVaultStatus(null);
+        setSleepCred(null);
+        return;
+      }
+      // Keep UI usable even if vault endpoint is unavailable
+      setVaultAllowed(false);
+    }
+  }, [api, readOnly]);
 
   const loadBrief = useCallback(
     async (opts: { silent?: boolean } = {}) => {
@@ -185,8 +238,8 @@ export function MorningBriefPage({
       return;
     }
     initialExpandDoneRef.current = false;
-    void loadBrief();
-  }, [loadBrief, readOnly]);
+    void Promise.all([loadBrief(), loadVaultState()]);
+  }, [loadBrief, loadVaultState, readOnly]);
 
   const pendingProposals = brief?.proposals ?? [];
   const visibleProposals = useMemo(
@@ -366,6 +419,30 @@ export function MorningBriefPage({
     }, 1400);
   }, []);
 
+  const handleVaultSaved = useCallback(
+    async (updated: VaultSleepLlmCredential) => {
+      setSleepCred(updated);
+      setConfigureOpen(false);
+      setToast({
+        message: "Sleep Mode configuration saved to local vault",
+        revertProposalIds: [],
+      });
+      await Promise.all([loadBrief({ silent: true }), loadVaultState()]);
+      onProposalsChanged?.();
+    },
+    [loadBrief, loadVaultState, onProposalsChanged],
+  );
+
+  const handleVaultRemoved = useCallback(async () => {
+    setConfigureOpen(false);
+    setToast({
+      message: "Removed Sleep Mode LLM from local vault",
+      revertProposalIds: [],
+    });
+    await Promise.all([loadBrief({ silent: true }), loadVaultState()]);
+    onProposalsChanged?.();
+  }, [loadBrief, loadVaultState, onProposalsChanged]);
+
   // Keyboard shortcuts on /sleep: j / k / a / r / e / Space (ignored when typing in inputs).
   useEffect(() => {
     if (readOnly) return;
@@ -494,6 +571,23 @@ export function MorningBriefPage({
     ? formatRelativeTimeLong(lastRun.ended_at ?? lastRun.started_at)
     : null;
 
+  const isConfiguredView = brief !== null && (viewState === "clean" || viewState === "pending");
+  const cliExportCmd = buildSleepCliExportCommand(
+    cliDraft.provider,
+    cliDraft.baseUrl,
+    cliDraft.model,
+  );
+  const configuredSummaryParts: string[] = [];
+  if (sleepCred?.provider) {
+    const providerLabel = formatProviderDisplayName(sleepCred.provider);
+    configuredSummaryParts.push(
+      sleepCred.model ? `${providerLabel} (${sleepCred.model})` : providerLabel,
+    );
+  }
+  if (sleepCred?.auto_sleep_interval && sleepCred.auto_sleep_interval !== "manual") {
+    configuredSummaryParts.push(`Auto: ${formatAutoSleepLabel(sleepCred.auto_sleep_interval)}`);
+  }
+
   return (
     <div class="page-body-flush">
       <TopBar
@@ -528,6 +622,81 @@ export function MorningBriefPage({
               </button>
             )}
           </div>
+        )}
+
+        {isConfiguredView && vaultAllowed && (
+          <>
+            <section
+              class="vault-brief-bar"
+              aria-label="Sleep Mode configuration status"
+              data-testid="vault-brief-bar"
+            >
+              <div class="vault-brief-bar-meta">
+                <div class="vault-brief-bar-line">
+                  <span class="vault-dot vault-dot-ok" aria-hidden="true" />
+                  <span>
+                    Sleep Mode
+                    {configuredSummaryParts.length > 0
+                      ? ` · ${configuredSummaryParts.join(" · ")}`
+                      : ""}
+                  </span>
+                </div>
+                <div class="vault-brief-bar-pills">
+                  {sleepCred?.env_override.active ? (
+                    <span class="vault-pill vault-pill-warn" data-testid="vault-env-override-pill">
+                      <IconBolt size={13} />
+                      <span>{formatEnvOverridePill(sleepCred.env_override.vars)}</span>
+                    </span>
+                  ) : sleepCred?.stored_in_vault ? (
+                    <span class="vault-pill vault-pill-success" data-testid="vault-stored-pill">
+                      <IconLock size={13} />
+                      <span>{formatSleepVaultPill(sleepCred, vaultStatus)}</span>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <div class="vault-actions-row">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-sm"
+                  disabled={runningSleep}
+                  onClick={() => void handleRunSleep()}
+                  data-testid="vault-bar-run-sleep-btn"
+                >
+                  {runningSleep ? "Running sleep…" : "Run sleep pass now"}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  aria-expanded={configureOpen}
+                  onClick={() => setConfigureOpen((prev) => !prev)}
+                  data-testid="vault-bar-configure-btn"
+                >
+                  {configureOpen ? "Hide config" : "Configure"}
+                </button>
+              </div>
+            </section>
+
+            {configureOpen && (
+              <section
+                class="brief-state-card vault-inline-config-card"
+                aria-label="Configure Sleep Mode LLM"
+                data-testid="vault-inline-config-panel"
+              >
+                <SleepLlmForm
+                  api={api}
+                  credential={sleepCred}
+                  vaultStatus={vaultStatus}
+                  mode="edit"
+                  onSaved={handleVaultSaved}
+                  onRemoved={handleVaultRemoved}
+                  onCancel={() => setConfigureOpen(false)}
+                  showSettingsLink
+                  showRemoveControl
+                />
+              </section>
+            )}
+          </>
         )}
 
         {brief && viewState === "pending" && (
@@ -889,78 +1058,71 @@ export function MorningBriefPage({
               <div>
                 <h1 class="brief-state-title">Sleep Mode isn&apos;t configured yet</h1>
                 <p class="brief-state-desc">
-                  Sleep Mode runs locally to detect duplicate concepts, conflicting decisions,
-                  valuable scratchpad notes, and stale pages. Every change lands here as a proposal
-                  — human-verified facts are never overwritten without your approval.
+                  Runs locally to detect duplicate concepts, conflicting decisions, scratchpad
+                  notes, and stale pages. Every change lands here as a proposal — human-verified
+                  facts are never overwritten automatically.
                 </p>
               </div>
             </div>
 
-            <div class="brief-setup-steps">
-              <div class="brief-setup-step">
-                <div class="brief-setup-step-label">
-                  <span class="brief-step-num">1</span> Configure a local or OpenAI-compatible LLM
-                  provider
-                </div>
-                <div class="brief-code-row">
-                  <pre>{SETUP_STEP_1_CMD}</pre>
-                  <button
-                    type="button"
-                    class="brief-copy-btn"
-                    onClick={() => void handleCopy("step-1", SETUP_STEP_1_CMD)}
-                    data-testid="brief-copy-step-1"
-                  >
-                    {copiedKey === "step-1" ? "Copied" : "Copy"}
-                  </button>
-                </div>
-                <p class="brief-setup-hint">
-                  User-provided keys only. Works offline with Ollama, or set{" "}
-                  <code class="mono">OPENAI_API_KEY</code> /{" "}
-                  <code class="mono">ANTHROPIC_API_KEY</code> for hosted endpoints.
-                </p>
-              </div>
+            {vaultAllowed && (
+              <SleepLlmForm
+                api={api}
+                credential={sleepCred}
+                vaultStatus={vaultStatus}
+                mode="setup"
+                onSaved={handleVaultSaved}
+                onDraftChange={setCliDraft}
+                showRunDisabled
+              />
+            )}
 
-              <div class="brief-setup-step">
-                <div class="brief-setup-step-label">
-                  <span class="brief-step-num">2</span> Run your first local sleep pass
-                </div>
-                <div class="brief-code-row">
-                  <pre>{SETUP_STEP_2_CMD}</pre>
-                  <button
-                    type="button"
-                    class="brief-copy-btn"
-                    onClick={() => void handleCopy("step-2", SETUP_STEP_2_CMD)}
-                    data-testid="brief-copy-step-2"
-                  >
-                    {copiedKey === "step-2" ? "Copied" : "Copy"}
-                  </button>
-                </div>
-                <p class="brief-setup-hint">
-                  Or schedule automatically when starting the desk:{" "}
-                  <code class="mono">loredesk serve --sleep-every 24h</code>
-                </p>
-              </div>
-            </div>
-
-            <div class="brief-state-actions">
+            <div class="vault-cli-disclosure">
               <button
                 type="button"
-                class="btn btn-primary"
-                disabled={loading}
-                onClick={() => void loadBrief()}
-                data-testid="brief-check-status-btn"
+                class="vault-disclosure-trigger"
+                aria-expanded={cliExpanded || !vaultAllowed}
+                onClick={() => setCliExpanded((prev) => !prev)}
+                data-testid="brief-cli-disclosure-toggle"
               >
-                Check sleeper status
+                {cliExpanded || !vaultAllowed ? (
+                  <IconChevronDown size={15} />
+                ) : (
+                  <IconChevronRight size={15} />
+                )}
+                <span>Prefer CLI / env vars?</span>
               </button>
-              <a
-                href={SLEEP_DOCS_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn"
-                data-testid="brief-read-docs-link"
-              >
-                Read Sleep Mode docs
-              </a>
+
+              {(cliExpanded || !vaultAllowed) && (
+                <div class="vault-cli-disclosure-body" data-testid="brief-cli-disclosure-body">
+                  <p class="vault-field-hint">
+                    Works offline with Ollama or hosted API keys via shell environment variables
+                    (CLI env vars always take precedence over the local vault).
+                  </p>
+                  <div class="vault-code-row">
+                    <pre class="code-pre">{cliExportCmd}</pre>
+                    <button
+                      type="button"
+                      class="vault-copy-code-btn"
+                      onClick={() => void handleCopy("step-1", cliExportCmd)}
+                      data-testid="brief-copy-step-1"
+                    >
+                      {copiedKey === "step-1" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                  <div class="vault-code-row">
+                    <pre class="code-pre">{SETUP_STEP_2_CMD}</pre>
+                    <button
+                      type="button"
+                      class="vault-copy-code-btn"
+                      onClick={() => void handleCopy("step-2", SETUP_STEP_2_CMD)}
+                      data-testid="brief-copy-step-2"
+                    >
+                      {copiedKey === "step-2" ? "Copied" : "Copy"}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </section>
         )}

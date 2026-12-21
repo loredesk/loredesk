@@ -10,6 +10,7 @@ import {
   type Desk,
   type EmbeddingProvider,
   hasReadRestrictions,
+  LocalVaultStore,
   openDesk,
   parseActorId,
   type SleepConfig,
@@ -91,6 +92,12 @@ export interface StartNodeServerOptions {
   stderr?: (text: string) => void;
   /** Optional local sleep runner callback for POST /api/v1/sleep/run. */
   sleepRunner?: SleepRunner;
+  /** Optional encrypted local credentials vault instance. */
+  vault?: LocalVaultStore;
+  /** Optional path to the encrypted local vault file (defaults to LOREDESK_VAULT_PATH or ~/.loredesk/vault.enc). */
+  vaultPath?: string;
+  /** Optional injectable fetch implementation for /api/v1/sleep/test and vault credential test endpoints. */
+  sleepTestFetch?: typeof globalThis.fetch;
   /**
    * Enable local Web UI self-upgrade endpoints (`GET /api/system/update`, `POST /api/system/upgrade`).
    * Defaults to `authMode === "local"` (never enabled in `public-read` or non-loopback `token` mode unless explicitly opted in).
@@ -261,12 +268,22 @@ export async function startNodeServer(
         })
       : undefined);
 
+  const vault =
+    options.vault ??
+    new LocalVaultStore({
+      ...(options.vaultPath !== undefined ? { vaultPath: options.vaultPath } : {}),
+      env,
+      clock: desk.clock,
+    });
+
   const app = createApp({
     desk,
     dbPath,
     authMode,
     version: MCP_SERVER_VERSION,
     allowSelfUpgrade,
+    vault,
+    ...(options.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
     ...(systemUpdate !== undefined ? { systemUpdate } : {}),
     ...(options.defaultActor !== undefined ? { defaultActor: options.defaultActor } : {}),
     ...(options.publicRateLimit !== undefined ? { publicRateLimit: options.publicRateLimit } : {}),

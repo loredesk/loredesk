@@ -21,6 +21,7 @@ import {
   importFrom,
   isActorRole,
   isLoredeskError,
+  LocalVaultStore,
   LoredeskError,
   openDesk,
   parseActorId,
@@ -705,24 +706,55 @@ function createCliSleepRunner(
   env: Record<string, string | undefined>,
   maxOps: number | undefined,
   customFetch: typeof globalThis.fetch | undefined,
+  vault?: LocalVaultStore,
 ): SleepRunner {
-  const providerOptions = {
-    provider: env.LOREDESK_SLEEP_PROVIDER,
-    model: env.LOREDESK_SLEEP_MODEL,
-    baseUrl: env.LOREDESK_SLEEP_BASE_URL,
-    apiKey: env.LOREDESK_SLEEP_API_KEY,
+  const resolveDynamic = async () => {
+    let vaultSleep: Awaited<ReturnType<LocalVaultStore["resolveSleepConfig"]>> = null;
+    let vaultSecrets: string[] = [];
+    if (vault !== undefined) {
+      try {
+        vaultSleep = await vault.resolveSleepConfig(env);
+        vaultSecrets = await vault.collectVaultSecrets(env);
+      } catch {
+        vaultSleep = null;
+      }
+    }
+
+    const providerOptions =
+      vaultSleep !== null
+        ? {
+            provider: vaultSleep.provider === "custom" ? "openai-compatible" : vaultSleep.provider,
+            model: vaultSleep.model,
+            baseUrl: vaultSleep.baseUrl,
+            ...(vaultSleep.apiKey !== undefined ? { apiKey: vaultSleep.apiKey } : {}),
+          }
+        : {
+            provider: env.LOREDESK_SLEEP_PROVIDER,
+            model: env.LOREDESK_SLEEP_MODEL,
+            baseUrl: env.LOREDESK_SLEEP_BASE_URL,
+            apiKey: env.LOREDESK_SLEEP_API_KEY,
+          };
+
+    const extraSecrets = [
+      ...new Set([
+        ...collectSleeperSecrets(
+          {
+            apiKey: providerOptions.apiKey,
+            baseUrl: providerOptions.baseUrl,
+          },
+          env,
+        ),
+        ...vaultSecrets,
+      ]),
+    ].sort((a, b) => b.length - a.length);
+
+    return { providerOptions, extraSecrets };
   };
-  const extraSecrets = collectSleeperSecrets(
-    {
-      apiKey: providerOptions.apiKey,
-      baseUrl: providerOptions.baseUrl,
-    },
-    env,
-  );
 
   return {
-    isConfigured(): boolean {
+    async isConfigured(): Promise<boolean> {
       try {
+        const { providerOptions } = await resolveDynamic();
         resolveProviderConfig(providerOptions, env);
         return true;
       } catch {
@@ -730,6 +762,7 @@ function createCliSleepRunner(
       }
     },
     async run(ctx) {
+      const { providerOptions, extraSecrets } = await resolveDynamic();
       try {
         resolveProviderConfig(providerOptions, env);
       } catch (err) {
@@ -781,8 +814,9 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
   const dbPath = config.dbPath === ":memory:" ? ":memory:" : resolve(config.dbPath);
   const firstRun = dbPath !== ":memory:" && !existsSync(dbPath);
   const env = io.env ?? process.env;
+  const vault = new LocalVaultStore({ env });
   const embeddingProvider = createEmbeddingProviderFromEnv(env);
-  const sleepRunner = createCliSleepRunner(env, config.sleep.maxOps, io.fetch);
+  const sleepRunner = createCliSleepRunner(env, config.sleep.maxOps, io.fetch, vault);
   const onRestart =
     io.onRestart ??
     (() => {
@@ -805,6 +839,7 @@ async function runServe(config: CliConfig, io: CliIo): Promise<number> {
     headless: config.headless,
     mcp: !config.noMcp,
     env,
+    vault,
     sleep: config.sleep,
     sleepRunner,
     stderr: io.stderr,

@@ -36,6 +36,7 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   INVALID_SCHEDULE: 400,
   CYCLE_DETECTED: 409,
   NOT_READY: 409,
+  VAULT_ERROR: 500,
 };
 
 /** Wire error format used by both MCP tool errors and REST error responses. */
