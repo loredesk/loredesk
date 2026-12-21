@@ -70,16 +70,34 @@ Then just talk to your agent:
 
 > "Read what we know about our pricing, draft a quote for ACME, and ask Patryk to approve the discount."
 
-Bring existing knowledge, or start from a template:
+Bring existing knowledge, start from a curated template, or clone a public desk or GitHub OKF repo in one command:
 
 ```bash
-npx loredesk import ./my-okf-bundle     # any OKF bundle or folder of .md files
-npx loredesk export ./bundle            # back to a clean OKF bundle, any time
+npx loredesk import ./my-okf-bundle          # any OKF bundle or folder of .md files
+npx loredesk export ./bundle                 # back to a clean OKF bundle, any time
 
-npx loredesk init --template personal   # life OS for your personal agents
-npx loredesk init --template dev        # projects, epics, stories, tasks for coding agents
-npx loredesk init --template business   # small company: offer, clients, processes, decisions
+npx loredesk init --list-templates           # preview all starter desk templates
+npx loredesk init --template saas-engineering
+npx loredesk clone https://desk.example.com  # clone a public desk with provenance
+npx loredesk clone github:loredesk/loredesk/templates/saas-engineering
 ```
+
+## Starter Desk Templates
+
+Every template is a valid OKF v0.1 bundle with realistic concepts, section descriptions for `orient()`, a project, sample tasks, suggested actors, and recommended flags (see [docs/templates.md](docs/templates.md) for full previews):
+
+| Template | Best for | Task kinds | Command |
+|---|---|---|---|
+| `saas-engineering` | Multi-agent SaaS engineering teams (agent rules, ADRs, rollout gates, CTO approval) | `epic` → `story` → `task` | `npx loredesk init --template saas-engineering` |
+| `solo-founder` | Solo founders delegating to builder, growth & ops agents with founder gates | `bet` → `milestone` → `task` | `npx loredesk init --template solo-founder` |
+| `product-research` | Evidence-driven product discovery, interview synthesis & PRDs | `initiative` → `question` → `task` | `npx loredesk init --template product-research` |
+| `dev` | Software engineering repos with coding conventions, ADRs & branch/PR refs | `epic` → `story` → `task` | `npx loredesk init --template dev` |
+| `business` | Small companies: offer, clients, processes, decisions & ask-a-human approvals | `project` → `task` | `npx loredesk init --template business` |
+| `personal` | Personal life OS with recurring bills, home/health notes & ACL examples | `area` → `goal` → `todo` | `npx loredesk init --template personal` |
+| `research` | Academic/technical literature reviews, hypotheses & DOI-cited sources | `project` → `question` → `task` | `npx loredesk init --template research` |
+| `maintainer` | Open-source maintainers: triage rules, PR checklists & release runbooks | `milestone` → `issue` → `task` | `npx loredesk init --template maintainer` |
+| `sales` | Outbound sales pipelines: ICP, qualification, playbooks & deal steps | `pipeline` → `deal` → `step` | `npx loredesk init --template sales` |
+| `support` | Customer support queues: policies, SLAs, playbooks & refund escalations | `queue` → `ticket` | `npx loredesk init --template support` |
 
 ## Install in your agent
 

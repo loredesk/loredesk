@@ -11,10 +11,8 @@ import {
   ANONYMOUS_ACL_ACTOR,
   createEmbeddingProviderFromEnv,
   DEFAULT_CONCEPT_TYPE,
-  DEFAULT_MAX_ARCHIVE_BYTES,
   detectWebhookChannel,
   exportBundle,
-  extractTarGz,
   hashActorToken,
   type ImportExistingStrategy,
   type ImportResult,
@@ -40,6 +38,7 @@ import {
   validateConceptId,
   validateDeskTimezone,
   type WebhookChannel,
+  type WebhookDnsLookup,
   type WebhookFilterMode,
   type WebhookKind,
   type WriteInput,
@@ -74,6 +73,7 @@ import {
   startSleeperLoop,
 } from "loredesk-sleeper";
 import { type CliConfig, type ParsedCli, parseCliArgs } from "./args.js";
+import { normalizeCloneBundleUrl, resolveCloneSource } from "./clone.js";
 import {
   buildLocalConnectOutput,
   buildRemoteConnectOutput,
@@ -111,10 +111,15 @@ import {
 import {
   buildInitNextCommands,
   formatInitText,
+  formatTemplateListText,
   type InitOutput,
   listAvailableTemplates,
+  loadAllTemplates,
   loadTemplate,
+  toTemplateListItem,
 } from "./templates.js";
+
+export { normalizeCloneBundleUrl };
 
 export const CLI_VERSION = "0.6.0";
 
@@ -128,6 +133,8 @@ export interface CliIo {
   signal?: AbortSignal;
   /** Optional custom fetch implementation (for tests). */
   fetch?: typeof globalThis.fetch;
+  /** Optional custom DNS lookup implementation for SSRF validation in `clone` (for tests). */
+  dnsLookup?: WebhookDnsLookup;
   /** Optional custom execFile implementation for `upgrade` (for tests). */
   execFile?: ExecFileLike;
   /** Optional custom restart hook for `serve` self-upgrade (for tests). */
@@ -146,8 +153,11 @@ const FALLBACK_TEMPLATES = [
   "dev",
   "maintainer",
   "personal",
+  "product-research",
   "research",
+  "saas-engineering",
   "sales",
+  "solo-founder",
   "support",
 ] as const;
 
@@ -167,7 +177,7 @@ export function formatHelp(): string {
     "Loredesk — shared brain and task desk for AI agents and humans.",
     "",
     "Usage:",
-    `  loredesk init [--template <name>]  Create a new desk (templates: ${templates.join(", ")})`,
+    `  loredesk init [--template <name> | --list-templates]  Create a new desk or list templates (${templates.join(", ")})`,
     "  loredesk                      Serve REST API + MCP HTTP (default port 4747, ./lore.db)",
     "  loredesk connect              Auto-detect and configure local AI clients (--client, --status, --dry-run, --rule, --url)",
     "  loredesk connect <actor>      Print client setup snippets (or pass --print [<actor>]; --url for token auth, --role sleeper)",
@@ -177,7 +187,7 @@ export function formatHelp(): string {
     "  loredesk upgrade [<version>]  Upgrade global Loredesk install (or print manual command for npx/docker/source)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
     "  loredesk import [<path>]      Import OKF, --from markdown|agents-md|obsidian|notion|confluence|github (--prefix, --state, --dry-run)",
-    "  loredesk clone <source>       Clone a public desk URL, local .tar.gz/.tgz archive, or OKF bundle directory",
+    "  loredesk clone <source>       Clone a public desk URL, GitHub repo (github:owner/repo[@ref][/subpath]), archive, or dir [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
     "  loredesk embed [--force]      Reindex optional vector embeddings (--force, --limit, --db, --json)",
@@ -248,6 +258,9 @@ export function formatHelp(): string {
     "  --tags <t1,t2,...>            Comma-separated tags for `write`",
     "  --status <status>             Concept status for `write` (draft | published | archived); boolean switch on `sleep` and `connect`",
     `  --template <name>             Starter template for \`init\` (${templates.join(" | ")})`,
+    "  --list-templates              List all available starter templates for `init` without creating a database",
+    "  --allow-private               Allow loopback/private HTTP(S) targets for `clone` (LOREDESK_CLONE_ALLOW_PRIVATE=1; metadata/link-local stay blocked)",
+    "  --force                       Allow `clone` into a non-empty desk (or force `embed` reindex)",
     "  --from <source>               Import source format: okf (default) | markdown | agents-md | obsidian | notion | confluence | github",
     "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
     "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
@@ -273,6 +286,7 @@ export function formatHelp(): string {
     "  LOREDESK_ADMIN_TOKEN              Idempotently bootstrap a human:* admin Bearer token at server start (>= 16 chars; stored hashed, never logged)",
     "  LOREDESK_BOOTSTRAP_ACTOR          Admin actor id for LOREDESK_ADMIN_TOKEN bootstrap (default human:admin)",
     "  LOREDESK_WEBHOOK_ALLOW_PRIVATE=1  Permit loopback/private webhook targets (default off; link-local/metadata stay blocked)",
+    "  LOREDESK_CLONE_ALLOW_PRIVATE=1    Permit loopback/private HTTP(S) targets for `clone` (default off; link-local/metadata stay blocked)",
     "  LOREDESK_NOTIFY_SLACK_URL         Auto-register a blocking_human Slack incoming webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_DISCORD_URL       Auto-register a blocking_human Discord webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_WEBHOOK_URL       Auto-register a blocking_human generic webhook on server start (never logged)",
@@ -422,123 +436,6 @@ function waitForShutdown(signal?: AbortSignal, watchStdin = false): Promise<void
       process.stdin.on("close", finish);
     }
   });
-}
-
-const CLONE_FETCH_TIMEOUT_MS = 30_000;
-const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
-
-/**
- * Validates and normalizes a remote `loredesk clone` URL to its public OKF `.tar.gz` bundle URL.
- * Strictly requires `http:` or `https:` without embedded credentials.
- * Direct `.tar.gz` / `.tgz` URLs are kept as-is; base desk URLs strip trailing `/p` or `/p/`
- * and slashes, reject query/fragment strings, and append `/p/bundle.tar.gz`.
- */
-export function normalizeCloneBundleUrl(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === "") {
-    throw new Error("Invalid clone URL: URL must not be empty");
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new Error(`Invalid clone URL '${raw}': expected an http:// or https:// URL`);
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Invalid clone URL '${raw}': protocol must be http: or https:`);
-  }
-  if (parsed.username !== "" || parsed.password !== "") {
-    throw new Error(`Invalid clone URL '${raw}': URL must not include credentials`);
-  }
-
-  const lowerPath = parsed.pathname.toLowerCase();
-  if (lowerPath.endsWith(".tar.gz") || lowerPath.endsWith(".tgz")) {
-    return parsed.toString();
-  }
-
-  if (
-    trimmed.includes("?") ||
-    trimmed.includes("#") ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
-  ) {
-    throw new Error(
-      `Invalid clone URL '${raw}': base desk URL must not include a query string or fragment`,
-    );
-  }
-
-  let pathname = parsed.pathname.replace(/\/+$/, "");
-  if (pathname === "/p") {
-    pathname = "";
-  } else if (pathname.endsWith("/p")) {
-    pathname = pathname.slice(0, -"/p".length).replace(/\/+$/, "");
-  }
-  return `${parsed.origin}${pathname}/p/bundle.tar.gz`;
-}
-
-async function fetchBoundedBytes(url: string, maxBytes: number): Promise<Uint8Array> {
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      headers: { accept: "application/gzip, application/octet-stream" },
-      signal: AbortSignal.timeout(CLONE_FETCH_TIMEOUT_MS),
-    });
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to fetch bundle from '${url}': ${reason}`);
-  }
-
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(`Failed to fetch bundle from '${url}': HTTP ${response.status}`);
-  }
-
-  const contentLengthHeader = response.headers.get("content-length");
-  if (contentLengthHeader !== null && /^\d+$/.test(contentLengthHeader.trim())) {
-    const declared = Number(contentLengthHeader.trim());
-    if (declared > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new LoredeskError(
-        "INVALID_INPUT",
-        `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
-      );
-    }
-  }
-
-  if (response.body === null) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > maxBytes) {
-      throw new LoredeskError(
-        "INVALID_INPUT",
-        `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
-      );
-    }
-    return bytes;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        throw new LoredeskError(
-          "INVALID_INPUT",
-          `Remote bundle '${url}' exceeds maximum size (${maxBytes} bytes)`,
-        );
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return Buffer.concat(chunks);
 }
 
 function parseOnExisting(raw: string | undefined): ImportExistingStrategy {
@@ -1648,8 +1545,22 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       case "init": {
         if (positionals.length > 0) {
           throw new Error(
-            "Usage: loredesk init [--template <name>] [--db <path>] [--as <actor>] [--json]",
+            "Usage: loredesk init [--template <name> | --list-templates] [--db <path>] [--as <actor>] [--json]",
           );
+        }
+        if (flags.listTemplates && flags.template !== undefined) {
+          throw new Error("Cannot combine --list-templates with --template.");
+        }
+        if (flags.listTemplates) {
+          const allTemplates = await loadAllTemplates();
+          if (flags.json) {
+            io.stdout(
+              `${JSON.stringify({ templates: allTemplates.map(toTemplateListItem) }, null, 2)}\n`,
+            );
+            return 0;
+          }
+          io.stdout(formatTemplateListText(allTemplates));
+          return 0;
         }
         if (config.dbPath === ":memory:") {
           throw new Error(
@@ -1887,72 +1798,42 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         const source = positionals[0];
         if (!source) {
           throw new Error(
-            "Usage: loredesk clone <url|archive.tar.gz|dir> [--db <path>] [--as <actor>] [--on-existing skip|update|error] [--json]",
+            "Usage: loredesk clone <source> [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]",
           );
         }
         assertDbPathUsable(config.dbPath, { allowMissingParent: false });
         const onExisting = parseOnExisting(flags.onExisting);
-        const isUrl = URL_SCHEME_RE.test(source.trim());
+        const env = io.env ?? process.env;
 
-        let result: ImportResult;
-        let resolvedSource = source;
+        const resolved = await resolveCloneSource(source, {
+          allowPrivate: flags.allowPrivate,
+          ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+          ...(io.dnsLookup !== undefined ? { lookup: io.dnsLookup } : {}),
+        });
 
-        if (isUrl) {
-          const bundleUrl = normalizeCloneBundleUrl(source);
-          resolvedSource = bundleUrl;
-          const archiveBytes = await fetchBoundedBytes(bundleUrl, DEFAULT_MAX_ARCHIVE_BYTES);
-          const files = extractTarGz(archiveBytes);
-          result = await (async () => {
-            let imported!: ImportResult;
-            await runWithDesk(config, async (desk) => {
-              imported = await importFiles(desk.changes, defaultActor, files, {
-                onExisting,
-                log: flags.log ?? `clone ${bundleUrl}`,
-              });
-            });
-            return imported;
-          })();
-        } else {
-          const info = tryStatSync(source);
-          if (!info) {
-            throw new Error(`Clone source not found: '${source}'`);
-          }
-          if (info.isDirectory()) {
-            result = await (async () => {
-              let imported!: ImportResult;
-              await runWithDesk(config, async (desk) => {
-                imported = await importBundle(desk.changes, defaultActor, {
-                  dir: source,
-                  onExisting,
-                  log: flags.log ?? `clone ${source}`,
-                });
-              });
-              return imported;
-            })();
-          } else if (info.isFile()) {
-            if (info.size > DEFAULT_MAX_ARCHIVE_BYTES) {
-              throw new LoredeskError(
-                "INVALID_INPUT",
-                `Archive '${source}' exceeds maximum size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+        let result!: ImportResult;
+        await runWithDesk(
+          config,
+          async (desk) => {
+            const countRow = await desk.storage.get<{ count: number | string }>(
+              "SELECT COUNT(*) AS count FROM concepts",
+            );
+            const existingCount = Number(countRow?.count ?? 0);
+            if (existingCount > 0 && !flags.force) {
+              throw new Error(
+                `Target desk is not empty (${existingCount} concept(s)). Pass --force to clone into a non-empty desk.`,
               );
             }
-            const archiveBytes = await readFile(source);
-            const files = extractTarGz(archiveBytes);
-            result = await (async () => {
-              let imported!: ImportResult;
-              await runWithDesk(config, async (desk) => {
-                imported = await importFiles(desk.changes, defaultActor, files, {
-                  onExisting,
-                  log: flags.log ?? `clone ${source}`,
-                });
-              });
-              return imported;
-            })();
-          } else {
-            throw new Error(`Unsupported clone source: '${source}'`);
-          }
-        }
+            result = await importFiles(desk.changes, defaultActor, resolved.files, {
+              onExisting,
+              log: flags.log ?? `clone ${resolved.resolvedSource}`,
+              provenance: resolved.provenance,
+            });
+          },
+          env,
+        );
 
+        const resolvedSource = resolved.resolvedSource;
         if (flags.json) {
           io.stdout(`${JSON.stringify({ source: resolvedSource, ...result }, null, 2)}\n`);
           return 0;

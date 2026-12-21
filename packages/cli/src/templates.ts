@@ -95,6 +95,65 @@ export async function loadTemplate(
   return { name, dir, manifest };
 }
 
+/** Loads and validates every available starter template sorted alphabetically by name. */
+export async function loadAllTemplates(
+  templatesRoot = resolveTemplatesDir(),
+): Promise<LoadedTemplate[]> {
+  const names = listAvailableTemplates(templatesRoot);
+  const loaded: LoadedTemplate[] = [];
+  for (const name of names) {
+    loaded.push(await loadTemplate(name, templatesRoot));
+  }
+  return loaded;
+}
+
+export interface TemplateListItem {
+  name: string;
+  title: string;
+  description: string;
+  project_kinds: string[];
+  suggested_actors: { id: string; name: string }[];
+  recommended_flags: TemplateRecommendedFlags;
+}
+
+export function toTemplateListItem(loaded: LoadedTemplate): TemplateListItem {
+  return {
+    name: loaded.manifest.name,
+    title: loaded.manifest.title,
+    description: loaded.manifest.description,
+    project_kinds: loaded.manifest.project_kinds,
+    suggested_actors: loaded.manifest.suggested_actors,
+    recommended_flags: loaded.manifest.recommended_flags,
+  };
+}
+
+export function formatTemplateListText(templates: readonly LoadedTemplate[]): string {
+  if (templates.length === 0) {
+    return "No starter templates found.\n";
+  }
+  const lines: string[] = ["Available starter templates:", ""];
+  for (const loaded of templates) {
+    const { manifest } = loaded;
+    const kinds = manifest.project_kinds.join(" -> ");
+    const actors = manifest.suggested_actors.map((a) => `${a.id} (${a.name})`).join(", ");
+    const flagArgs = formatRecommendedFlagArgs(manifest.recommended_flags);
+    lines.push(`  ${manifest.name} — ${manifest.title}`);
+    lines.push(`    ${manifest.description}`);
+    lines.push(`    Kinds:  ${kinds}`);
+    if (actors !== "") {
+      lines.push(`    Actors: ${actors}`);
+    }
+    if (flagArgs.length > 0) {
+      lines.push(`    Flags:  ${flagArgs.join(" ")}`);
+    }
+    lines.push("");
+  }
+  lines.push("Initialize a desk with:");
+  lines.push("  npx loredesk init --template <name>");
+  lines.push("");
+  return lines.join("\n");
+}
+
 function quoteShellArg(arg: string): string {
   if (/^[a-zA-Z0-9_./:@=-]+$/.test(arg)) return arg;
   return JSON.stringify(arg);

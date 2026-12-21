@@ -43,8 +43,11 @@ describe("template gallery generator", () => {
       "dev",
       "maintainer",
       "personal",
+      "product-research",
       "research",
+      "saas-engineering",
       "sales",
+      "solo-founder",
       "support",
     ]);
 

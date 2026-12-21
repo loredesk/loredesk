@@ -1,0 +1,29 @@
+{
+  "name": "saas-engineering",
+  "title": "SaaS Engineering Desk",
+  "description": "Multi-agent SaaS engineering desk with explicit agent operating rules, architecture overview, key ADRs, release guardrails, a Billing & Usage Metering v2 project, and an epic/story/task DAG with CTO approval.",
+  "project_kinds": ["epic", "story", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-se0001", "title": "Billing & Usage Metering v2" },
+    { "id": "tasks/t-se0002", "title": "Build idempotent usage metering pipeline" },
+    { "id": "tasks/t-se0003", "title": "Draft usage ledger schema and isolation review" },
+    { "id": "tasks/t-se0004", "title": "Implement batched usage event ingestion endpoint" },
+    {
+      "id": "tasks/t-se0005",
+      "title": "Verify rollout flags and publish Billing v2 release checklist"
+    },
+    {
+      "id": "tasks/t-se0006",
+      "title": "Approve Billing v2 metering schema and progressive rollout plan"
+    }
+  ],
+  "suggested_actors": [
+    { "id": "human:cto", "name": "CTO" },
+    { "id": "agent:architect", "name": "Architecture Agent" },
+    { "id": "agent:coder", "name": "Coding Agent" },
+    { "id": "agent:reviewer", "name": "Review Agent" }
+  ],
+  "recommended_flags": {
+    "agent_writes": "draft"
+  }
+}

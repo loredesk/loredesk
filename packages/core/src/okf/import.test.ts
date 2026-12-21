@@ -1,8 +1,10 @@
-import { resolve } from "node:path";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { SearchService } from "../search/search-service.js";
 import { createTestDesk, errorCode } from "../testing.js";
-import { importBundle, importFiles } from "./import.js";
+import { importBundle, importFiles, walkMarkdownFiles } from "./import.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
 const ACTOR = "human:patryk";
@@ -538,5 +540,103 @@ task:
 
     await desk.changes.close();
     await desk.storage.close();
+  });
+
+  it("attaches extra.provenance and keeps re-imports idempotent when only imported_at changes", async () => {
+    const desk = await createTestDesk();
+    const files = [
+      {
+        path: "guides/start.md",
+        content: "---\ntype: Guide\ntitle: Start Here\n---\n\nHello cloned world.\n",
+      },
+    ];
+
+    const first = await importFiles(desk.changes, ACTOR, files, {
+      provenance: {
+        source: "loredesk-clone",
+        keyPrefix: "https://desk.example.com/p/bundle.tar.gz",
+        sourceUrl: "https://desk.example.com/p/bundle.tar.gz",
+        sourcePath: "templates/starter",
+        importedAt: "2026-12-20T00:00:00.000Z",
+      },
+    });
+    expect(first.change).toBe("c-1");
+    expect(first.created).toBe(1);
+    expect(first.updated).toBe(0);
+    expect(first.unchanged).toBe(0);
+
+    const read1 = await desk.changes.read({ ids: ["guides/start"] });
+    const prov = read1.concepts[0]?.extra.provenance as Record<string, unknown> | undefined;
+    expect(prov).toBeDefined();
+    expect(prov?.source).toBe("loredesk-clone");
+    expect(prov?.source_key).toBe("https://desk.example.com/p/bundle.tar.gz#guides/start");
+    expect(prov?.source_url).toBe("https://desk.example.com/p/bundle.tar.gz");
+    expect(prov?.source_path).toBe("templates/starter/guides/start.md");
+    expect(prov?.imported_at).toBe("2026-12-20T00:00:00.000Z");
+    expect(String(prov?.source_hash)).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    // Re-importing identical content with a newer importedAt must be 100% idempotent.
+    const second = await importFiles(desk.changes, ACTOR, files, {
+      onExisting: "update",
+      provenance: {
+        source: "loredesk-clone",
+        keyPrefix: "https://desk.example.com/p/bundle.tar.gz",
+        sourceUrl: "https://desk.example.com/p/bundle.tar.gz",
+        sourcePath: "templates/starter",
+        importedAt: "2026-12-21T12:34:56.000Z",
+      },
+    });
+    expect(second.change).toBeUndefined();
+    expect(second.created).toBe(0);
+    expect(second.updated).toBe(0);
+    expect(second.unchanged).toBe(1);
+
+    const read2 = await desk.changes.read({ ids: ["guides/start"] });
+    expect(read2.concepts[0]?.version).toBe(1);
+
+    await desk.changes.close();
+    await desk.storage.close();
+  });
+
+  it("walkMarkdownFiles skips symlinks by default, rejects escaping/dangling symlinks when enabled, and rejects NUL bytes", async () => {
+    expect(await errorCode(() => walkMarkdownFiles("/tmp/bad\0path"))).toBe("INVALID_INPUT");
+
+    const base = await mkdtemp(join(tmpdir(), "loredesk-walk-sec-"));
+    try {
+      const outside = join(base, "outside.md");
+      await writeFile(outside, "---\ntype: Concept\n---\n\nSecret\n", "utf8");
+
+      const bundleDir = join(base, "bundle");
+      await mkdir(bundleDir, { recursive: true });
+      await writeFile(join(bundleDir, "ok.md"), "---\ntype: Concept\n---\n\nOk\n", "utf8");
+      await symlink(outside, join(bundleDir, "escape.md"));
+
+      // Default mode skips escaping symlinks without leaking outside content.
+      expect(await walkMarkdownFiles(bundleDir)).toEqual([
+        { path: "ok.md", content: "---\ntype: Concept\n---\n\nOk\n" },
+      ]);
+
+      // Strict mode rejects escaping symlinks with INVALID_INPUT.
+      await expect(walkMarkdownFiles(bundleDir, { rejectEscapingSymlinks: true })).rejects.toThrow(
+        /Symlink escapes bundle root/,
+      );
+      expect(
+        await errorCode(() => walkMarkdownFiles(bundleDir, { rejectEscapingSymlinks: true })),
+      ).toBe("INVALID_INPUT");
+
+      // Dangling symlinks are also skipped by default and rejected in strict mode.
+      await symlink(join(base, "missing.md"), join(bundleDir, "dangling.md"));
+      expect(await walkMarkdownFiles(bundleDir)).toEqual([
+        { path: "ok.md", content: "---\ntype: Concept\n---\n\nOk\n" },
+      ]);
+      await expect(walkMarkdownFiles(bundleDir, { rejectEscapingSymlinks: true })).rejects.toThrow(
+        /Symlink escapes bundle root/,
+      );
+      expect(
+        await errorCode(() => walkMarkdownFiles(bundleDir, { rejectEscapingSymlinks: true })),
+      ).toBe("INVALID_INPUT");
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 });

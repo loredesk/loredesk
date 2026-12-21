@@ -297,6 +297,7 @@ export {
 } from "./okf/tar.js";
 export {
   type BundleFile,
+  type CloneProvenanceOptions,
   DEFAULT_CONCEPT_TYPE,
   type ExportBundleOptions,
   type ExportBundleResult,

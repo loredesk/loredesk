@@ -1,5 +1,5 @@
-import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { basename, join, sep } from "node:path";
 import type { Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import {
@@ -13,11 +13,13 @@ import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { isConceptStatus, parseConceptFile } from "../frontmatter.js";
 import { isValidConceptId, parseActorId, RESERVED_SEGMENTS, validateConceptId } from "../ids.js";
+import { sha256Prefixed } from "../importers/provenance.js";
 import { extractLinks } from "../links.js";
 import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskState } from "../tasks/types.js";
 import { parseLoredeskStatus, parseProjectNamespace, parseTaskNamespace } from "./namespaces.js";
+import { DEFAULT_MAX_FILES, DEFAULT_MAX_TOTAL_BYTES } from "./tar.js";
 import {
   type BundleFile,
   DEFAULT_CONCEPT_TYPE,
@@ -34,6 +36,7 @@ interface ParsedEntry {
   id: string;
   path: string;
   state: ConceptState;
+  rawContent: string;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -214,11 +217,27 @@ function extractDescriptionFromFolderIndex(content: string): string | undefined 
   return joined === "" ? undefined : joined;
 }
 
+function isWithinRoot(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const rootWithSep = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(rootWithSep);
+}
+
 /**
  * Walks a directory recursively and reads all `.md` files (excluding hidden files/dirs),
- * sorted deterministically by bundle-relative POSIX path.
+ * sorted deterministically by bundle-relative POSIX path. Rejects NUL bytes, unsafe entry
+ * names, and bundles exceeding file/size caps. By default skips symlinks without following
+ * them; when `options.rejectEscapingSymlinks` is true, resolves symlinks and rejects any
+ * symlink that is dangling or escapes the bundle root.
  */
-export async function walkMarkdownFiles(dir: string): Promise<BundleFile[]> {
+export async function walkMarkdownFiles(
+  dir: string,
+  options: { rejectEscapingSymlinks?: boolean } = {},
+): Promise<BundleFile[]> {
+  if (dir.includes("\0")) {
+    throw new LoredeskError("INVALID_INPUT", "Directory path must not contain NUL bytes");
+  }
+
   let info: Awaited<ReturnType<typeof stat>>;
   try {
     info = await stat(dir);
@@ -229,18 +248,77 @@ export async function walkMarkdownFiles(dir: string): Promise<BundleFile[]> {
     throw new LoredeskError("NOT_FOUND", `Path is not a directory: ${dir}`, { dir });
   }
 
+  const rootReal = await realpath(dir);
+  const visitedDirs = new Set<string>([rootReal]);
   const files: BundleFile[] = [];
+  let fileCount = 0;
+  let totalBytes = 0;
+
   const visit = async (currentDir: string, prefix: string): Promise<void> => {
     const entries = await readdir(currentDir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (
+        entry.name === ".." ||
+        entry.name === "." ||
+        entry.name.includes("\0") ||
+        entry.name.includes("/") ||
+        entry.name.includes("\\")
+      ) {
+        throw new LoredeskError("INVALID_INPUT", `Unsafe directory entry name: ${entry.name}`);
+      }
       if (entry.name.startsWith(".")) continue;
       const fullPath = join(currentDir, entry.name);
       const relPath = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
-      if (entry.isDirectory()) {
-        await visit(fullPath, relPath);
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
-        const content = await readFile(fullPath, "utf8");
+      const entryLstat = await lstat(fullPath);
+
+      let targetPath = fullPath;
+      let targetStat = entryLstat;
+      if (entryLstat.isSymbolicLink()) {
+        if (!options.rejectEscapingSymlinks) continue;
+        let resolvedTarget: string;
+        try {
+          resolvedTarget = await realpath(fullPath);
+        } catch {
+          throw new LoredeskError("INVALID_INPUT", `Symlink escapes bundle root: ${relPath}`);
+        }
+        if (!isWithinRoot(resolvedTarget, rootReal)) {
+          throw new LoredeskError("INVALID_INPUT", `Symlink escapes bundle root: ${relPath}`);
+        }
+        targetPath = resolvedTarget;
+        targetStat = await stat(resolvedTarget);
+      }
+
+      if (targetStat.isDirectory()) {
+        const dirReal = entryLstat.isSymbolicLink() ? targetPath : await realpath(targetPath);
+        if (!isWithinRoot(dirReal, rootReal)) {
+          throw new LoredeskError("INVALID_INPUT", `Symlink escapes bundle root: ${relPath}`);
+        }
+        if (visitedDirs.has(dirReal)) continue;
+        visitedDirs.add(dirReal);
+        await visit(targetPath, relPath);
+      } else if (targetStat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+        fileCount += 1;
+        if (fileCount > DEFAULT_MAX_FILES) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Bundle exceeds maximum file count (${DEFAULT_MAX_FILES})`,
+          );
+        }
+        if (totalBytes + targetStat.size > DEFAULT_MAX_TOTAL_BYTES) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Bundle exceeds maximum total size (${DEFAULT_MAX_TOTAL_BYTES} bytes)`,
+          );
+        }
+        const content = await readFile(targetPath, "utf8");
+        totalBytes += Buffer.byteLength(content, "utf8");
+        if (totalBytes > DEFAULT_MAX_TOTAL_BYTES) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Bundle exceeds maximum total size (${DEFAULT_MAX_TOTAL_BYTES} bytes)`,
+          );
+        }
         files.push({ path: relPath, content });
       }
     }
@@ -730,7 +808,7 @@ export async function importFiles(
     if (doc.task !== undefined) {
       state.task = parseTaskNamespace(doc.task, actor, relPath, warnings);
     }
-    parsed.push({ id, path: relPath, state });
+    parsed.push({ id, path: relPath, state, rawContent: file.content });
   }
 
   // Prefix in-batch task references (parent, blocks, depends_on, project) when matching an unprefixed in-batch id.
@@ -767,8 +845,29 @@ export async function importFiles(
     sectionDescriptions.set(folder, desc);
   }
 
+  const attachProvenance = (entries: readonly ParsedEntry[], defaultImportedAt: string): void => {
+    const provenance = options.provenance;
+    if (provenance === undefined) return;
+    const importedAt = provenance.importedAt ?? defaultImportedAt;
+    const cleanSourcePath = provenance.sourcePath?.replace(/^\/+|\/+$/g, "");
+    for (const entry of entries) {
+      entry.state.extra.provenance = {
+        source: provenance.source,
+        source_key: `${provenance.keyPrefix}#${entry.id}`,
+        ...(provenance.sourceUrl !== undefined ? { source_url: provenance.sourceUrl } : {}),
+        source_path:
+          cleanSourcePath && cleanSourcePath !== ""
+            ? `${cleanSourcePath}/${entry.path}`
+            : entry.path,
+        imported_at: importedAt,
+        source_hash: sha256Prefixed(entry.rawContent),
+      };
+    }
+  };
+
   if (options.dryRun === true) {
-    return changes.readOnly(async (db) => {
+    return changes.readOnly(async (db, now) => {
+      attachProvenance(parsed, now);
       const loadReadOnly = async (id: string): Promise<CurrentConcept | undefined> => {
         const row = await db.get<ConceptRow>("SELECT * FROM concepts WHERE id = ?", [id]);
         return row ? { row, state: await loadState(db, row) } : undefined;
@@ -860,6 +959,7 @@ export async function importFiles(
       : `import ${parsed.length} concept(s)`);
 
   return changes.transact(actor, "import", logMessage, async (scope) => {
+    attachProvenance(parsed, scope.now);
     const { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks } =
       await loadExistingImportState(scope.tx);
 

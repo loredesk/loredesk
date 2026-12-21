@@ -1,0 +1,28 @@
+{
+  "name": "product-research",
+  "title": "Product & Research Desk",
+  "description": "Evidence-driven product discovery desk with a discovery rubric, activation and prioritization decisions, interview synthesis, competitor analysis, PRDs, and an initiative/question/task workflow.",
+  "project_kinds": ["initiative", "question", "task"],
+  "sample_tasks": [
+    { "id": "tasks/t-pr0001", "title": "Q2 Activation Discovery" },
+    {
+      "id": "tasks/t-pr0002",
+      "title": "Why do new teams drop off before their first completed workflow?"
+    },
+    {
+      "id": "tasks/t-pr0003",
+      "title": "Audit onboarding drop-off cohorts and competitor starter flows"
+    },
+    { "id": "tasks/t-pr0004", "title": "Synthesize cohort findings into onboarding checklist PRD" },
+    {
+      "id": "tasks/t-pr0005",
+      "title": "Review onboarding checklist PRD and sign off on Q2 build scope"
+    }
+  ],
+  "suggested_actors": [
+    { "id": "human:pm", "name": "Product Manager" },
+    { "id": "agent:researcher", "name": "Research Agent" },
+    { "id": "agent:synthesizer", "name": "Synthesis Agent" }
+  ],
+  "recommended_flags": {}
+}

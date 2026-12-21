@@ -16,8 +16,11 @@ npx loredesk init --template <name>
 | [`dev`](#dev) | Software Engineering Desk | 15 | 6 | `epic` → `story` → `task` | *(defaults)* |
 | [`maintainer`](#maintainer) | Open-Source Maintainer Desk | 15 | 6 | `milestone` → `issue` → `task` | *(defaults)* |
 | [`personal`](#personal) | Personal Life OS | 18 | 5 | `area` → `goal` → `todo` | `--agent-writes draft` |
+| [`product-research`](#product-research) | Product & Research Desk | 13 | 5 | `initiative` → `question` → `task` | *(defaults)* |
 | [`research`](#research) | Research Desk | 15 | 5 | `project` → `question` → `task` | *(defaults)* |
+| [`saas-engineering`](#saas-engineering) | SaaS Engineering Desk | 14 | 6 | `epic` → `story` → `task` | `--agent-writes draft` |
 | [`sales`](#sales) | Sales Pipeline Desk | 15 | 5 | `pipeline` → `deal` → `step` | `--agent-writes draft` |
+| [`solo-founder`](#solo-founder) | Solo Founder Desk | 12 | 5 | `bet` → `milestone` → `task` | `--agent-writes draft` |
 | [`support`](#support) | Customer Support Desk | 16 | 5 | `queue` → `ticket` | `--agent-writes draft` |
 
 ---
@@ -202,6 +205,48 @@ npx loredesk init --template personal
 
 ---
 
+<a id="product-research"></a>
+
+## Product & Research Desk (`product-research`)
+
+Evidence-driven product discovery desk with a discovery rubric, activation and prioritization decisions, interview synthesis, competitor analysis, PRDs, and an initiative/question/task workflow.
+
+```bash
+npx loredesk init --template product-research
+```
+
+- **Name:** `product-research`
+- **Size:** 13 concepts (5 tasks)
+- **Task kinds:** `initiative` → `question` → `task`
+- **Suggested actors:** `human:pm` (Product Manager), `agent:researcher` (Research Agent), `agent:synthesizer` (Synthesis Agent)
+- **Recommended flags:** None (default server settings)
+
+### Knowledge sections
+
+- **`conventions/`**
+  - [Agent Operating Rules](../templates/product-research/conventions/agent-rules.md) — How research and synthesis agents orient, separate evidence from opinion, and escalate scope decisions to the PM.
+  - [Product Discovery Rubric](../templates/product-research/conventions/discovery-rubric.md) — Confidence scoring, sample-size expectations, and criteria for moving from discovery to specification.
+- **`decisions/`**
+  - [Decision 001: Onboarding Activation Metric](../templates/product-research/decisions/001-onboarding-activation-metric.md) — Define team activation as completing one real workflow within 7 days of workspace creation.
+  - [Decision 002: Prioritize Self-Serve Templates](../templates/product-research/decisions/002-prioritize-self-serve-templates.md) — Invest in curated starter templates before custom workflow builders to remove blank-canvas friction.
+- **`projects/`**
+  - [Q2 Activation Discovery](../templates/product-research/projects/q2-activation-discovery.md) — Diagnose week-one onboarding drop-off and specify high-leverage activation improvements.
+- **`research/`**
+  - [Competitor Onboarding Landscape](../templates/product-research/research/competitor-landscape.md) — Teardown of self-serve setup patterns, starter templates, and time-to-value across comparable tools.
+  - [User Interview Synthesis](../templates/product-research/research/user-interview-synthesis.md) — Recurring friction patterns and verbatim themes from 14 new-team onboarding interviews.
+- **`specs/`**
+  - [Onboarding Checklist PRD](../templates/product-research/specs/onboarding-checklist-prd.md) — Scoped requirements, success metrics, and open risks for the guided starter-template onboarding flow.
+
+### Sample tasks
+
+- [Q2 Activation Discovery](../templates/product-research/tasks/t-pr0001.md) (`tasks/t-pr0001`)
+- [Why do new teams drop off before their first completed workflow?](../templates/product-research/tasks/t-pr0002.md) (`tasks/t-pr0002`)
+- [Audit onboarding drop-off cohorts and competitor starter flows](../templates/product-research/tasks/t-pr0003.md) (`tasks/t-pr0003`)
+- [Synthesize cohort findings into onboarding checklist PRD](../templates/product-research/tasks/t-pr0004.md) (`tasks/t-pr0004`)
+- [Review onboarding checklist PRD and sign off on Q2 build scope](../templates/product-research/tasks/t-pr0005.md) (`tasks/t-pr0005`)
+
+---
+
 <a id="research"></a>
 
 ## Research Desk (`research`)
@@ -247,6 +292,48 @@ npx loredesk init --template research
 
 ---
 
+<a id="saas-engineering"></a>
+
+## SaaS Engineering Desk (`saas-engineering`)
+
+Multi-agent SaaS engineering desk with explicit agent operating rules, architecture overview, key ADRs, release guardrails, a Billing & Usage Metering v2 project, and an epic/story/task DAG with CTO approval.
+
+```bash
+npx loredesk init --template saas-engineering
+```
+
+- **Name:** `saas-engineering`
+- **Size:** 14 concepts (6 tasks)
+- **Task kinds:** `epic` → `story` → `task`
+- **Suggested actors:** `human:cto` (CTO), `agent:architect` (Architecture Agent), `agent:coder` (Coding Agent), `agent:reviewer` (Review Agent)
+- **Recommended flags:** `--agent-writes draft`
+
+### Knowledge sections
+
+- **`architecture/`**
+  - [SaaS Platform System Overview](../templates/saas-engineering/architecture/system-overview.md) — Core services, data plane boundaries, metering pipeline, and links to active ADRs.
+- **`conventions/`**
+  - [Agent Operating Rules](../templates/saas-engineering/conventions/agent-rules.md) — Mandatory orient checklist, task claim/handoff workflow, and human-approval boundaries.
+  - [Coding and Review Standards](../templates/saas-engineering/conventions/coding-and-review.md) — TypeScript strictness, database migrations, testing expectations, and PR review checklist.
+  - [Incident and Release Protocol](../templates/saas-engineering/conventions/incident-and-release.md) — Progressive rollout rings, rollback triggers, and blameless postmortem rules.
+- **`decisions/`**
+  - [ADR-001: Organization Isolation Model](../templates/saas-engineering/decisions/001-tenant-isolation-model.md) — Logical organization scoping, query enforcement, and cross-organization leak prevention.
+  - [ADR-002: Feature Flags and Progressive Rollouts](../templates/saas-engineering/decisions/002-feature-flags-and-rollouts.md) — Deterministic flag evaluation, ring-based exposure, and kill-switch guarantees.
+  - [ADR-003: API Versioning and Deprecation Policy](../templates/saas-engineering/decisions/003-api-versioning-and-deprecation.md) — Date-stamped API versions, backward-compatibility guarantees, and 180-day sunset windows.
+- **`projects/`**
+  - [Billing & Usage Metering v2](../templates/saas-engineering/projects/billing-v2.md) — Replace nightly batch aggregation with idempotent near-real-time usage metering.
+
+### Sample tasks
+
+- [Billing & Usage Metering v2](../templates/saas-engineering/tasks/t-se0001.md) (`tasks/t-se0001`)
+- [Build idempotent usage metering pipeline](../templates/saas-engineering/tasks/t-se0002.md) (`tasks/t-se0002`)
+- [Draft usage ledger schema and isolation review](../templates/saas-engineering/tasks/t-se0003.md) (`tasks/t-se0003`)
+- [Implement batched usage event ingestion endpoint](../templates/saas-engineering/tasks/t-se0004.md) (`tasks/t-se0004`)
+- [Verify rollout flags and publish Billing v2 release checklist](../templates/saas-engineering/tasks/t-se0005.md) (`tasks/t-se0005`)
+- [Approve Billing v2 metering schema and progressive rollout plan](../templates/saas-engineering/tasks/t-se0006.md) (`tasks/t-se0006`)
+
+---
+
 <a id="sales"></a>
 
 ## Sales Pipeline Desk (`sales`)
@@ -288,6 +375,47 @@ npx loredesk init --template sales
 - [Score Redwood Analytics against qualification criteria](../templates/sales/tasks/t-a00003.md) (`tasks/t-a00003`)
 - [Draft discovery recap and security brief for Redwood](../templates/sales/tasks/t-a00004.md) (`tasks/t-a00004`)
 - [Schedule technical walkthrough and send day-3 follow-up](../templates/sales/tasks/t-a00005.md) (`tasks/t-a00005`)
+
+---
+
+<a id="solo-founder"></a>
+
+## Solo Founder Desk (`solo-founder`)
+
+Lean solo-founder operating system combining ICP positioning, weekly cadence, pricing and distribution decisions, design partners, and a Public Beta Launch bet with builder, growth, and ops agents.
+
+```bash
+npx loredesk init --template solo-founder
+```
+
+- **Name:** `solo-founder`
+- **Size:** 12 concepts (5 tasks)
+- **Task kinds:** `bet` → `milestone` → `task`
+- **Suggested actors:** `human:founder` (Founder), `agent:builder` (Builder Agent), `agent:growth` (Growth Agent), `agent:ops` (Ops Agent)
+- **Recommended flags:** `--agent-writes draft`
+
+### Knowledge sections
+
+- **`conventions/`**
+  - [Agent Operating Rules](../templates/solo-founder/conventions/agent-rules.md) — How builder, growth, and ops agents orient, draft changes, and ask the founder before external actions.
+- **`customers/`**
+  - [Early Design Partners](../templates/solo-founder/customers/early-design-partners.md) — Founding design partners, weekly feedback cadence, and agreed beta success criteria.
+- **`decisions/`**
+  - [Decision 001: Pricing and Free Tier](../templates/solo-founder/decisions/001-pricing-and-free-tier.md) — Generous solo free tier paired with a simple Pro subscription and transparent usage limits.
+  - [Decision 002: Distribution Channels](../templates/solo-founder/decisions/002-distribution-channels.md) — Focus beta acquisition on developer communities, build-in-public demos, and partner referrals.
+- **`projects/`**
+  - [Public Beta Launch](../templates/solo-founder/projects/public-beta-launch.md) — Convert private design-partner learning into an open self-serve beta release.
+- **`strategy/`**
+  - [Positioning and Ideal Customer Profile](../templates/solo-founder/strategy/positioning-and-icp.md) — Core value proposition, target buyer persona, and explicit non-goals for beta.
+  - [Weekly Operating Cadence](../templates/solo-founder/strategy/weekly-operating-cadence.md) — Monday planning, mid-week shipping checkpoints, and Friday customer review loop.
+
+### Sample tasks
+
+- [Public Beta Launch](../templates/solo-founder/tasks/t-sf0001.md) (`tasks/t-sf0001`)
+- [Ship self-serve onboarding and launch assets](../templates/solo-founder/tasks/t-sf0002.md) (`tasks/t-sf0002`)
+- [Build interactive starter walkthrough for self-serve beta](../templates/solo-founder/tasks/t-sf0003.md) (`tasks/t-sf0003`)
+- [Draft launch announcement and design-partner stories](../templates/solo-founder/tasks/t-sf0004.md) (`tasks/t-sf0004`)
+- [Approve public beta pricing copy and launch day schedule](../templates/solo-founder/tasks/t-sf0005.md) (`tasks/t-sf0005`)
 
 ---
 

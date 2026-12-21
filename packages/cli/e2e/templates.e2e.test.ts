@@ -203,6 +203,39 @@ describe("loredesk packed CLI templates e2e", () => {
       conceptTitle: "Release Process Runbook",
       taskIds: ["tasks/t-m00001", "tasks/t-m00002", "tasks/t-m00004", "tasks/t-m00006"],
     },
+    {
+      name: "saas-engineering",
+      actor: "human:cto",
+      expectedActors: ["human:cto", "agent:architect", "agent:coder", "agent:reviewer"],
+      projectId: "projects/billing-v2",
+      projectTitle: "Billing & Usage Metering v2",
+      projectKinds: ["epic", "story", "task"],
+      conceptId: "conventions/agent-rules",
+      conceptTitle: "Agent Operating Rules",
+      taskIds: ["tasks/t-se0001", "tasks/t-se0003", "tasks/t-se0005", "tasks/t-se0006"],
+    },
+    {
+      name: "solo-founder",
+      actor: "human:founder",
+      expectedActors: ["human:founder", "agent:builder", "agent:growth", "agent:ops"],
+      projectId: "projects/public-beta-launch",
+      projectTitle: "Public Beta Launch",
+      projectKinds: ["bet", "milestone", "task"],
+      conceptId: "strategy/positioning-and-icp",
+      conceptTitle: "Positioning and Ideal Customer Profile",
+      taskIds: ["tasks/t-sf0001", "tasks/t-sf0003", "tasks/t-sf0004", "tasks/t-sf0005"],
+    },
+    {
+      name: "product-research",
+      actor: "human:pm",
+      expectedActors: ["human:pm", "agent:researcher", "agent:synthesizer"],
+      projectId: "projects/q2-activation-discovery",
+      projectTitle: "Q2 Activation Discovery",
+      projectKinds: ["initiative", "question", "task"],
+      conceptId: "specs/onboarding-checklist-prd",
+      conceptTitle: "Onboarding Checklist PRD",
+      taskIds: ["tasks/t-pr0001", "tasks/t-pr0002", "tasks/t-pr0004", "tasks/t-pr0005"],
+    },
   ])(
     "initializes and serves the $name template from the packed tarball",
     async ({
@@ -255,6 +288,61 @@ describe("loredesk packed CLI templates e2e", () => {
     },
   );
 
+  it("lists bundled templates via `init --list-templates` and clones exported bundles with --force protection", async () => {
+    if (!packed) throw new Error("Expected packed CLI in beforeAll");
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-tpl-list-clone-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+
+    const listJsonRaw = runNpx(packed.tarball, ["init", "--list-templates", "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const listJson = JSON.parse(listJsonRaw) as { templates: { name: string; title: string }[] };
+    expect(listJson.templates.map((t) => t.name)).toEqual([
+      "business",
+      "dev",
+      "maintainer",
+      "personal",
+      "product-research",
+      "research",
+      "saas-engineering",
+      "sales",
+      "solo-founder",
+      "support",
+    ]);
+
+    // Initialize saas-engineering, export it, and clone into a fresh desk via the packed CLI
+    const srcDb = join(workDir, "src-saas.db");
+    runNpx(packed.tarball, ["init", "--template", "saas-engineering", "--db", srcDb, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const exportedDir = join(workDir, "exported-saas");
+    runNpx(packed.tarball, ["export", exportedDir, "--db", srcDb], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const clonedDb = join(workDir, "cloned-saas.db");
+    const cloneOut = runNpx(packed.tarball, ["clone", exportedDir, "--db", clonedDb, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const cloneJson = JSON.parse(cloneOut) as { created: number; concepts: string[] };
+    expect(cloneJson.created).toBeGreaterThanOrEqual(12);
+    expect(cloneJson.concepts).toContain("conventions/agent-rules");
+
+    // Re-cloning without --force must exit non-zero
+    const refused = runNpxResult(packed.tarball, ["clone", exportedDir, "--db", clonedDb], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain("--force");
+  });
+
   it("exits non-zero without creating a database when given an unknown template", async () => {
     if (!packed) throw new Error("Expected packed CLI in beforeAll");
 
@@ -270,7 +358,7 @@ describe("loredesk packed CLI templates e2e", () => {
 
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain(
-      "Unknown template 'does-not-exist' (available: business, dev, maintainer, personal, research, sales, support)",
+      "Unknown template 'does-not-exist' (available: business, dev, maintainer, personal, product-research, research, saas-engineering, sales, solo-founder, support)",
     );
     expect(existsSync(dbPath)).toBe(false);
   });

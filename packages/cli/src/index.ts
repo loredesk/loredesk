@@ -8,6 +8,18 @@ export {
   runCli,
 } from "./cli.js";
 export {
+  CLONE_FETCH_TIMEOUT_MS,
+  DEFAULT_GITHUB_CODELOAD_BASE_URL,
+  extractGitHubArchiveFiles,
+  fetchSafeCloneBytes,
+  type GitHubCloneSource,
+  MAX_CLONE_REDIRECTS,
+  parseGitHubCloneSource,
+  type ResolveCloneSourceOptions,
+  type ResolvedCloneSource,
+  resolveCloneSource,
+} from "./clone.js";
+export {
   buildLocalConnectOutput,
   buildRemoteConnectOutput,
   type ConnectOutput,
@@ -99,9 +111,13 @@ export {
   buildInitNextCommands,
   formatInitText,
   formatRecommendedFlagArgs,
+  formatTemplateListText,
   type InitOutput,
   type LoadedTemplate,
   listAvailableTemplates,
+  loadAllTemplates,
   loadTemplate,
   resolveTemplatesDir,
+  type TemplateListItem,
+  toTemplateListItem,
 } from "./templates.js";
