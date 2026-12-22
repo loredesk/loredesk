@@ -306,6 +306,7 @@ export {
   type ImportBundleOptions,
   type ImportExistingStrategy,
   type ImportFilesOptions,
+  type ImportMode,
   type ImportResult,
   type ImportWarning,
   type ImportWarningCode,

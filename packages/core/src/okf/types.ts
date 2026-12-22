@@ -29,6 +29,7 @@ export interface ImportWarning {
 }
 
 export type ImportExistingStrategy = "update" | "skip" | "error";
+export type ImportMode = "merge" | "replace";
 
 export interface CloneProvenanceOptions {
   source: string;
@@ -45,6 +46,8 @@ export interface ImportFilesOptions {
   defaultStatus?: ConceptStatus;
   /** Behaviour when a concept id already exists in the desk. Default: "update". */
   onExisting?: ImportExistingStrategy;
+  /** Import mode: "merge" (default) keeps unmentioned concepts; "replace" tombstones them in the same change. */
+  mode?: ImportMode;
   /** Change message recorded on the import change row. */
   log?: string;
   /** Optional path prefix prepended to every imported concept id and section path. */
@@ -71,6 +74,8 @@ export interface ImportResult {
   updated: number;
   /** Number of existing concepts whose content was already identical. */
   unchanged: number;
+  /** Number of existing concepts tombstoned in `mode: "replace"` (omitted when 0). */
+  deleted?: number;
   /** Number of folder section descriptions added or updated from index.md files (omitted when 0). */
   sections_updated?: number;
   /** Bundle-relative paths skipped (unconsumed index.md, log.md, non-concept or existing-skipped files). */

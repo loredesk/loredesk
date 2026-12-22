@@ -25,6 +25,7 @@ import {
   DEFAULT_CONCEPT_TYPE,
   type ImportBundleOptions,
   type ImportFilesOptions,
+  type ImportMode,
   type ImportResult,
   type ImportWarning,
 } from "./types.js";
@@ -553,6 +554,87 @@ function applySourceKeyMatching(
   }
 }
 
+async function orderReplaceDeletions(
+  db: Storage,
+  existingConcepts: ReadonlySet<string>,
+  existingTasks: ReadonlySet<string>,
+  keepIds: ReadonlySet<string>,
+): Promise<string[]> {
+  const toDeleteTasks: string[] = [];
+  const toDeleteOther: string[] = [];
+  for (const id of existingConcepts) {
+    if (keepIds.has(id)) continue;
+    if (existingTasks.has(id)) {
+      toDeleteTasks.push(id);
+    } else {
+      toDeleteOther.push(id);
+    }
+  }
+  toDeleteTasks.sort();
+  toDeleteOther.sort();
+
+  if (toDeleteTasks.length <= 1) {
+    return [...toDeleteTasks, ...toDeleteOther];
+  }
+
+  // Delete tasks that reference other tasks (parent_id/blocks) before the referenced tasks.
+  const taskSet = new Set(toDeleteTasks);
+  const refsByTask = new Map<string, string[]>();
+  const referencedByCount = new Map<string, number>();
+  for (const id of toDeleteTasks) {
+    refsByTask.set(id, []);
+    referencedByCount.set(id, 0);
+  }
+
+  for (let i = 0; i < toDeleteTasks.length; i += BROKEN_LINK_CHUNK) {
+    const chunk = toDeleteTasks.slice(i, i + BROKEN_LINK_CHUNK);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.all<{
+      concept_id: string;
+      parent_id: string | null;
+      blocks: string | null;
+    }>(
+      `SELECT concept_id, parent_id, blocks FROM tasks WHERE concept_id IN (${placeholders})`,
+      chunk,
+    );
+    for (const row of rows) {
+      const targets = new Set<string>();
+      if (row.parent_id && row.parent_id !== row.concept_id && taskSet.has(row.parent_id)) {
+        targets.add(row.parent_id);
+      }
+      if (row.blocks && row.blocks !== row.concept_id && taskSet.has(row.blocks)) {
+        targets.add(row.blocks);
+      }
+      for (const target of targets) {
+        refsByTask.get(row.concept_id)?.push(target);
+        referencedByCount.set(target, (referencedByCount.get(target) ?? 0) + 1);
+      }
+    }
+  }
+
+  const queue = toDeleteTasks.filter((id) => (referencedByCount.get(id) ?? 0) === 0).sort();
+  const orderedTasks: string[] = [];
+  const placed = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.shift();
+    if (!id) break;
+    orderedTasks.push(id);
+    placed.add(id);
+    for (const target of refsByTask.get(id) ?? []) {
+      const nextCount = (referencedByCount.get(target) ?? 0) - 1;
+      referencedByCount.set(target, nextCount);
+      if (nextCount === 0) {
+        queue.push(target);
+        queue.sort();
+      }
+    }
+  }
+  for (const id of toDeleteTasks) {
+    if (!placed.has(id)) orderedTasks.push(id);
+  }
+  return [...orderedTasks, ...toDeleteOther];
+}
+
 async function prepareOrderedEntries(
   parsed: ParsedEntry[],
   existingConcepts: ReadonlySet<string>,
@@ -560,11 +642,14 @@ async function prepareOrderedEntries(
   existingProjects: ReadonlySet<string>,
   existingTasks: ReadonlySet<string>,
   onExisting: "update" | "skip" | "error",
+  mode: ImportMode,
   loadConcept: (id: string) => Promise<CurrentConcept | undefined>,
   skipped: string[],
   warnings: ImportWarning[],
-): Promise<ParsedEntry[]> {
+): Promise<{ orderedEntries: ParsedEntry[]; keepIds: Set<string> }> {
   applySourceKeyMatching(parsed, existingIdBySourceKey);
+
+  const keepIds = new Set<string>(parsed.map((entry) => entry.id));
 
   const activeEntries: ParsedEntry[] = [];
   for (const entry of parsed) {
@@ -592,7 +677,16 @@ async function prepareOrderedEntries(
   const nonTasks = activeEntries.filter((entry) => entry.state.task === undefined);
   const taskEntries = activeEntries.filter((entry) => entry.state.task !== undefined);
 
-  const allProjects = new Set<string>(existingProjects);
+  const effectiveExistingProjects =
+    mode === "replace"
+      ? new Set<string>([...existingProjects].filter((id) => keepIds.has(id)))
+      : existingProjects;
+  const effectiveExistingTasks =
+    mode === "replace"
+      ? new Set<string>([...existingTasks].filter((id) => keepIds.has(id)))
+      : existingTasks;
+
+  const allProjects = new Set<string>(effectiveExistingProjects);
   for (const entry of nonTasks) {
     if (entry.state.project !== undefined) allProjects.add(entry.id);
   }
@@ -608,7 +702,13 @@ async function prepareOrderedEntries(
     }
   }
 
-  return [...nonTasks, ...orderTaskEntries(taskEntries, existingTasks, warnings)];
+  return {
+    orderedEntries: [
+      ...nonTasks,
+      ...orderTaskEntries(taskEntries, effectiveExistingTasks, warnings),
+    ],
+    keepIds,
+  };
 }
 
 async function collectBrokenLinks(
@@ -686,6 +786,14 @@ export async function importFiles(
     throw new LoredeskError("INVALID_ID", `Invalid defaultStatus '${String(defaultStatus)}'`);
   }
   const onExisting = options.onExisting ?? "update";
+  const mode: ImportMode = options.mode ?? "merge";
+  if (mode !== "merge" && mode !== "replace") {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid mode '${String(mode)}': expected 'merge' or 'replace'`,
+      { mode },
+    );
+  }
   const prefix = normalizeImportPrefix(options.prefix);
 
   const warnings: ImportWarning[] = [];
@@ -876,13 +984,14 @@ export async function importFiles(
       const { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks } =
         await loadExistingImportState(db);
 
-      const orderedEntries = await prepareOrderedEntries(
+      const { orderedEntries, keepIds } = await prepareOrderedEntries(
         parsed,
         existingConcepts,
         existingIdBySourceKey,
         existingProjects,
         existingTasks,
         onExisting,
+        mode,
         loadReadOnly,
         skipped,
         warnings,
@@ -911,6 +1020,12 @@ export async function importFiles(
         importedIds.push(entry.id);
       }
 
+      const toDelete =
+        mode === "replace"
+          ? await orderReplaceDeletions(db, existingConcepts, existingTasks, keepIds)
+          : [];
+      const deleted = toDelete.length;
+
       let sectionsUpdated = 0;
       if (sectionDescriptions.size > 0) {
         const existingSectionRows = await db.all<{ path: string; description: string }>(
@@ -929,7 +1044,9 @@ export async function importFiles(
         }
       }
 
-      const knownIds = new Set<string>([...existingConcepts, ...importedIds]);
+      const knownIds = new Set<string>(
+        mode === "replace" ? [...keepIds, ...importedIds] : [...existingConcepts, ...importedIds],
+      );
       collectBrokenLinksReadOnly(orderedEntries, knownIds, warnings);
 
       const sortedSkipped = skipped.sort();
@@ -947,6 +1064,7 @@ export async function importFiles(
           skip: sortedSkipped.slice(0, DRY_RUN_SAMPLE_LIMIT),
         },
       };
+      if (deleted > 0) out.deleted = deleted;
       if (sectionsUpdated > 0) out.sections_updated = sectionsUpdated;
       return out;
     });
@@ -963,13 +1081,14 @@ export async function importFiles(
     const { existingConcepts, existingIdBySourceKey, existingProjects, existingTasks } =
       await loadExistingImportState(scope.tx);
 
-    const orderedEntries = await prepareOrderedEntries(
+    const { orderedEntries, keepIds } = await prepareOrderedEntries(
       parsed,
       existingConcepts,
       existingIdBySourceKey,
       existingProjects,
       existingTasks,
       onExisting,
+      mode,
       scope.load,
       skipped,
       warnings,
@@ -1000,6 +1119,15 @@ export async function importFiles(
       pathById.set(entry.id, entry.path);
     }
 
+    const toDelete =
+      mode === "replace"
+        ? await orderReplaceDeletions(scope.tx, existingConcepts, existingTasks, keepIds)
+        : [];
+    for (const id of toDelete) {
+      await scope.put(id, null);
+    }
+    const deleted = toDelete.length;
+
     let sectionsUpdated = 0;
     if (sectionDescriptions.size > 0) {
       const existingSections =
@@ -1028,6 +1156,7 @@ export async function importFiles(
       skipped: skipped.sort(),
       warnings,
     };
+    if (deleted > 0) out.deleted = deleted;
     if (sectionsUpdated > 0) out.sections_updated = sectionsUpdated;
     const changeId = scope.change();
     if (changeId !== undefined) out.change = changeId;

@@ -121,6 +121,7 @@ import {
   runDeskDoctor,
   runDeskStatus,
 } from "./diagnostics.js";
+import { formatPushText, redactToken, resolvePushToken, runPush } from "./push.js";
 import {
   buildInitNextCommands,
   formatInitText,
@@ -202,6 +203,7 @@ export function formatHelp(): string {
     "  loredesk import [<path>]      Auto-detect and import Markdown files, CLAUDE.md/AGENTS.md, Markdown folders, Notion exports, Obsidian vaults, or OKF bundles (--from, --on-existing, --prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, GitHub repo (github:owner/repo[@ref][/subpath]), archive, or dir [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
+    "  loredesk push --remote <url>  Push local desk to a remote Loredesk server (--token | LOREDESK_REMOTE_TOKEN, --db, --mode merge|replace, --dry-run, --connect <tool>, --json)",
     "  loredesk search <query>       Search concepts (--type, --limit, --as, --db | --url, --json)",
     "  loredesk embed [--force]      Reindex optional vector embeddings (--force, --limit, --db, --json)",
     "  loredesk write <id>           Create or update a concept (--title, --body|--file|stdin, --type, --tags, --status)",
@@ -259,7 +261,10 @@ export function formatHelp(): string {
     "  --sleep-protect <mode>        human | none (LOREDESK_SLEEP_PROTECT, default human; draft protection always stays)",
     "  --sleep-reads-scratch         Allow sleeper to read agent/task scratch as draft promotion candidates (LOREDESK_SLEEP_READS_SCRATCH=1, default off)",
     "  --url <url>                   Base server URL for `connect`, `status`, `doctor`, `mcp` proxy, `search`, `write`, `agents status`, or `task` (LOREDESK_URL)",
-    "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, `write`, or `task` (LOREDESK_TOKEN)",
+    "  --remote <url>                Remote Loredesk server base URL for `push` (requires https:// except localhost, 127.0.0.1, [::1])",
+    "  --mode <mode>                 Import mode for `push`: merge (default) | replace",
+    "  --connect <tool>              After a successful `push`, configure remote MCP for a client (claude-code | cursor | codex | claude-desktop | gemini-cli | all)",
+    "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, `write`, `task`, or `push` (LOREDESK_TOKEN; `push` uses LOREDESK_REMOTE_TOKEN)",
     "  --result <text>               Completion result for `task done` or override for `task approve`",
     "  --reason <text>               Dismissal reason for `task dismiss`",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
@@ -286,7 +291,7 @@ export function formatHelp(): string {
     "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
     "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
     "  --github-token <token>        GitHub token for `--from github` (or set GITHUB_TOKEN; never uses --token or LOREDESK_TOKEN)",
-    "  --dry-run                     Preview `import`, `connect`, or `retention run` without writing files or modifying DB",
+    "  --dry-run                     Preview `import`, `push`, `connect`, or `retention run` without writing files, sending HTTP requests, or modifying DB",
     "  --apply                       Execute `retention run` (requires retention to be enabled)",
     "  --version-days <n>            Revision squash cutoff in days (1-36500, default 30)",
     "  --event-days <n>              Events archive cutoff in days (1-36500, default 90)",
@@ -304,6 +309,7 @@ export function formatHelp(): string {
     "  -v, --version                 Print version",
     "",
     "Environment:",
+    "  LOREDESK_REMOTE_TOKEN             Admin Bearer token for `loredesk push` (overridden by explicit --token; never logged)",
     "  LOREDESK_ADMIN_TOKEN              Idempotently bootstrap a human:* admin Bearer token at server start (>= 16 chars; stored hashed, never logged)",
     "  LOREDESK_BOOTSTRAP_ACTOR          Admin actor id for LOREDESK_ADMIN_TOKEN bootstrap (default human:admin)",
     "  LOREDESK_WEBHOOK_ALLOW_PRIVATE=1  Permit loopback/private webhook targets (default off; link-local/metadata stay blocked)",
@@ -3721,6 +3727,34 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         return 0;
       }
 
+      case "push": {
+        if (positionals.length > 0) {
+          throw new Error(
+            "Usage: loredesk push --remote <url> [--token <token> | LOREDESK_REMOTE_TOKEN] [--db <path>] [--mode merge|replace] [--dry-run] [--connect <tool>] [--json]",
+          );
+        }
+        const pushToken = resolvePushToken(flags.explicitToken, env);
+        const result = await runPush({
+          remote: flags.remote,
+          ...(pushToken !== undefined ? { token: pushToken } : {}),
+          dbPath: config.dbPath,
+          ...(flags.mode !== undefined ? { mode: flags.mode } : {}),
+          dryRun: flags.dryRun,
+          ...(flags.connect !== undefined ? { connect: flags.connect } : {}),
+          env,
+          ...(io.fetch !== undefined ? { fetchImpl: io.fetch } : {}),
+        });
+        if (flags.json) {
+          io.stdout(redactToken(`${JSON.stringify(result, null, 2)}\n`, pushToken));
+        } else {
+          io.stdout(formatPushText(result, pushToken));
+        }
+        if (!result.dry_run && result.connect !== undefined && !result.connect.ok) {
+          return 1;
+        }
+        return 0;
+      }
+
       default:
         throw new Error(`Unknown command '${command}'. Run 'loredesk --help' for usage.`);
     }
@@ -3731,6 +3765,22 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
       argv.includes("status") ||
       argv.includes("doctor");
     const isSleep = parsedCommand === "sleep" || argv.includes("sleep");
+    const isPush = parsedCommand === "push" || argv.includes("push");
+    const pushSecrets: string[] = [];
+    if (isPush) {
+      const envRemoteToken = env.LOREDESK_REMOTE_TOKEN?.trim();
+      if (envRemoteToken) pushSecrets.push(envRemoteToken);
+      for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i] ?? "";
+        if (arg === "--token" && argv[i + 1]) {
+          const val = argv[i + 1]?.trim();
+          if (val) pushSecrets.push(val);
+        } else if (arg.startsWith("--token=")) {
+          const val = arg.slice("--token=".length).trim();
+          if (val) pushSecrets.push(val);
+        }
+      }
+    }
     const sleeperSecrets = isSleep
       ? collectSleeperSecrets(
           {
@@ -3762,6 +3812,11 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         : msg;
       if (isSleep) {
         out = redactSleeperSecrets(out, sleeperSecrets);
+      }
+      if (isPush) {
+        for (const secret of pushSecrets) {
+          out = redactToken(out, secret);
+        }
       }
       return out;
     };
