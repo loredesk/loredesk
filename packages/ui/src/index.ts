@@ -13,6 +13,7 @@ export {
   type MarkdownProps,
   renderTextWithWikilinks,
 } from "./components/Markdown.js";
+export { OssCloudBanner, type OssCloudBannerProps } from "./components/OssCloudBanner.js";
 export {
   type CanonicalAgentStatus,
   type DeriveUnifiedAgentStatusesInput,
@@ -79,6 +80,19 @@ export {
   resolveOnboardingViewState,
   writeOnboardingDismissed,
 } from "./lib/onboarding.js";
+export {
+  type BannerStorage,
+  DELAY_MS,
+  DISMISS_KEY,
+  dismissOssCloudBanner,
+  ensureFirstSeen,
+  FIRST_SEEN_KEY,
+  MIN_OKF_PAGES,
+  MIN_TASKS,
+  OSS_CLOUD_URL,
+  type ShouldShowOssCloudBannerInput,
+  shouldShowOssCloudBanner,
+} from "./lib/oss-cloud-banner.js";
 export {
   addIsoDays,
   areAllContainersCollapsed,

@@ -769,6 +769,124 @@ a.sidebar-version-badge:focus-visible {
   margin-top: 0;
 }
 
+.oss-cloud-banner {
+  margin: auto 10px 8px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.sidebar-settings-wrap + .oss-cloud-banner {
+  margin-top: 6px;
+}
+
+.oss-cloud-banner + .sidebar-footer {
+  margin-top: 0;
+}
+
+.oss-cloud-banner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.oss-cloud-banner-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.oss-cloud-banner-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.oss-cloud-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.oss-cloud-banner-dismiss {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: var(--r-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--motion-fast),
+    color var(--motion-fast);
+}
+
+.oss-cloud-banner-dismiss:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.oss-cloud-banner-dismiss:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.oss-cloud-banner-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.oss-cloud-banner-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--link);
+  text-decoration: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  align-self: flex-start;
+}
+
+.oss-cloud-banner-link:hover {
+  text-decoration: underline;
+}
+
+.oss-cloud-banner-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-xs);
+}
+
 .sidebar-update-pill {
   display: flex;
   align-items: center;
@@ -4334,6 +4452,17 @@ form .btn:not(.btn-sm) {
 
   .sidebar-header {
     padding-right: 8px;
+  }
+
+  .oss-cloud-banner-dismiss {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .oss-cloud-banner-link {
+    min-height: 44px;
   }
 
   .sidebar-close-btn {

@@ -276,9 +276,11 @@ describe("loredesk token auth mode e2e (packed CLI)", () => {
       desk_id: anonHealth.desk_id,
       auth: "public-read",
       version: anonHealth.version,
+      local_vault: anonHealth.local_vault,
     });
     expect(typeof authedHealth.version).toBe("string");
     expect("db" in authedHealth).toBe(false);
+    expect("counts" in authedHealth).toBe(false);
 
     // Anonymous read -> 200
     const anonConceptsRes = await fetch(`${server.url}/api/v1/concepts`);

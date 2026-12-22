@@ -61,6 +61,11 @@ export interface OpenDeskOptions extends Omit<DeskOptions, "storage"> {
   path?: string;
 }
 
+export interface DeskHealthCounts {
+  okf_pages: number;
+  tasks: number;
+}
+
 export interface Desk {
   readonly storage: Storage;
   readonly clock: Clock;
@@ -82,11 +87,25 @@ export interface Desk {
   readonly retention: RetentionService;
   readonly webhooks: WebhookService;
   getDeskId(): Promise<string>;
+  getHealthCounts(): Promise<DeskHealthCounts>;
   getTimezone(): Promise<string | undefined>;
   setTimezone(timeZone: string): Promise<string>;
   unsetTimezone(): Promise<boolean>;
   flushReadStats(): Promise<void>;
   close(): Promise<void>;
+}
+
+async function readHealthCounts(storage: Storage): Promise<DeskHealthCounts> {
+  const [conceptsRow, tasksRow] = await Promise.all([
+    storage.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM concepts WHERE status IN ('published', 'draft') AND LOWER(type) <> 'task'",
+    ),
+    storage.get<{ count: number }>("SELECT COUNT(*) AS count FROM tasks"),
+  ]);
+  return {
+    okf_pages: Number(conceptsRow?.count ?? 0),
+    tasks: Number(tasksRow?.count ?? 0),
+  };
 }
 
 /** Wires all core services around an open Storage handle. */
@@ -213,6 +232,7 @@ export function createDesk(options: DeskOptions): Desk {
     retention,
     webhooks,
     getDeskId: () => ensureDeskId(options.storage, clock, options.random),
+    getHealthCounts: () => readHealthCounts(options.storage),
     getTimezone: () => loadDeskTimezone(options.storage),
     setTimezone: (timeZone: string) => setDeskTimezone(options.storage, timeZone, clock.now()),
     unsetTimezone: () => unsetDeskTimezone(options.storage),

@@ -109,6 +109,13 @@ const HealthOutputSchema = z.object({
   desk_id: z.string(),
   auth: z.enum(["local", "token", "public-read"]),
   version: z.string(),
+  local_vault: z.boolean().optional(),
+  counts: z
+    .object({
+      okf_pages: z.number().int().nonnegative(),
+      tasks: z.number().int().nonnegative(),
+    })
+    .optional(),
 });
 
 const AdminCreateActorOutputSchema = z.object({
