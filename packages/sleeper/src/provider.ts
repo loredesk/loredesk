@@ -112,6 +112,82 @@ export interface CreateLlmProviderOptions {
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+const OPENAI_REASONING_MODEL_RE = /^(?:openai\/)?(?:o1|o3|o4|gpt-5|gpt-6)/i;
+
+export function isOpenAiReasoningModel(model: string): boolean {
+  return OPENAI_REASONING_MODEL_RE.test(model.trim());
+}
+
+type ParamAdaptation = "max_tokens_to_completion" | "max_completion_to_tokens" | "drop_temperature";
+
+const MAX_PARAM_ADAPTATION_RETRIES = 2;
+
+const PARAM_REJECTION_TERMS =
+  "(?:unsupported|unsupported_parameter|unsupported_value|unknown|unknown_parameter|unrecognized|not\\s+supported|does\\s+not\\s+support|not\\s+permitted|invalid|extra|extra_forbidden)";
+
+function buildParamRejectionPatterns(paramName: string): readonly [RegExp, RegExp] {
+  return [
+    new RegExp(`\\b${PARAM_REJECTION_TERMS}\\b[\\s\\S]{0,160}\\b${paramName}\\b`, "i"),
+    new RegExp(`\\b${paramName}\\b[\\s\\S]{0,160}\\b${PARAM_REJECTION_TERMS}\\b`, "i"),
+  ];
+}
+
+const MAX_TOKENS_REJECTION_PATTERNS = buildParamRejectionPatterns("max_tokens");
+const MAX_COMPLETION_TOKENS_REJECTION_PATTERNS =
+  buildParamRejectionPatterns("max_completion_tokens");
+const TEMPERATURE_REJECTION_PATTERNS = buildParamRejectionPatterns("temperature");
+
+function matchesParamRejection(texts: readonly string[], patterns: readonly RegExp[]): boolean {
+  return texts.some((text) => patterns.some((pattern) => pattern.test(text)));
+}
+
+function adaptOpenAiPayloadForBadRequest(
+  payload: Record<string, unknown>,
+  rawBody: string,
+  applied: Set<ParamAdaptation>,
+): boolean {
+  const snippet = extractErrorSnippet(rawBody);
+  const errorTexts = snippet !== "" && snippet !== rawBody ? [snippet, rawBody] : [rawBody];
+  let adapted = false;
+
+  const tokenLimitAdapted =
+    applied.has("max_tokens_to_completion") || applied.has("max_completion_to_tokens");
+
+  if (
+    !tokenLimitAdapted &&
+    "max_tokens" in payload &&
+    matchesParamRejection(errorTexts, MAX_TOKENS_REJECTION_PATTERNS)
+  ) {
+    const maxTokens = payload.max_tokens;
+    delete payload.max_tokens;
+    payload.max_completion_tokens = maxTokens;
+    applied.add("max_tokens_to_completion");
+    adapted = true;
+  } else if (
+    !tokenLimitAdapted &&
+    "max_completion_tokens" in payload &&
+    matchesParamRejection(errorTexts, MAX_COMPLETION_TOKENS_REJECTION_PATTERNS)
+  ) {
+    const maxCompletionTokens = payload.max_completion_tokens;
+    delete payload.max_completion_tokens;
+    payload.max_tokens = maxCompletionTokens;
+    applied.add("max_completion_to_tokens");
+    adapted = true;
+  }
+
+  if (
+    !applied.has("drop_temperature") &&
+    "temperature" in payload &&
+    matchesParamRejection(errorTexts, TEMPERATURE_REJECTION_PATTERNS)
+  ) {
+    delete payload.temperature;
+    applied.add("drop_temperature");
+    adapted = true;
+  }
+
+  return adapted;
+}
+
 // Approximate USD per 1M tokens for budget guardrails.
 const MODEL_PRICING_PER_MILLION: readonly {
   match: RegExp;
@@ -608,10 +684,14 @@ export function createLlmProvider(
         if (config.apiKey) {
           headers.authorization = `Bearer ${config.apiKey}`;
         }
+        const maxTokens = request.maxTokens ?? 2048;
+        const isOpenAi = config.provider === "openai";
         payload = {
           model: config.model,
-          temperature: request.temperature ?? 0,
-          max_tokens: request.maxTokens ?? 2048,
+          ...(isOpenAi && isOpenAiReasoningModel(config.model)
+            ? {}
+            : { temperature: request.temperature ?? 0 }),
+          ...(isOpenAi ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
           messages: [
             { role: "system", content: request.system },
             { role: "user", content: request.user },
@@ -625,106 +705,125 @@ export function createLlmProvider(
         ? AbortSignal.any([request.signal, timeoutSignal])
         : timeoutSignal;
 
-      let res: Response;
-      try {
-        res = await fetchFn(endpointUrl, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          redirect: "error",
-          signal,
-        });
-      } catch (error) {
-        if (isRedirectFetchError(error)) {
+      const appliedAdaptations = new Set<ParamAdaptation>();
+      let adaptationRetries = 0;
+
+      while (true) {
+        let res: Response;
+        try {
+          res = await fetchFn(endpointUrl, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            redirect: "error",
+            signal,
+          });
+        } catch (error) {
+          if (isRedirectFetchError(error)) {
+            throw new SleeperProviderError(
+              "PROVIDER_REDIRECT_BLOCKED",
+              redactSleeperSecrets(
+                `Refused HTTP redirect from provider '${config.provider}' at ${safeEndpointLabel} to protect API credentials`,
+                secrets,
+              ),
+            );
+          }
+          if (isTimeoutOrAbortError(error, signal)) {
+            throw new SleeperProviderError(
+              "PROVIDER_TIMEOUT",
+              redactSleeperSecrets(
+                `Request to provider '${config.provider}' timed out after ${config.timeoutMs}ms`,
+                secrets,
+              ),
+            );
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new SleeperProviderError(
+            "PROVIDER_NETWORK_ERROR",
+            redactSleeperSecrets(
+              `Network error calling provider '${config.provider}' (${safeEndpointLabel}): ${detail}`,
+              secrets,
+            ),
+          );
+        }
+
+        if (REDIRECT_STATUSES.has(res.status)) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore cancellation error.
+          }
           throw new SleeperProviderError(
             "PROVIDER_REDIRECT_BLOCKED",
             redactSleeperSecrets(
-              `Refused HTTP redirect from provider '${config.provider}' at ${safeEndpointLabel} to protect API credentials`,
-              secrets,
-            ),
-          );
-        }
-        if (isTimeoutOrAbortError(error, signal)) {
-          throw new SleeperProviderError(
-            "PROVIDER_TIMEOUT",
-            redactSleeperSecrets(
-              `Request to provider '${config.provider}' timed out after ${config.timeoutMs}ms`,
-              secrets,
-            ),
-          );
-        }
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new SleeperProviderError(
-          "PROVIDER_NETWORK_ERROR",
-          redactSleeperSecrets(
-            `Network error calling provider '${config.provider}' (${safeEndpointLabel}): ${detail}`,
-            secrets,
-          ),
-        );
-      }
-
-      if (REDIRECT_STATUSES.has(res.status)) {
-        try {
-          await res.body?.cancel();
-        } catch {
-          // Ignore cancellation error.
-        }
-        throw new SleeperProviderError(
-          "PROVIDER_REDIRECT_BLOCKED",
-          redactSleeperSecrets(
-            `Refused HTTP ${res.status} redirect from provider '${config.provider}' at ${safeEndpointLabel} to protect API credentials`,
-            secrets,
-          ),
-          res.status,
-        );
-      }
-
-      const bodyText = await readBoundedResponseText(res, config.maxResponseBytes, config.provider);
-
-      if (!res.ok) {
-        const snippet = redactSleeperSecrets(extractErrorSnippet(bodyText), secrets);
-        const suffix = snippet !== "" ? `: ${snippet}` : "";
-        if (res.status === 401 || res.status === 403) {
-          throw new SleeperProviderError(
-            "PROVIDER_AUTH_ERROR",
-            redactSleeperSecrets(
-              `Provider '${config.provider}' authentication failed (HTTP ${res.status})${suffix}`,
+              `Refused HTTP ${res.status} redirect from provider '${config.provider}' at ${safeEndpointLabel} to protect API credentials`,
               secrets,
             ),
             res.status,
           );
         }
-        if (res.status === 429) {
-          throw new SleeperProviderError(
-            "PROVIDER_RATE_LIMITED",
-            redactSleeperSecrets(
-              `Provider '${config.provider}' rate limit exceeded (HTTP 429)${suffix}`,
-              secrets,
-            ),
-            res.status,
-          );
-        }
-        if (res.status >= 500) {
-          throw new SleeperProviderError(
-            "PROVIDER_SERVER_ERROR",
-            redactSleeperSecrets(
-              `Provider '${config.provider}' server error (HTTP ${res.status})${suffix}`,
-              secrets,
-            ),
-            res.status,
-          );
-        }
-        throw new SleeperProviderError(
-          "PROVIDER_HTTP_ERROR",
-          redactSleeperSecrets(
-            `Provider '${config.provider}' returned HTTP ${res.status}${suffix}`,
-            secrets,
-          ),
-          res.status,
-        );
-      }
 
-      return parseProviderPayload(config, bodyText, secrets);
+        const bodyText = await readBoundedResponseText(
+          res,
+          config.maxResponseBytes,
+          config.provider,
+        );
+
+        if (!res.ok) {
+          if (
+            res.status === 400 &&
+            config.provider !== "anthropic" &&
+            adaptationRetries < MAX_PARAM_ADAPTATION_RETRIES &&
+            adaptOpenAiPayloadForBadRequest(payload, bodyText, appliedAdaptations)
+          ) {
+            adaptationRetries += 1;
+            continue;
+          }
+
+          const snippet = redactSleeperSecrets(extractErrorSnippet(bodyText), secrets);
+          const suffix = snippet !== "" ? `: ${snippet}` : "";
+          if (res.status === 401 || res.status === 403) {
+            throw new SleeperProviderError(
+              "PROVIDER_AUTH_ERROR",
+              redactSleeperSecrets(
+                `Provider '${config.provider}' authentication failed (HTTP ${res.status})${suffix}`,
+                secrets,
+              ),
+              res.status,
+            );
+          }
+          if (res.status === 429) {
+            throw new SleeperProviderError(
+              "PROVIDER_RATE_LIMITED",
+              redactSleeperSecrets(
+                `Provider '${config.provider}' rate limit exceeded (HTTP 429)${suffix}`,
+                secrets,
+              ),
+              res.status,
+            );
+          }
+          if (res.status >= 500) {
+            throw new SleeperProviderError(
+              "PROVIDER_SERVER_ERROR",
+              redactSleeperSecrets(
+                `Provider '${config.provider}' server error (HTTP ${res.status})${suffix}`,
+                secrets,
+              ),
+              res.status,
+            );
+          }
+          throw new SleeperProviderError(
+            "PROVIDER_HTTP_ERROR",
+            redactSleeperSecrets(
+              `Provider '${config.provider}' returned HTTP ${res.status}${suffix}`,
+              secrets,
+            ),
+            res.status,
+          );
+        }
+
+        return parseProviderPayload(config, bodyText, secrets);
+      }
     },
   };
 }

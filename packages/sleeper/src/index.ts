@@ -24,6 +24,7 @@ export {
   DEFAULT_MODELS,
   DEFAULT_PROVIDER_TIMEOUT_MS,
   estimateUsageCostUsd,
+  isOpenAiReasoningModel,
   type LlmCompletionRequest,
   type LlmCompletionResponse,
   type LlmProvider,

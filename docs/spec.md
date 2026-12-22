@@ -2096,6 +2096,8 @@ loredesk-sleeper --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dr
 
 Auto-detection order when `--provider` is omitted: `LOREDESK_LLM_PROVIDER` → `--base-url` / `LOREDESK_LLM_BASE_URL` (`openai-compatible`) → `ANTHROPIC_API_KEY` (`anthropic`) → `OPENAI_API_KEY` (`openai`) → `OLLAMA_HOST` (`ollama`). When nothing is configured, the sleeper fails fast before opening a sleep cycle with `NO_PROVIDER_CONFIGURED` and actionable setup guidance.
 
+Request parameters: the `openai` provider sends `max_completion_tokens` (never `max_tokens`) and omits `temperature` for OpenAI reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`, `gpt-6*`), while other OpenAI-shaped providers default to `max_tokens` with `temperature`; on HTTP `400` responses rejecting `max_tokens`, `max_completion_tokens`, or `temperature`, the client performs bounded parameter fallback (at most 2 retries, each adaptation applied at most once).
+
 ### Modes & options
 
 | Option | Default | Meaning |
