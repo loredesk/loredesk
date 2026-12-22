@@ -100,4 +100,38 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(darkBlock).toContain("--human-ink: #7ae5ab;");
     expect(darkBlock).toContain("--human-border: rgba(31, 157, 92, 0.32);");
   });
+
+  it("styles .oss-cloud-banner as a flat responsive card with zero box-shadow and zero gradients", () => {
+    const clean = stripCssComments(stylesCss);
+    const bannerBlock = clean.match(/\.oss-cloud-banner\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(bannerBlock).toContain("background: var(--bg-surface);");
+    expect(bannerBlock).toContain("border: 1px solid var(--border);");
+    expect(bannerBlock).toContain("border-radius: 8px;");
+    expect(bannerBlock).toContain("padding: 10px 12px;");
+    expect(bannerBlock).toContain("min-width: 0;");
+    expect(bannerBlock).not.toMatch(/box-shadow/i);
+    expect(bannerBlock).not.toMatch(/gradient\s*\(/i);
+
+    const dismissBlock = clean.match(/\.oss-cloud-banner-dismiss\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(dismissBlock).toContain("width: 28px;");
+    expect(dismissBlock).toContain("height: 28px;");
+
+    const linkBlock = clean.match(/\.oss-cloud-banner-link\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(linkBlock).toContain("display: inline-flex;");
+    expect(linkBlock).toContain("align-items: center;");
+    expect(linkBlock).toContain("min-height: 32px;");
+
+    const bodyBlock = clean.match(/\.oss-cloud-banner-body\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(bodyBlock).toContain("overflow-wrap: anywhere;");
+
+    // Mobile drawer breakpoint (<=860px) uses 44px touch targets
+    const mobileIdx = clean.indexOf("@media (max-width: 860px)");
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const mobileBlock = clean.slice(mobileIdx, mobileIdx + 3500);
+    expect(mobileBlock).toContain(".oss-cloud-banner-dismiss");
+    expect(mobileBlock).toContain("width: 44px;");
+    expect(mobileBlock).toContain("height: 44px;");
+    expect(mobileBlock).toContain(".oss-cloud-banner-link");
+    expect(mobileBlock).toContain("min-height: 44px;");
+  });
 });

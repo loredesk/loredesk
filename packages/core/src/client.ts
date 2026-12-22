@@ -77,6 +77,12 @@ export interface ClientHealthResponse {
   ok: true;
   desk_id: string;
   auth: "local" | "token" | "public-read";
+  version?: string;
+  local_vault?: boolean;
+  counts?: {
+    okf_pages: number;
+    tasks: number;
+  };
 }
 
 export interface ClientSearchQuery {

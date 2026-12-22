@@ -23,6 +23,7 @@ import {
   MobileNavContext,
   nextMobileNavState,
 } from "./components/MobileNavContext.js";
+import { OssCloudBanner } from "./components/OssCloudBanner.js";
 import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
 import { deriveUnifiedAgentStatuses } from "./lib/agent-status.js";
 import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
@@ -31,6 +32,7 @@ import { agentsHref, navigateTo, parseRoute, type Route, settingsHref } from "./
 import type {
   ActorSummary,
   AgentCoordinationResponse,
+  HealthCounts,
   OrientOutput,
   SystemUpdateInfo,
   TaskListItem,
@@ -60,7 +62,12 @@ type ThemeMode = "light" | "dark";
 type AuthState =
   | { status: "checking" }
   | { status: "error"; message: string; rateLimited?: boolean }
-  | { status: "local"; deskName: string }
+  | {
+      status: "local";
+      deskName: string;
+      allowLocalVault: boolean;
+      initialCounts?: HealthCounts;
+    }
   | { status: "public_readonly"; deskName: string }
   | {
       status: "token_prompt";
@@ -135,6 +142,8 @@ function resolveInitialTheme(): ThemeMode {
 
 interface DeskShellProps {
   authMode: "local" | "token" | "public-read";
+  allowLocalVault?: boolean;
+  initialCounts?: HealthCounts;
   readOnly?: boolean;
   deskName: string;
   serverVersion?: string;
@@ -156,6 +165,8 @@ function formatVersionBadge(version: string | undefined): string | null {
 
 function DeskShell({
   authMode,
+  allowLocalVault = false,
+  initialCounts,
   readOnly = false,
   deskName,
   serverVersion,
@@ -177,6 +188,7 @@ function DeskShell({
 
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
+  const [shellTasksLoaded, setShellTasksLoaded] = useState(false);
   const [coordinationSnapshot, setCoordinationSnapshot] =
     useState<AgentCoordinationResponse | null>(null);
   const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
@@ -365,7 +377,10 @@ function DeskShell({
       .catch(() => {});
     api
       .listTasks({ limit: 200 })
-      .then((res) => setShellTasks(res.tasks))
+      .then((res) => {
+        setShellTasks(res.tasks);
+        setShellTasksLoaded(true);
+      })
       .catch(() => {});
     api
       .getAgentCoordination()
@@ -566,6 +581,16 @@ function DeskShell({
         updateInfo.latest_version &&
         dismissedUpdateVersion !== updateInfo.latest_version,
     );
+
+  const okfPagesCount = initialCounts?.okf_pages;
+  const tasksCount =
+    initialCounts?.tasks !== undefined
+      ? shellTasksLoaded
+        ? Math.max(initialCounts.tasks, shellTasks.length)
+        : initialCounts.tasks
+      : shellTasksLoaded
+        ? shellTasks.length
+        : undefined;
 
   return (
     <MobileNavContext.Provider value={mobileNavContextValue}>
@@ -790,6 +815,14 @@ function DeskShell({
               </Link>
             </div>
           )}
+
+          <OssCloudBanner
+            allowLocalVault={allowLocalVault}
+            authMode={authMode}
+            readOnly={readOnly}
+            okfPagesCount={okfPagesCount}
+            tasksCount={tasksCount}
+          />
 
           <div class="sidebar-footer" ref={actorFooterRef}>
             {authMode === "local" && showActorPopover && (
@@ -1189,7 +1222,20 @@ export function App() {
       const legacyDb = "db" in health && typeof health.db === "string" ? health.db : undefined;
       const deskName = deriveDeskName(legacyDb);
       if (health.auth !== "token" && health.auth !== "public-read") {
-        setAuthState({ status: "local", deskName });
+        const allowLocalVault = health.local_vault === true;
+        const initialCounts =
+          allowLocalVault &&
+          health.counts !== undefined &&
+          typeof health.counts.okf_pages === "number" &&
+          typeof health.counts.tasks === "number"
+            ? health.counts
+            : undefined;
+        setAuthState({
+          status: "local",
+          deskName,
+          allowLocalVault,
+          ...(initialCounts !== undefined ? { initialCounts } : {}),
+        });
         return;
       }
 
@@ -1390,6 +1436,7 @@ export function App() {
     return (
       <DeskShell
         authMode="public-read"
+        allowLocalVault={false}
         readOnly
         deskName={authState.deskName}
         {...(serverVersion !== undefined ? { serverVersion } : {})}
@@ -1411,6 +1458,7 @@ export function App() {
     return (
       <DeskShell
         authMode={authState.serverAuth}
+        allowLocalVault={false}
         deskName={authState.deskName}
         {...(serverVersion !== undefined ? { serverVersion } : {})}
         token={activeToken}
@@ -1427,6 +1475,8 @@ export function App() {
   return (
     <DeskShell
       authMode="local"
+      allowLocalVault={authState.allowLocalVault}
+      {...(authState.initialCounts !== undefined ? { initialCounts: authState.initialCounts } : {})}
       deskName={authState.deskName}
       {...(serverVersion !== undefined ? { serverVersion } : {})}
       theme={theme}

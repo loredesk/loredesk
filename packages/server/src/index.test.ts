@@ -53,8 +53,10 @@ describe("@loredesk/server", () => {
         desk_id: deskId,
         auth: "local",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
       expect("db" in localBody).toBe(false);
+      expect("counts" in localBody).toBe(false);
 
       const tokenApp = createApp({ desk, dbPath: secretPath, authMode: "token" });
       const tokenRes = await tokenApp.request("/api/v1/health");
@@ -65,8 +67,10 @@ describe("@loredesk/server", () => {
         desk_id: deskId,
         auth: "token",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
       expect("db" in tokenBody).toBe(false);
+      expect("counts" in tokenBody).toBe(false);
 
       const publicApp = createApp({ desk, dbPath: secretPath, authMode: "public-read" });
       const pubAnonRes = await publicApp.request("/api/v1/health");
@@ -77,8 +81,10 @@ describe("@loredesk/server", () => {
         desk_id: deskId,
         auth: "public-read",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
       expect("db" in pubAnonBody).toBe(false);
+      expect("counts" in pubAnonBody).toBe(false);
 
       const pubAuthedRes = await publicApp.request("/api/v1/health", {
         headers: { authorization: `Bearer ${token}` },
@@ -90,8 +96,84 @@ describe("@loredesk/server", () => {
         desk_id: deskId,
         auth: "public-read",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
       expect("db" in pubAuthedBody).toBe(false);
+      expect("counts" in pubAuthedBody).toBe(false);
+    } finally {
+      await desk.close();
+    }
+  });
+
+  it("exposes local_vault and local-only counts on /api/v1/health", async () => {
+    const storage = await openDatabase({ path: ":memory:" });
+    const desk = createDesk({ storage });
+    try {
+      const deskId = await desk.getDeskId();
+      await desk.changes.write("human:local", {
+        id: "guides/published-1",
+        type: "Note",
+        body: "Published page",
+        status: "published",
+      });
+      await desk.changes.write("human:local", {
+        id: "guides/draft-1",
+        type: "Note",
+        body: "Draft page",
+        status: "draft",
+      });
+      await desk.changes.write("human:local", {
+        id: "guides/archived-1",
+        type: "Note",
+        body: "Archived page",
+        status: "archived",
+      });
+      await desk.tasks.taskCreate("human:local", {
+        title: "First task",
+        body: "Task details",
+      });
+
+      // Local mode + allowLocalVault: true -> local_vault: true and counts present
+      // (published + draft non-task concepts = 2 notes; task concepts and archived excluded; tasks = 1)
+      const localVaultApp = createApp({ desk, authMode: "local", allowLocalVault: true });
+      const localVaultRes = await localVaultApp.request("/api/v1/health", {
+        headers: { host: "127.0.0.1" },
+      });
+      expect(localVaultRes.status).toBe(200);
+      expect(await localVaultRes.json()).toEqual({
+        ok: true,
+        desk_id: deskId,
+        auth: "local",
+        version: MCP_SERVER_VERSION,
+        local_vault: true,
+        counts: { okf_pages: 2, tasks: 1 },
+      });
+
+      // Local mode + allowLocalVault: false -> local_vault: false, counts absent
+      const localNoVaultApp = createApp({ desk, authMode: "local", allowLocalVault: false });
+      const localNoVaultRes = await localNoVaultApp.request("/api/v1/health", {
+        headers: { host: "127.0.0.1" },
+      });
+      expect(localNoVaultRes.status).toBe(200);
+      const localNoVaultBody = (await localNoVaultRes.json()) as Record<string, unknown>;
+      expect(localNoVaultBody.local_vault).toBe(false);
+      expect("counts" in localNoVaultBody).toBe(false);
+
+      // Token mode even with allowLocalVault: true -> local_vault: true, counts absent
+      const tokenVaultApp = createApp({ desk, authMode: "token", allowLocalVault: true });
+      const tokenVaultRes = await tokenVaultApp.request("/api/v1/health");
+      expect(tokenVaultRes.status).toBe(200);
+      const tokenVaultBody = (await tokenVaultRes.json()) as Record<string, unknown>;
+      expect(tokenVaultBody.local_vault).toBe(true);
+      expect("counts" in tokenVaultBody).toBe(false);
+
+      // Public-read mode even with allowLocalVault: true -> local_vault: true, counts absent
+      const publicVaultApp = createApp({ desk, authMode: "public-read", allowLocalVault: true });
+      const publicVaultRes = await publicVaultApp.request("/api/v1/health");
+      expect(publicVaultRes.status).toBe(200);
+      const publicVaultBody = (await publicVaultRes.json()) as Record<string, unknown>;
+      expect(publicVaultBody.local_vault).toBe(true);
+      expect("counts" in publicVaultBody).toBe(false);
     } finally {
       await desk.close();
     }

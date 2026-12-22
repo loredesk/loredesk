@@ -926,11 +926,18 @@ export interface TagOutput {
   change: string;
 }
 
+export interface HealthCounts {
+  okf_pages: number;
+  tasks: number;
+}
+
 export interface HealthOutput {
   ok: boolean;
   desk_id?: string;
   auth: "local" | "token" | "public-read";
   version?: string;
+  local_vault?: boolean;
+  counts?: HealthCounts;
 }
 
 export type InstallMethod = "npm-global" | "pnpm-global" | "npx" | "docker" | "source" | "managed";

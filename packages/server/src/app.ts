@@ -130,6 +130,7 @@ export function createApp(options: CreateAppOptions): Hono {
   const headless = options.headless ?? false;
   const mcpEnabled = options.mcp ?? true;
   const serverVersion = options.version ?? MCP_SERVER_VERSION;
+  const allowLocalVault = options.allowLocalVault === true;
   const allowSelfUpgrade = options.allowSelfUpgrade === true && authMode !== "public-read";
   const systemUpdateService =
     options.systemUpdate ??
@@ -309,11 +310,15 @@ export function createApp(options: CreateAppOptions): Hono {
 
   const handleHealth = async (c: Context) => {
     const deskId = await options.desk.getDeskId();
+    const counts =
+      authMode === "local" && allowLocalVault ? await options.desk.getHealthCounts() : undefined;
     return c.json({
       ok: true,
       desk_id: deskId,
       auth: authMode,
       version: serverVersion,
+      local_vault: allowLocalVault,
+      ...(counts !== undefined ? { counts } : {}),
     });
   };
   app.get("/api/v1/health", handleHealth);
@@ -400,7 +405,6 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   const routeEnv = options.env ?? (typeof process !== "undefined" ? process.env : {});
-  const allowLocalVault = options.allowLocalVault === true;
   const explicitVault: LocalVaultStore | undefined = allowLocalVault
     ? (options.vault ??
       (options.vaultPath !== undefined

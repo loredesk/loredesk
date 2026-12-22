@@ -256,8 +256,10 @@ describe("public-read auth mode contract tests", () => {
       desk_id: deskId,
       auth: "public-read",
       version: MCP_SERVER_VERSION,
+      local_vault: false,
     });
     expect("db" in anonHealth).toBe(false);
+    expect("counts" in anonHealth).toBe(false);
     expect(JSON.stringify(anonHealth)).not.toContain("/var/private/company-lore.db");
 
     const authedHealthRes = await app.request("/api/v1/health", {
@@ -270,8 +272,10 @@ describe("public-read auth mode contract tests", () => {
       desk_id: deskId,
       auth: "public-read",
       version: MCP_SERVER_VERSION,
+      local_vault: false,
     });
     expect("db" in authedHealth).toBe(false);
+    expect("counts" in authedHealth).toBe(false);
     expect(JSON.stringify(authedHealth)).not.toContain("/var/private/company-lore.db");
 
     // 2. Non-loopback Host and proxy headers are allowed; non-JSON Content-Type still gets 415
@@ -820,6 +824,7 @@ describe("public-read auth mode contract tests", () => {
         desk_id: rateLimitDeskId,
         auth: "public-read",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
     }
     expect((await app.request("/api/v1/health", { method: "HEAD" })).status).toBe(200);
@@ -852,6 +857,7 @@ describe("public-read auth mode contract tests", () => {
         desk_id: rateLimitDeskId,
         auth: "public-read",
         version: MCP_SERVER_VERSION,
+        local_vault: false,
       });
     }
     expect((await app.request("/")).status).toBe(200);
@@ -1711,8 +1717,10 @@ describe("public-read auth mode contract tests", () => {
           desk_id: serverDeskId,
           auth: "public-read",
           version: MCP_SERVER_VERSION,
+          local_vault: false,
         });
         expect("db" in parsedHealth).toBe(false);
+        expect("counts" in parsedHealth).toBe(false);
         expect(bodyText).not.toContain(server.dbPath);
       }
       if (tc.route === "graph" && tc.expectedStatus === 200) {

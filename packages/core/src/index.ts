@@ -146,6 +146,7 @@ export * from "./contracts/index.js";
 export {
   createDesk,
   type Desk,
+  type DeskHealthCounts,
   type DeskOptions,
   type EmbeddingsDeskOptions,
   type OpenDeskOptions,
