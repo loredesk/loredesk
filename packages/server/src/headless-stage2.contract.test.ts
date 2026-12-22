@@ -564,6 +564,18 @@ describe("Issue #143 Stage 2 contract tests (OpenAPI, client, import, SSE)", () 
         expect(ErrorEnvelopeSchema.parse(await res.json()).error.code).toBe("INVALID_INPUT");
       }
 
+      // Invalid mode query param -> 400 INVALID_INPUT
+      const badModeRes = await tokenApp.request("/api/v1/import?mode=overwrite", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/gzip",
+        },
+        body: archiveBytes,
+      });
+      expect(badModeRes.status).toBe(400);
+      expect(ErrorEnvelopeSchema.parse(await badModeRes.json()).error.code).toBe("INVALID_INPUT");
+
       // Invalid onExisting query param -> 400 INVALID_INPUT
       const badStrategyRes = await tokenApp.request("/api/v1/import?onExisting=overwrite", {
         method: "POST",
@@ -688,11 +700,76 @@ describe("Issue #143 Stage 2 contract tests (OpenAPI, client, import, SSE)", () 
         body: new Uint8Array(v2Archive),
       });
       expect(updateRes.status).toBe(200);
-      const updateJson = (await updateRes.json()) as { updated: number };
+      const updateJson = (await updateRes.json()) as { updated: number; deleted?: number };
       expect(updateJson.updated).toBe(1);
+      expect(updateJson.deleted).toBeUndefined();
       expect((await dstDesk.changes.read({ ids: ["company/pricing"] })).concepts[0]?.title).toBe(
         "Pricing v2",
       );
+
+      // mode=replace tombstones existing concepts absent from the archive in one revertible change
+      await dstDesk.changes.write("human:admin", {
+        id: "stale/remove-me",
+        type: "Note",
+        title: "Stale Remote Note",
+        body: "Will be deleted by replace import.",
+      });
+      const replaceArchive = createTarGz(
+        new Map([
+          [
+            "company/pricing.md",
+            "---\ntype: Policy\ntitle: Pricing v3\n---\nReplaced pricing body.\n",
+          ],
+          ["fresh/page.md", "---\ntype: Concept\ntitle: Fresh Page\n---\nFresh content.\n"],
+        ]),
+        clock.now(),
+      );
+      const replaceRes = await tokenApp.request("/api/v1/import?onExisting=update&mode=replace", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${adminToken}`,
+          "content-type": "application/gzip",
+        },
+        body: new Uint8Array(replaceArchive),
+      });
+      expect(replaceRes.status).toBe(200);
+      expect(replaceRes.headers.get("cache-control")).toBe("no-store");
+      const replaceJson = (await replaceRes.json()) as {
+        change?: string;
+        created: number;
+        updated: number;
+        deleted?: number;
+        concepts: string[];
+      };
+      expect(replaceJson.change).toBeDefined();
+      expect(replaceJson.created).toBe(1);
+      expect(replaceJson.updated).toBe(1);
+      expect(replaceJson.deleted).toBe(1);
+      expect(replaceJson.concepts).toEqual(["company/pricing", "fresh/page"]);
+      const remaining = await dstDesk.changes.listConcepts({ include_archived: true, limit: 100 });
+      expect(remaining.map((c) => c.id).sort()).toEqual(["company/pricing", "fresh/page"]);
+
+      // OpenAPI spec advertises `mode` query param on POST /api/v1/import and `deleted` on ImportResult
+      const openApiImport = (await (
+        await tokenApp.request("/api/v1/openapi.json", {
+          headers: { authorization: `Bearer ${adminToken}` },
+        })
+      ).json()) as ReturnType<typeof generateOpenApiSpec>;
+      const importParams = (
+        openApiImport.paths["/api/v1/import"]?.post as {
+          parameters?: Array<{ name: string; schema?: { enum?: string[]; default?: string } }>;
+        }
+      )?.parameters;
+      expect(importParams).toContainEqual(
+        expect.objectContaining({
+          name: "mode",
+          schema: expect.objectContaining({ enum: ["merge", "replace"], default: "merge" }),
+        }),
+      );
+      const importResultProps = (
+        openApiImport.components.schemas.ImportResult as { properties?: Record<string, unknown> }
+      )?.properties;
+      expect(importResultProps?.deleted).toBeDefined();
 
       // 10 MiB limit #1: upfront Content-Length > 10 MiB -> 413 PAYLOAD_TOO_LARGE without reading stream
       let headerLimitPulled = 0;

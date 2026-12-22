@@ -23,6 +23,7 @@ import {
   hasReadRestrictions,
   hasWriteRestrictions,
   type ImportExistingStrategy,
+  type ImportMode,
   InboxInputSchema,
   importFiles,
   isConceptStatus,
@@ -122,6 +123,7 @@ const MAX_IMPORT_ARCHIVE_BYTES = 10 * 1024 * 1024;
 const MAX_WEBHOOK_REPLY_BODY_BYTES = 64 * 1024;
 const WEBHOOK_REPLY_PATH_RE = /^\/api\/v1\/webhooks\/[^/]+\/reply$/;
 const IMPORT_EXISTING_STRATEGIES = new Set<ImportExistingStrategy>(["skip", "update", "error"]);
+const IMPORT_MODES = new Set<ImportMode>(["merge", "replace"]);
 const SSE_KEEPALIVE_MS = 15_000;
 const SSE_TYPE_FILTER_RE = /^(?:\*|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*(?:\.\*)?)$/;
 
@@ -2247,7 +2249,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/import?onExisting=skip|update|error&default_type=&default_status=&log=
+  // POST /api/v1/import?onExisting=skip|update|error&mode=merge|replace&default_type=&default_status=&log=
   app.post("/api/v1/import", async (c) => {
     setNoStore(c);
     try {
@@ -2264,6 +2266,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
           );
         }
         onExisting = rawOnExisting as ImportExistingStrategy;
+      }
+
+      const rawMode = url.searchParams.get("mode");
+      let mode: ImportMode = "merge";
+      if (rawMode !== null) {
+        if (!IMPORT_MODES.has(rawMode as ImportMode)) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            `Invalid mode '${rawMode}': expected 'merge' or 'replace'`,
+          );
+        }
+        mode = rawMode as ImportMode;
       }
 
       const defaultType = nonEmptyParam(url.searchParams.get("default_type"));
@@ -2292,6 +2306,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         files,
         stripUndefined({
           onExisting,
+          mode,
           defaultType,
           defaultStatus,
           log,

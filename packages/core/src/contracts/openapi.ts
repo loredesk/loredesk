@@ -178,6 +178,7 @@ const ImportResultSchema = z.object({
   created: z.number().int().nonnegative(),
   updated: z.number().int().nonnegative(),
   unchanged: z.number().int().nonnegative(),
+  deleted: z.number().int().nonnegative().optional(),
   sections_updated: z.number().int().nonnegative().optional(),
   skipped: z.array(z.string()),
   warnings: z.array(ImportWarningSchema),
@@ -1655,6 +1656,11 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
               "onExisting",
               { type: "string", enum: ["skip", "update", "error"], default: "update" },
               "Behaviour when a concept id already exists",
+            ),
+            queryParam(
+              "mode",
+              { type: "string", enum: ["merge", "replace"], default: "merge" },
+              "Import mode: 'merge' keeps existing concepts not in the archive; 'replace' tombstones them in the same change",
             ),
             queryParam(
               "default_type",

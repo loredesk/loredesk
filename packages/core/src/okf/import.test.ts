@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { openDesk } from "../desk.js";
 import { SearchService } from "../search/search-service.js";
 import { createTestDesk, errorCode } from "../testing.js";
 import { importBundle, importFiles, walkMarkdownFiles } from "./import.js";
@@ -638,5 +639,131 @@ task:
     } finally {
       await rm(base, { recursive: true, force: true });
     }
+  });
+
+  it("supports mode='merge' vs mode='replace' with dryRun, task FK ordering, and atomic revert", async () => {
+    const desk = await openDesk({ path: ":memory:" });
+
+    // Seed existing concepts, a project, and parent/child tasks.
+    await desk.changes.write(ACTOR, {
+      id: "keep/doc",
+      type: "Concept",
+      title: "Keep v1",
+      body: "Original kept doc.",
+    });
+    await desk.changes.write(ACTOR, {
+      id: "stale/doc",
+      type: "Concept",
+      title: "Stale Doc",
+      body: "Should be removed in replace mode.",
+    });
+    const proj = await desk.projects.projectCreate(ACTOR, {
+      slug: "oldproj",
+      title: "Old Project",
+      goal: "Legacy",
+      kinds: ["epic", "task"],
+    });
+    const parentTask = await desk.tasks.taskCreate(ACTOR, {
+      title: "Parent task",
+      body: "Old parent task",
+      project: proj.id,
+      kind: "epic",
+    });
+    const childTask = await desk.tasks.taskCreate(ACTOR, {
+      title: "Child task",
+      body: "Old child task",
+      project: proj.id,
+      kind: "task",
+      parent: parentTask.id,
+    });
+
+    // Invalid mode throws INVALID_INPUT.
+    expect(
+      await errorCode(() =>
+        importFiles(desk.changes, ACTOR, [], {
+          mode: "wipe" as unknown as "merge",
+        }),
+      ),
+    ).toBe("INVALID_INPUT");
+
+    const incomingFiles = [
+      {
+        path: "keep/doc.md",
+        content: "---\ntype: Concept\ntitle: Keep v2\n---\n\nLinks to [stale](../stale/doc.md).\n",
+      },
+      {
+        path: "fresh/doc.md",
+        content: "---\ntype: Concept\ntitle: Fresh Doc\n---\n\nBrand new.\n",
+      },
+    ];
+
+    // Default merge mode preserves stale concepts and omits `deleted`.
+    const mergeDry = await importFiles(desk.changes, ACTOR, incomingFiles, {
+      mode: "merge",
+      dryRun: true,
+    });
+    expect(mergeDry.deleted).toBeUndefined();
+    expect(mergeDry.created).toBe(1);
+    expect(mergeDry.updated).toBe(1);
+    expect(mergeDry.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+    // Replace dry-run computes `deleted`, excludes deleted concepts from knownIds for broken links, and does not mutate DB.
+    const replaceDry = await importFiles(desk.changes, ACTOR, incomingFiles, {
+      mode: "replace",
+      dryRun: true,
+    });
+    expect(replaceDry.dry_run).toBe(true);
+    expect(replaceDry.deleted).toBe(4);
+    expect(replaceDry.created).toBe(1);
+    expect(replaceDry.updated).toBe(1);
+    expect(replaceDry.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([
+      expect.objectContaining({ path: "keep/doc.md", target: "stale/doc" }),
+    ]);
+    // Verify DB untouched after dryRun.
+    expect((await desk.changes.read({ ids: ["stale/doc", childTask.id] })).concepts).toHaveLength(
+      2,
+    );
+
+    // Real replace mode tombstones stale concepts (tasks before project/non-tasks) in one atomic change.
+    const replaced = await importFiles(desk.changes, ACTOR, incomingFiles, {
+      mode: "replace",
+    });
+    expect(replaced.change).toBeDefined();
+    expect(replaced.created).toBe(1);
+    expect(replaced.updated).toBe(1);
+    expect(replaced.unchanged).toBe(0);
+    expect(replaced.deleted).toBe(4);
+    expect(replaced.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([
+      expect.objectContaining({ path: "keep/doc.md", target: "stale/doc" }),
+    ]);
+
+    const afterReplace = await desk.changes.listConcepts({ include_archived: true, limit: 100 });
+    expect(afterReplace.map((c) => c.id).sort()).toEqual(["fresh/doc", "keep/doc"]);
+
+    // Atomic revert of the replace change restores all tombstoned concepts and undoes created/updated ones.
+    const reverted = await desk.changes.revert(ACTOR, replaced.change as string);
+    expect(reverted.reverted.length).toBe(6);
+
+    const afterRevert = await desk.changes.listConcepts({ include_archived: true, limit: 100 });
+    expect(afterRevert.map((c) => c.id).sort()).toEqual(
+      [childTask.id, "keep/doc", parentTask.id, proj.id, "stale/doc"].sort(),
+    );
+    expect((await desk.changes.read({ ids: ["keep/doc"] })).concepts[0]?.title).toBe("Keep v1");
+
+    // Replace mode with an empty bundle still opens a change cleanly to tombstone all remaining concepts.
+    const wiped = await importFiles(desk.changes, ACTOR, [], { mode: "replace" });
+    expect(wiped.change).toBeDefined();
+    expect(wiped.created).toBe(0);
+    expect(wiped.updated).toBe(0);
+    expect(wiped.unchanged).toBe(0);
+    expect(wiped.deleted).toBe(5);
+    expect(await desk.changes.listConcepts({ include_archived: true, limit: 100 })).toEqual([]);
+
+    // Re-running replace with empty bundle when DB is already empty omits `deleted` and opens no change.
+    const noop = await importFiles(desk.changes, ACTOR, [], { mode: "replace" });
+    expect(noop.change).toBeUndefined();
+    expect(noop.deleted).toBeUndefined();
+
+    await desk.close();
   });
 });

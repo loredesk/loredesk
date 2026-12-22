@@ -1427,10 +1427,158 @@ export class ChangeService {
         }
       }
 
+      // Order multi-concept reverts so FK constraints hold:
+      // 1. Restore/update non-tasks (incl. projects) before tasks.
+      // 2. Restore/update tasks in topological order (parents/targets before dependents).
+      // 3. Delete tasks before non-tasks, in reverse topological order (dependents before parents/targets).
+      const restoreNonTasks = wanted.filter(
+        (item) => item.state !== null && item.state.task === undefined,
+      );
+      const restoreTasks = wanted.filter(
+        (item) => item.state !== null && item.state.task !== undefined,
+      );
+      const deleteItems = wanted.filter((item) => item.state === null);
+
+      const orderedRestoreTasks: typeof restoreTasks = [];
+      if (restoreTasks.length <= 1) {
+        orderedRestoreTasks.push(...restoreTasks);
+      } else {
+        const byId = new Map(restoreTasks.map((item) => [item.id, item]));
+        const inDegree = new Map<string, number>();
+        const outgoing = new Map<string, string[]>();
+        for (const item of restoreTasks) {
+          inDegree.set(item.id, 0);
+          outgoing.set(item.id, []);
+        }
+        for (const item of restoreTasks) {
+          const task = item.state?.task;
+          if (!task) continue;
+          const refs = new Set<string>();
+          if (task.parent && task.parent !== item.id && byId.has(task.parent)) {
+            refs.add(task.parent);
+          }
+          if (task.blocks && task.blocks !== item.id && byId.has(task.blocks)) {
+            refs.add(task.blocks);
+          }
+          for (const dep of task.depends_on) {
+            if (dep !== item.id && byId.has(dep)) refs.add(dep);
+          }
+          for (const targetId of refs) {
+            outgoing.get(targetId)?.push(item.id);
+            inDegree.set(item.id, (inDegree.get(item.id) ?? 0) + 1);
+          }
+        }
+        const queue = restoreTasks
+          .filter((item) => (inDegree.get(item.id) ?? 0) === 0)
+          .map((item) => item.id)
+          .sort();
+        const placed = new Set<string>();
+        while (queue.length > 0) {
+          const nextId = queue.shift();
+          if (!nextId) break;
+          const item = byId.get(nextId);
+          if (!item) continue;
+          orderedRestoreTasks.push(item);
+          placed.add(nextId);
+          for (const depId of outgoing.get(nextId) ?? []) {
+            const deg = (inDegree.get(depId) ?? 0) - 1;
+            inDegree.set(depId, deg);
+            if (deg === 0) {
+              queue.push(depId);
+              queue.sort();
+            }
+          }
+        }
+        for (const item of restoreTasks) {
+          if (!placed.has(item.id)) orderedRestoreTasks.push(item);
+        }
+      }
+
+      const orderedDeleteItems: typeof deleteItems = [];
+      if (deleteItems.length <= 1) {
+        orderedDeleteItems.push(...deleteItems);
+      } else {
+        const deleteIds = deleteItems.map((item) => item.id);
+        const liveTaskRows: {
+          concept_id: string;
+          parent_id: string | null;
+          blocks: string | null;
+        }[] = [];
+        for (let i = 0; i < deleteIds.length; i += 400) {
+          const chunk = deleteIds.slice(i, i + 400);
+          const placeholders = chunk.map(() => "?").join(", ");
+          const rows = await tx.all<{
+            concept_id: string;
+            parent_id: string | null;
+            blocks: string | null;
+          }>(
+            `SELECT concept_id, parent_id, blocks FROM tasks WHERE concept_id IN (${placeholders})`,
+            chunk,
+          );
+          liveTaskRows.push(...rows);
+        }
+        const liveTaskMap = new Map(liveTaskRows.map((r) => [r.concept_id, r]));
+        const deleteTasks = deleteItems.filter((item) => liveTaskMap.has(item.id));
+        const deleteOther = deleteItems.filter((item) => !liveTaskMap.has(item.id));
+        if (deleteTasks.length <= 1) {
+          orderedDeleteItems.push(...deleteTasks, ...deleteOther);
+        } else {
+          const byId = new Map(deleteTasks.map((item) => [item.id, item]));
+          const refsByTask = new Map<string, string[]>();
+          const refCount = new Map<string, number>();
+          for (const item of deleteTasks) {
+            refsByTask.set(item.id, []);
+            refCount.set(item.id, 0);
+          }
+          for (const item of deleteTasks) {
+            const row = liveTaskMap.get(item.id);
+            if (!row) continue;
+            const targets = new Set<string>();
+            if (row.parent_id && row.parent_id !== item.id && byId.has(row.parent_id)) {
+              targets.add(row.parent_id);
+            }
+            if (row.blocks && row.blocks !== item.id && byId.has(row.blocks)) {
+              targets.add(row.blocks);
+            }
+            for (const targetId of targets) {
+              refsByTask.get(item.id)?.push(targetId);
+              refCount.set(targetId, (refCount.get(targetId) ?? 0) + 1);
+            }
+          }
+          const queue = deleteTasks
+            .filter((item) => (refCount.get(item.id) ?? 0) === 0)
+            .map((item) => item.id)
+            .sort();
+          const placed = new Set<string>();
+          while (queue.length > 0) {
+            const nextId = queue.shift();
+            if (!nextId) break;
+            const item = byId.get(nextId);
+            if (!item) continue;
+            orderedDeleteItems.push(item);
+            placed.add(nextId);
+            for (const targetId of refsByTask.get(nextId) ?? []) {
+              const deg = (refCount.get(targetId) ?? 0) - 1;
+              refCount.set(targetId, deg);
+              if (deg === 0) {
+                queue.push(targetId);
+                queue.sort();
+              }
+            }
+          }
+          for (const item of deleteTasks) {
+            if (!placed.has(item.id)) orderedDeleteItems.push(item);
+          }
+          orderedDeleteItems.push(...deleteOther);
+        }
+      }
+
+      const orderedWanted = [...restoreNonTasks, ...orderedRestoreTasks, ...orderedDeleteItems];
+
       const reverted: RevertResult["reverted"] = [];
       let change: ChangeContext | undefined;
       const readyQueue: ReadyTransition[] = [];
-      for (const item of wanted) {
+      for (const item of orderedWanted) {
         const current = await getRow(tx, item.id);
         const currentState = current ? await loadState(tx, current) : undefined;
         if (item.state === null ? !current : currentState && sameState(currentState, item.state)) {

@@ -130,6 +130,9 @@ export interface ParsedCli {
     check: boolean;
     yes: boolean;
     target: string | undefined;
+    remote: string | undefined;
+    mode: string | undefined;
+    connect: string | undefined;
   };
 }
 
@@ -450,6 +453,9 @@ const STRING_OPTION_NAMES = new Set([
   "expect-version",
   "lease-seconds",
   "target",
+  "remote",
+  "mode",
+  "connect",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -587,6 +593,9 @@ function parseRawArgs(argv: readonly string[]) {
         "expect-owner": { type: "string" },
         "expect-version": { type: "string" },
         "lease-seconds": { type: "string" },
+        remote: { type: "string" },
+        mode: { type: "string" },
+        connect: { type: "string" },
       },
     });
   } catch (error) {
@@ -776,6 +785,9 @@ export function parseCliArgs(
       check: values.check,
       yes: values.yes,
       target: targetVersionFlag,
+      remote: values.remote,
+      mode: values.mode,
+      connect: values.connect,
     },
   };
 }
