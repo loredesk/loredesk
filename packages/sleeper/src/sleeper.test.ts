@@ -6,6 +6,7 @@ import {
   createLocalDeskAdapter,
   deterministicProposalId,
   formatSleeperRunReport,
+  isOpenAiReasoningModel,
   parseStrictJsonObject,
   redactSleeperSecrets,
   resolveProviderConfig,
@@ -394,6 +395,284 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
     expect(() => parseStrictJsonObject("not json")).toThrowError(SleeperProviderError);
     expect(() => parseStrictJsonObject("[1,2,3]")).toThrowError(SleeperProviderError);
     expect(parseStrictJsonObject('```json\n{"ok":true}\n```')).toEqual({ ok: true });
+  });
+
+  it("identifies OpenAI reasoning models and formats token/temperature parameters per provider", async () => {
+    for (const model of [
+      "o1",
+      "o1-mini",
+      "o3-mini",
+      "o4-mini",
+      "gpt-5",
+      "gpt-5-mini",
+      "gpt-6.2-sol",
+      "openai/o3-mini",
+      "OPENAI/GPT-6.2-SOL",
+    ]) {
+      expect(isOpenAiReasoningModel(model)).toBe(true);
+    }
+    for (const model of ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "claude-sonnet-4-5", "llama3.2"]) {
+      expect(isOpenAiReasoningModel(model)).toBe(false);
+    }
+
+    // OpenAI sends max_completion_tokens (never max_tokens) for gpt-6.2-sol and gpt-4o;
+    // reasoning models omit temperature, gpt-4o keeps temperature: 0.
+    for (const reasoningModel of ["gpt-6.2-sol", "gpt-5", "o1", "o3-mini", "o4-mini"]) {
+      let capturedBody: Record<string, unknown> | undefined;
+      const cfg = resolveProviderConfig(
+        { provider: "openai", model: reasoningModel, apiKey: "sk-openai-reasoning-1111" },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      await provider.completeJson({ system: "sys", user: "usr", maxTokens: 1024 });
+      expect(capturedBody?.max_completion_tokens).toBe(1024);
+      expect(capturedBody).not.toHaveProperty("max_tokens");
+      expect(capturedBody).not.toHaveProperty("temperature");
+      expect(capturedBody?.response_format).toEqual({ type: "json_object" });
+    }
+
+    {
+      let capturedBody: Record<string, unknown> | undefined;
+      const cfg = resolveProviderConfig(
+        { provider: "openai", model: "gpt-4o", apiKey: "sk-openai-gpt4o-2222" },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      await provider.completeJson({ system: "sys", user: "usr", maxTokens: 1024 });
+      expect(capturedBody?.max_completion_tokens).toBe(1024);
+      expect(capturedBody).not.toHaveProperty("max_tokens");
+      expect(capturedBody?.temperature).toBe(0);
+      expect(capturedBody?.response_format).toEqual({ type: "json_object" });
+    }
+
+    // OpenAI-compatible keeps max_tokens and temperature by default
+    {
+      let capturedBody: Record<string, unknown> | undefined;
+      const cfg = resolveProviderConfig(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://compat.example.test/v1",
+          model: "gpt-6.2-sol",
+          apiKey: "sk-compat-3333",
+        },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      await provider.completeJson({ system: "sys", user: "usr", maxTokens: 1024 });
+      expect(capturedBody?.max_tokens).toBe(1024);
+      expect(capturedBody).not.toHaveProperty("max_completion_tokens");
+      expect(capturedBody?.temperature).toBe(0);
+      expect(capturedBody?.response_format).toEqual({ type: "json_object" });
+    }
+  });
+
+  it("performs bounded 400 parameter adaptation for max_completion_tokens, max_tokens, and temperature", async () => {
+    // 1. Endpoint rejecting max_completion_tokens -> retries with max_tokens and succeeds
+    {
+      const bodies: Record<string, unknown>[] = [];
+      const cfg = resolveProviderConfig(
+        { provider: "openai", model: "gpt-4o", apiKey: "sk-adapt-1111" },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          bodies.push(body);
+          if (bodies.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error: { message: "Unsupported parameter: 'max_completion_tokens'" },
+              }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      const res = await provider.completeJson({ system: "s", user: "u", maxTokens: 512 });
+      expect(res.content).toBe('{"ok":true}');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toMatchObject({ max_completion_tokens: 512, temperature: 0 });
+      expect(bodies[0]).not.toHaveProperty("max_tokens");
+      expect(bodies[1]).toMatchObject({
+        max_tokens: 512,
+        temperature: 0,
+        response_format: { type: "json_object" },
+      });
+      expect(bodies[1]).not.toHaveProperty("max_completion_tokens");
+    }
+
+    // 2. Compatible endpoint rejecting max_tokens -> retries with max_completion_tokens and succeeds
+    {
+      const bodies: Record<string, unknown>[] = [];
+      const cfg = resolveProviderConfig(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://compat.example.test/v1",
+          model: "gpt-5",
+          apiKey: "sk-adapt-2222",
+        },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          bodies.push(body);
+          if (bodies.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message:
+                    "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                },
+              }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      const res = await provider.completeJson({ system: "s", user: "u", maxTokens: 768 });
+      expect(res.content).toBe('{"ok":true}');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toMatchObject({ max_tokens: 768, temperature: 0 });
+      expect(bodies[0]).not.toHaveProperty("max_completion_tokens");
+      expect(bodies[1]).toMatchObject({
+        max_completion_tokens: 768,
+        temperature: 0,
+        response_format: { type: "json_object" },
+      });
+      expect(bodies[1]).not.toHaveProperty("max_tokens");
+    }
+
+    // 3. Endpoint rejecting temperature -> retries without temperature and succeeds
+    {
+      const bodies: Record<string, unknown>[] = [];
+      const cfg = resolveProviderConfig(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://compat.example.test/v1",
+          model: "o3-mini",
+          apiKey: "sk-adapt-3333",
+        },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          bodies.push(body);
+          if (bodies.length === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message:
+                    "Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.",
+                },
+              }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          return makeOpenAiResponse({ ok: true });
+        },
+      });
+      const res = await provider.completeJson({ system: "s", user: "u", maxTokens: 600 });
+      expect(res.content).toBe('{"ok":true}');
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).toMatchObject({ max_tokens: 600, temperature: 0 });
+      expect(bodies[1]).toMatchObject({
+        max_tokens: 600,
+        response_format: { type: "json_object" },
+      });
+      expect(bodies[1]).not.toHaveProperty("temperature");
+    }
+
+    // 4. Repeated parameter rejection stops after bounded attempts (<= 3 fetches) and throws
+    {
+      let calls = 0;
+      const cfg = resolveProviderConfig(
+        {
+          provider: "openai-compatible",
+          baseUrl: "https://compat.example.test/v1",
+          model: "custom-model",
+          apiKey: "sk-adapt-bounded-4444",
+        },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response(
+              JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens'" } }),
+              { status: 400 },
+            );
+          }
+          if (calls === 2) {
+            return new Response(
+              JSON.stringify({ error: { message: "Unsupported value: 'temperature'" } }),
+              { status: 400 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              error: { message: "Unsupported parameter: 'max_completion_tokens'" },
+            }),
+            { status: 400 },
+          );
+        },
+      });
+      await expect(provider.completeJson({ system: "s", user: "u" })).rejects.toMatchObject({
+        code: "PROVIDER_HTTP_ERROR",
+        status: 400,
+      });
+      expect(calls).toBeLessThanOrEqual(3);
+    }
+
+    // 5. Non-parameter 400, 401, 500 do exactly 1 fetch and never leak the API key
+    const secret = "sk-proj-NoRetrySecretKey77777";
+    const noRetryCfg = resolveProviderConfig(
+      { provider: "openai", model: "gpt-4o", apiKey: secret },
+      {},
+    );
+    const noRetryCases: [number, string, string][] = [
+      [400, "PROVIDER_HTTP_ERROR", `Malformed JSON payload for key ${secret}`],
+      [401, "PROVIDER_AUTH_ERROR", `Invalid API key ${secret} with max_completion_tokens`],
+      [500, "PROVIDER_SERVER_ERROR", `Upstream failure ${secret} near temperature`],
+    ];
+    for (const [status, expectedCode, msg] of noRetryCases) {
+      let calls = 0;
+      const p = createLlmProvider(noRetryCfg, {
+        fetch: async () => {
+          calls += 1;
+          return new Response(JSON.stringify({ error: { message: msg } }), { status });
+        },
+      });
+      try {
+        await p.completeJson({ system: "s", user: "u" });
+        expect.unreachable(`Expected status ${status} to throw`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(SleeperProviderError);
+        const pe = err as SleeperProviderError;
+        expect(pe.code).toBe(expectedCode);
+        expect(pe.message).not.toContain(secret);
+      }
+      expect(calls).toBe(1);
+    }
   });
 });
 
