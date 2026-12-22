@@ -2576,4 +2576,95 @@ describe("REST API contract tests", () => {
     expect(allPublicConceptIds).toContain("architecture/local-vault");
     expect(allPublicConceptIds).not.toContain("secret/draft-only");
   });
+
+  it("GET /api/v1/tasks returns latest_comment & comment_count when authenticated, omits them in public-read, and redacts them for read-only ACL", async () => {
+    const clock = createFakeClock("2026-12-22T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const { token: humanToken } = await desk.actors.addActor("human:patryk", {
+      name: "Patryk",
+      withToken: true,
+    });
+    await desk.actors.addActor("agent:coder", { name: "Coder" });
+    const { token: readerToken } = await desk.actors.addActor("agent:reader", {
+      name: "Reader",
+      withToken: true,
+    });
+
+    await desk.changes.write("human:patryk", {
+      id: "secret/plan",
+      type: "Doc",
+      title: "Secret Plan",
+      body: "Internal only",
+    });
+
+    const tNoComment = await desk.tasks.taskCreate("agent:coder", {
+      title: "Task without comments",
+      body: "Just a body",
+      assignee: "human:patryk",
+    });
+    const tWithComments = await desk.tasks.taskCreate("agent:coder", {
+      title: "Task with comments",
+      body: "Needs a decision",
+      assignee: "human:patryk",
+    });
+    await desk.tasks.taskUpdate("agent:coder", {
+      id: tWithComments.id,
+      comment: "Initial probe finished.",
+    });
+    await desk.tasks.taskUpdate("agent:coder", {
+      id: tWithComments.id,
+      comment: "Please review secret/plan before shipping.",
+    });
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    // 1. Authenticated GET /api/v1/tasks returns latest_comment and comment_count
+    const authRes = await app.request("/api/v1/tasks", {
+      headers: { Authorization: `Bearer ${humanToken}` },
+    });
+    expect(authRes.status).toBe(200);
+    const authData = ListTasksOutputSchema.parse(await authRes.json());
+    const authWith = authData.tasks.find((t) => t.id === tWithComments.id);
+    const authWithout = authData.tasks.find((t) => t.id === tNoComment.id);
+    expect(authWithout?.comment_count).toBeUndefined();
+    expect(authWithout?.latest_comment).toBeUndefined();
+    expect(authWith?.comment_count).toBe(2);
+    expect(authWith?.latest_comment).toMatchObject({
+      actor: "agent:coder",
+      comment: "Please review secret/plan before shipping.",
+    });
+    expect(typeof authWith?.latest_comment?.seq).toBe("number");
+    expect(typeof authWith?.latest_comment?.at).toBe("string");
+
+    // 2. Anonymous public-read GET /api/v1/tasks omits latest_comment and comment_count (deny-by-default)
+    const anonRes = await app.request("/api/v1/tasks");
+    expect(anonRes.status).toBe(200);
+    const anonRaw = await anonRes.text();
+    expect(anonRaw).not.toContain("Initial probe finished");
+    expect(anonRaw).not.toContain("Please review");
+    const anonData = ListTasksOutputSchema.parse(JSON.parse(anonRaw));
+    const anonWith = anonData.tasks.find((t) => t.id === tWithComments.id);
+    expect(anonWith).toBeDefined();
+    expect(anonWith?.comment_count).toBeUndefined();
+    expect(anonWith?.latest_comment).toBeUndefined();
+
+    // 3. Read-only ACL actor with body redaction gets hidden concept IDs redacted in latest_comment.comment
+    await desk.acl.set("agent:reader", "", "read");
+    await desk.acl.set("agent:reader", "secret/", "none");
+    await desk.acl.setBodyRedaction(true);
+
+    const readerRes = await app.request("/api/v1/tasks", {
+      headers: { Authorization: `Bearer ${readerToken}` },
+    });
+    expect(readerRes.status).toBe(200);
+    const readerData = ListTasksOutputSchema.parse(await readerRes.json());
+    const readerWith = readerData.tasks.find((t) => t.id === tWithComments.id);
+    expect(readerWith?.comment_count).toBe(2);
+    expect(readerWith?.latest_comment?.actor).toBe("agent:coder");
+    expect(readerWith?.latest_comment?.comment).not.toContain("secret/plan");
+    expect(readerWith?.latest_comment?.comment).toContain("[redacted]");
+  });
 });

@@ -39,6 +39,7 @@ import type {
   Concept,
   EventItem,
   ProjectSummary,
+  TaskLatestComment,
   TaskListItem,
 } from "../lib/types.js";
 
@@ -139,6 +140,35 @@ function describeEvent(ev: EventItem): string {
   }
 }
 
+function describeRailActivity(ev: EventItem): string {
+  if (ev.kind === "task.commented") {
+    const text = typeof ev.payload.comment === "string" ? ev.payload.comment.trim() : "";
+    return text || "posted a comment";
+  }
+  return describeEvent(ev);
+}
+
+function formatCommentTime(iso: string, nowMs: number): string {
+  const rel = formatRelativeTime(iso, nowMs);
+  return rel === "now" ? "just now" : `${rel} ago`;
+}
+
+function extractCommentsFromEvents(evList: readonly EventItem[]): TaskLatestComment[] {
+  const out: TaskLatestComment[] = [];
+  for (const ev of evList) {
+    if (ev.kind !== "task.commented") continue;
+    const text = ev.payload.comment;
+    if (typeof text !== "string") continue;
+    out.push({
+      seq: ev.seq,
+      actor: ev.actor ?? "system",
+      comment: text,
+      at: ev.at,
+    });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
+}
+
 function priorityPillInfo(t: TaskListItem): { label: string; cls: string } {
   if (t.priority === 0) return { label: "Urgent", cls: "badge badge-urgent" };
   if (t.priority === 1) return { label: "High", cls: "badge badge-high" };
@@ -185,6 +215,14 @@ export function MyTasksPage({
 
   // Inline inbox card state
   const [expandedContextIds, setExpandedContextIds] = useState<Record<string, boolean>>({});
+  const [expandedCommentIds, setExpandedCommentIds] = useState<Set<string>>(() => new Set());
+  const [commentThreadsByTaskId, setCommentThreadsByTaskId] = useState<
+    Record<string, TaskLatestComment[]>
+  >({});
+  const commentThreadsRef = useRef<Record<string, TaskLatestComment[]>>({});
+  commentThreadsRef.current = commentThreadsByTaskId;
+  const loadingCommentThreadsRef = useRef<Set<string>>(new Set());
+  const railRef = useRef<HTMLElement>(null);
   const [replyOpenId, setReplyOpenId] = useState<string | null>(null);
   const replyOpenIdRef = useRef<string | null>(null);
   replyOpenIdRef.current = replyOpenId;
@@ -747,6 +785,47 @@ export function MyTasksPage({
     }
   }, []);
 
+  const loadCommentThread = useCallback(
+    async (taskId: string, opts?: { force?: boolean }) => {
+      if (!opts?.force && commentThreadsRef.current[taskId] !== undefined) return;
+      if (loadingCommentThreadsRef.current.has(taskId)) return;
+      loadingCommentThreadsRef.current.add(taskId);
+      try {
+        const res = await api.listEvents({
+          concept_id: taskId,
+          kind: "task.commented",
+          limit: 50,
+        });
+        const sorted = extractCommentsFromEvents(res.events);
+        setCommentThreadsByTaskId((prev) => ({ ...prev, [taskId]: sorted }));
+      } catch {
+        // Keep fallback latest_comment visible if fetch fails
+      } finally {
+        loadingCommentThreadsRef.current.delete(taskId);
+      }
+    },
+    [api],
+  );
+
+  const toggleComments = useCallback(
+    (task: TaskListItem) => {
+      const willExpand = !expandedCommentIds.has(task.id);
+      setExpandedCommentIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(task.id)) {
+          next.delete(task.id);
+        } else {
+          next.add(task.id);
+        }
+        return next;
+      });
+      if (willExpand) {
+        void loadCommentThread(task.id);
+      }
+    },
+    [expandedCommentIds, loadCommentThread],
+  );
+
   const openInlineReply = useCallback(
     (taskId: string) => {
       if (readOnly) return;
@@ -754,9 +833,20 @@ export function MyTasksPage({
       replyOpenIdRef.current = taskId;
       setReplyOpenId(taskId);
       setError(null);
+      const target = allTasks.find((t) => t.id === taskId);
+      const commentCount = target ? (target.comment_count ?? (target.latest_comment ? 1 : 0)) : 0;
+      if (commentCount > 0) {
+        setExpandedCommentIds((prev) => {
+          if (prev.has(taskId)) return prev;
+          const next = new Set(prev);
+          next.add(taskId);
+          return next;
+        });
+        void loadCommentThread(taskId);
+      }
       focusReplyTextarea(taskId);
     },
-    [readOnly, focusReplyTextarea],
+    [readOnly, allTasks, loadCommentThread, focusReplyTextarea],
   );
 
   const submitInlineReply = useCallback(
@@ -781,6 +871,12 @@ export function MyTasksPage({
           result: draft,
         });
         setReplyDrafts((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+        setCommentThreadsByTaskId((prev) => {
+          if (!(task.id in prev)) return prev;
           const next = { ...prev };
           delete next[task.id];
           return next;
@@ -892,6 +988,12 @@ export function MyTasksPage({
       } else if (e.key === "r" && activeCard) {
         e.preventDefault();
         openInlineReply(activeCard.id);
+      } else if (e.key === "c" && activeCard) {
+        const count = activeCard.comment_count ?? (activeCard.latest_comment ? 1 : 0);
+        if (count > 0) {
+          e.preventDefault();
+          toggleComments(activeCard);
+        }
       } else if (e.key === "x" && activeCard) {
         e.preventDefault();
         const opts = optionsMap.get(activeCard.id);
@@ -918,6 +1020,7 @@ export function MyTasksPage({
     selectTask,
     triggerQuickAction,
     openInlineReply,
+    toggleComments,
   ]);
 
   const formatErr = (err: unknown): string => formatApiError(err, { includeCode: true });
@@ -1073,6 +1176,11 @@ export function MyTasksPage({
       setNotice("Reply posted without closing.");
       const ev = await api.listEvents({ concept_id: selectedTask.id, limit: 50 });
       setEvents([...ev.events].reverse());
+      setCommentThreadsByTaskId((prev) => ({
+        ...prev,
+        [selectedTask.id]: extractCommentsFromEvents(ev.events),
+      }));
+      await loadTasks({ silent: true });
     } catch (err: unknown) {
       setError(formatErr(err));
     } finally {
@@ -1095,6 +1203,11 @@ export function MyTasksPage({
       setNotice("Comment posted.");
       const ev = await api.listEvents({ concept_id: selectedTask.id, limit: 50 });
       setEvents([...ev.events].reverse());
+      setCommentThreadsByTaskId((prev) => ({
+        ...prev,
+        [selectedTask.id]: extractCommentsFromEvents(ev.events),
+      }));
+      await loadTasks({ silent: true });
     } catch (err: unknown) {
       setError(formatErr(err));
     } finally {
@@ -1137,6 +1250,23 @@ export function MyTasksPage({
         filteredNeedsYou[0] ??
         pendingClosures[0])
       : undefined;
+
+  useEffect(() => {
+    railRef.current?.scrollTo({ top: 0 });
+  }, [selectedInboxTask?.id]);
+
+  // Refresh cached thread if a newer comment arrived for an expanded card
+  useEffect(() => {
+    for (const task of filteredNeedsYou) {
+      if (!expandedCommentIds.has(task.id)) continue;
+      const latestSeq = task.latest_comment?.seq;
+      if (latestSeq === undefined) continue;
+      const cached = commentThreadsRef.current[task.id];
+      if (cached !== undefined && (cached[0]?.seq ?? -1) < latestSeq) {
+        void loadCommentThread(task.id, { force: true });
+      }
+    }
+  }, [filteredNeedsYou, expandedCommentIds, loadCommentThread]);
 
   const selectedInboxProject = selectedInboxTask?.project
     ? projectMap.get(selectedInboxTask.project)
@@ -1826,275 +1956,348 @@ export function MyTasksPage({
 
           {tab === "needs_you" && !readOnly ? (
             <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
-              <div class="inbox-stream">
-                {!loading && !loadError && (
-                  <PendingClosuresCard
-                    proposals={pendingClosures}
-                    api={api}
-                    readOnly={readOnly}
-                    nowMs={nowMs}
-                    onSelectTask={openTaskDetail}
-                    onChanged={handleClosureChanged}
-                  />
-                )}
+              <div class="inbox-stream-pane">
+                <div class="inbox-stream-inner">
+                  {!loading && !loadError && (
+                    <PendingClosuresCard
+                      proposals={pendingClosures}
+                      api={api}
+                      readOnly={readOnly}
+                      nowMs={nowMs}
+                      onSelectTask={openTaskDetail}
+                      onChanged={handleClosureChanged}
+                    />
+                  )}
 
-                {!loading && !loadError && regularNeedsYou.length > 0 && (
-                  <div class="inbox-filter-strip">
-                    <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
+                  {!loading && !loadError && regularNeedsYou.length > 0 && (
+                    <div class="inbox-filter-strip">
+                      <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
+                        <button
+                          type="button"
+                          class={`inbox-filter-pill${inboxFilter === "all" ? " active" : ""}`}
+                          aria-pressed={inboxFilter === "all"}
+                          onClick={() => setInboxFilter("all")}
+                        >
+                          <span>All</span>
+                          <span class="inbox-pill-count">{regularNeedsYou.length}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={`inbox-filter-pill${inboxFilter === "approvals" ? " active" : ""}`}
+                          aria-pressed={inboxFilter === "approvals"}
+                          onClick={() => setInboxFilter("approvals")}
+                        >
+                          <span>Approvals</span>
+                          <span class="inbox-pill-count">{approvalCount}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class={`inbox-filter-pill${inboxFilter === "questions" ? " active" : ""}`}
+                          aria-pressed={inboxFilter === "questions"}
+                          onClick={() => setInboxFilter("questions")}
+                        >
+                          <span>Questions</span>
+                          <span class="inbox-pill-count">{questionCount}</span>
+                        </button>
+                      </fieldset>
+
+                      {pendingSleepCount > 0 && (
+                        <Link
+                          href={sleepHref()}
+                          class="inbox-brief-chip"
+                          data-testid="inbox-brief-chip"
+                        >
+                          <IconMoon size={14} />
+                          <span>Brief · {pendingSleepCount}</span>
+                        </Link>
+                      )}
+                    </div>
+                  )}
+
+                  {loading ? (
+                    <div
+                      class="muted ld-loading-state"
+                      style={{ padding: "12px 4px", fontSize: "13px" }}
+                    >
+                      <TurningPages mode="loop" size={24} />
+                      <span>Loading tasks...</span>
+                    </div>
+                  ) : loadError ? (
+                    <div class="banner banner-error" role="alert" data-testid="tasks-load-error">
+                      Could not load tasks. {loadError}
+                    </div>
+                  ) : sortedNeedsYou.length === 0 && pendingUndo !== null ? (
+                    <div class="inbox-empty-card" data-testid="inbox-pending-commit">
+                      <div class="inbox-empty-icon-tile" aria-hidden="true">
+                        <IconCheck size={22} />
+                      </div>
+                      <h2 class="inbox-empty-title">All caught up</h2>
+                      <p class="inbox-empty-subtitle">
+                        Saving your last decision for{" "}
+                        <span class="mono">{pendingUndo.task.created_by}</span>. Tap Undo below to
+                        cancel.
+                      </p>
+                    </div>
+                  ) : sortedNeedsYou.length === 0 ? (
+                    <div class="inbox-empty-card" data-testid="inbox-zero">
+                      <div class="inbox-empty-icon-tile" aria-hidden="true">
+                        <IconCheck size={22} />
+                      </div>
+                      <h2 class="inbox-empty-title">Inbox zero — all agents unblocked</h2>
+                      <p class="inbox-empty-subtitle">
+                        No open decisions waiting on <span class="mono">{api.actor}</span>.
+                        {lastResolvedText ? ` ${lastResolvedText}.` : ""}
+                      </p>
+
+                      <div class="inbox-empty-links">
+                        <Link href="/agents" class="btn inbox-empty-link-btn">
+                          View agents →
+                        </Link>
+                        <Link href="/projects" class="btn inbox-empty-link-btn">
+                          Projects
+                        </Link>
+                        <Link href="/" class="btn inbox-empty-link-btn">
+                          Knowledge
+                        </Link>
+                        <Link href={sleepHref()} class="btn inbox-empty-link-btn">
+                          {pendingSleepCount > 0
+                            ? `Morning brief · ${pendingSleepCount}`
+                            : "Morning brief"}
+                        </Link>
+                      </div>
+
+                      {allTasks.length === 0 && (
+                        <div class="tasks-empty-tip">
+                          Tip: import GitHub issues with{" "}
+                          <span class="mono">loredesk import --from github owner/repo</span>
+                        </div>
+                      )}
+                    </div>
+                  ) : regularNeedsYou.length === 0 ? null : filteredNeedsYou.length === 0 ? (
+                    <div class="inbox-empty-card">
+                      <h2 class="inbox-empty-title">No matching items</h2>
+                      <p class="inbox-empty-subtitle">
+                        Clear the filter to see all {regularNeedsYou.length} waiting items.
+                      </p>
                       <button
                         type="button"
-                        class={`inbox-filter-pill${inboxFilter === "all" ? " active" : ""}`}
-                        aria-pressed={inboxFilter === "all"}
+                        class="btn inbox-action-btn"
                         onClick={() => setInboxFilter("all")}
                       >
-                        <span>All</span>
-                        <span class="inbox-pill-count">{regularNeedsYou.length}</span>
+                        Show all ({regularNeedsYou.length})
                       </button>
-                      <button
-                        type="button"
-                        class={`inbox-filter-pill${inboxFilter === "approvals" ? " active" : ""}`}
-                        aria-pressed={inboxFilter === "approvals"}
-                        onClick={() => setInboxFilter("approvals")}
-                      >
-                        <span>Approvals</span>
-                        <span class="inbox-pill-count">{approvalCount}</span>
-                      </button>
-                      <button
-                        type="button"
-                        class={`inbox-filter-pill${inboxFilter === "questions" ? " active" : ""}`}
-                        aria-pressed={inboxFilter === "questions"}
-                        onClick={() => setInboxFilter("questions")}
-                      >
-                        <span>Questions</span>
-                        <span class="inbox-pill-count">{questionCount}</span>
-                      </button>
-                    </fieldset>
-
-                    {pendingSleepCount > 0 && (
-                      <Link
-                        href={sleepHref()}
-                        class="inbox-brief-chip"
-                        data-testid="inbox-brief-chip"
-                      >
-                        <IconMoon size={14} />
-                        <span>Brief · {pendingSleepCount}</span>
-                      </Link>
-                    )}
-                  </div>
-                )}
-
-                {loading ? (
-                  <div
-                    class="muted ld-loading-state"
-                    style={{ padding: "12px 4px", fontSize: "13px" }}
-                  >
-                    <TurningPages mode="loop" size={24} />
-                    <span>Loading tasks...</span>
-                  </div>
-                ) : loadError ? (
-                  <div class="banner banner-error" role="alert" data-testid="tasks-load-error">
-                    Could not load tasks. {loadError}
-                  </div>
-                ) : sortedNeedsYou.length === 0 && pendingUndo !== null ? (
-                  <div class="inbox-empty-card" data-testid="inbox-pending-commit">
-                    <div class="inbox-empty-icon-tile" aria-hidden="true">
-                      <IconCheck size={22} />
                     </div>
-                    <h2 class="inbox-empty-title">All caught up</h2>
-                    <p class="inbox-empty-subtitle">
-                      Saving your last decision for{" "}
-                      <span class="mono">{pendingUndo.task.created_by}</span>. Tap Undo below to
-                      cancel.
-                    </p>
-                  </div>
-                ) : sortedNeedsYou.length === 0 ? (
-                  <div class="inbox-empty-card" data-testid="inbox-zero">
-                    <div class="inbox-empty-icon-tile" aria-hidden="true">
-                      <IconCheck size={22} />
-                    </div>
-                    <h2 class="inbox-empty-title">Inbox zero — all agents unblocked</h2>
-                    <p class="inbox-empty-subtitle">
-                      No open decisions waiting on <span class="mono">{api.actor}</span>.
-                      {lastResolvedText ? ` ${lastResolvedText}.` : ""}
-                    </p>
+                  ) : (
+                    <div class="inbox-list">
+                      {filteredNeedsYou.map((task) => {
+                        const cached = conceptCache[task.id];
+                        const taskOpts = optionsMap.get(task.id);
+                        const kind = isApprovalTask(task, taskOpts);
+                        const { approveLabel, rejectLabel } = getApprovalActionLabels(taskOpts);
+                        const wait = formatWaitDuration(task.updated_at, task.priority, nowMs);
+                        const isDeepLinked =
+                          deepLinkedId !== undefined && matchesTaskId(task.id, deepLinkedId);
+                        const isSelected = selectedInboxTask?.id === task.id;
+                        const isReplyOpen = replyOpenId === task.id;
+                        const isExpanded = Boolean(expandedContextIds[task.id]);
+                        const commentCount = task.comment_count ?? (task.latest_comment ? 1 : 0);
+                        const isCommentsExpanded = expandedCommentIds.has(task.id);
+                        const cachedThread = commentThreadsByTaskId[task.id];
+                        const displayedComments: TaskLatestComment[] =
+                          cachedThread && cachedThread.length > 0
+                            ? cachedThread
+                            : task.latest_comment
+                              ? [task.latest_comment]
+                              : [];
+                        const draft = replyDrafts[task.id] ?? "";
+                        const taskProject = task.project ? projectMap.get(task.project) : undefined;
+                        const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
+                        const cardLinks = cached
+                          ? [...new Set(cached.links)].filter(
+                              (id) => id !== task.id && id !== task.project,
+                            )
+                          : [];
+                        const questionPreview = stripMarkdownSnippet(task.body);
+                        const quickChips = buildQuickReplyChips(cached?.extra);
+                        const canCompleteNow = task.ready && task.state !== "blocked";
 
-                    <div class="inbox-empty-links">
-                      <Link href="/agents" class="btn inbox-empty-link-btn">
-                        View agents →
-                      </Link>
-                      <Link href="/projects" class="btn inbox-empty-link-btn">
-                        Projects
-                      </Link>
-                      <Link href="/" class="btn inbox-empty-link-btn">
-                        Knowledge
-                      </Link>
-                      <Link href={sleepHref()} class="btn inbox-empty-link-btn">
-                        {pendingSleepCount > 0
-                          ? `Morning brief · ${pendingSleepCount}`
-                          : "Morning brief"}
-                      </Link>
-                    </div>
-
-                    {allTasks.length === 0 && (
-                      <div class="tasks-empty-tip">
-                        Tip: import GitHub issues with{" "}
-                        <span class="mono">loredesk import --from github owner/repo</span>
-                      </div>
-                    )}
-                  </div>
-                ) : regularNeedsYou.length === 0 ? null : filteredNeedsYou.length === 0 ? (
-                  <div class="inbox-empty-card">
-                    <h2 class="inbox-empty-title">No matching items</h2>
-                    <p class="inbox-empty-subtitle">
-                      Clear the filter to see all {regularNeedsYou.length} waiting items.
-                    </p>
-                    <button
-                      type="button"
-                      class="btn inbox-action-btn"
-                      onClick={() => setInboxFilter("all")}
-                    >
-                      Show all ({regularNeedsYou.length})
-                    </button>
-                  </div>
-                ) : (
-                  <div class="inbox-list">
-                    {filteredNeedsYou.map((task) => {
-                      const cached = conceptCache[task.id];
-                      const taskOpts = optionsMap.get(task.id);
-                      const kind = isApprovalTask(task, taskOpts);
-                      const { approveLabel, rejectLabel } = getApprovalActionLabels(taskOpts);
-                      const wait = formatWaitDuration(task.updated_at, task.priority, nowMs);
-                      const isDeepLinked =
-                        deepLinkedId !== undefined && matchesTaskId(task.id, deepLinkedId);
-                      const isSelected = selectedInboxTask?.id === task.id;
-                      const isReplyOpen = replyOpenId === task.id;
-                      const isExpanded = Boolean(expandedContextIds[task.id]);
-                      const draft = replyDrafts[task.id] ?? "";
-                      const taskProject = task.project ? projectMap.get(task.project) : undefined;
-                      const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
-                      const cardLinks = cached
-                        ? [...new Set(cached.links)].filter(
-                            (id) => id !== task.id && id !== task.project,
-                          )
-                        : [];
-                      const questionPreview = stripMarkdownSnippet(task.body);
-                      const quickChips = buildQuickReplyChips(cached?.extra);
-                      const canCompleteNow = task.ready && task.state !== "blocked";
-
-                      return (
-                        <article
-                          key={task.id}
-                          data-testid="inbox-card"
-                          data-task-id={task.id}
-                          class={`inbox-card${isSelected ? " selected" : ""}${isDeepLinked ? " deep-linked" : ""}`}
-                          onClick={(e) => {
-                            const target = e.target as HTMLElement | null;
-                            if (target?.closest("button, textarea, input, a")) return;
-                            selectTask(task.id);
-                          }}
-                          onKeyDown={(e) => {
-                            if (
-                              e.target === e.currentTarget &&
-                              (e.key === "Enter" || e.key === " ")
-                            ) {
-                              e.preventDefault();
+                        return (
+                          <article
+                            key={task.id}
+                            data-testid="inbox-card"
+                            data-task-id={task.id}
+                            class={`inbox-card${isSelected ? " selected" : ""}${isDeepLinked ? " deep-linked" : ""}`}
+                            onClick={(e) => {
+                              const target = e.target as HTMLElement | null;
+                              if (target?.closest("button, textarea, input, a")) return;
                               selectTask(task.id);
-                            }
-                          }}
-                        >
-                          {/* Row 1: Waiting context header */}
-                          <div class="inbox-card-top">
-                            <div class="inbox-card-agent-group">
-                              <span
-                                class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
-                                aria-hidden="true"
-                              />
-                              <span class="inbox-agent-id">{task.created_by}</span>
-                              <span
-                                class={`inbox-wait-badge${wait.urgency === "warn" ? " warn" : wait.urgency === "urgent" ? " urgent" : ""}`}
-                              >
-                                {wait.label}
-                              </span>
-                              {isDeepLinked && (
+                            }}
+                            onKeyDown={(e) => {
+                              if (
+                                e.target === e.currentTarget &&
+                                (e.key === "Enter" || e.key === " ")
+                              ) {
+                                e.preventDefault();
+                                selectTask(task.id);
+                              }
+                            }}
+                          >
+                            {/* Row 1: Waiting context header */}
+                            <div class="inbox-card-top">
+                              <div class="inbox-card-agent-group">
                                 <span
-                                  class="inbox-notif-badge"
-                                  data-testid="from-notification-badge"
+                                  class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
+                                  aria-hidden="true"
+                                />
+                                <span class="inbox-agent-id">{task.created_by}</span>
+                                <span
+                                  class={`inbox-wait-badge${wait.urgency === "warn" ? " warn" : wait.urgency === "urgent" ? " urgent" : ""}`}
                                 >
-                                  From notification
+                                  {wait.label}
                                 </span>
-                              )}
-                            </div>
-                            <span class="inbox-task-id">{shortTaskId(task.id)}</span>
-                          </div>
-
-                          {/* Row 2: Project & blocking context strip */}
-                          {(task.project || task.blocks || task.due) && (
-                            <div class="inbox-card-context-row">
-                              {task.project && (
-                                <span class="inbox-project-chip">
-                                  {taskProject?.title ?? task.project}
-                                </span>
-                              )}
-                              {task.blocks && (
-                                <span class="inbox-blocking-chip">
-                                  Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
-                                  {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
-                                </span>
-                              )}
-                              {task.due && (
-                                <span class="inbox-due-chip">
-                                  Due {formatDueDate(task.due, nowMs)}
-                                </span>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Row 3: Question / decision prompt */}
-                          <h2 class="inbox-card-title">{task.title ?? task.id}</h2>
-
-                          {!isExpanded && questionPreview && (
-                            <p class="inbox-card-question clamped">{questionPreview}</p>
-                          )}
-
-                          {isExpanded && (
-                            <div class="inbox-context-extra">
-                              <div class="inbox-context-markdown">
-                                <Markdown source={task.body} conceptId={task.id} />
+                                {isDeepLinked && (
+                                  <span
+                                    class="inbox-notif-badge"
+                                    data-testid="from-notification-badge"
+                                  >
+                                    From notification
+                                  </span>
+                                )}
                               </div>
-                              {cardLinks.length > 0 && (
-                                <div class="inbox-linked-chips">
-                                  {cardLinks.map((linkId) => (
-                                    <Link
-                                      key={linkId}
-                                      href={conceptHref(linkId)}
-                                      class="inbox-linked-chip"
-                                    >
-                                      {linkId}
-                                    </Link>
-                                  ))}
+                              <span class="inbox-task-id">{shortTaskId(task.id)}</span>
+                            </div>
+
+                            {/* Row 2: Project & blocking context strip */}
+                            {(task.project || task.blocks || task.due) && (
+                              <div class="inbox-card-context-row">
+                                {task.project && (
+                                  <span class="inbox-project-chip">
+                                    {taskProject?.title ?? task.project}
+                                  </span>
+                                )}
+                                {task.blocks && (
+                                  <span class="inbox-blocking-chip">
+                                    Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
+                                    {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
+                                  </span>
+                                )}
+                                {task.due && (
+                                  <span class="inbox-due-chip">
+                                    Due {formatDueDate(task.due, nowMs)}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Row 3: Question / decision prompt */}
+                            <h2 class="inbox-card-title">{task.title ?? task.id}</h2>
+
+                            {!isExpanded && questionPreview && (
+                              <p class="inbox-card-question clamped">{questionPreview}</p>
+                            )}
+
+                            {isExpanded && (
+                              <div class="inbox-context-extra">
+                                <div class="inbox-context-markdown">
+                                  <Markdown source={task.body} conceptId={task.id} />
                                 </div>
-                              )}
-                            </div>
-                          )}
+                                {cardLinks.length > 0 && (
+                                  <div class="inbox-linked-chips">
+                                    {cardLinks.map((linkId) => (
+                                      <Link
+                                        key={linkId}
+                                        href={conceptHref(linkId)}
+                                        class="inbox-linked-chip"
+                                      >
+                                        {linkId}
+                                      </Link>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
 
-                          {!canCompleteNow && (
-                            <div class="inbox-dep-note">
-                              Waiting on dependencies before this task can be completed.
-                            </div>
-                          )}
+                            {!canCompleteNow && (
+                              <div class="inbox-dep-note">
+                                Waiting on dependencies before this task can be completed.
+                              </div>
+                            )}
 
-                          {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
-                          {!isReplyOpen ? (
-                            <>
-                              <button
-                                type="button"
-                                class="inbox-context-toggle"
-                                aria-expanded={isExpanded}
-                                onClick={() => toggleExpandContext(task)}
-                              >
-                                {isExpanded ? "Hide context" : "Show context & links"}
-                              </button>
+                            <button
+                              type="button"
+                              class="inbox-context-toggle"
+                              aria-expanded={isExpanded}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleExpandContext(task);
+                              }}
+                            >
+                              {isExpanded ? "Hide context" : "Show context & links"}
+                            </button>
 
+                            {/* Flat collapsible Comments (N) section directly above actions / composer */}
+                            {commentCount > 0 && (
+                              <div class="inbox-comments" data-testid="inbox-comments">
+                                <button
+                                  type="button"
+                                  class="inbox-comments-toggle"
+                                  aria-expanded={isCommentsExpanded}
+                                  aria-controls={`inbox-comments-${task.id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleComments(task);
+                                  }}
+                                >
+                                  <span class="inbox-comments-toggle-left">
+                                    <span>Comments ({commentCount})</span>
+                                    {!isCommentsExpanded && task.latest_comment && (
+                                      <span class="meta">
+                                        {task.latest_comment.actor} ·{" "}
+                                        {formatCommentTime(task.latest_comment.at, nowMs)}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <svg
+                                    class={`inbox-comments-chevron${isCommentsExpanded ? " expanded" : ""}`}
+                                    width="14"
+                                    height="14"
+                                    viewBox="0 0 16 16"
+                                    fill="none"
+                                    aria-hidden="true"
+                                  >
+                                    <path
+                                      d="M4 6l4 4 4-4"
+                                      stroke="currentColor"
+                                      stroke-width="1.5"
+                                      stroke-linecap="round"
+                                      stroke-linejoin="round"
+                                    />
+                                  </svg>
+                                </button>
+
+                                {isCommentsExpanded && (
+                                  <div id={`inbox-comments-${task.id}`} class="inbox-thread">
+                                    {displayedComments.map((c) => (
+                                      <div class="inbox-thread-item" key={c.seq}>
+                                        <div class="inbox-thread-head">
+                                          <span class="who">{c.actor}</span>
+                                          <span class="sep" aria-hidden="true">
+                                            ·
+                                          </span>
+                                          <span class="when">{formatCommentTime(c.at, nowMs)}</span>
+                                        </div>
+                                        <div class="inbox-comment-body">
+                                          <Markdown source={c.comment} conceptId={task.id} />
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
+                            {!isReplyOpen ? (
                               <div class="inbox-card-actions">
                                 {kind === "approval" ? (
                                   <>
@@ -2157,168 +2360,201 @@ export function MyTasksPage({
                                   </>
                                 )}
                               </div>
-                            </>
-                          ) : (
-                            <div class="inbox-reply-composer" data-testid="inbox-reply-composer">
-                              <div class="inbox-quick-chips-label">Quick replies (1 tap)</div>
-                              <div class="inbox-quick-chips">
-                                {quickChips.map((chip) => {
-                                  const active = draft === chip;
-                                  return (
-                                    <button
-                                      key={chip}
-                                      type="button"
-                                      class={`inbox-quick-chip${active ? " active" : ""}`}
-                                      aria-pressed={active}
-                                      onClick={() => {
-                                        setReplyDrafts((prev) => ({ ...prev, [task.id]: chip }));
-                                        focusReplyTextarea(task.id);
-                                      }}
-                                    >
-                                      {chip}
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                              <textarea
-                                class="inbox-reply-textarea"
-                                data-reply-textarea={task.id}
-                                aria-label={`Answer for ${task.created_by}`}
-                                placeholder={`Type your answer for ${task.created_by}…`}
-                                value={draft}
-                                disabled={busy}
-                                onInput={(e) => {
-                                  const val = e.currentTarget.value;
-                                  setReplyDrafts((prev) => ({ ...prev, [task.id]: val }));
-                                }}
-                                onKeyDown={(e) => {
-                                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                                    e.preventDefault();
-                                    void submitInlineReply(task);
-                                  } else if (e.key === "Escape") {
-                                    e.preventDefault();
-                                    setReplyOpenId(null);
-                                  }
-                                }}
-                              />
-                              <div class="inbox-composer-footer">
-                                <button
-                                  type="button"
-                                  class="btn btn-primary inbox-action-btn inbox-btn-grow"
-                                  disabled={busy || draft.trim() === "" || !canCompleteNow}
-                                  onClick={() => void submitInlineReply(task)}
-                                >
-                                  <span>Send &amp; unblock</span>
-                                  <span class="inbox-kbd-hint" aria-hidden="true">
-                                    ⌘↵
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn inbox-action-btn"
+                            ) : (
+                              <div class="inbox-reply-composer" data-testid="inbox-reply-composer">
+                                <div class="inbox-quick-chips-label">Quick replies (1 tap)</div>
+                                <div class="inbox-quick-chips">
+                                  {quickChips.map((chip) => {
+                                    const active = draft === chip;
+                                    return (
+                                      <button
+                                        key={chip}
+                                        type="button"
+                                        class={`inbox-quick-chip${active ? " active" : ""}`}
+                                        aria-pressed={active}
+                                        onClick={() => {
+                                          setReplyDrafts((prev) => ({ ...prev, [task.id]: chip }));
+                                          focusReplyTextarea(task.id);
+                                        }}
+                                      >
+                                        {chip}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                <textarea
+                                  class="inbox-reply-textarea"
+                                  data-reply-textarea={task.id}
+                                  aria-label={`Answer for ${task.created_by}`}
+                                  placeholder={`Type your answer for ${task.created_by}…`}
+                                  value={draft}
                                   disabled={busy}
-                                  onClick={() => setReplyOpenId(null)}
-                                >
-                                  Cancel
-                                </button>
+                                  onInput={(e) => {
+                                    const val = e.currentTarget.value;
+                                    setReplyDrafts((prev) => ({ ...prev, [task.id]: val }));
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                      e.preventDefault();
+                                      void submitInlineReply(task);
+                                    } else if (e.key === "Escape") {
+                                      e.preventDefault();
+                                      setReplyOpenId(null);
+                                    }
+                                  }}
+                                />
+                                <div class="inbox-composer-footer">
+                                  <button
+                                    type="button"
+                                    class="btn btn-primary inbox-action-btn inbox-btn-grow"
+                                    disabled={busy || draft.trim() === "" || !canCompleteNow}
+                                    onClick={() => void submitInlineReply(task)}
+                                  >
+                                    <span>Send &amp; unblock</span>
+                                    <span class="inbox-kbd-hint" aria-hidden="true">
+                                      ⌘↵
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn inbox-action-btn"
+                                    disabled={busy}
+                                    onClick={() => setReplyOpenId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          )}
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* Desktop Right Context Rail (>= 1180px) */}
-              <aside class="inbox-context-rail" aria-label="Selected task context">
+              {/* Desktop Right Context Rail (>= 1080px, pinned to right viewport edge) */}
+              <aside
+                class="inbox-context-rail"
+                ref={railRef}
+                // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable pane must be keyboard-focusable (WCAG scrollable-region-focusable)
+                tabIndex={0}
+                aria-label="Selected task context"
+              >
                 {selectedInboxTask ? (
-                  <div class="inbox-rail-card">
-                    <div class="inbox-rail-heading">
-                      <span>Selected context</span>
-                      <span class="mono">{shortTaskId(selectedInboxTask.id)}</span>
-                    </div>
-
-                    <div class="inbox-rail-body">
-                      <Markdown source={selectedInboxTask.body} conceptId={selectedInboxTask.id} />
-                    </div>
-
-                    {linkedMeta.length > 0 && (
-                      <div class="inbox-linked-chips">
-                        {linkedMeta.map((item) => (
-                          <Link key={item.id} href={conceptHref(item.id)} class="inbox-linked-chip">
-                            <span>{item.id}</span>
-                            {item.version !== undefined && (
-                              <span class="linked-chip-ver">v{item.version}</span>
-                            )}
-                          </Link>
-                        ))}
+                  <>
+                    <section class="inbox-rail-section">
+                      <div class="inbox-rail-heading">
+                        <span>Selected context</span>
+                        <span class="mono">{shortTaskId(selectedInboxTask.id)}</span>
                       </div>
-                    )}
 
-                    <dl class="inbox-rail-dl">
-                      <dt>Requested by</dt>
-                      <dd>{selectedInboxTask.created_by}</dd>
-                      {selectedInboxTask.project && (
-                        <>
-                          <dt>Project</dt>
-                          <dd>
-                            <Link href={projectHref(selectedInboxTask.project)}>
-                              {selectedInboxProject?.title ?? selectedInboxTask.project}
-                            </Link>
-                          </dd>
-                        </>
-                      )}
-                      {selectedInboxTask.blocks && (
-                        <>
-                          <dt>Blocks</dt>
-                          <dd>
-                            <Link href={tasksHref(selectedInboxTask.blocks)}>
-                              {shortTaskId(selectedInboxTask.blocks)}
-                              {selectedInboxBlocked?.title
-                                ? ` · ${selectedInboxBlocked.title}`
-                                : ""}
-                            </Link>
-                          </dd>
-                        </>
-                      )}
-                      <dt>Deep link</dt>
-                      <dd>{tasksHref(selectedInboxTask.id)}</dd>
-                    </dl>
+                      <div class="inbox-rail-body">
+                        <Markdown
+                          source={selectedInboxTask.body}
+                          conceptId={selectedInboxTask.id}
+                        />
+                      </div>
 
-                    <div class="inbox-rail-actions">
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        onClick={() => void handleCopyDeepLink(selectedInboxTask.id)}
-                      >
-                        {copiedLinkId === selectedInboxTask.id ? "Copied link" : "Copy deep link"}
-                      </button>
-                      <Link href={conceptHref(selectedInboxTask.id)} class="btn btn-ghost btn-sm">
-                        Open concept
-                      </Link>
-                    </div>
+                      {linkedMeta.length > 0 && (
+                        <div class="inbox-linked-chips">
+                          {linkedMeta.map((item) => (
+                            <Link
+                              key={item.id}
+                              href={conceptHref(item.id)}
+                              class="inbox-linked-chip"
+                            >
+                              <span>{item.id}</span>
+                              {item.version !== undefined && (
+                                <span class="linked-chip-ver">v{item.version}</span>
+                              )}
+                            </Link>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+
+                    <section class="inbox-rail-section">
+                      <div class="inbox-rail-heading">
+                        <span>Metadata</span>
+                      </div>
+
+                      <dl class="inbox-rail-dl">
+                        <dt>Requested by</dt>
+                        <dd>{selectedInboxTask.created_by}</dd>
+                        {selectedInboxTask.project && (
+                          <>
+                            <dt>Project</dt>
+                            <dd>
+                              <Link href={projectHref(selectedInboxTask.project)}>
+                                {selectedInboxProject?.title ?? selectedInboxTask.project}
+                              </Link>
+                            </dd>
+                          </>
+                        )}
+                        {selectedInboxTask.blocks && (
+                          <>
+                            <dt>Blocks</dt>
+                            <dd>
+                              <Link href={tasksHref(selectedInboxTask.blocks)}>
+                                {shortTaskId(selectedInboxTask.blocks)}
+                                {selectedInboxBlocked?.title
+                                  ? ` · ${selectedInboxBlocked.title}`
+                                  : ""}
+                              </Link>
+                            </dd>
+                          </>
+                        )}
+                        <dt>Deep link</dt>
+                        <dd>{tasksHref(selectedInboxTask.id)}</dd>
+                      </dl>
+
+                      <div class="inbox-rail-actions">
+                        <button
+                          type="button"
+                          class="btn btn-sm"
+                          onClick={() => void handleCopyDeepLink(selectedInboxTask.id)}
+                        >
+                          {copiedLinkId === selectedInboxTask.id ? "Copied link" : "Copy deep link"}
+                        </button>
+                        <Link href={conceptHref(selectedInboxTask.id)} class="btn btn-ghost btn-sm">
+                          Open concept
+                        </Link>
+                      </div>
+                    </section>
 
                     {events.length > 0 && (
-                      <div class="inbox-rail-activity">
-                        <div class="inbox-rail-heading">Activity</div>
+                      <section class="inbox-rail-section inbox-rail-activity">
+                        <div class="inbox-rail-heading">
+                          <span>Activity</span>
+                          <span class="inbox-rail-activity-count">
+                            {events.length} {events.length === 1 ? "EVENT" : "EVENTS"}
+                          </span>
+                        </div>
                         <div class="inbox-rail-activity-list">
-                          {events.slice(0, 6).map((ev) => (
-                            <div key={ev.seq} class="inbox-rail-activity-row">
-                              <span class="inbox-rail-activity-text">
-                                <span class="mono">{ev.actor ?? "system"}</span> {describeEvent(ev)}
-                              </span>
-                              <span class="inbox-rail-activity-time">{formatClockTime(ev.at)}</span>
+                          {events.map((ev) => (
+                            <div key={ev.seq} class="inbox-rail-activity-item">
+                              <div class="inbox-rail-activity-head">
+                                <span class="inbox-rail-activity-actor">
+                                  {ev.actor ?? "system"}
+                                </span>
+                                <span class="inbox-rail-activity-time">
+                                  {formatClockTime(ev.at)}
+                                </span>
+                              </div>
+                              <div class="inbox-rail-activity-body">{describeRailActivity(ev)}</div>
                             </div>
                           ))}
                         </div>
-                      </div>
+                      </section>
                     )}
-                  </div>
+                  </>
                 ) : (
-                  <div class="inbox-rail-card">
-                    <div class="inbox-rail-heading">Queue status</div>
+                  <section class="inbox-rail-section">
+                    <div class="inbox-rail-heading">
+                      <span>Queue status</span>
+                    </div>
                     <dl class="inbox-rail-dl">
                       <dt>Waiting</dt>
                       <dd>0</dd>
@@ -2327,7 +2563,7 @@ export function MyTasksPage({
                       <dt>Agents</dt>
                       <dd>{resolvedAgentStatuses.length}</dd>
                     </dl>
-                  </div>
+                  </section>
                 )}
               </aside>
             </div>

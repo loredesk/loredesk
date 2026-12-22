@@ -57,6 +57,7 @@ import {
   TaskHandoffActionSchema,
   TaskHandoffInputSchema,
   TaskHandoffOutputSchema,
+  TaskLatestCommentSchema,
   TaskListInputSchema,
   TaskListItemSchema,
   TaskListOutputSchema,
@@ -252,6 +253,7 @@ export {
   TaskHandoffActionSchema,
   TaskHandoffInputSchema,
   TaskHandoffOutputSchema,
+  TaskLatestCommentSchema,
   TaskListItemSchema,
   TaskProposeDoneInputSchema,
   TaskProposeDoneOutputSchema,
@@ -645,6 +647,7 @@ export type ProjectTaskCounts = z.infer<typeof ProjectTaskCountsSchema>;
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 export type ListProjectsOutput = z.infer<typeof ListProjectsOutputSchema>;
 export type ListTasksQuery = z.infer<typeof ListTasksQuerySchema>;
+export type TaskLatestComment = z.infer<typeof TaskLatestCommentSchema>;
 export type TaskListItem = z.infer<typeof TaskListItemSchema>;
 export type ListTasksOutput = z.infer<typeof ListTasksOutputSchema>;
 export type ListEventsQuery = z.infer<typeof ListEventsQuerySchema>;

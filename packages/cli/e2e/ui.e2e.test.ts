@@ -1830,4 +1830,272 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(new URL(page.url()).searchParams.get("selected")).toBeNull();
     expect(pageErrors).toEqual([]);
   });
+
+  it("My tasks R2 overhaul: flat collapsible comments, full-width split-pane, independent scroll, and mobile 390px invariants", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-r2-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "r2-inbox.db");
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const agentClient = createClient({ baseUrl: server.url, actor: "agent:coder" });
+    const reviewerClient = createClient({ baseUrl: server.url, actor: "agent:reviewer" });
+
+    // Create a primary task with 8 comments so Activity & thread are rich and rail scrolls
+    const mainTitle = "Decide minimum container isolation without gVisor";
+    const mainTask = await agentClient.taskCreate({
+      title: mainTitle,
+      body: "If gVisor is unavailable on the target VPS, decide whether hardened runc is acceptable.\n\n".repeat(
+        6,
+      ),
+      assignee: "human:local",
+      priority: 0,
+    });
+    for (let i = 1; i <= 7; i++) {
+      await reviewerClient.taskUpdate({
+        id: mainTask.id,
+        comment: `Probe note #${i}: verified seccomp BPF and rootless namespaces on ARM64 runner.`,
+      });
+    }
+    await agentClient.taskUpdate({
+      id: mainTask.id,
+      comment:
+        "From probe commit `600866c`: should `runtime.container.min_isolation` default to `hardened-runc`?\n\n1. Accept hardened-runc\n2. Require gVisor\n3. Split single vs multi-tenant",
+    });
+
+    // Create additional tasks so .inbox-stream-pane overflows vertically
+    for (let i = 1; i <= 8; i++) {
+      const extra = await agentClient.taskCreate({
+        title: `Queue item #${i}: confirm rollout parameter`,
+        body: `Details for rollout parameter #${i}.`,
+        assignee: "human:local",
+        priority: 2,
+      });
+      if (i === 1) {
+        await reviewerClient.taskUpdate({
+          id: extra.id,
+          comment: "Checked staging metrics for rollout item #1.",
+        });
+      }
+    }
+
+    interface EvalEl {
+      tagName: string;
+      className: string;
+      scrollTop: number;
+      getBoundingClientRect: () => {
+        top: number;
+        bottom: number;
+        left: number;
+        right: number;
+        width: number;
+        height: number;
+      };
+    }
+    interface EvalGlobal {
+      innerWidth: number;
+      document: {
+        documentElement: { scrollWidth: number };
+        querySelector: (sel: string) => EvalEl | null;
+        querySelectorAll: (sel: string) => Iterable<EvalEl>;
+      };
+      getComputedStyle: (el: EvalEl) => {
+        borderLeftWidth: string;
+        fontSize: string;
+        boxShadow: string;
+        backgroundImage: string;
+        display: string;
+        visibility: string;
+      };
+    }
+
+    const desktopCtx = await browser.newContext({ viewport: { width: 1728, height: 900 } });
+    testCleanups.push(() => desktopCtx.close());
+    const page = await desktopCtx.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/tasks?as=human:local`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
+
+    const mainCard = page.getByTestId("inbox-card").filter({ hasText: mainTitle }).first();
+    await mainCard.waitFor({ state: "visible" });
+
+    // 1. Collapsed by default: aria-expanded="false", 0 thread items rendered initially
+    const commentsToggle = mainCard.locator(".inbox-comments-toggle");
+    await commentsToggle.waitFor({ state: "visible" });
+    expect(await commentsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(await mainCard.locator(".inbox-thread-item").count()).toBe(0);
+    expect(await commentsToggle.textContent()).toContain("Comments (8)");
+
+    // 2. Toggle expands flat comment thread with all 8 items newest-first, zero accent left borders
+    await commentsToggle.click();
+    expect(await commentsToggle.getAttribute("aria-expanded")).toBe("true");
+    await expect.poll(() => mainCard.locator(".inbox-thread-item").count()).toBe(8);
+    expect(await mainCard.locator(".inbox-thread-item").first().textContent()).toContain(
+      "runtime.container.min_isolation",
+    );
+
+    const flatAudit = await page.evaluate(() => {
+      const g = globalThis as unknown as EvalGlobal;
+      const threadItems = Array.from(g.document.querySelectorAll(".inbox-thread-item"));
+      const activityItems = Array.from(g.document.querySelectorAll(".inbox-rail-activity-item"));
+      const leftBorderWidths = [...threadItems, ...activityItems].map((el) =>
+        Number.parseFloat(g.getComputedStyle(el).borderLeftWidth || "0"),
+      );
+      const commentBody = g.document.querySelector(".inbox-comment-body");
+      const commentFontSize = commentBody
+        ? Number.parseFloat(g.getComputedStyle(commentBody).fontSize || "0")
+        : 0;
+      const rail = g.document.querySelector(".inbox-context-rail");
+      const railRect = rail?.getBoundingClientRect();
+      const shadows: string[] = [];
+      const gradients: string[] = [];
+      for (const el of g.document.querySelectorAll("*")) {
+        const s = g.getComputedStyle(el);
+        if (s.display === "none" || s.visibility === "hidden") continue;
+        if (s.boxShadow && s.boxShadow !== "none") shadows.push(s.boxShadow);
+        if (s.backgroundImage && /gradient\(/i.test(s.backgroundImage)) {
+          gradients.push(s.backgroundImage);
+        }
+      }
+      return {
+        maxLeftBorderWidth: Math.max(0, ...leftBorderWidths),
+        commentFontSize,
+        activityCount: activityItems.length,
+        railRightDelta: railRect ? Math.abs(railRect.right - g.innerWidth) : 999,
+        railWidth: railRect ? railRect.width : 0,
+        overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+        shadows,
+        gradients,
+      };
+    });
+    expect(flatAudit.maxLeftBorderWidth).toBeLessThan(2);
+    expect(flatAudit.commentFontSize).toBeGreaterThanOrEqual(13.5);
+    expect(flatAudit.activityCount).toBeGreaterThan(6);
+    expect(flatAudit.railRightDelta).toBeLessThanOrEqual(1);
+    expect(flatAudit.railWidth).toBeGreaterThanOrEqual(360);
+    expect(flatAudit.railWidth).toBeLessThanOrEqual(480);
+    expect(flatAudit.overflowX).toBeLessThanOrEqual(0);
+    expect(flatAudit.shadows).toEqual([]);
+    expect(flatAudit.gradients).toEqual([]);
+
+    // 3. Collapse again, then click Answer -> auto-expands comments directly ABOVE textarea
+    await commentsToggle.click();
+    expect(await commentsToggle.getAttribute("aria-expanded")).toBe("false");
+    await mainCard.getByRole("button", { name: /^Answer/ }).click();
+    expect(await commentsToggle.getAttribute("aria-expanded")).toBe("true");
+    const threadBox = await mainCard.locator(".inbox-thread").boundingBox();
+    const textareaBox = await mainCard.locator("textarea.inbox-reply-textarea").boundingBox();
+    expect(threadBox).not.toBeNull();
+    expect(textareaBox).not.toBeNull();
+    expect((threadBox?.y ?? 0) + (threadBox?.height ?? 0)).toBeLessThanOrEqual(
+      (textareaBox?.y ?? 0) + 4,
+    );
+    await mainCard.getByRole("button", { name: "Cancel" }).click();
+    await commentsToggle.click(); // collapse so stream scroll starts clean
+
+    // 4. Independent desktop scroll: wheel over rail scrolls ONLY rail; wheel over stream scrolls ONLY stream
+    const railBox = await page.locator(".inbox-context-rail").boundingBox();
+    const streamBox = await page.locator(".inbox-stream-pane").boundingBox();
+    expect(railBox).not.toBeNull();
+    expect(streamBox).not.toBeNull();
+
+    await page.mouse.move(
+      (railBox?.x ?? 0) + (railBox?.width ?? 0) / 2,
+      (railBox?.y ?? 0) + (railBox?.height ?? 0) / 2,
+    );
+    await page.mouse.wheel(0, 500);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const g = globalThis as unknown as EvalGlobal;
+          const railTop = g.document.querySelector(".inbox-context-rail")?.scrollTop ?? 0;
+          const streamTop = g.document.querySelector(".inbox-stream-pane")?.scrollTop ?? 0;
+          return railTop > 0 && streamTop === 0;
+        }),
+      )
+      .toBe(true);
+
+    const railAfterWheel = await page.evaluate(() => {
+      const g = globalThis as unknown as EvalGlobal;
+      return g.document.querySelector(".inbox-context-rail")?.scrollTop ?? 0;
+    });
+
+    await page.mouse.move(
+      (streamBox?.x ?? 0) + (streamBox?.width ?? 0) / 2,
+      (streamBox?.y ?? 0) + (streamBox?.height ?? 0) / 2,
+    );
+    await page.mouse.wheel(0, 500);
+    await expect
+      .poll(() =>
+        page.evaluate((expectedRailTop) => {
+          const g = globalThis as unknown as EvalGlobal;
+          const railTop = g.document.querySelector(".inbox-context-rail")?.scrollTop ?? 0;
+          const streamTop = g.document.querySelector(".inbox-stream-pane")?.scrollTop ?? 0;
+          return streamTop > 0 && railTop === expectedRailTop;
+        }, railAfterWheel),
+      )
+      .toBe(true);
+
+    // 5. Switching selected task resets rail scrollTop to 0
+    await page.getByTestId("inbox-card").nth(1).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const g = globalThis as unknown as EvalGlobal;
+          return g.document.querySelector(".inbox-context-rail")?.scrollTop ?? -1;
+        }),
+      )
+      .toBe(0);
+
+    // 6. Mobile 390x844 invariants: 0px horizontal overflow, >=44px toggle & buttons, >=16px textarea
+    const mobileCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    testCleanups.push(() => mobileCtx.close());
+    const mobilePage = await mobileCtx.newPage();
+    mobilePage.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await mobilePage.goto(`${server.url}/tasks?as=human:local`, { waitUntil: "domcontentloaded" });
+    await mobilePage
+      .getByRole("heading", { level: 1, name: "My tasks" })
+      .waitFor({ state: "visible" });
+    const mobileMainCard = mobilePage
+      .getByTestId("inbox-card")
+      .filter({ hasText: mainTitle })
+      .first();
+    await mobileMainCard.waitFor({ state: "visible" });
+    const mobileToggle = mobileMainCard.locator(".inbox-comments-toggle");
+    await mobileToggle.waitFor({ state: "visible" });
+    await mobileToggle.click();
+    expect(await mobileToggle.getAttribute("aria-expanded")).toBe("true");
+    await expect.poll(() => mobileMainCard.locator(".inbox-thread-item").count()).toBe(8);
+    await mobileMainCard.getByRole("button", { name: /^Answer/ }).click();
+
+    const mobileAudit = await mobilePage.evaluate(() => {
+      const g = globalThis as unknown as EvalGlobal;
+      const toggle = g.document.querySelector(".inbox-comments-toggle");
+      const ta = g.document.querySelector("textarea.inbox-reply-textarea");
+      return {
+        overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+        toggleHeight: toggle?.getBoundingClientRect().height ?? 0,
+        textareaFontSize: ta ? Number.parseFloat(g.getComputedStyle(ta).fontSize || "0") : 0,
+      };
+    });
+    expect(mobileAudit.overflowX).toBeLessThanOrEqual(0);
+    expect(mobileAudit.toggleHeight).toBeGreaterThanOrEqual(44);
+    expect(mobileAudit.textareaFontSize).toBeGreaterThanOrEqual(16);
+
+    expect(pageErrors).toEqual([]);
+  }, 90_000);
 });

@@ -113,6 +113,24 @@ function clampLease(seconds: number | undefined): number {
   return Math.min(Math.max(value, 1), MAX_LEASE_SECONDS);
 }
 
+function parseEventPayload(raw: string | Record<string, unknown>): Record<string, unknown> {
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+    return {};
+  }
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw;
+  }
+  return {};
+}
+
 function sameTask(a: TaskState, b: TaskState): boolean {
   return JSON.stringify(canonicalTask(a)) === JSON.stringify(canonicalTask(b));
 }
@@ -1920,10 +1938,36 @@ export class TaskService {
 
       const ids = matched.map((m) => m.entry.id);
       const placeholders = ids.map(() => "?").join(", ");
-      const depRows = await db.all<{ task_id: string; depends_on: string }>(
-        `SELECT task_id, depends_on FROM task_deps WHERE task_id IN (${placeholders}) ORDER BY depends_on`,
-        ids,
-      );
+      const [depRows, commentRows] = await Promise.all([
+        db.all<{ task_id: string; depends_on: string }>(
+          `SELECT task_id, depends_on FROM task_deps WHERE task_id IN (${placeholders}) ORDER BY depends_on`,
+          ids,
+        ),
+        db.all<{
+          concept_id: string;
+          seq: number | string;
+          actor: string | null;
+          at: string;
+          payload: string | Record<string, unknown>;
+          comment_count: number | string;
+        }>(
+          `SELECT concept_id, seq, actor, at, payload, comment_count
+           FROM (
+             SELECT
+               concept_id,
+               seq,
+               actor,
+               at,
+               payload,
+               COUNT(*) OVER (PARTITION BY concept_id) AS comment_count,
+               ROW_NUMBER() OVER (PARTITION BY concept_id ORDER BY seq DESC) AS rn
+             FROM events
+             WHERE kind = 'task.commented' AND concept_id IN (${placeholders})
+           ) ranked
+           WHERE rn = 1`,
+          ids,
+        ),
+      ]);
       const depsByTask = new Map<string, string[]>();
       for (const d of depRows) {
         if (visibility && !visibility.canReadId(d.depends_on)) continue;
@@ -1934,6 +1978,7 @@ export class TaskService {
         }
         list.push(d.depends_on);
       }
+      const commentByTask = new Map(commentRows.map((c) => [c.concept_id, c]));
 
       return matched.map(({ entry, schedule }) => {
         const { row, live, effectiveState } = entry;
@@ -1972,6 +2017,27 @@ export class TaskService {
         if (childStates) {
           const rollup = computeTaskRollup(childStates);
           if (rollup) item.children = rollup;
+        }
+        const commentRow = commentByTask.get(entry.id);
+        if (commentRow !== undefined) {
+          const count = Number(commentRow.comment_count);
+          if (Number.isFinite(count) && count > 0) {
+            item.comment_count = count;
+          }
+          const payload = parseEventPayload(commentRow.payload);
+          const rawComment = payload.comment;
+          if (typeof rawComment === "string") {
+            const isReadOnlyTask =
+              bodyRedactor !== undefined &&
+              effectiveTaskAccess(acl, entry.row.concept_id, entry.row.project_id) === "read";
+            const comment = isReadOnlyTask ? bodyRedactor.redactText(rawComment) : rawComment;
+            item.latest_comment = {
+              seq: Number(commentRow.seq),
+              actor: commentRow.actor ?? "system",
+              comment,
+              at: commentRow.at,
+            };
+          }
         }
         return item;
       });
