@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-22
+
+### Highlights
+
+- **Sleep Mode OpenAI compatibility fix** (#199): Send `max_completion_tokens` instead of deprecated `max_tokens` for OpenAI models (including `gpt-6.2-sol` and `gpt-4o`), skip `temperature` on reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`, `gpt-6*`), and add bounded adaptive retry on HTTP 400 unsupported-parameter responses for OpenAI-compatible endpoints.
+- **`loredesk connect`, `loredesk import`, and `loredesk push` CLI commands** (#192, #194, #197): Zero-config MCP client connection & verification, Markdown/Notion export ingestion, and remote OKF desk push.
+- **OKF page diff & 1-click append-only rollback** (#196): Compare agent vs human revisions and roll back append-only OKF pages in one click.
+- **Web UI polish & local Cloud banner** (#195, #198): UX audit Top 8 P0–P2 improvements, subtle delayed `OssCloudBanner` in the local sidebar, `/api/v1/health` `local_vault`/counts metadata, and Pending closures Playwright E2E coverage (#188).
+
 ## [0.7.1] - 2026-12-21
 
 ### Highlights
