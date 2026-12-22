@@ -363,6 +363,13 @@ export interface ProjectSummary {
   task_counts: ProjectTaskCounts;
 }
 
+export interface TaskLatestComment {
+  seq: number;
+  actor: string;
+  comment: string;
+  at: string;
+}
+
 export interface TaskListItem {
   id: string;
   title?: string;
@@ -388,6 +395,8 @@ export interface TaskListItem {
   proposed_closure?: ProposedClosure | null;
   updated_at: string;
   children?: TaskRollup;
+  latest_comment?: TaskLatestComment;
+  comment_count?: number;
 }
 
 export interface RoadmapItem {

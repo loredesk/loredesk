@@ -225,6 +225,8 @@ export {
   TaskHandoffInputSchema,
   type TaskHandoffOutput,
   TaskHandoffOutputSchema,
+  type TaskLatestComment,
+  TaskLatestCommentSchema,
   type TaskListItem,
   TaskListItemSchema,
   type TaskProposalResponse,

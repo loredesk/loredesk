@@ -351,6 +351,14 @@ export const TaskListInputSchema = z.object({
     .describe("Maximum tasks to return (default 100, max 500)"),
 });
 
+export const TaskLatestCommentSchema = z.object({
+  seq: z.number().int(),
+  actor: z.string(),
+  comment: z.string(),
+  at: z.string(),
+});
+export type TaskLatestComment = z.infer<typeof TaskLatestCommentSchema>;
+
 export const TaskListItemSchema = z.object({
   id: z.string(),
   title: z.string().optional(),
@@ -376,6 +384,8 @@ export const TaskListItemSchema = z.object({
   proposed_closure: ProposedClosureSchema.optional(),
   updated_at: z.string(),
   children: TaskRollupSchema.optional(),
+  latest_comment: TaskLatestCommentSchema.optional(),
+  comment_count: z.number().int().min(0).optional(),
 });
 
 export const TaskListOutputSchema = z.object({

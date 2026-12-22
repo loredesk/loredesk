@@ -4906,4 +4906,54 @@ describe("public-read auth mode contract tests", () => {
     expect(mcpBody.actor).toBe("anonymous");
     expect("getting_started" in mcpBody).toBe(false);
   });
+
+  it("never exposes latest_comment or comment_count on anonymous REST GET /api/v1/tasks or MCP task_list", async () => {
+    const clock = createFakeClock("2026-12-22T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("human:owner", { name: "Owner" });
+    await desk.actors.addActor("agent:coder", { name: "Coder" });
+    const created = await desk.tasks.taskCreate("agent:coder", {
+      title: "Public task with private comment chatter",
+      body: "Visible public task body",
+      assignee: "human:owner",
+    });
+    await desk.tasks.taskUpdate("agent:coder", {
+      id: created.id,
+      comment: "PrivateAgentChatter999111",
+    });
+
+    const srv = await startNodeServer({
+      desk,
+      authMode: "public-read",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => srv.close());
+
+    const restRes = await fetch(`${srv.url}/api/v1/tasks`);
+    expect(restRes.status).toBe(200);
+    const restText = await restRes.text();
+    expect(restText).not.toContain("PrivateAgentChatter999111");
+    const restTasks = (JSON.parse(restText) as { tasks: Record<string, unknown>[] }).tasks;
+    const restItem = restTasks.find((t) => t.id === created.id);
+    expect(restItem).toBeDefined();
+    expect("latest_comment" in (restItem ?? {})).toBe(false);
+    expect("comment_count" in (restItem ?? {})).toBe(false);
+
+    const mcp = new Client({ name: "anon-task-list-comments", version: "0.1.0" });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(`${srv.url}/mcp`)));
+    cleanups.push(() => mcp.close());
+
+    const mcpBody = parseToolJson(
+      (await mcp.callTool({ name: "task_list", arguments: {} })) as ToolCallResult,
+    ) as { tasks: Record<string, unknown>[] };
+    expect(JSON.stringify(mcpBody)).not.toContain("PrivateAgentChatter999111");
+    const mcpItem = mcpBody.tasks.find((t) => t.id === created.id);
+    expect(mcpItem).toBeDefined();
+    expect("latest_comment" in (mcpItem ?? {})).toBe(false);
+    expect("comment_count" in (mcpItem ?? {})).toBe(false);
+  });
 });

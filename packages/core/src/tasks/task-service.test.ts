@@ -2540,4 +2540,95 @@ describe("task closure proposals & human completion (Issue #184)", () => {
     expect(listed[0]?.proposed_closure?.result).not.toContain("secret/keys");
     expect(listed[0]?.proposed_closure?.comment).not.toContain("secret/keys");
   });
+
+  it("listTasks attaches latest_comment and comment_count in a single batch and respects ACL body redaction", async () => {
+    const fullDesk = createDesk({ storage: desk.storage, clock: desk.clock });
+    await fullDesk.actors.addActor("agent:reviewer", { name: "Reviewer" });
+    await fullDesk.actors.addActor("agent:reader", { name: "Reader" });
+
+    // Task A: 0 comments
+    const taskZero = await fullDesk.tasks.taskCreate(AGENT, {
+      title: "Zero comments task",
+      body: "No chatter here",
+      assignee: HUMAN,
+    });
+
+    // Task B: 1 comment
+    const taskOne = await fullDesk.tasks.taskCreate(AGENT, {
+      title: "One comment task",
+      body: "Check migration",
+      assignee: HUMAN,
+    });
+    desk.clock.advance(60_000);
+    await fullDesk.tasks.taskUpdate(AGENT, {
+      id: taskOne.id,
+      comment: "Single note on migration",
+    });
+
+    // Task C: 3 comments from multiple actors
+    const taskMulti = await fullDesk.tasks.taskCreate(AGENT, {
+      title: "Multi comment task",
+      body: "Decide minimum isolation",
+      assignee: HUMAN,
+    });
+    desk.clock.advance(60_000);
+    await fullDesk.tasks.taskUpdate(AGENT, {
+      id: taskMulti.id,
+      comment: "First probe: seccomp BPF works",
+    });
+    desk.clock.advance(60_000);
+    await fullDesk.tasks.taskUpdate("agent:reviewer", {
+      id: taskMulti.id,
+      comment: "Second note: check fallback flag",
+    });
+    desk.clock.advance(60_000);
+    const latestAt = desk.clock.now();
+    await fullDesk.tasks.taskUpdate(AGENT, {
+      id: taskMulti.id,
+      comment: "Third & latest: see secret/keys for comparison",
+    });
+
+    const listed = await fullDesk.tasks.listTasks({});
+    const byId = new Map(listed.map((t) => [t.id, t]));
+
+    const itemZero = byId.get(taskZero.id);
+    expect(itemZero).toBeDefined();
+    expect(itemZero?.comment_count).toBeUndefined();
+    expect(itemZero?.latest_comment).toBeUndefined();
+
+    const itemOne = byId.get(taskOne.id);
+    expect(itemOne?.comment_count).toBe(1);
+    expect(itemOne?.latest_comment).toMatchObject({
+      actor: AGENT,
+      comment: "Single note on migration",
+    });
+    expect(typeof itemOne?.latest_comment?.seq).toBe("number");
+
+    const itemMulti = byId.get(taskMulti.id);
+    expect(itemMulti?.comment_count).toBe(3);
+    expect(itemMulti?.latest_comment).toMatchObject({
+      actor: AGENT,
+      comment: "Third & latest: see secret/keys for comparison",
+      at: latestAt,
+    });
+    expect(itemMulti?.latest_comment?.seq).toBeGreaterThan(itemOne?.latest_comment?.seq ?? 0);
+
+    // Read-only ACL redacts hidden concept IDs in latest_comment.comment
+    await fullDesk.changes.write(HUMAN, {
+      id: "secret/keys",
+      type: "Note",
+      title: "Secret Keys",
+      body: "Top secret",
+    });
+    await fullDesk.acl.set("agent:reader", "", "read");
+    await fullDesk.acl.set("agent:reader", "secret/", "none");
+    await fullDesk.acl.setBodyRedaction(true);
+    const readerAcl = await fullDesk.acl.viewFor("agent:reader");
+
+    const redactedList = await fullDesk.tasks.listTasks({}, { acl: readerAcl });
+    const redactedMulti = redactedList.find((t) => t.id === taskMulti.id);
+    expect(redactedMulti?.comment_count).toBe(3);
+    expect(redactedMulti?.latest_comment?.comment).not.toContain("secret/keys");
+    expect(redactedMulti?.latest_comment?.comment).toContain("[redacted]");
+  });
 });

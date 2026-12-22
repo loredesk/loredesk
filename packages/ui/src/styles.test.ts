@@ -134,4 +134,83 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(mobileBlock).toContain(".oss-cloud-banner-link");
     expect(mobileBlock).toContain("min-height: 44px;");
   });
+
+  it("enforces R2 My tasks UX/UI invariants (flat collapsible comments, full-width split-pane, independent scroll, flat Activity)", () => {
+    const clean = stripCssComments(stylesCss);
+
+    // 1. Flat collapsible comments: zero box-shadow, zero gradients, zero colored left borders
+    const commentsBlock = clean.match(/\.inbox-comments\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(commentsBlock).toContain("border-top: 1px solid var(--border);");
+    expect(commentsBlock).toContain("margin: 2px -18px 0;");
+    expect(commentsBlock).toContain("padding: 0 18px;");
+
+    const toggleBlock = clean.match(/\.inbox-comments-toggle\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(toggleBlock).toContain("min-height: 40px;");
+    expect(toggleBlock).toContain("background: transparent;");
+    expect(toggleBlock).toContain("border: 0;");
+
+    const threadItemBlock = clean.match(/\.inbox-thread-item\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(threadItemBlock).toContain("padding: 12px 0;");
+    expect(threadItemBlock).toContain("border-top: 1px solid var(--border-soft);");
+    expect(threadItemBlock).toContain("border-left: 0;");
+    expect(threadItemBlock).toContain("background: transparent;");
+    expect(threadItemBlock).not.toMatch(/border-left\s*:\s*[2-9]px/i);
+
+    const commentBodyBlock = clean.match(/\.inbox-comment-body\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(commentBodyBlock).toContain("font-size: 14px;");
+    expect(commentBodyBlock).toContain("line-height: 1.55;");
+
+    const commentCodeBlock =
+      clean.match(
+        /\.inbox-comment-body\s+\.markdown\s+:not\(pre\)\s*>\s*code\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(commentCodeBlock).toContain("background: var(--bg-subtle);");
+    expect(commentCodeBlock).toContain("border: none;");
+    expect(commentCodeBlock).toContain("overflow-wrap: anywhere;");
+    expect(commentCodeBlock).toContain("word-break: break-word;");
+
+    // 2. Full-width split-pane on desktop (>= 1280px clamp, 1080-1279px 340px, < 1080px single column)
+    const workspaceBlock = clean.match(/\.inbox-workspace\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(workspaceBlock).toContain(
+      "grid-template-columns: minmax(0, 1fr) clamp(360px, 30vw, 480px);",
+    );
+
+    const streamInnerBlock = clean.match(/\.inbox-stream-inner\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(streamInnerBlock).toContain("max-width: 860px;");
+    expect(streamInnerBlock).toContain("margin: 0 auto;");
+
+    const railBlock = clean.match(/\.inbox-context-rail\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(railBlock).toContain("border-left: 1px solid var(--border);");
+    expect(railBlock).toContain("background: var(--bg-sidebar);");
+
+    // 3. Flat Activity items (no boxes, no colored left borders)
+    const activityItemBlock = clean.match(/\.inbox-rail-activity-item\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(activityItemBlock).toContain("background: transparent;");
+    expect(activityItemBlock).toContain("border: 0;");
+    expect(activityItemBlock).toContain("border-bottom: 1px solid var(--border-soft);");
+    expect(activityItemBlock).toContain("padding: 10px 0;");
+    expect(activityItemBlock).not.toMatch(/border-left\s*:\s*[2-9]px/i);
+
+    // 4. Independent desktop scroll (>= 1080px) + mobile touch targets (<= 860px)
+    const desktopMediaIdx = clean.indexOf("@media (min-width: 1080px)");
+    expect(desktopMediaIdx).toBeGreaterThan(-1);
+    const desktopSlice = clean.slice(desktopMediaIdx, desktopMediaIdx + 1600);
+    expect(desktopSlice).toContain(".inbox-stream-pane");
+    expect(desktopSlice).toContain(".inbox-context-rail");
+    expect(desktopSlice).toContain("overflow-y: auto;");
+    expect(desktopSlice).toContain("overscroll-behavior: contain;");
+    expect(desktopSlice).toContain("position: static;");
+
+    expect(clean).toContain("@media (min-width: 1080px) and (max-width: 1279px)");
+    expect(clean).toContain("@media (max-width: 1079px)");
+
+    const inboxMobileMediaIdx = clean.indexOf(
+      "@media (max-width: 860px)",
+      clean.indexOf("@media (max-width: 1079px)"),
+    );
+    expect(inboxMobileMediaIdx).toBeGreaterThan(-1);
+    const inboxMobileIdx = clean.indexOf(".inbox-comments-toggle", inboxMobileMediaIdx);
+    expect(inboxMobileIdx).toBeGreaterThan(-1);
+    expect(clean.slice(inboxMobileIdx, inboxMobileIdx + 80)).toContain("min-height: 44px;");
+  });
 });
