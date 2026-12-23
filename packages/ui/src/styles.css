@@ -1720,6 +1720,59 @@ form .btn:not(.btn-sm) {
   margin-bottom: 10px;
 }
 
+.tasks-project-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tasks-project-filter-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.tasks-project-filter-select {
+  width: auto;
+  min-width: 200px;
+  max-width: 100%;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+
+.tasks-project-filter-reset {
+  flex-shrink: 0;
+}
+
+.tasks-project-filter-empty {
+  margin: 24px;
+  padding: 24px 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: 460px;
+}
+
+.tasks-project-filter-empty-text {
+  margin: 0;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
 .tasks-subline {
   font-size: 13px;
   color: var(--text-muted);
@@ -4921,6 +4974,32 @@ form .btn:not(.btn-sm) {
   .tasks-title-line {
     margin-bottom: 4px;
     gap: 8px;
+  }
+
+  .tasks-project-filter {
+    flex-wrap: nowrap;
+    gap: 8px;
+    margin-bottom: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .tasks-project-filter-select {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 44px;
+  }
+
+  .tasks-project-filter-reset {
+    min-height: 44px;
+  }
+
+  .tasks-project-filter-empty {
+    margin: 12px;
+    padding: 20px 16px;
+    max-width: 100%;
   }
 
   .tasks-page .page-title {

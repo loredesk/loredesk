@@ -32,6 +32,17 @@ import {
   matchesTaskId,
   sortInboxTasks,
 } from "../lib/mobile-inbox.js";
+import {
+  buildProjectFilterOptions,
+  countProjectFilterTotal,
+  matchesProjectFilter,
+  NO_PROJECT_FILTER,
+  type ProjectFilter,
+  type ProjectFilterOption,
+  parseProjectFilter,
+  resolveProjectFilterLabel,
+  serializeProjectFilter,
+} from "../lib/my-tasks-project-filter.js";
 import { copyTextToClipboard } from "../lib/onboarding.js";
 import { conceptHref, navigateTo, projectHref, sleepHref, tasksHref } from "../lib/router.js";
 import type {
@@ -190,7 +201,10 @@ export function MyTasksPage({
   const isMobile = useIsMobile();
   const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
-  const [allTasks, setAllTasks] = useState<TaskListItem[]>([]);
+  const [unfilteredTasks, setAllTasks] = useState<TaskListItem[]>([]);
+  const [projectFilter, setProjectFilter] = useState<ProjectFilter>(() =>
+    typeof window !== "undefined" ? parseProjectFilter(window.location.search) : null,
+  );
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -256,6 +270,69 @@ export function MyTasksPage({
     const id = setInterval(() => setNowMs(Date.now()), 60_000);
     return () => clearInterval(id);
   }, []);
+
+  // Re-read ?project= filter on browser history navigation
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncProjectFilter = () => {
+      setProjectFilter(parseProjectFilter(window.location.search));
+    };
+    window.addEventListener("popstate", syncProjectFilter);
+    return () => window.removeEventListener("popstate", syncProjectFilter);
+  }, []);
+
+  const handleProjectFilterChange = useCallback((next: ProjectFilter) => {
+    const normalized = next && next.trim() !== "" ? next.trim() : null;
+    setProjectFilter(normalized);
+    if (typeof window !== "undefined") {
+      const nextSearch = serializeProjectFilter(window.location.search, normalized);
+      const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+      window.history.replaceState(window.history.state, "", nextUrl);
+    }
+  }, []);
+
+  const allTasks = useMemo(
+    () => unfilteredTasks.filter((t) => matchesProjectFilter(t, projectFilter)),
+    [unfilteredTasks, projectFilter],
+  );
+
+  const baseProjectFilterOptions = useMemo(
+    () => buildProjectFilterOptions(unfilteredTasks, projects),
+    [unfilteredTasks, projects],
+  );
+
+  const projectFilterOptions = useMemo<ProjectFilterOption[]>(() => {
+    if (
+      projectFilter !== null &&
+      !baseProjectFilterOptions.some((opt) => opt.value === projectFilter)
+    ) {
+      const extra: ProjectFilterOption = {
+        value: projectFilter,
+        label: resolveProjectFilterLabel(projectFilter, projects),
+        count: 0,
+      };
+      if (projectFilter === NO_PROJECT_FILTER) {
+        return [...baseProjectFilterOptions, extra];
+      }
+      const projectOpts = baseProjectFilterOptions.filter((opt) => opt.value !== NO_PROJECT_FILTER);
+      const noneOpt = baseProjectFilterOptions.find((opt) => opt.value === NO_PROJECT_FILTER);
+      const merged = [...projectOpts, extra].sort((a, b) => {
+        const byLabel = a.label.localeCompare(b.label);
+        return byLabel !== 0 ? byLabel : a.value.localeCompare(b.value);
+      });
+      return noneOpt ? [...merged, noneOpt] : merged;
+    }
+    return baseProjectFilterOptions;
+  }, [baseProjectFilterOptions, projectFilter, projects]);
+
+  const totalUnfilteredTasks = useMemo(
+    () => countProjectFilterTotal(unfilteredTasks),
+    [unfilteredTasks],
+  );
+
+  const showProjectFilter =
+    projectFilter !== null ||
+    baseProjectFilterOptions.some((opt) => opt.value !== NO_PROJECT_FILTER);
 
   const loadTasks = useCallback(
     async (opts?: { silent?: boolean }) => {
@@ -558,13 +635,13 @@ export function MyTasksPage({
 
   const taskMap = useMemo(() => {
     const map = new Map<string, TaskListItem>();
-    for (const t of allTasks) map.set(t.id, t);
+    for (const t of unfilteredTasks) map.set(t.id, t);
     return map;
-  }, [allTasks]);
+  }, [unfilteredTasks]);
 
   const effectiveTasksForPulse = useMemo(
-    () => allTasks.filter((t) => !hiddenInboxIds.has(t.id)),
-    [allTasks, hiddenInboxIds],
+    () => unfilteredTasks.filter((t) => !hiddenInboxIds.has(t.id)),
+    [unfilteredTasks, hiddenInboxIds],
   );
 
   const resolvedAgentStatuses = useMemo(
@@ -663,16 +740,19 @@ export function MyTasksPage({
     };
   }, [api, selectedTask?.id, selectedTask?.updated_at]);
 
-  const selectTask = useCallback((id: string) => {
-    lastInternalSelectRef.current = id;
-    setActiveId(id);
-    setNotice(null);
-    setAnswerSent(false);
-    setError(null);
-    setNoteText("");
-    setShowReassign(false);
-    navigateTo(tasksHref(id), true);
-  }, []);
+  const selectTask = useCallback(
+    (id: string) => {
+      lastInternalSelectRef.current = id;
+      setActiveId(id);
+      setNotice(null);
+      setAnswerSent(false);
+      setError(null);
+      setNoteText("");
+      setShowReassign(false);
+      navigateTo(tasksHref(id, { project: projectFilter }), true);
+    },
+    [projectFilter],
+  );
 
   const openTaskDetail = useCallback(
     (id: string) => {
@@ -695,14 +775,14 @@ export function MyTasksPage({
       if (selectedId) {
         handledExternalDeepLinkRef.current = selectedId;
         lastInternalSelectRef.current = undefined;
-        navigateTo(tasksHref(), true);
+        navigateTo(tasksHref(undefined, { project: projectFilter }), true);
       }
       setTab(nextTab);
       setReplyOpenId(null);
       setNotice(null);
       setError(null);
     },
-    [commitPendingUndo, selectedId],
+    [commitPendingUndo, selectedId, projectFilter],
   );
 
   // Queue a 1-tap Approve / Reject / Dismiss with optimistic removal + 4s Undo toast
@@ -1242,7 +1322,7 @@ export function MyTasksPage({
 
   const blockedTask = selectedTask?.blocks ? taskMap.get(selectedTask.blocks) : undefined;
   const projectRecord = selectedTask?.project ? projectMap.get(selectedTask.project) : undefined;
-  const tabCountsUnknown = loadError !== null || (loading && allTasks.length === 0);
+  const tabCountsUnknown = loadError !== null || (loading && unfilteredTasks.length === 0);
 
   const selectedInboxTask =
     tab === "needs_you"
@@ -1820,7 +1900,7 @@ export function MyTasksPage({
               onClick={() => {
                 lastInternalSelectRef.current = undefined;
                 setActiveId(undefined);
-                navigateTo("/tasks");
+                navigateTo(tasksHref(undefined, { project: projectFilter }));
               }}
             >
               ← Back to tasks
@@ -1871,6 +1951,41 @@ export function MyTasksPage({
                 )}
               </span>
             </div>
+
+            {showProjectFilter && (
+              <div class="tasks-project-filter">
+                <label for="tasks-project-filter-select" class="tasks-project-filter-label">
+                  Project
+                </label>
+                <select
+                  id="tasks-project-filter-select"
+                  data-testid="tasks-project-filter"
+                  class="select tasks-project-filter-select"
+                  value={projectFilter ?? ""}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value;
+                    handleProjectFilterChange(val === "" ? null : val);
+                  }}
+                >
+                  <option value="">All projects ({totalUnfilteredTasks})</option>
+                  {projectFilterOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label} ({opt.count})
+                    </option>
+                  ))}
+                </select>
+                {projectFilter !== null && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm tasks-project-filter-reset"
+                    data-testid="tasks-project-filter-reset"
+                    onClick={() => handleProjectFilterChange(null)}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
 
             <div class="underline-tabs" role="tablist" aria-label="Task views">
               {!readOnly && (
@@ -1954,7 +2069,18 @@ export function MyTasksPage({
             </div>
           )}
 
-          {tab === "needs_you" && !readOnly ? (
+          {!loading && !loadError && projectFilter !== null && allTasks.length === 0 ? (
+            <div
+              class="tasks-project-filter-empty"
+              data-testid="tasks-project-filter-empty"
+              role="status"
+            >
+              <p class="tasks-project-filter-empty-text">No tasks in this project.</p>
+              <button type="button" class="btn" onClick={() => handleProjectFilterChange(null)}>
+                Show all projects
+              </button>
+            </div>
+          ) : tab === "needs_you" && !readOnly ? (
             <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
               <div class="inbox-stream-pane">
                 <div class="inbox-stream-inner">

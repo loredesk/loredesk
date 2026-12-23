@@ -378,6 +378,19 @@ async function main() {
         );
       }
 
+      if (view.path === "/tasks") {
+        const navLocator = page.locator(
+          'nav.sidebar-nav[aria-label="Primary navigation"] .sidebar-nav-label',
+        );
+        await navLocator.first().waitFor({ state: "visible", timeout: 10_000 });
+        const navLabels = (await navLocator.allTextContents()).map((label) => label.trim());
+        assert.deepEqual(
+          navLabels,
+          ["My tasks", "Projects", "Knowledge", "Graph", "Agents", "Morning brief", "History"],
+          `Expected primary nav labels in exact order, got: ${JSON.stringify(navLabels)}`,
+        );
+      }
+
       const snapshot = await page.evaluate(() => ({
         html: document.documentElement.innerHTML,
         text: document.body?.textContent ?? "",
@@ -691,6 +704,51 @@ async function main() {
     );
     await checkDomForCanary(`Project epic order (${projectUrl})`);
     console.log("ui-playwright-e2e: epic sort_order & task_reorder rendering ok");
+
+    // My tasks project filter persistence E2E flow
+    console.log("ui-playwright-e2e: verifying My tasks project filter & URL persistence...");
+    const tasksUrl = `${baseUrl}/tasks`;
+    await page.goto(tasksUrl, { waitUntil: "networkidle" });
+    const projectFilterSelect = page.locator('[data-testid="tasks-project-filter"]');
+    await projectFilterSelect.waitFor({ state: "visible", timeout: 10_000 });
+
+    const projectOptionValues = await projectFilterSelect
+      .locator("option")
+      .evaluateAll((opts) =>
+        opts
+          .map((opt) => /** @type {HTMLOptionElement} */ (opt).value)
+          .filter((val) => val !== "" && val !== "__none__"),
+      );
+    const targetProjectValue = projectOptionValues.includes(projectId)
+      ? projectId
+      : projectOptionValues[0];
+    assert.ok(
+      typeof targetProjectValue === "string" && targetProjectValue.length > 0,
+      `Expected at least one project option in tasks-project-filter, got: ${JSON.stringify(projectOptionValues)}`,
+    );
+
+    await projectFilterSelect.selectOption(targetProjectValue);
+    assert.ok(
+      page.url().includes("project="),
+      `Expected URL to contain "project=" after selecting project filter, got: ${page.url()}`,
+    );
+    assert.equal(
+      new URL(page.url()).searchParams.get("project"),
+      targetProjectValue,
+      `Expected URL ?project= param to equal ${targetProjectValue}, got: ${page.url()}`,
+    );
+
+    await page.reload({ waitUntil: "networkidle" });
+    await projectFilterSelect.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(
+      await projectFilterSelect.inputValue(),
+      targetProjectValue,
+      `Expected tasks-project-filter value to persist after reload (expected ${targetProjectValue})`,
+    );
+    await checkDomForCanary(`My tasks project filter (${page.url()})`);
+    console.log(
+      `ui-playwright-e2e: My tasks project filter ok — selected ${targetProjectValue}, persisted across reload`,
+    );
 
     await Promise.all(pendingResponseChecks);
     await context.close();
