@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-23
+
+### Highlights
+
+- **My tasks R2 overhaul** (#200): Flat, collapsed-by-default `Comments (N)` section at the bottom of each task card, backed by a single batched `latest_comment`/`comment_count` query in `task-service.ts` (no N+1, deny-by-default preserved in public-read), plus a full-width desktop split-pane with independently scrolling task stream and right rail showing the full `Activity` history.
+
 ## [0.7.2] - 2026-12-22
 
 ### Highlights

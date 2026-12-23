@@ -12,7 +12,7 @@ import { MCP_SERVER_INSTRUCTIONS } from "./instructions.js";
 
 export { MCP_SERVER_INSTRUCTIONS } from "./instructions.js";
 export const MCP_SERVER_NAME = "loredesk";
-export const MCP_SERVER_VERSION = "0.7.2";
+export const MCP_SERVER_VERSION = "0.7.3";
 
 export type CreateMcpServerOptions =
   | {

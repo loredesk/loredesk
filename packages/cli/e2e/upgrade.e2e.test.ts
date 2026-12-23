@@ -210,7 +210,7 @@ async function fetchPublishedTarball(
   };
 }
 
-describe("loredesk upgrade e2e (published releases -> current 0.7.2)", () => {
+describe("loredesk upgrade e2e (published releases -> current 0.7.3)", () => {
   let currentPacked: PackedCli | undefined;
   let expectedMigrations: string[] = [];
   const preflightedVersions = new Set<string>();
@@ -247,7 +247,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.7.2)", () => {
   });
 
   for (const oldVersion of PUBLISHED_VERSIONS) {
-    it(`upgrades a database created and populated by loredesk@${oldVersion} cleanly to 0.7.2`, async () => {
+    it(`upgrades a database created and populated by loredesk@${oldVersion} cleanly to 0.7.3`, async () => {
       if (!currentPacked) throw new Error("Expected current packed CLI in beforeAll");
 
       const workDir = await mkdtemp(join(tmpdir(), `loredesk-upgrade-${oldVersion}-`));
@@ -358,13 +358,13 @@ describe("loredesk upgrade e2e (published releases -> current 0.7.2)", () => {
 
       await oldServer.stop();
 
-      // 4. Open the same DB with the CURRENT packed 0.7.2 CLI and verify full upgrade
+      // 4. Open the same DB with the CURRENT packed 0.7.3 CLI and verify full upgrade
       const newServer = await startPackedServer(currentPacked.tarball, dbPath, {
         cwd: workDir,
         env: currentPacked.npxEnv,
       });
       cleanups.push(() => newServer.stop());
-      expect(newServer.banner).toContain("Loredesk v0.7.2");
+      expect(newServer.banner).toContain("Loredesk v0.7.3");
       expect(newServer.banner).toContain("(opened)");
 
       const humanClient = createClient({ baseUrl: newServer.url, actor: "human:upgrader" });
@@ -423,7 +423,7 @@ describe("loredesk upgrade e2e (published releases -> current 0.7.2)", () => {
         message: `create under ${oldVersion}`,
       });
 
-      // New write under 0.7.2 succeeds and increments version
+      // New write under 0.7.3 succeeds and increments version
       const writeV3 = await humanClient.write({
         id: legacyConceptId,
         type: "Note",
