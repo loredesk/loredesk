@@ -58,6 +58,7 @@ export {
   type SigmaEdgeAttributes,
   type SigmaNodeAttributes,
 } from "./lib/graph-layout.js";
+export { isExternalHostChrome, resetHostChromeCache } from "./lib/host-chrome.js";
 export {
   type AgentPulseItem,
   buildQuickReplyChips,
@@ -143,15 +144,19 @@ export {
 } from "./lib/project-planning.js";
 export {
   conceptHref,
+  getBasePath,
   inboxHref,
   parseRoute,
   projectHref,
   type Route,
+  resetBasePathCache,
   resolveMarkdownConceptLink,
   type SettingsTab,
   settingsHref,
   sleepHref,
+  stripBasePath,
   tasksHref,
+  withBasePath,
 } from "./lib/router.js";
 export {
   clampSalience,

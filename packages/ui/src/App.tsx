@@ -28,7 +28,15 @@ import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
 import { deriveUnifiedAgentStatuses } from "./lib/agent-status.js";
 import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
 import { actorDisplayName, actorInitials, deriveDeskName, isValidActorId } from "./lib/format.js";
-import { agentsHref, navigateTo, parseRoute, type Route, settingsHref } from "./lib/router.js";
+import { isExternalHostChrome } from "./lib/host-chrome.js";
+import {
+  agentsHref,
+  navigateTo,
+  parseRoute,
+  type Route,
+  settingsHref,
+  withBasePath,
+} from "./lib/router.js";
 import type {
   ActorSummary,
   AgentCoordinationResponse,
@@ -574,6 +582,7 @@ function DeskShell({
   const currentInitials = actorInitials(actor, currentActorRecord?.name);
 
   const versionBadgeText = formatVersionBadge(serverVersion);
+  const externalHostChrome = isExternalHostChrome();
   const hasUndismissedUpdate =
     canShowUpdateUI &&
     Boolean(
@@ -611,10 +620,11 @@ function DeskShell({
                 <span class="sidebar-desk-sub">Loredesk · {authMode}</span>
               </span>
             </Link>
-            {versionBadgeText &&
+            {!externalHostChrome &&
+              versionBadgeText &&
               (canShowUpdateUI ? (
                 <a
-                  href={settingsHref()}
+                  href={withBasePath(settingsHref())}
                   class="sidebar-version-badge"
                   data-testid="sidebar-version-badge"
                   title="Version & Updates"
@@ -825,156 +835,160 @@ function DeskShell({
           />
 
           <div class="sidebar-footer" ref={actorFooterRef}>
-            {authMode === "local" && showActorPopover && (
-              <div class="actor-popover" role="dialog" aria-label="Switch acting actor">
-                <div class="field-label">Acting as</div>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (isValidActorId(actorInput)) applyActor(actorInput);
-                  }}
-                >
-                  <input
-                    id="actor-switcher"
-                    class="input mono"
-                    style={{ fontSize: "12px", padding: "5px 8px" }}
-                    value={actorInput}
-                    aria-label="Current actor"
-                    placeholder="human:local"
-                    onInput={(e) => setActorInput(e.currentTarget.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && isValidActorId(actorInput)) {
+            {!externalHostChrome && (
+              <>
+                {authMode === "local" && showActorPopover && (
+                  <div class="actor-popover" role="dialog" aria-label="Switch acting actor">
+                    <div class="field-label">Acting as</div>
+                    <form
+                      onSubmit={(e) => {
                         e.preventDefault();
-                        applyActor(actorInput);
-                      }
-                    }}
-                  />
-                </form>
-                <div class="actor-popover-list">
-                  {!actors.some((a) => a.id === DEFAULT_ACTOR) && (
+                        if (isValidActorId(actorInput)) applyActor(actorInput);
+                      }}
+                    >
+                      <input
+                        id="actor-switcher"
+                        class="input mono"
+                        style={{ fontSize: "12px", padding: "5px 8px" }}
+                        value={actorInput}
+                        aria-label="Current actor"
+                        placeholder="human:local"
+                        onInput={(e) => setActorInput(e.currentTarget.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && isValidActorId(actorInput)) {
+                            e.preventDefault();
+                            applyActor(actorInput);
+                          }
+                        }}
+                      />
+                    </form>
+                    <div class="actor-popover-list">
+                      {!actors.some((a) => a.id === DEFAULT_ACTOR) && (
+                        <button
+                          type="button"
+                          class={`actor-option-btn${actor === DEFAULT_ACTOR ? " active" : ""}`}
+                          onClick={() => applyActor(DEFAULT_ACTOR)}
+                        >
+                          <strong>Local</strong>
+                          <span class="mono muted" style={{ fontSize: "10.5px" }}>
+                            {DEFAULT_ACTOR}
+                          </span>
+                        </button>
+                      )}
+                      {actors.map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          class={`actor-option-btn${actor === a.id ? " active" : ""}`}
+                          onClick={() => applyActor(a.id)}
+                        >
+                          <strong>{actorDisplayName(a.id, a.name)}</strong>
+                          <span class="mono muted" style={{ fontSize: "10.5px" }}>
+                            {a.id}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {hasUndismissedUpdate && updateInfo?.latest_version && (
+                  <div class="sidebar-update-pill" data-testid="sidebar-update-pill" role="status">
                     <button
                       type="button"
-                      class={`actor-option-btn${actor === DEFAULT_ACTOR ? " active" : ""}`}
-                      onClick={() => applyActor(DEFAULT_ACTOR)}
+                      class="sidebar-update-link"
+                      onClick={() => {
+                        dismissMobileNavOnNavigate();
+                        navigateTo(settingsHref());
+                      }}
                     >
-                      <strong>Local</strong>
-                      <span class="mono muted" style={{ fontSize: "10.5px" }}>
-                        {DEFAULT_ACTOR}
+                      <span class="sidebar-update-dot" aria-hidden="true" />
+                      <span class="mono">v{updateInfo.latest_version}</span>
+                      <span>available</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="sidebar-update-dismiss"
+                      aria-label={`Dismiss update v${updateInfo.latest_version}`}
+                      data-testid="sidebar-update-dismiss"
+                      onClick={() => dismissUpdateVersion(updateInfo.latest_version ?? "")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                <div class="sidebar-actor-row">
+                  {authMode === "local" ? (
+                    <button
+                      type="button"
+                      class="sidebar-actor-btn"
+                      title="Switch acting actor"
+                      onClick={() => {
+                        setActorInput(actor);
+                        setShowActorPopover((v) => !v);
+                      }}
+                    >
+                      <span class="actor-avatar">{currentInitials}</span>
+                      <span class="actor-meta">
+                        <span class="actor-name">{currentDisplayName}</span>
+                        <span class="actor-id-sub">{actor}</span>
                       </span>
                     </button>
+                  ) : readOnly ? (
+                    <div class="sidebar-actor-static" title="Browsing publicly (read-only)">
+                      <span class="actor-avatar">RO</span>
+                      <span class="actor-meta">
+                        <span class="actor-name">Visitor</span>
+                        <span class="actor-id-sub">read-only</span>
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      class="sidebar-actor-static"
+                      title={`Authenticated as ${actor} via Bearer token`}
+                    >
+                      <span class="actor-avatar">{currentInitials}</span>
+                      <span class="actor-meta">
+                        <span class="actor-name">{currentDisplayName}</span>
+                        <span class="actor-id-sub">{actor}</span>
+                      </span>
+                    </div>
                   )}
-                  {actors.map((a) => (
-                    <button
-                      key={a.id}
-                      type="button"
-                      class={`actor-option-btn${actor === a.id ? " active" : ""}`}
-                      onClick={() => applyActor(a.id)}
-                    >
-                      <strong>{actorDisplayName(a.id, a.name)}</strong>
-                      <span class="mono muted" style={{ fontSize: "10.5px" }}>
-                        {a.id}
-                      </span>
-                    </button>
-                  ))}
+
+                  <button
+                    type="button"
+                    class="sidebar-icon-btn"
+                    title={isDark ? "Light theme" : "Dark theme"}
+                    aria-label={isDark ? "Light theme" : "Dark theme"}
+                    onClick={onToggleTheme}
+                  >
+                    {isDark ? <IconSun /> : <IconMoon size={14} />}
+                  </button>
+
+                  <button
+                    type="button"
+                    class="sidebar-icon-btn"
+                    title="Keyboard shortcuts (?)"
+                    aria-label="Keyboard shortcuts"
+                    onClick={() => setShowShortcuts((v) => !v)}
+                  >
+                    ?
+                  </button>
                 </div>
-              </div>
-            )}
 
-            {hasUndismissedUpdate && updateInfo?.latest_version && (
-              <div class="sidebar-update-pill" data-testid="sidebar-update-pill" role="status">
-                <button
-                  type="button"
-                  class="sidebar-update-link"
-                  onClick={() => {
-                    dismissMobileNavOnNavigate();
-                    navigateTo(settingsHref());
-                  }}
-                >
-                  <span class="sidebar-update-dot" aria-hidden="true" />
-                  <span class="mono">v{updateInfo.latest_version}</span>
-                  <span>available</span>
-                </button>
-                <button
-                  type="button"
-                  class="sidebar-update-dismiss"
-                  aria-label={`Dismiss update v${updateInfo.latest_version}`}
-                  data-testid="sidebar-update-dismiss"
-                  onClick={() => dismissUpdateVersion(updateInfo.latest_version ?? "")}
-                >
-                  ×
-                </button>
-              </div>
-            )}
-
-            <div class="sidebar-actor-row">
-              {authMode === "local" ? (
-                <button
-                  type="button"
-                  class="sidebar-actor-btn"
-                  title="Switch acting actor"
-                  onClick={() => {
-                    setActorInput(actor);
-                    setShowActorPopover((v) => !v);
-                  }}
-                >
-                  <span class="actor-avatar">{currentInitials}</span>
-                  <span class="actor-meta">
-                    <span class="actor-name">{currentDisplayName}</span>
-                    <span class="actor-id-sub">{actor}</span>
-                  </span>
-                </button>
-              ) : readOnly ? (
-                <div class="sidebar-actor-static" title="Browsing publicly (read-only)">
-                  <span class="actor-avatar">RO</span>
-                  <span class="actor-meta">
-                    <span class="actor-name">Visitor</span>
-                    <span class="actor-id-sub">read-only</span>
-                  </span>
-                </div>
-              ) : (
-                <div
-                  class="sidebar-actor-static"
-                  title={`Authenticated as ${actor} via Bearer token`}
-                >
-                  <span class="actor-avatar">{currentInitials}</span>
-                  <span class="actor-meta">
-                    <span class="actor-name">{currentDisplayName}</span>
-                    <span class="actor-id-sub">{actor}</span>
-                  </span>
-                </div>
-              )}
-
-              <button
-                type="button"
-                class="sidebar-icon-btn"
-                title={isDark ? "Light theme" : "Dark theme"}
-                aria-label={isDark ? "Light theme" : "Dark theme"}
-                onClick={onToggleTheme}
-              >
-                {isDark ? <IconSun /> : <IconMoon size={14} />}
-              </button>
-
-              <button
-                type="button"
-                class="sidebar-icon-btn"
-                title="Keyboard shortcuts (?)"
-                aria-label="Keyboard shortcuts"
-                onClick={() => setShowShortcuts((v) => !v)}
-              >
-                ?
-              </button>
-            </div>
-
-            {!readOnly && isAuthenticatedToken && onSignOut && (
-              <button
-                type="button"
-                class="sidebar-signout-btn"
-                title="Sign out or switch actor token"
-                onClick={onSignOut}
-              >
-                <IconLogOut size={13} />
-                <span>Sign out</span>
-              </button>
+                {!readOnly && isAuthenticatedToken && onSignOut && (
+                  <button
+                    type="button"
+                    class="sidebar-signout-btn"
+                    title="Sign out or switch actor token"
+                    onClick={onSignOut}
+                  >
+                    <IconLogOut size={13} />
+                    <span>Sign out</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         </aside>

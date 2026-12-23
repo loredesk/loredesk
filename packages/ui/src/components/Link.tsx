@@ -1,5 +1,5 @@
 import type { ComponentChildren, CSSProperties, TargetedMouseEvent } from "preact";
-import { navigateTo } from "../lib/router.js";
+import { navigateTo, withBasePath } from "../lib/router.js";
 
 export interface LinkProps {
   href: string;
@@ -20,6 +20,7 @@ export function Link({
   onClick,
   children,
 }: LinkProps) {
+  const resolvedHref = withBasePath(href);
   const handleClick = (event: TargetedMouseEvent<HTMLAnchorElement>) => {
     if (onClick) onClick(event);
     if (
@@ -40,7 +41,7 @@ export function Link({
 
   return (
     <a
-      href={href}
+      href={resolvedHref}
       class={className}
       style={style}
       title={title}

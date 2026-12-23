@@ -52,7 +52,15 @@ import {
   serializeProjectFilter,
 } from "../lib/my-tasks-project-filter.js";
 import { copyTextToClipboard } from "../lib/onboarding.js";
-import { conceptHref, navigateTo, projectHref, sleepHref, tasksHref } from "../lib/router.js";
+import {
+  conceptHref,
+  navigateTo,
+  projectHref,
+  sleepHref,
+  stripBasePath,
+  tasksHref,
+  withBasePath,
+} from "../lib/router.js";
 import type {
   ActorSummary,
   Concept,
@@ -295,7 +303,7 @@ export function MyTasksPage({
     if (typeof window !== "undefined") {
       const nextSearch = serializeProjectFilter(window.location.search, normalized);
       const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
-      window.history.replaceState(window.history.state, "", nextUrl);
+      window.history.replaceState(window.history.state, "", withBasePath(nextUrl));
     }
   }, []);
 
@@ -1028,7 +1036,7 @@ export function MyTasksPage({
   );
 
   const handleCopyDeepLink = useCallback(async (taskId: string) => {
-    const href = `${window.location.origin}${tasksHref(taskId)}`;
+    const href = `${window.location.origin}${withBasePath(tasksHref(taskId))}`;
     const ok = await copyTextToClipboard(href);
     if (ok) {
       setCopiedLinkId(taskId);
@@ -1399,9 +1407,9 @@ export function MyTasksPage({
   }, [lastResolvedMeta, doneTasks, api.actor, nowMs]);
 
   const activeToastMessage = pendingUndo?.message ?? confirmToast?.message ?? null;
-  const isInboxRoute =
-    typeof window !== "undefined" &&
-    (window.location.pathname === "/inbox" || window.location.pathname.startsWith("/inbox/"));
+  const currentAppPathname =
+    typeof window !== "undefined" ? stripBasePath(window.location.pathname) : "";
+  const isInboxRoute = currentAppPathname === "/inbox" || currentAppPathname.startsWith("/inbox/");
   const showMobileDetail =
     isMobile &&
     Boolean(selectedId && selectedTask) &&

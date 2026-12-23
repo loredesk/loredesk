@@ -13,6 +13,7 @@ import {
   shortTaskId,
   stripMarkdownSnippet,
 } from "../lib/format.js";
+import { isExternalHostChrome } from "../lib/host-chrome.js";
 import {
   readOnboardingDismissed,
   resolveOnboardingViewState,
@@ -106,8 +107,9 @@ export function HomePage({
     };
   }, [api, onOrientLoaded]);
 
+  const externalHostChrome = isExternalHostChrome();
   const liveOnboardingActive =
-    !readOnly && !onboardingDismissed && Boolean(orient?.getting_started);
+    !readOnly && !externalHostChrome && !onboardingDismissed && Boolean(orient?.getting_started);
 
   useEffect(() => {
     if (!liveOnboardingActive) return;
@@ -284,7 +286,7 @@ export function HomePage({
         <div class="stack" style={{ gap: "18px", maxWidth: "1140px" }}>
           <div class="project-header-line" style={{ marginBottom: 0 }}>
             <h1 class="page-title">Knowledge</h1>
-            {!readOnly && (
+            {!readOnly && !externalHostChrome && (
               <span class="muted" style={{ fontSize: "13px" }}>
                 Acting as <span class="mono">{orient?.actor ?? api.actor}</span>
               </span>
@@ -408,7 +410,10 @@ export function HomePage({
             </form>
           )}
 
-          {(onboardingState === "empty" || onboardingState === "partial_no_docs") &&
+          {externalHostChrome && <div data-host-onboarding-slot="" class="host-onboarding-slot" />}
+
+          {!externalHostChrome &&
+          (onboardingState === "empty" || onboardingState === "partial_no_docs") &&
           orient?.getting_started ? (
             <OnboardingChecklist
               viewState={onboardingState}
@@ -418,14 +423,16 @@ export function HomePage({
             />
           ) : (
             <>
-              {onboardingState === "partial_no_agents" && orient?.getting_started && (
-                <OnboardingChecklist
-                  viewState="partial_no_agents"
-                  gettingStarted={orient.getting_started}
-                  onDismiss={handleDismissOnboarding}
-                  onNewConcept={() => setShowNewConcept(true)}
-                />
-              )}
+              {!externalHostChrome &&
+                onboardingState === "partial_no_agents" &&
+                orient?.getting_started && (
+                  <OnboardingChecklist
+                    viewState="partial_no_agents"
+                    gettingStarted={orient.getting_started}
+                    onDismiss={handleDismissOnboarding}
+                    onNewConcept={() => setShowNewConcept(true)}
+                  />
+                )}
 
               {/* Active search results header (only rendered when a query is active) */}
               {query.trim() !== "" && (
