@@ -206,8 +206,13 @@ export function projectHref(projectId: string): string {
   return `/projects/${encodeSegments(slug)}`;
 }
 
-export function tasksHref(selectedTaskId?: string): string {
-  return selectedTaskId ? `/tasks?selected=${encodeURIComponent(selectedTaskId)}` : "/tasks";
+export function tasksHref(selectedTaskId?: string, opts?: { project?: string | null }): string {
+  const qs = new URLSearchParams();
+  if (selectedTaskId) qs.set("selected", selectedTaskId);
+  const project = opts?.project?.trim();
+  if (project) qs.set("project", project);
+  const q = qs.toString();
+  return q ? `/tasks?${q}` : "/tasks";
 }
 
 export function inboxHref(selectedTaskId?: string): string {

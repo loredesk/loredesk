@@ -676,20 +676,14 @@ function DeskShell({
             </Link>
 
             <Link
-              href="/sleep"
-              class={`sidebar-nav-link${route.page === "sleep" ? " active" : ""}`}
+              href="/projects"
+              class={`sidebar-nav-link${route.page === "projects" || route.page === "project" ? " active" : ""}`}
               onClick={dismissMobileNavOnNavigate}
-              data-testid="nav-morning-brief"
             >
               <span class="sidebar-nav-icon">
-                <IconMoon size={16} />
+                <IconProjects />
               </span>
-              <span class="sidebar-nav-label">Morning brief</span>
-              {!readOnly && pendingSleepCount > 0 && (
-                <span class="nav-badge" data-testid="nav-morning-brief-badge">
-                  {pendingSleepCount}
-                </span>
-              )}
+              <span class="sidebar-nav-label">Projects</span>
             </Link>
 
             <Link
@@ -715,17 +709,6 @@ function DeskShell({
             </Link>
 
             <Link
-              href="/projects"
-              class={`sidebar-nav-link${route.page === "projects" || route.page === "project" ? " active" : ""}`}
-              onClick={dismissMobileNavOnNavigate}
-            >
-              <span class="sidebar-nav-icon">
-                <IconProjects />
-              </span>
-              <span class="sidebar-nav-label">Projects</span>
-            </Link>
-
-            <Link
               href="/agents"
               class={`sidebar-nav-link${route.page === "agents" ? " active" : ""}`}
               data-testid="nav-agents"
@@ -738,6 +721,23 @@ function DeskShell({
               {agentsAttentionCount > 0 && (
                 <span class="nav-badge nav-badge-warn" data-testid="nav-agents-badge">
                   {agentsAttentionCount}
+                </span>
+              )}
+            </Link>
+
+            <Link
+              href="/sleep"
+              class={`sidebar-nav-link${route.page === "sleep" ? " active" : ""}`}
+              onClick={dismissMobileNavOnNavigate}
+              data-testid="nav-morning-brief"
+            >
+              <span class="sidebar-nav-icon">
+                <IconMoon size={16} />
+              </span>
+              <span class="sidebar-nav-label">Morning brief</span>
+              {!readOnly && pendingSleepCount > 0 && (
+                <span class="nav-badge" data-testid="nav-morning-brief-badge">
+                  {pendingSleepCount}
                 </span>
               )}
             </Link>
