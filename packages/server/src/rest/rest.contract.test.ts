@@ -343,7 +343,7 @@ describe("REST API contract tests", () => {
     const indexMd = await readFile(join(outDir, "index.md"), "utf8");
     const logMd = await readFile(join(outDir, "log.md"), "utf8");
     const pricingMd = await readFile(join(outDir, "company/pricing.md"), "utf8");
-    expect(indexMd).toContain('okf_version: "0.1"');
+    expect(indexMd).toContain('okf_version: "0.2"');
     expect(logMd).toContain("# Change Log");
     expect(pricingMd).toContain("Patryk approval");
   });

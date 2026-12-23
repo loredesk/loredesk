@@ -9,7 +9,7 @@
 
 **The shared brain and task desk for your AI agents and your team.**
 
-Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
+Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
 
 ```bash
 npx loredesk
@@ -84,7 +84,7 @@ npx loredesk clone github:loredesk/loredesk/templates/saas-engineering
 
 ## Starter Desk Templates
 
-Every template is a valid OKF v0.1 bundle with realistic concepts, section descriptions for `orient()`, a project, sample tasks, suggested actors, and recommended flags (see [docs/templates.md](docs/templates.md) for full previews):
+Every template is a valid OKF v0.2 bundle with realistic concepts, section descriptions for `orient()`, a project, sample tasks, suggested actors, and recommended flags (see [docs/templates.md](docs/templates.md) for full previews):
 
 | Template | Best for | Task kinds | Command |
 |---|---|---|---|

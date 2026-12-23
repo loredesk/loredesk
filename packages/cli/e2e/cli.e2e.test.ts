@@ -251,7 +251,7 @@ describe("loredesk packed CLI e2e", () => {
     const exportedNote = await readFile(join(exportDir, "e2e/note.md"), "utf8");
     const exportedPricing = await readFile(join(exportDir, "company/pricing.md"), "utf8");
 
-    expect(indexMd).toContain('okf_version: "0.1"');
+    expect(indexMd).toContain('okf_version: "0.2"');
     expect(indexMd).toContain("e2e/note.md");
     expect(indexMd).toContain("company/pricing.md");
     expect(logMd).toContain("# Change Log");

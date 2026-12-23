@@ -378,7 +378,7 @@ describe("loredesk CLI", () => {
     ]);
     expect(exportRes.code).toBe(0);
     expect(exportRes.stdout).toContain("Exported");
-    expect(await readFile(join(exportDir, "index.md"), "utf8")).toContain('okf_version: "0.1"');
+    expect(await readFile(join(exportDir, "index.md"), "utf8")).toContain('okf_version: "0.2"');
     expect(await readFile(join(exportDir, "company/discounts.md"), "utf8")).toContain(
       "Above 10% needs approval.",
     );

@@ -269,8 +269,8 @@ async function loadEvents(
 }
 
 /**
- * Renders the desk (now or `asOf`) as an in-memory OKF v0.1 bundle: concept `.md` files
- * plus regenerated `index.md` (`okf_version: "0.1"`) and `log.md` (from events, newest first).
+ * Renders the desk (now or `asOf`) as an in-memory OKF v0.2 bundle: concept `.md` files
+ * plus regenerated `index.md` (`okf_version: "0.2"`) and `log.md` (from events, newest first).
  */
 export async function renderBundle(
   storage: Storage,
@@ -401,8 +401,8 @@ export async function renderBundle(
 }
 
 /**
- * Exports the desk as an OKF v0.1 bundle directory on disk: concept `.md` files,
- * regenerated `index.md` (`okf_version: "0.1"`) and `log.md` (newest first, YYYY-MM-DD).
+ * Exports the desk as an OKF v0.2 bundle directory on disk: concept `.md` files,
+ * regenerated `index.md` (`okf_version: "0.2"`) and `log.md` (newest first, YYYY-MM-DD).
  */
 export async function exportBundle(
   storage: Storage,

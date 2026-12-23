@@ -311,10 +311,26 @@ export {
   type ImportResult,
   type ImportWarning,
   type ImportWarningCode,
+  OKF_REPO_URL,
+  OKF_SPEC_URL,
   OKF_VERSION,
   type RenderBundleOptions,
   type RenderedBundle,
 } from "./okf/types.js";
+export {
+  deriveOkfTrustTier,
+  extractLegacyCitations,
+  isOkfStale,
+  normalizeOkfVerified,
+  type OkfGenerated,
+  type OkfSource,
+  type OkfStatus,
+  type OkfTrustTier,
+  type OkfUsageWindow,
+  type OkfVerification,
+  parseOkfGenerated,
+  parseOkfSources,
+} from "./okf/v02.js";
 export {
   BADGE_SVG_HEIGHT,
   BADGE_SVG_PATH,
