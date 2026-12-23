@@ -3893,7 +3893,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
     const localMcp = new Client({ name: "acl-f1-local", version: "0.0.0" });
     await localMcp.connect(
       new StreamableHTTPClientTransport(new URL(`${localServer.url}/mcp`), {
-        requestInit: { headers: { [ACTOR_HEADER]: "human:owner" } },
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:local-writer" } },
       }),
     );
     cleanups.push(() => localMcp.close());

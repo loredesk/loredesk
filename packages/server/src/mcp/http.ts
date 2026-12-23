@@ -2,7 +2,7 @@ import { type Desk, mapError } from "@loredesk/core";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   type AuthMode,
-  DEFAULT_LOCAL_ACTOR,
+  DEFAULT_MCP_ACTOR,
   type HttpPrincipal,
   type ResolveBearerToken,
   resolveHttpPrincipal,
@@ -32,7 +32,8 @@ export async function handleMcpHttpRequest(
   try {
     principal = await resolveHttpPrincipal(request, options.desk, {
       authMode: options.authMode ?? "local",
-      defaultActor: options.defaultActor ?? DEFAULT_LOCAL_ACTOR,
+      defaultActor: options.defaultActor ?? DEFAULT_MCP_ACTOR,
+      rejectUnauthenticatedHuman: true,
       ...(options.resolveBearerToken !== undefined
         ? { resolveBearerToken: options.resolveBearerToken }
         : {}),

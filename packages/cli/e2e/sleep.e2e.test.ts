@@ -195,6 +195,16 @@ describe("loredesk sleep cycle e2e (packed CLI: MCP and REST)", () => {
     expect(actorJson.id).toBe(sleeperActor);
     expect(actorJson.roles).toEqual(["sleeper"]);
 
+    const reviewerOut = runNpx(
+      packed.tarball,
+      ["actor", "add", "human:reviewer", "--print-token", "--db", dbPath, "--json"],
+      { cwd: workDir, env: packed.npxEnv },
+    );
+    const reviewerJson = JSON.parse(reviewerOut) as { id: string; token?: string };
+    expect(reviewerJson.id).toBe("human:reviewer");
+    expect(reviewerJson.token).toBeTruthy();
+    const reviewerToken = reviewerJson.token as string;
+
     // 2. Seed concepts as a normal agent, then restart server with --sleep-after so startup tick fires sleep.due
     const seedServer = await startPackedServer(packed.tarball, dbPath, {
       cwd: workDir,
@@ -368,7 +378,7 @@ describe("loredesk sleep cycle e2e (packed CLI: MCP and REST)", () => {
 
     // 11. Revert that single sleep change over MCP as a human and verify every effect is undone
     const humanTransport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
-      requestInit: { headers: { "x-loredesk-actor": "human:reviewer" } },
+      requestInit: { headers: { authorization: `Bearer ${reviewerToken}` } },
     });
     const humanMcp = new Client({ name: "e2e-human-reviewer-mcp", version: "0.1.0" });
     await humanMcp.connect(humanTransport);

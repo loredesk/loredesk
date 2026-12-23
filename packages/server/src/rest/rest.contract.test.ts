@@ -44,7 +44,7 @@ import {
   WriteOutputSchema,
 } from "@loredesk/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACTOR_HEADER } from "../actor.js";
+import { ACTOR_HEADER, LOCAL_BROWSER_SESSION_COOKIE } from "../actor.js";
 import { createApp } from "../app.js";
 import { startNodeServer } from "../node-server.js";
 import { PROXY_HEADERS } from "../security.js";
@@ -2857,5 +2857,270 @@ describe("REST API contract tests", () => {
     expect(afterOverflow.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual(
       beforeOverflow.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order })),
     );
+  });
+
+  it("requires verified human auth (Bearer token or local Web UI browser session cookie) for human approvals in local mode", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-p0-rest-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const uiDir = join(dir, "ui");
+    await mkdir(join(uiDir, "assets"), { recursive: true });
+    await writeFile(join(uiDir, "index.html"), "<!doctype html><html><body>Loredesk</body></html>");
+    await writeFile(join(uiDir, "assets", "app.js"), "console.log('ok');");
+
+    const clock = createFakeClock("2026-12-23T14:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const humanLocal = await desk.actors.addActor("human:local", {
+      name: "Local Human",
+      withToken: true,
+    });
+    const humanToken = humanLocal.token as string;
+    await desk.actors.addActor("agent:coder", { name: "Coder" });
+
+    const createProposedTask = async (title: string) => {
+      const created = await desk.tasks.taskCreate("agent:coder", {
+        title,
+        body: `Body for ${title}`,
+        assignee: "human:local",
+      });
+      await desk.tasks.taskProposeDone("agent:coder", {
+        id: created.id,
+        result: `Proposed result for ${title}`,
+      });
+      return created;
+    };
+
+    const tApproveCookie = await createProposedTask("Approve via cookie");
+    const tDismissCookie = await createProposedTask("Dismiss via cookie");
+    const tDoneCookie = await desk.tasks.taskCreate("agent:coder", {
+      title: "Done via cookie",
+      body: "Complete directly",
+      assignee: "human:local",
+    });
+
+    const tApproveToken = await createProposedTask("Approve via token");
+    const tDismissToken = await createProposedTask("Dismiss via token");
+    const tDoneToken = await desk.tasks.taskCreate("agent:coder", {
+      title: "Done via token",
+      body: "Complete directly via token",
+      assignee: "human:local",
+    });
+
+    const app = createApp({ desk, authMode: "local", uiDir });
+
+    // 1. GET / and SPA fallback emit the HttpOnly SameSite=Strict loredesk_local_session cookie; HEAD and JS assets do not
+    const rootRes = await req(app, "GET", "/");
+    expect(rootRes.status).toBe(200);
+    const setCookie = rootRes.headers.get("set-cookie");
+    expect(setCookie).toBeTruthy();
+    expect(setCookie).toMatch(
+      new RegExp(
+        `^${LOCAL_BROWSER_SESSION_COOKIE}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/$`,
+      ),
+    );
+    const validCookieHeader = (setCookie ?? "").split(";")[0] ?? "";
+
+    const spaRes = await req(app, "GET", "/tasks");
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get("set-cookie")).toBe(setCookie);
+
+    const headRes = await req(app, "HEAD", "/");
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("set-cookie")).toBeNull();
+
+    const assetRes = await req(app, "GET", "/assets/app.js");
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("set-cookie")).toBeNull();
+
+    // 2. Without Bearer token and without cookie -> 401 UNAUTHORIZED (both default human:local and spoofed X-Loredesk-Actor: human:local)
+    for (const suffix of ["approve-closure", "dismiss-closure", "done"]) {
+      const noHeadersRes = await req(app, "POST", `/api/v1/tasks/${tApproveCookie.id}/${suffix}`, {
+        body: {},
+      });
+      expect(noHeadersRes.status).toBe(401);
+      expect(ErrorEnvelopeSchema.parse(await noHeadersRes.json()).error.code).toBe("UNAUTHORIZED");
+
+      const spoofedHeaderRes = await req(
+        app,
+        "POST",
+        `/api/v1/tasks/${tApproveCookie.id}/${suffix}`,
+        {
+          actor: "human:local",
+          body: {},
+        },
+      );
+      expect(spoofedHeaderRes.status).toBe(401);
+      expect(ErrorEnvelopeSchema.parse(await spoofedHeaderRes.json()).error.code).toBe(
+        "UNAUTHORIZED",
+      );
+
+      // Forged / invalid cookie (both wrong value and wrong length) -> 401 UNAUTHORIZED
+      for (const badCookie of [
+        `${LOCAL_BROWSER_SESSION_COOKIE}=${"0".repeat(64)}`,
+        `${LOCAL_BROWSER_SESSION_COOKIE}=forged`,
+      ]) {
+        const badCookieRes = await req(
+          app,
+          "POST",
+          `/api/v1/tasks/${tApproveCookie.id}/${suffix}`,
+          {
+            headers: { cookie: badCookie },
+            body: {},
+          },
+        );
+        expect(badCookieRes.status).toBe(401);
+        expect(ErrorEnvelopeSchema.parse(await badCookieRes.json()).error.code).toBe(
+          "UNAUTHORIZED",
+        );
+      }
+
+      // Agent actor (even with valid browser session cookie) -> 403 NOT_ASSIGNED_TO_YOU
+      const agentWithCookieRes = await req(
+        app,
+        "POST",
+        `/api/v1/tasks/${tApproveCookie.id}/${suffix}`,
+        {
+          actor: "agent:coder",
+          headers: { cookie: validCookieHeader },
+          body: {},
+        },
+      );
+      expect(agentWithCookieRes.status).toBe(403);
+      expect(ErrorEnvelopeSchema.parse(await agentWithCookieRes.json()).error.code).toBe(
+        "NOT_ASSIGNED_TO_YOU",
+      );
+    }
+
+    // 3. Valid loredesk_local_session cookie issued by GET / succeeds with 200 OK on all three approval endpoints
+    const approveCookieRes = await req(
+      app,
+      "POST",
+      `/api/v1/tasks/${tApproveCookie.id}/approve-closure`,
+      {
+        headers: { cookie: validCookieHeader },
+        body: { comment: "Looks good from browser" },
+      },
+    );
+    expect(approveCookieRes.status).toBe(200);
+    expect(TaskApproveClosureOutputSchema.parse(await approveCookieRes.json())).toMatchObject({
+      id: tApproveCookie.id,
+      state: "done",
+      approved_by: "human:local",
+    });
+
+    const dismissCookieRes = await req(
+      app,
+      "POST",
+      `/api/v1/tasks/${tDismissCookie.id}/dismiss-closure`,
+      {
+        headers: { cookie: validCookieHeader },
+        body: { reason: "Needs revision" },
+      },
+    );
+    expect(dismissCookieRes.status).toBe(200);
+    expect(TaskDismissClosureOutputSchema.parse(await dismissCookieRes.json())).toMatchObject({
+      id: tDismissCookie.id,
+      state: "open",
+      dismissed_by: "human:local",
+    });
+
+    const doneCookieRes = await req(app, "POST", `/api/v1/tasks/${tDoneCookie.id}/done`, {
+      headers: { cookie: validCookieHeader },
+      body: { result: "Completed in local browser" },
+    });
+    expect(doneCookieRes.status).toBe(200);
+    expect(TaskCompleteHumanOutputSchema.parse(await doneCookieRes.json())).toMatchObject({
+      id: tDoneCookie.id,
+      state: "done",
+      completed_by: "human:local",
+    });
+
+    // 4. Valid human Bearer token (without cookie) succeeds with 200 OK on all three approval endpoints
+    const approveTokenRes = await req(
+      app,
+      "POST",
+      `/api/v1/tasks/${tApproveToken.id}/approve-closure`,
+      {
+        token: humanToken,
+        body: { comment: "Approved via CLI token" },
+      },
+    );
+    expect(approveTokenRes.status).toBe(200);
+    expect(TaskApproveClosureOutputSchema.parse(await approveTokenRes.json())).toMatchObject({
+      id: tApproveToken.id,
+      state: "done",
+      approved_by: "human:local",
+    });
+
+    const dismissTokenRes = await req(
+      app,
+      "POST",
+      `/api/v1/tasks/${tDismissToken.id}/dismiss-closure`,
+      {
+        token: humanToken,
+        body: { reason: "Dismissed via CLI token" },
+      },
+    );
+    expect(dismissTokenRes.status).toBe(200);
+    expect(TaskDismissClosureOutputSchema.parse(await dismissTokenRes.json())).toMatchObject({
+      id: tDismissToken.id,
+      state: "open",
+      dismissed_by: "human:local",
+    });
+
+    const doneTokenRes = await req(app, "POST", `/api/v1/tasks/${tDoneToken.id}/done`, {
+      token: humanToken,
+      body: { result: "Done via CLI token" },
+    });
+    expect(doneTokenRes.status).toBe(200);
+    expect(TaskCompleteHumanOutputSchema.parse(await doneTokenRes.json())).toMatchObject({
+      id: tDoneToken.id,
+      state: "done",
+      completed_by: "human:local",
+    });
+
+    // 5. /mcp on the same app ignores the valid loredesk_local_session cookie
+    const mcpCookieSpoof = await req(app, "POST", "/mcp", {
+      actor: "human:local",
+      headers: {
+        accept: "application/json, text/event-stream",
+        cookie: validCookieHeader,
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "rest-test", version: "0.1.0" },
+        },
+      },
+    });
+    expect(mcpCookieSpoof.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await mcpCookieSpoof.json()).error.code).toBe("UNAUTHORIZED");
+
+    const mcpCookieOrient = await req(app, "POST", "/mcp", {
+      headers: {
+        accept: "application/json, text/event-stream",
+        cookie: validCookieHeader,
+      },
+      body: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "orient", arguments: {} },
+      },
+    });
+    expect(mcpCookieOrient.status).toBe(200);
+    const mcpOrientRpc = (await mcpCookieOrient.json()) as {
+      result?: { content?: { type: string; text?: string }[] };
+    };
+    const orientPayload = OrientOutputSchema.parse(
+      JSON.parse(mcpOrientRpc.result?.content?.[0]?.text ?? "{}"),
+    );
+    expect(orientPayload.actor).toBe("agent:local");
   });
 });

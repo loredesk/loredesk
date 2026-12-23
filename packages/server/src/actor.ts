@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import {
   type AclView,
   ANONYMOUS_ACL_ACTOR,
@@ -9,6 +10,11 @@ import {
 
 export const ACTOR_HEADER = "x-loredesk-actor";
 export const DEFAULT_LOCAL_ACTOR = "human:local";
+export const DEFAULT_MCP_ACTOR = "agent:local";
+export const LOCAL_BROWSER_SESSION_COOKIE = "loredesk_local_session";
+
+const UNAUTHENTICATED_MCP_HUMAN_MESSAGE =
+  "Human actors on /mcp require Bearer token authentication. Pass 'Authorization: Bearer <token>' (run 'loredesk connect <actor>' on the desk host).";
 
 export type AuthMode = "local" | "token" | "public-read";
 
@@ -27,6 +33,7 @@ export type HttpPrincipal =
       readonly kind: "actor";
       readonly actor: string;
       readonly authenticated: boolean;
+      readonly browserSession?: boolean;
       readonly scopes?: readonly string[];
     }
   | { readonly kind: "anonymous" };
@@ -35,6 +42,60 @@ export interface ResolveHttpActorOptions {
   authMode?: AuthMode;
   defaultActor?: string;
   resolveBearerToken?: ResolveBearerToken;
+  /** Per-server random secret used in `local` mode to validate the `loredesk_local_session` cookie. */
+  browserSessionSecret?: string;
+  /** When true (used by `/mcp`), reject any unauthenticated caller claiming a `human:*` actor. */
+  rejectUnauthenticatedHuman?: boolean;
+}
+
+/**
+ * Parses a single cookie value by exact name from an HTTP `Cookie` header.
+ */
+export function parseCookieValue(cookieHeader: string | null, name: string): string | undefined {
+  if (cookieHeader === null || cookieHeader === "") return undefined;
+  for (const part of cookieHeader.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq).trim() === name) {
+      return trimmed.slice(eq + 1).trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Checks whether the request carries a valid `loredesk_local_session` cookie matching `secret`
+ * using constant-time UTF-8 byte comparison. Never throws on length or value mismatch.
+ */
+export function hasValidBrowserSessionCookie(
+  request: Request,
+  secret: string | undefined,
+): boolean {
+  if (secret === undefined || secret === "") return false;
+  const candidate = parseCookieValue(request.headers.get("cookie"), LOCAL_BROWSER_SESSION_COOKIE);
+  if (candidate === undefined || candidate === "") return false;
+  const candidateBytes = Buffer.from(candidate, "utf8");
+  const secretBytes = Buffer.from(secret, "utf8");
+  if (candidateBytes.length !== secretBytes.length) return false;
+  return timingSafeEqual(candidateBytes, secretBytes);
+}
+
+/**
+ * Formats the `Set-Cookie` header value for the per-server local Web UI browser session cookie.
+ */
+export function formatLocalBrowserSessionCookie(secret: string): string {
+  return `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}; HttpOnly; SameSite=Strict; Path=/`;
+}
+
+/**
+ * Returns `true` ONLY when the principal is a `human:*` actor verified via Bearer token
+ * authentication or a valid local Web UI browser session cookie.
+ */
+export function isVerifiedHumanPrincipal(principal: HttpPrincipal): boolean {
+  if (principal.kind !== "actor") return false;
+  if (parseActorId(principal.actor).kind !== "human") return false;
+  return principal.authenticated || principal.browserSession === true;
 }
 
 const IPV4_LOOPBACK_RE =
@@ -131,6 +192,10 @@ export async function resolveHttpPrincipal(
   const defaultActor =
     typeof options === "string" ? options : (options.defaultActor ?? DEFAULT_LOCAL_ACTOR);
   const resolveBearerToken = typeof options === "string" ? undefined : options.resolveBearerToken;
+  const browserSessionSecret =
+    typeof options === "string" ? undefined : options.browserSessionSecret;
+  const rejectUnauthenticatedHuman =
+    typeof options === "string" ? false : (options.rejectUnauthenticatedHuman ?? false);
 
   const auth = request.headers.get("authorization");
   if (auth !== null && auth.trim() !== "") {
@@ -179,14 +244,35 @@ export async function resolveHttpPrincipal(
     );
   }
 
+  const browserSession = hasValidBrowserSessionCookie(request, browserSessionSecret);
+
   const headerActor = request.headers.get(ACTOR_HEADER);
   if (headerActor !== null && headerActor.trim() !== "") {
-    return { kind: "actor", actor: parseActorId(headerActor.trim()).id, authenticated: false };
+    const parsed = parseActorId(headerActor.trim());
+    if (rejectUnauthenticatedHuman && parsed.kind === "human") {
+      throw new LoredeskError("UNAUTHORIZED", UNAUTHENTICATED_MCP_HUMAN_MESSAGE);
+    }
+    return {
+      kind: "actor",
+      actor: parsed.id,
+      authenticated: false,
+      ...(browserSession ? { browserSession: true } : {}),
+    };
   }
 
-  // ASSUMPTION: in local loopback mode, requests without Authorization or X-Loredesk-Actor
-  // act as defaultActor ('human:local') so curl and the local web UI work without headers.
-  return { kind: "actor", actor: parseActorId(defaultActor).id, authenticated: false };
+  // ASSUMPTION: in local loopback mode, REST requests without Authorization or X-Loredesk-Actor
+  // act as defaultActor ('human:local') so curl and the local web UI work without headers,
+  // while /mcp overrides defaultActor to DEFAULT_MCP_ACTOR ('agent:local') and sets rejectUnauthenticatedHuman.
+  const parsedDefault = parseActorId(defaultActor);
+  if (rejectUnauthenticatedHuman && parsedDefault.kind === "human") {
+    throw new LoredeskError("UNAUTHORIZED", UNAUTHENTICATED_MCP_HUMAN_MESSAGE);
+  }
+  return {
+    kind: "actor",
+    actor: parsedDefault.id,
+    authenticated: false,
+    ...(browserSession ? { browserSession: true } : {}),
+  };
 }
 
 /**

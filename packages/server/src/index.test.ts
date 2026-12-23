@@ -15,12 +15,19 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createApp,
+  DEFAULT_LOCAL_ACTOR,
+  DEFAULT_MCP_ACTOR,
   findRunningServerInfo,
+  formatLocalBrowserSessionCookie,
+  hasValidBrowserSessionCookie,
   isJsonContentType,
   isLoopbackHost,
   isLoopbackOrigin,
   isUnspecifiedHost,
+  isVerifiedHumanPrincipal,
+  LOCAL_BROWSER_SESSION_COOKIE,
   MCP_SERVER_VERSION,
+  parseCookieValue,
   parseHostHeaderHostname,
   probeServerInfo,
   resolveAuthMode,
@@ -526,5 +533,232 @@ describe("scheduler integration in node server and embedded stdio MCP", () => {
     cleanups.push(() => stdioB.close());
     expect(stdioB.mode).toBe("embedded");
     expect(stdioB.serverUrl).not.toBe(serverA.url);
+  });
+
+  it("validates browser session cookies, isVerifiedHumanPrincipal, and rejectUnauthenticatedHuman in resolveHttpPrincipal", async () => {
+    const desk = await openDesk({ path: ":memory:" });
+    cleanups.push(() => desk.close());
+
+    const human = await desk.actors.addActor("human:patryk", { withToken: true });
+    const agent = await desk.actors.addActor("agent:coder", { withToken: true });
+    const secret = "0123456789abcdef0123456789abcdef";
+
+    // Cookie parsing & formatting helpers
+    expect(DEFAULT_LOCAL_ACTOR).toBe("human:local");
+    expect(DEFAULT_MCP_ACTOR).toBe("agent:local");
+    expect(formatLocalBrowserSessionCookie(secret)).toBe(
+      `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}; HttpOnly; SameSite=Strict; Path=/`,
+    );
+    expect(parseCookieValue(null, LOCAL_BROWSER_SESSION_COOKIE)).toBeUndefined();
+    expect(parseCookieValue("other=1; foo=bar", LOCAL_BROWSER_SESSION_COOKIE)).toBeUndefined();
+    expect(
+      parseCookieValue(
+        `other=1; ${LOCAL_BROWSER_SESSION_COOKIE}=${secret}; trailing=2`,
+        LOCAL_BROWSER_SESSION_COOKIE,
+      ),
+    ).toBe(secret);
+
+    // hasValidBrowserSessionCookie handles missing, mismatched, and different-length values without throwing
+    expect(hasValidBrowserSessionCookie(new Request("http://127.0.0.1/"), secret)).toBe(false);
+    expect(
+      hasValidBrowserSessionCookie(
+        new Request("http://127.0.0.1/", {
+          headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=short` },
+        }),
+        secret,
+      ),
+    ).toBe(false);
+    expect(
+      hasValidBrowserSessionCookie(
+        new Request("http://127.0.0.1/", {
+          headers: {
+            cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=ffffffffffffffffffffffffffffffff`,
+          },
+        }),
+        secret,
+      ),
+    ).toBe(false);
+    expect(
+      hasValidBrowserSessionCookie(
+        new Request("http://127.0.0.1/", {
+          headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}` },
+        }),
+        undefined,
+      ),
+    ).toBe(false);
+    expect(
+      hasValidBrowserSessionCookie(
+        new Request("http://127.0.0.1/", {
+          headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}` },
+        }),
+        secret,
+      ),
+    ).toBe(true);
+
+    // isVerifiedHumanPrincipal matrix
+    expect(isVerifiedHumanPrincipal({ kind: "anonymous" })).toBe(false);
+    expect(
+      isVerifiedHumanPrincipal({ kind: "actor", actor: "agent:coder", authenticated: true }),
+    ).toBe(false);
+    expect(
+      isVerifiedHumanPrincipal({
+        kind: "actor",
+        actor: "agent:coder",
+        authenticated: false,
+        browserSession: true,
+      }),
+    ).toBe(false);
+    expect(
+      isVerifiedHumanPrincipal({ kind: "actor", actor: "human:local", authenticated: false }),
+    ).toBe(false);
+    expect(
+      isVerifiedHumanPrincipal({
+        kind: "actor",
+        actor: "human:local",
+        authenticated: false,
+        browserSession: false,
+      }),
+    ).toBe(false);
+    expect(
+      isVerifiedHumanPrincipal({
+        kind: "actor",
+        actor: "human:local",
+        authenticated: false,
+        browserSession: true,
+      }),
+    ).toBe(true);
+    expect(
+      isVerifiedHumanPrincipal({ kind: "actor", actor: "human:patryk", authenticated: true }),
+    ).toBe(true);
+
+    // resolveHttpPrincipal with browserSessionSecret in local mode
+    const noCookiePrincipal = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/orient"),
+      desk,
+      { authMode: "local", browserSessionSecret: secret },
+    );
+    expect(noCookiePrincipal).toEqual({
+      kind: "actor",
+      actor: "human:local",
+      authenticated: false,
+    });
+    expect("browserSession" in noCookiePrincipal).toBe(false);
+    expect(isVerifiedHumanPrincipal(noCookiePrincipal)).toBe(false);
+
+    const validCookiePrincipal = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/orient", {
+        headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}` },
+      }),
+      desk,
+      { authMode: "local", browserSessionSecret: secret },
+    );
+    expect(validCookiePrincipal).toEqual({
+      kind: "actor",
+      actor: "human:local",
+      authenticated: false,
+      browserSession: true,
+    });
+    expect(isVerifiedHumanPrincipal(validCookiePrincipal)).toBe(true);
+
+    const validCookieHeaderHuman = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/api/v1/orient", {
+        headers: {
+          cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}`,
+          "x-loredesk-actor": "human:patryk",
+        },
+      }),
+      desk,
+      { authMode: "local", browserSessionSecret: secret },
+    );
+    expect(validCookieHeaderHuman).toEqual({
+      kind: "actor",
+      actor: "human:patryk",
+      authenticated: false,
+      browserSession: true,
+    });
+    expect(isVerifiedHumanPrincipal(validCookieHeaderHuman)).toBe(true);
+
+    // Cookie is ignored in token / public-read modes
+    await expect(
+      resolveHttpPrincipal(
+        new Request("http://127.0.0.1/api/v1/orient", {
+          headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}` },
+        }),
+        desk,
+        { authMode: "token", browserSessionSecret: secret },
+      ),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+    expect(
+      await resolveHttpPrincipal(
+        new Request("http://127.0.0.1/api/v1/orient", {
+          headers: { cookie: `${LOCAL_BROWSER_SESSION_COOKIE}=${secret}` },
+        }),
+        desk,
+        { authMode: "public-read", browserSessionSecret: secret },
+      ),
+    ).toEqual({ kind: "anonymous" });
+
+    // rejectUnauthenticatedHuman (used by /mcp)
+    await expect(
+      resolveHttpPrincipal(
+        new Request("http://127.0.0.1/mcp", {
+          headers: { "x-loredesk-actor": "human:local" },
+        }),
+        desk,
+        { authMode: "local", defaultActor: DEFAULT_MCP_ACTOR, rejectUnauthenticatedHuman: true },
+      ),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+    await expect(
+      resolveHttpPrincipal(new Request("http://127.0.0.1/mcp"), desk, {
+        authMode: "local",
+        defaultActor: DEFAULT_LOCAL_ACTOR,
+        rejectUnauthenticatedHuman: true,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+
+    expect(
+      await resolveHttpPrincipal(new Request("http://127.0.0.1/mcp"), desk, {
+        authMode: "local",
+        defaultActor: DEFAULT_MCP_ACTOR,
+        rejectUnauthenticatedHuman: true,
+      }),
+    ).toEqual({ kind: "actor", actor: "agent:local", authenticated: false });
+
+    expect(
+      await resolveHttpPrincipal(
+        new Request("http://127.0.0.1/mcp", {
+          headers: { "x-loredesk-actor": "agent:coder" },
+        }),
+        desk,
+        { authMode: "local", defaultActor: DEFAULT_MCP_ACTOR, rejectUnauthenticatedHuman: true },
+      ),
+    ).toEqual({ kind: "actor", actor: "agent:coder", authenticated: false });
+
+    // Valid human Bearer token still succeeds with rejectUnauthenticatedHuman: true
+    const authedHuman = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/mcp", {
+        headers: { authorization: `Bearer ${human.token}` },
+      }),
+      desk,
+      { authMode: "local", defaultActor: DEFAULT_MCP_ACTOR, rejectUnauthenticatedHuman: true },
+    );
+    expect(authedHuman).toEqual({
+      kind: "actor",
+      actor: "human:patryk",
+      authenticated: true,
+    });
+    expect(isVerifiedHumanPrincipal(authedHuman)).toBe(true);
+
+    // Valid agent Bearer token is NOT a verified human principal
+    const authedAgent = await resolveHttpPrincipal(
+      new Request("http://127.0.0.1/mcp", {
+        headers: { authorization: `Bearer ${agent.token}` },
+      }),
+      desk,
+      { authMode: "local", defaultActor: DEFAULT_MCP_ACTOR, rejectUnauthenticatedHuman: true },
+    );
+    expect(isVerifiedHumanPrincipal(authedAgent)).toBe(false);
   });
 });
