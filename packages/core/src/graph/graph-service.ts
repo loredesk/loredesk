@@ -101,7 +101,7 @@ export interface GraphNode {
   orphan: boolean;
   /** Set to "task" only when a row exists in `tasks`; omitted for regular concepts. */
   kind?: "task";
-  /** Set only for tasks: full project concept id (e.g. "projects/om-data-plane") or null. */
+  /** Set only for tasks: full project concept id (e.g. "projects/om-data-plane") when readable per ACL & draft visibility, or null. */
   project_id?: string | null;
   /** Project's `concepts.title`, only when the project exists, has a title, and is readable per ACL & draft visibility. */
   project_title?: string;
@@ -457,13 +457,12 @@ export class GraphService {
       if (row.title !== null) node.title = row.title;
       if (row.task_concept_id !== null) {
         node.kind = "task";
-        node.project_id = row.project_id ?? null;
-        if (
+        const canSeeProject =
           row.project_id !== null &&
-          row.project_title !== null &&
           (!visibility || visibility.canReadId(row.project_id)) &&
-          (!excludeDrafts || row.project_status !== "draft")
-        ) {
+          (!excludeDrafts || row.project_status !== "draft");
+        node.project_id = canSeeProject ? row.project_id : null;
+        if (canSeeProject && row.project_title !== null) {
           node.project_title = row.project_title;
         }
       }
@@ -529,13 +528,12 @@ export class GraphService {
         const fbTask = fallbackTaskById.get(fb.id);
         if (fbTask) {
           node.kind = "task";
-          node.project_id = fbTask.project_id ?? null;
-          if (
+          const canSeeProject =
             fbTask.project_id !== null &&
-            fbTask.project_title !== null &&
             (!visibility || visibility.canReadId(fbTask.project_id)) &&
-            (!excludeDrafts || fbTask.project_status !== "draft")
-          ) {
+            (!excludeDrafts || fbTask.project_status !== "draft");
+          node.project_id = canSeeProject ? fbTask.project_id : null;
+          if (canSeeProject && fbTask.project_title !== null) {
             node.project_title = fbTask.project_title;
           }
         }
@@ -674,13 +672,12 @@ export class GraphService {
       if (meta.title !== undefined) node.title = meta.title;
       if (row.task_concept_id !== null) {
         node.kind = "task";
-        node.project_id = row.project_id ?? null;
-        if (
+        const canSeeProject =
           row.project_id !== null &&
-          row.project_title !== null &&
           (!visibility || visibility.canReadId(row.project_id)) &&
-          (!excludeDrafts || row.project_status !== "draft")
-        ) {
+          (!excludeDrafts || row.project_status !== "draft");
+        node.project_id = canSeeProject ? row.project_id : null;
+        if (canSeeProject && row.project_title !== null) {
           node.project_title = row.project_title;
         }
       }

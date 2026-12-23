@@ -705,7 +705,7 @@ describe("GraphService and read-only list queries", () => {
     spy.mockRestore();
   });
 
-  it("enforces ACL visibility for project_title on task nodes (including as_of)", async () => {
+  it("enforces ACL visibility for project_id and project_title on task nodes (including as_of)", async () => {
     const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
 
     await desk.projects.projectCreate("human:patryk", {
@@ -758,18 +758,19 @@ describe("GraphService and read-only list queries", () => {
     expect(liveById.has(movedTask.id)).toBe(false);
 
     // Historical as_of: actor can read movedTask (snapshot had no project), but cannot read projects/secret-proj
-    // -> kind and project_id are present, while project_title is strictly omitted.
+    // -> kind is preserved while project_id is nulled and project_title is strictly omitted.
     const historicalGraph = await desk.graph.getGraph({ as_of: asOfBeforeMove }, { acl });
     const histById = new Map(historicalGraph.nodes.map((n) => [n.id, n]));
     const histMoved = histById.get(movedTask.id);
     expect(histMoved).toMatchObject({
       kind: "task",
-      project_id: "projects/secret-proj",
+      project_id: null,
     });
+    expect(histMoved?.project_title).toBeUndefined();
     expect("project_title" in (histMoved ?? {})).toBe(false);
   });
 
-  it("omits project_title when excludeDrafts is true and the project concept is a draft", async () => {
+  it("nulls project_id and omits project_title when excludeDrafts is true and the project concept is a draft", async () => {
     const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
 
     await desk.projects.projectCreate("human:patryk", {
@@ -788,7 +789,7 @@ describe("GraphService and read-only list queries", () => {
       project: "projects/stealth",
     });
 
-    // Authenticated (excludeDrafts: false) sees project_title
+    // Authenticated (excludeDrafts: false) sees project_id and project_title
     const authed = await desk.graph.getGraph();
     expect(authed.nodes.find((n) => n.id === task.id)).toMatchObject({
       kind: "task",
@@ -796,13 +797,126 @@ describe("GraphService and read-only list queries", () => {
       project_title: "Stealth Draft Project",
     });
 
-    // excludeDrafts: true omits project_title while keeping task metadata
+    // excludeDrafts: true nulls project_id and omits project_title while keeping task metadata
     const noDrafts = await desk.graph.getGraph({}, { excludeDrafts: true });
     const taskNoDrafts = noDrafts.nodes.find((n) => n.id === task.id);
     expect(taskNoDrafts).toMatchObject({
       kind: "task",
-      project_id: "projects/stealth",
+      project_id: null,
     });
+    expect(taskNoDrafts?.project_title).toBeUndefined();
     expect("project_title" in (taskNoDrafts ?? {})).toBe(false);
+  });
+
+  it("redacts project_id and project_title in getGraph with as_of when ACL denies project access", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "open-proj",
+      title: "Open Project",
+      goal: "Open",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "restricted-proj",
+      title: "Restricted Project",
+      goal: "Restricted",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+
+    const openTask = await desk.tasks.taskCreate("human:patryk", {
+      title: "Open task",
+      body: "Visible in open-proj.",
+      project: "projects/open-proj",
+    });
+    const reassignedTask = await desk.tasks.taskCreate("human:patryk", {
+      title: "Reassigned task",
+      body: "Originally in open-proj, later moved to restricted-proj.",
+      project: "projects/open-proj",
+    });
+    const changesBeforeMove = await desk.changes.listChanges({ limit: 1 });
+    const asOfBeforeMove = changesBeforeMove[0]?.id as string;
+
+    await storage.run("UPDATE tasks SET project_id = ? WHERE concept_id = ?", [
+      "projects/restricted-proj",
+      reassignedTask.id,
+    ]);
+
+    const acl = createAclView("agent:reader", [
+      { actor: "agent:reader", prefix: "projects/restricted-proj", access: "none" },
+    ]);
+
+    const graph = await desk.graph.getGraph({ as_of: asOfBeforeMove }, { acl });
+    expect(() => GraphOutputSchema.parse(graph)).not.toThrow();
+
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+    expect(byId.get(openTask.id)).toMatchObject({
+      kind: "task",
+      project_id: "projects/open-proj",
+      project_title: "Open Project",
+    });
+
+    const redacted = byId.get(reassignedTask.id);
+    expect(redacted).toMatchObject({
+      kind: "task",
+      project_id: null,
+    });
+    expect(redacted?.project_title).toBeUndefined();
+    expect("project_title" in (redacted ?? {})).toBe(false);
+  });
+
+  it("redacts project_id and project_title for draft projects across as_of and draft-fallback paths", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "draft-proj",
+      title: "Draft Project Title",
+      goal: "Internal draft",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    await storage.run("UPDATE concepts SET status = 'draft' WHERE id = ?", ["projects/draft-proj"]);
+
+    const task = await desk.tasks.taskCreate("human:patryk", {
+      title: "Task in draft project",
+      body: "Published task.",
+      project: "projects/draft-proj",
+    });
+    const latestChanges = await desk.changes.listChanges({ limit: 1 });
+    const asOfLatest = latestChanges[0]?.id as string;
+
+    // Historical as_of with excludeDrafts: false still exposes project_id & project_title
+    const asOfAuthed = await desk.graph.getGraph({ as_of: asOfLatest });
+    expect(asOfAuthed.nodes.find((n) => n.id === task.id)).toMatchObject({
+      kind: "task",
+      project_id: "projects/draft-proj",
+      project_title: "Draft Project Title",
+    });
+
+    // Historical as_of with excludeDrafts: true nulls project_id and omits project_title
+    const asOfNoDrafts = await desk.graph.getGraph({ as_of: asOfLatest }, { excludeDrafts: true });
+    expect(() => GraphOutputSchema.parse(asOfNoDrafts)).not.toThrow();
+    const asOfTask = asOfNoDrafts.nodes.find((n) => n.id === task.id);
+    expect(asOfTask).toMatchObject({
+      kind: "task",
+      project_id: null,
+    });
+    expect(asOfTask?.project_title).toBeUndefined();
+    expect("project_title" in (asOfTask ?? {})).toBe(false);
+
+    // Draft-fallback path in #loadCurrent: live task concept becomes a draft while an earlier
+    // published revision remains publicly visible -> still nulls project_id and omits project_title.
+    await storage.run("UPDATE concepts SET status = 'draft' WHERE id = ?", [task.id]);
+    const fallbackGraph = await desk.graph.getGraph({}, { excludeDrafts: true });
+    expect(() => GraphOutputSchema.parse(fallbackGraph)).not.toThrow();
+    const fallbackTask = fallbackGraph.nodes.find((n) => n.id === task.id);
+    expect(fallbackTask).toMatchObject({
+      kind: "task",
+      project_id: null,
+    });
+    expect(fallbackTask?.project_title).toBeUndefined();
+    expect("project_title" in (fallbackTask ?? {})).toBe(false);
   });
 });
