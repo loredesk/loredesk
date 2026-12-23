@@ -257,6 +257,201 @@ export function HomePage({
     }
   };
 
+  const homeGridEmpty = orient !== null && orient.sections.length === 0 && !selectedFolder;
+
+  const sectionsCard = (
+    <div class="card stack home-sections-card" data-testid="home-sections-card">
+      <div class="space-between">
+        <strong>Sections</strong>
+        <span class="muted" style={{ fontSize: "12px" }}>
+          {orient ? orient.sections.length : "–"} section
+          {(orient?.sections.length ?? 0) === 1 ? "" : "s"}
+        </span>
+      </div>
+      {loading && !orient ? (
+        <div class="muted ld-loading-state">
+          <TurningPages mode="loop" size={24} />
+          <span>Loading desk...</span>
+        </div>
+      ) : !orient && error ? (
+        <div class="muted" data-testid="home-sections-error">
+          Could not load sections. See the error above.
+        </div>
+      ) : orient && orient.sections.length === 0 ? (
+        <div class="muted">
+          {readOnly
+            ? "No published sections yet."
+            : "No sections yet. Import an OKF bundle or create your first concept."}
+        </div>
+      ) : (
+        <div class="grid-3">
+          {orient?.sections.map((section) => (
+            <button
+              key={section.path}
+              type="button"
+              class={`section-card${selectedFolder === section.path ? " selected" : ""}`}
+              onClick={() =>
+                setSelectedFolder((prev) => (prev === section.path ? "" : section.path))
+              }
+            >
+              <div class="space-between">
+                <span class="mono" style={{ fontWeight: 600 }}>
+                  {section.path}/
+                </span>
+                <span class="badge badge-neutral mono">{section.concepts}</span>
+              </div>
+              {section.description && (
+                <div class="muted" style={{ fontSize: "12px", marginTop: "5px" }}>
+                  {section.description}
+                </div>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
+  const folderConceptsCard = selectedFolder ? (
+    <div class="card stack">
+      <div class="space-between">
+        <strong>
+          Concepts in <span class="mono">{selectedFolder}/</span>
+        </strong>
+        <button type="button" class="btn btn-sm" onClick={() => setSelectedFolder("")}>
+          Close
+        </button>
+      </div>
+      {loadingFolder ? (
+        <div class="muted ld-loading-state">
+          <TurningPages mode="loop" size={24} />
+          <span>Loading concepts...</span>
+        </div>
+      ) : folderError ? (
+        <div class="banner banner-error" role="alert" data-testid="home-folder-error">
+          Could not load concepts. {folderError}
+        </div>
+      ) : !folderConcepts || folderConcepts.length === 0 ? (
+        <div class="muted">No concepts in this section.</div>
+      ) : (
+        <div>
+          {folderConcepts.map((c) => (
+            <div key={c.id} class="list-item">
+              <div class="space-between">
+                <Link href={conceptHref(c.id)} style={{ fontWeight: 600 }}>
+                  {c.title ?? c.id}
+                </Link>
+                <div class="row" style={{ gap: "6px" }}>
+                  <span class="badge badge-policy">{c.type}</span>
+                  <span class={`badge badge-${c.status}`}>{c.status}</span>
+                </div>
+              </div>
+              <div class="space-between muted" style={{ fontSize: "12px" }}>
+                <span class="mono">{c.id}</span>
+                <span class="mono">v{c.version}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const myOpenTasksCard = !readOnly ? (
+    <div class="card stack" data-testid="home-my-tasks-card">
+      <div class="space-between">
+        <strong>My open tasks</strong>
+        <Link href="/tasks" style={{ fontSize: "12px" }}>
+          Open queue →
+        </Link>
+      </div>
+      {!orient && error ? (
+        <div class="muted" style={{ fontSize: "13px" }}>
+          Could not load tasks. See the error above.
+        </div>
+      ) : orient && orient.my_open_tasks.length > 0 ? (
+        <div>
+          {orient.my_open_tasks.slice(0, 6).map((t) => (
+            <div key={t.id} class="list-item">
+              <div class="space-between">
+                <Link href={tasksHref(t.id)} style={{ fontWeight: 600 }}>
+                  {t.title ?? t.id}
+                </Link>
+                <div class="row" style={{ gap: "5px" }}>
+                  <span class={`badge badge-p${t.priority}`}>{shortPriorityLabel(t.priority)}</span>
+                  <span class={`badge badge-${t.state}`}>{t.state}</span>
+                </div>
+              </div>
+              <div class="mono muted" style={{ fontSize: "11.5px" }}>
+                {shortTaskId(t.id)}
+                {t.project ? ` · ${t.project}` : ""}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div class="muted" style={{ fontSize: "13px" }}>
+          No open tasks assigned to {orient?.actor ?? api.actor}.
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const recentChangesCard = (
+    <div class="card stack" data-testid="home-recent-changes-card">
+      <div class="space-between">
+        <strong>Recent changes</strong>
+        <Link href="/history" style={{ fontSize: "12px" }}>
+          All history →
+        </Link>
+      </div>
+      {!orient && error ? (
+        <div class="muted" style={{ fontSize: "13px" }} data-testid="home-changes-error">
+          Could not load recent changes. See the error above.
+        </div>
+      ) : orient && orient.recent_changes.length > 0 ? (
+        <div>
+          {orient.recent_changes.map((ch) => {
+            const formatted = formatChangeLabel({ kind: "write", message: ch.title });
+            const targetId =
+              formatted.targetId ??
+              (CONCEPT_SLUG_RE.test(ch.title.trim()) ? ch.title.trim() : undefined);
+            const href = targetId
+              ? targetId.startsWith("tasks/")
+                ? tasksHref(targetId)
+                : conceptHref(targetId)
+              : "/history";
+            const slugDisplay = targetId
+              ? targetId.startsWith("tasks/")
+                ? shortTaskId(targetId)
+                : targetId
+              : ch.id;
+            return (
+              <div key={ch.id} class="list-item">
+                <div class="space-between" style={{ gap: "8px" }}>
+                  <Link href={href} class="recent-change-link">
+                    {formatted.title}
+                  </Link>
+                  <span class="mono muted" style={{ fontSize: "11.5px", flexShrink: 0 }}>
+                    {slugDisplay}
+                  </span>
+                </div>
+                <div class="space-between muted" style={{ fontSize: "11.5px", marginTop: "4px" }}>
+                  <span class={actorPillClass(ch.author)}>{ch.author}</span>
+                  <span>{formatRelativeTimeLong(ch.at)}</span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div class="muted" style={{ fontSize: "13px" }}>
+          No changes recorded yet.
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div class="page-body-flush">
       <TopBar
@@ -520,224 +715,27 @@ export function HomePage({
                 </div>
               )}
 
-              <div class="home-grid">
-                {/* Left: Knowledge sections + selected folder */}
-                <div class="stack" style={{ gap: "16px" }}>
-                  <div class="card stack">
-                    <div class="space-between">
-                      <strong>Sections</strong>
-                      <span class="muted" style={{ fontSize: "12px" }}>
-                        {orient ? orient.sections.length : "–"} section
-                        {(orient?.sections.length ?? 0) === 1 ? "" : "s"}
-                      </span>
-                    </div>
-                    {loading && !orient ? (
-                      <div class="muted ld-loading-state">
-                        <TurningPages mode="loop" size={24} />
-                        <span>Loading desk...</span>
-                      </div>
-                    ) : !orient && error ? (
-                      <div class="muted" data-testid="home-sections-error">
-                        Could not load sections. See the error above.
-                      </div>
-                    ) : orient && orient.sections.length === 0 ? (
-                      <div class="muted">
-                        {readOnly
-                          ? "No published sections yet."
-                          : "No sections yet. Import an OKF bundle or create your first concept."}
-                      </div>
-                    ) : (
-                      <div class="grid-3">
-                        {orient?.sections.map((section) => (
-                          <button
-                            key={section.path}
-                            type="button"
-                            class={`section-card${selectedFolder === section.path ? " selected" : ""}`}
-                            onClick={() =>
-                              setSelectedFolder((prev) =>
-                                prev === section.path ? "" : section.path,
-                              )
-                            }
-                          >
-                            <div class="space-between">
-                              <span class="mono" style={{ fontWeight: 600 }}>
-                                {section.path}/
-                              </span>
-                              <span class="badge badge-neutral mono">{section.concepts}</span>
-                            </div>
-                            {section.description && (
-                              <div class="muted" style={{ fontSize: "12px", marginTop: "5px" }}>
-                                {section.description}
-                              </div>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
+              {homeGridEmpty ? (
+                <div class="home-grid home-grid-empty">
+                  {sectionsCard}
+                  {myOpenTasksCard}
+                  {recentChangesCard}
+                </div>
+              ) : (
+                <div class="home-grid">
+                  {/* Left: Knowledge sections + selected folder */}
+                  <div class="stack" style={{ gap: "16px" }}>
+                    {sectionsCard}
+                    {folderConceptsCard}
                   </div>
 
-                  {selectedFolder && (
-                    <div class="card stack">
-                      <div class="space-between">
-                        <strong>
-                          Concepts in <span class="mono">{selectedFolder}/</span>
-                        </strong>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          onClick={() => setSelectedFolder("")}
-                        >
-                          Close
-                        </button>
-                      </div>
-                      {loadingFolder ? (
-                        <div class="muted ld-loading-state">
-                          <TurningPages mode="loop" size={24} />
-                          <span>Loading concepts...</span>
-                        </div>
-                      ) : folderError ? (
-                        <div
-                          class="banner banner-error"
-                          role="alert"
-                          data-testid="home-folder-error"
-                        >
-                          Could not load concepts. {folderError}
-                        </div>
-                      ) : !folderConcepts || folderConcepts.length === 0 ? (
-                        <div class="muted">No concepts in this section.</div>
-                      ) : (
-                        <div>
-                          {folderConcepts.map((c) => (
-                            <div key={c.id} class="list-item">
-                              <div class="space-between">
-                                <Link href={conceptHref(c.id)} style={{ fontWeight: 600 }}>
-                                  {c.title ?? c.id}
-                                </Link>
-                                <div class="row" style={{ gap: "6px" }}>
-                                  <span class="badge badge-policy">{c.type}</span>
-                                  <span class={`badge badge-${c.status}`}>{c.status}</span>
-                                </div>
-                              </div>
-                              <div class="space-between muted" style={{ fontSize: "12px" }}>
-                                <span class="mono">{c.id}</span>
-                                <span class="mono">v{c.version}</span>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Right: My open tasks (when signed in) + Recent changes */}
-                <div class="stack" style={{ gap: "16px" }}>
-                  {!readOnly && (
-                    <div class="card stack">
-                      <div class="space-between">
-                        <strong>My open tasks</strong>
-                        <Link href="/tasks" style={{ fontSize: "12px" }}>
-                          Open queue →
-                        </Link>
-                      </div>
-                      {!orient && error ? (
-                        <div class="muted" style={{ fontSize: "13px" }}>
-                          Could not load tasks. See the error above.
-                        </div>
-                      ) : orient && orient.my_open_tasks.length > 0 ? (
-                        <div>
-                          {orient.my_open_tasks.slice(0, 6).map((t) => (
-                            <div key={t.id} class="list-item">
-                              <div class="space-between">
-                                <Link href={tasksHref(t.id)} style={{ fontWeight: 600 }}>
-                                  {t.title ?? t.id}
-                                </Link>
-                                <div class="row" style={{ gap: "5px" }}>
-                                  <span class={`badge badge-p${t.priority}`}>
-                                    {shortPriorityLabel(t.priority)}
-                                  </span>
-                                  <span class={`badge badge-${t.state}`}>{t.state}</span>
-                                </div>
-                              </div>
-                              <div class="mono muted" style={{ fontSize: "11.5px" }}>
-                                {shortTaskId(t.id)}
-                                {t.project ? ` · ${t.project}` : ""}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div class="muted" style={{ fontSize: "13px" }}>
-                          No open tasks assigned to {orient?.actor ?? api.actor}.
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div class="card stack">
-                    <div class="space-between">
-                      <strong>Recent changes</strong>
-                      <Link href="/history" style={{ fontSize: "12px" }}>
-                        All history →
-                      </Link>
-                    </div>
-                    {!orient && error ? (
-                      <div
-                        class="muted"
-                        style={{ fontSize: "13px" }}
-                        data-testid="home-changes-error"
-                      >
-                        Could not load recent changes. See the error above.
-                      </div>
-                    ) : orient && orient.recent_changes.length > 0 ? (
-                      <div>
-                        {orient.recent_changes.map((ch) => {
-                          const formatted = formatChangeLabel({ kind: "write", message: ch.title });
-                          const targetId =
-                            formatted.targetId ??
-                            (CONCEPT_SLUG_RE.test(ch.title.trim()) ? ch.title.trim() : undefined);
-                          const href = targetId
-                            ? targetId.startsWith("tasks/")
-                              ? tasksHref(targetId)
-                              : conceptHref(targetId)
-                            : "/history";
-                          const slugDisplay = targetId
-                            ? targetId.startsWith("tasks/")
-                              ? shortTaskId(targetId)
-                              : targetId
-                            : ch.id;
-                          return (
-                            <div key={ch.id} class="list-item">
-                              <div class="space-between" style={{ gap: "8px" }}>
-                                <Link href={href} class="recent-change-link">
-                                  {formatted.title}
-                                </Link>
-                                <span
-                                  class="mono muted"
-                                  style={{ fontSize: "11.5px", flexShrink: 0 }}
-                                >
-                                  {slugDisplay}
-                                </span>
-                              </div>
-                              <div
-                                class="space-between muted"
-                                style={{ fontSize: "11.5px", marginTop: "4px" }}
-                              >
-                                <span class={actorPillClass(ch.author)}>{ch.author}</span>
-                                <span>{formatRelativeTimeLong(ch.at)}</span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div class="muted" style={{ fontSize: "13px" }}>
-                        No changes recorded yet.
-                      </div>
-                    )}
+                  {/* Right: My open tasks (when signed in) + Recent changes */}
+                  <div class="stack" style={{ gap: "16px" }}>
+                    {myOpenTasksCard}
+                    {recentChangesCard}
                   </div>
                 </div>
-              </div>
+              )}
             </>
           )}
         </div>

@@ -1777,6 +1777,20 @@ form .btn:not(.btn-sm) {
   outline: none;
 }
 
+.tasks-project-filter-control .tasks-project-filter-select,
+.tasks-project-filter-control .tasks-project-filter-select:hover,
+.tasks-project-filter-control .tasks-project-filter-select:focus,
+.tasks-project-filter-control .tasks-project-filter-select:focus-visible {
+  border: none;
+  outline: none;
+  box-shadow: none;
+}
+
+.tasks-project-filter-control:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .tasks-project-filter-reset {
   display: inline-flex;
   align-items: center;
@@ -3997,7 +4011,25 @@ form .btn:not(.btn-sm) {
   display: grid;
   grid-template-columns: 1.55fr 1fr;
   gap: 18px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.home-grid:not(.home-grid-empty) > .stack > .home-sections-card {
+  flex: 1 0 auto;
+}
+
+.home-grid.home-grid-empty {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  align-items: stretch;
+}
+
+.home-grid.home-grid-empty > .card {
+  height: 100%;
+}
+
+.host-onboarding-slot:not(:empty) {
+  width: 100%;
+  margin-bottom: 18px;
 }
 
 .section-card {
@@ -5016,6 +5048,7 @@ form .btn:not(.btn-sm) {
   .grid-3,
   .tasks-split,
   .home-grid,
+  .home-grid.home-grid-empty,
   .editor-split,
   .project-detail-layout,
   .concept-page-wrap {
