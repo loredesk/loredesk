@@ -9572,6 +9572,7 @@ button.date-chip:hover {
 .update-card {
   max-width: 680px;
   width: 100%;
+  min-width: 0;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
@@ -9600,6 +9601,58 @@ button.date-chip:hover {
   font-size: 12.5px;
   color: var(--text-muted);
   margin: 3px 0 0;
+}
+
+.settings-export-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+}
+
+.settings-export-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-export-copy .update-card-desc {
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.settings-export-action {
+  flex-shrink: 0;
+}
+
+.settings-export-btn {
+  white-space: nowrap;
+}
+
+.settings-export-status {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.settings-export-readonly-note {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.settings-export-error {
+  background: var(--status-urgent-bg);
+  border: 1px solid var(--status-urgent-border);
+  border-radius: var(--r-md);
+  padding: 10px 12px;
+  font-size: 12.5px;
+  color: var(--status-urgent-text);
+  line-height: 1.45;
+  overflow-wrap: break-word;
 }
 
 .update-pill {
@@ -9926,6 +9979,22 @@ button.date-chip:hover {
 
   .update-card-header {
     flex-wrap: wrap;
+  }
+
+  .settings-export-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .settings-export-action {
+    width: 100%;
+  }
+
+  .settings-export-btn {
+    min-height: 44px;
+    width: 100%;
+    justify-content: center;
   }
 
   .update-release-link {

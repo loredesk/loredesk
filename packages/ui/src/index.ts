@@ -28,6 +28,7 @@ export {
   type CreateApiClientOptions,
   createApiClient,
   DEFAULT_RATE_LIMIT_RETRY_AFTER,
+  type ExportBundleOutput,
   formatApiError,
   formatRateLimitMessage,
   isRateLimitError,
@@ -35,6 +36,14 @@ export {
   parseRetryAfterSeconds,
   type SubscribeEventsOptions,
 } from "./lib/api.js";
+export {
+  buildExportFilename,
+  formatExportError,
+  GENERIC_EXPORT_FILENAME,
+  parseContentDispositionFilename,
+  resolveExportFilename,
+  triggerBlobDownload,
+} from "./lib/export-bundle.js";
 export { type FormattedChangeLabel, formatChangeLabel } from "./lib/format.js";
 export {
   type BuildExploreOptions,
