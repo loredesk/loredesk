@@ -1781,6 +1781,9 @@ Concept ids ending in `/history` or `/diff` are valid: `GET /api/v1/concepts/{id
     reads: number;                // read count from concept_stats (default 0; current value on as_of)
     degree: number;               // incident links in the desk at this point
     orphan: boolean;              // true when degree === 0
+    kind?: "task";                // present and "task" only when a row exists in `tasks`; omitted for regular concepts
+    project_id?: string | null;   // present only for tasks: full project concept id (e.g. "projects/om-data-plane") or null
+    project_title?: string;       // project's `concepts.title` when readable per ACL & draft visibility
   }[];
   edges: {
     source: string;

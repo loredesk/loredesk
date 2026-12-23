@@ -8,6 +8,9 @@ import {
   buildExploreGraph,
   buildFolderColorMap,
   buildLocalGraph,
+  buildProjectColorMap,
+  clusterKeyOf,
+  colorKeyOf,
   computeEdgeSize,
   computeNodeSize,
   dimEdgeColor,
@@ -24,6 +27,7 @@ import {
   LAST_NIGHT_NODE_COLORS_DARK,
   lastNightNodeColor,
   placeGraphLabels,
+  ROOT_FOLDER_COLOR,
   ROOT_FOLDER_COLOR_DARK,
   wrapLabelText,
 } from "./graph-layout.js";
@@ -1312,6 +1316,10 @@ describe("graph-layout", () => {
       "#c2398f",
       "#2f7be5",
       "#b08918",
+      "#0f8b8d",
+      "#8a5cd6",
+      "#a0522d",
+      "#4d7c0f",
     ]);
     expect(FOLDER_PALETTE_DARK).toEqual([
       "#818cf8",
@@ -1320,6 +1328,10 @@ describe("graph-layout", () => {
       "#e879a8",
       "#56b4f9",
       "#eab354",
+      "#2dd4bf",
+      "#b794f6",
+      "#e0a37a",
+      "#a3c76a",
     ]);
     expect(ROOT_FOLDER_COLOR_DARK).toBe("#8b90a6");
     expect(AGENT_ACCESS_COLORS.none.dark).toBe("#fb7185");
@@ -1560,5 +1572,218 @@ describe("graph-layout", () => {
       "#3a3e54",
     );
     expect(avDark.getEdgeAttribute("decisions/adr-1", "decisions/adr-2", "color")).toBe("#181a24");
+  });
+
+  it("expands FOLDER_PALETTE and FOLDER_PALETTE_DARK to 10 colors while preserving the first 6", () => {
+    expect(FOLDER_PALETTE).toHaveLength(10);
+    expect(FOLDER_PALETTE_DARK).toHaveLength(10);
+    expect(FOLDER_PALETTE.slice(0, 6)).toEqual([
+      "#5b5bd6",
+      "#e5743b",
+      "#1f9d5c",
+      "#c2398f",
+      "#2f7be5",
+      "#b08918",
+    ]);
+    expect(FOLDER_PALETTE_DARK.slice(0, 6)).toEqual([
+      "#818cf8",
+      "#f59e6b",
+      "#34d399",
+      "#e879a8",
+      "#56b4f9",
+      "#eab354",
+    ]);
+    expect(ROOT_FOLDER_COLOR).toBe("#64748b");
+    expect(ROOT_FOLDER_COLOR_DARK).toBe("#8b90a6");
+  });
+
+  it("assigns deterministic cyclic colors in buildProjectColorMap over 10 colors without HSL neons", () => {
+    const projectIds = Array.from(
+      { length: 13 },
+      (_, i) => `projects/p-${String(i).padStart(2, "0")}`,
+    );
+    const light = buildProjectColorMap(projectIds, false);
+    const dark = buildProjectColorMap(projectIds, true);
+
+    expect(light.get("")).toBe(ROOT_FOLDER_COLOR);
+    expect(dark.get("")).toBe(ROOT_FOLDER_COLOR_DARK);
+    expect(light.get("projects/p-00")).toBe(FOLDER_PALETTE[0]);
+    expect(light.get("projects/p-09")).toBe(FOLDER_PALETTE[9]);
+    // Cyclic wrap after 10 projects
+    expect(light.get("projects/p-10")).toBe(FOLDER_PALETTE[0]);
+    expect(light.get("projects/p-12")).toBe(FOLDER_PALETTE[2]);
+    expect(dark.get("projects/p-10")).toBe(FOLDER_PALETTE_DARK[0]);
+
+    // Order-independent determinism
+    const reversed = buildProjectColorMap([...projectIds].reverse(), false);
+    for (const id of projectIds) {
+      expect(reversed.get(id)).toBe(light.get(id));
+    }
+  });
+
+  it("clusters tasks with their project concepts, styles tasks smaller/translucent without default labels, and stays deterministic", () => {
+    const data: GraphOutput = {
+      nodes: [
+        {
+          id: "projects/alpha",
+          title: "Alpha",
+          type: "Project",
+          folder: "projects",
+          status: "published",
+          salience: 0.9,
+          reads: 20,
+          degree: 4,
+          orphan: false,
+        },
+        {
+          id: "projects/alpha/spec",
+          title: "Alpha Spec",
+          type: "Spec",
+          folder: "projects",
+          status: "published",
+          salience: 0.7,
+          reads: 10,
+          degree: 2,
+          orphan: false,
+        },
+        {
+          id: "projects/beta",
+          title: "Beta",
+          type: "Project",
+          folder: "projects",
+          status: "published",
+          salience: 0.85,
+          reads: 18,
+          degree: 3,
+          orphan: false,
+        },
+        {
+          id: "tasks/t-a1",
+          title: "Alpha Task 1",
+          type: "Task",
+          folder: "tasks",
+          status: "published",
+          salience: 0.8,
+          reads: 15,
+          degree: 1,
+          orphan: false,
+          kind: "task",
+          project_id: "projects/alpha",
+          project_title: "Alpha",
+        },
+        {
+          id: "tasks/t-b1",
+          title: "Beta Task 1",
+          type: "Task",
+          folder: "tasks",
+          status: "published",
+          salience: 0.8,
+          reads: 15,
+          degree: 1,
+          orphan: false,
+          kind: "task",
+          project_id: "projects/beta",
+          project_title: "Beta",
+        },
+        {
+          id: "tasks/t-none",
+          title: "Unassigned Task",
+          type: "Task",
+          folder: "tasks",
+          status: "published",
+          salience: 0.5,
+          reads: 2,
+          degree: 0,
+          orphan: true,
+          kind: "task",
+          project_id: null,
+        },
+        {
+          id: "sleep/dream-1",
+          title: "Dream 1",
+          type: "Report",
+          folder: "sleep",
+          status: "published",
+          salience: 0.5,
+          reads: 1,
+          degree: 0,
+          orphan: true,
+        },
+      ],
+      edges: [
+        { source: "projects/alpha", target: "projects/alpha/spec", weight: 0.8 },
+        { source: "tasks/t-a1", target: "projects/alpha", weight: 0.7 },
+        { source: "tasks/t-b1", target: "projects/beta", weight: 0.7 },
+      ],
+      truncated: false,
+      total_nodes: 7,
+      folders: ["projects", "sleep", "tasks"],
+      types: ["Project", "Report", "Spec", "Task"],
+      salience_ready: false,
+    };
+
+    // clusterKeyOf & colorKeyOf checks
+    const [alphaNode, , , taskAlpha, , taskNone, sleepNode] = data.nodes;
+    if (!alphaNode || !taskAlpha || !taskNone || !sleepNode) {
+      throw new Error("Expected fixture nodes to be defined");
+    }
+    expect(clusterKeyOf(alphaNode)).toBe("projects/alpha");
+    expect(clusterKeyOf(taskAlpha)).toBe("projects/alpha");
+    expect(clusterKeyOf(taskNone)).toBe("tasks#none");
+    expect(clusterKeyOf(sleepNode)).toBe("sleep");
+    expect(colorKeyOf(taskAlpha, "project")).toBe("projects/alpha");
+    expect(colorKeyOf(taskAlpha, "folder")).toBe("tasks");
+    expect(colorKeyOf(taskNone, "project")).toBe("");
+    expect(colorKeyOf(sleepNode, "project")).toBe("");
+
+    const projectIds = ["projects/alpha", "projects/beta"];
+    const g1 = buildExploreGraph(data, { colorBy: "project", projectIds });
+    const g2 = buildExploreGraph(data, { colorBy: "project", projectIds });
+
+    // 100% deterministic across renders
+    g1.forEachNode((id, a1) => {
+      const a2 = g2.getNodeAttributes(id);
+      expect(a1.x).toBe(a2.x);
+      expect(a1.y).toBe(a2.y);
+    });
+
+    // Color by project: tasks inherit their project color with 0.72 alpha; (No project) gets neutral
+    expect(g1.getNodeAttribute("projects/alpha", "color")).toBe(FOLDER_PALETTE[0]);
+    expect(g1.getNodeAttribute("tasks/t-a1", "color")).toBe("rgba(91, 91, 214, 0.72)");
+    expect(g1.getNodeAttribute("projects/beta", "color")).toBe(FOLDER_PALETTE[1]);
+    expect(g1.getNodeAttribute("tasks/t-b1", "color")).toBe("rgba(229, 116, 59, 0.72)");
+    expect(g1.getNodeAttribute("tasks/t-none", "color")).toBe("rgba(100, 116, 139, 0.72)");
+    expect(g1.getNodeAttribute("sleep/dream-1", "color")).toBe(ROOT_FOLDER_COLOR);
+
+    // Color by folder: all tasks share the "tasks" folder color (translucent) while still clustered by project
+    const gFolder = buildExploreGraph(data, { colorBy: "folder", projectIds });
+    expect(gFolder.getNodeAttribute("tasks/t-a1", "color")).toBe(
+      gFolder.getNodeAttribute("tasks/t-b1", "color"),
+    );
+    expect(gFolder.getNodeAttribute("tasks/t-a1", "color")).toBe(
+      gFolder.getNodeAttribute("tasks/t-none", "color"),
+    );
+
+    // Task size <= 4 and strictly smaller than concept size; tasks never get default labels
+    expect(g1.getNodeAttribute("tasks/t-a1", "size")).toBeLessThanOrEqual(4);
+    expect(g1.getNodeAttribute("tasks/t-a1", "size")).toBeLessThan(
+      g1.getNodeAttribute("projects/alpha", "size"),
+    );
+    expect(g1.getNodeAttribute("tasks/t-a1", "showLabel")).toBe(false);
+    expect(g1.getNodeAttribute("tasks/t-b1", "showLabel")).toBe(false);
+    expect(g1.getNodeAttribute("tasks/t-none", "showLabel")).toBe(false);
+    expect(g1.getNodeAttribute("projects/alpha", "showLabel")).toBe(true);
+    expect(g1.getNodeAttribute("projects/beta", "showLabel")).toBe(true);
+
+    // Spatial clustering: tasks/t-a1 is closer to projects/alpha than to projects/beta (and vice versa)
+    const dist = (a: string, b: string) =>
+      Math.hypot(
+        g1.getNodeAttribute(a, "x") - g1.getNodeAttribute(b, "x"),
+        g1.getNodeAttribute(a, "y") - g1.getNodeAttribute(b, "y"),
+      );
+    expect(dist("tasks/t-a1", "projects/alpha")).toBeLessThan(dist("tasks/t-a1", "projects/beta"));
+    expect(dist("tasks/t-b1", "projects/beta")).toBeLessThan(dist("tasks/t-b1", "projects/alpha"));
+    // Task-to-own-project edge is intra-cluster (crossFolder: false)
+    expect(g1.getEdgeAttribute("tasks/t-a1", "projects/alpha", "crossFolder")).toBe(false);
   });
 });

@@ -99,6 +99,12 @@ export interface GraphNode {
   reads: number;
   degree: number;
   orphan: boolean;
+  /** Set to "task" only when a row exists in `tasks`; omitted for regular concepts. */
+  kind?: "task";
+  /** Set only for tasks: full project concept id (e.g. "projects/om-data-plane") or null. */
+  project_id?: string | null;
+  /** Project's `concepts.title`, only when the project exists, has a title, and is readable per ACL & draft visibility. */
+  project_title?: string;
 }
 
 export interface GraphEdge {
@@ -128,6 +134,9 @@ interface RawNode {
   status: ConceptStatus;
   salience: number;
   reads: number;
+  kind?: "task";
+  project_id?: string | null;
+  project_title?: string;
 }
 
 interface RawEdge {
@@ -362,6 +371,9 @@ export class GraphService {
         orphan: degree === 0,
       };
       if (n.title !== undefined) out.title = n.title;
+      if (n.kind !== undefined) out.kind = n.kind;
+      if (n.project_id !== undefined) out.project_id = n.project_id;
+      if (n.project_title !== undefined) out.project_title = n.project_title;
       return out;
     });
 
@@ -416,10 +428,17 @@ export class GraphService {
       status: ConceptStatus;
       salience: number | null;
       reads: number | null;
+      task_concept_id: string | null;
+      project_id: string | null;
+      project_title: string | null;
+      project_status: ConceptStatus | null;
     }>(
-      `SELECT c.id, c.title, c.type, c.status, s.salience, s.reads
+      `SELECT c.id, c.title, c.type, c.status, s.salience, s.reads,
+              t.concept_id AS task_concept_id, t.project_id, pc.title AS project_title, pc.status AS project_status
        FROM concepts c
        LEFT JOIN concept_stats s ON s.concept_id = c.id
+       LEFT JOIN tasks t         ON t.concept_id = c.id
+       LEFT JOIN concepts pc     ON pc.id = t.project_id
        ${where}
        ORDER BY c.id`,
     );
@@ -436,6 +455,18 @@ export class GraphService {
         reads: row.reads ?? 0,
       };
       if (row.title !== null) node.title = row.title;
+      if (row.task_concept_id !== null) {
+        node.kind = "task";
+        node.project_id = row.project_id ?? null;
+        if (
+          row.project_id !== null &&
+          row.project_title !== null &&
+          (!visibility || visibility.canReadId(row.project_id)) &&
+          (!excludeDrafts || row.project_status !== "draft")
+        ) {
+          node.project_title = row.project_title;
+        }
+      }
       rawNodes.push(node);
     }
 
@@ -458,6 +489,32 @@ export class GraphService {
         if (acl && !canReadConceptState(acl, fb.id, fb.state)) return false;
         return true;
       });
+      const fallbackTaskById = new Map<
+        string,
+        {
+          project_id: string | null;
+          project_title: string | null;
+          project_status: ConceptStatus | null;
+        }
+      >();
+      if (visibleFallbacks.length > 0) {
+        const placeholders = visibleFallbacks.map(() => "?").join(", ");
+        const fbTaskRows = await this.#storage.all<{
+          concept_id: string;
+          project_id: string | null;
+          project_title: string | null;
+          project_status: ConceptStatus | null;
+        }>(
+          `SELECT t.concept_id, t.project_id, pc.title AS project_title, pc.status AS project_status
+           FROM tasks t
+           LEFT JOIN concepts pc ON pc.id = t.project_id
+           WHERE t.concept_id IN (${placeholders})`,
+          visibleFallbacks.map((fb) => fb.id),
+        );
+        for (const tr of fbTaskRows) {
+          fallbackTaskById.set(tr.concept_id, tr);
+        }
+      }
       for (const fb of visibleFallbacks) {
         fallbackIds.add(fb.id);
         const node: RawNode = {
@@ -469,6 +526,19 @@ export class GraphService {
           reads: statsById.get(fb.id)?.reads ?? 0,
         };
         if (fb.state.title !== undefined) node.title = fb.state.title;
+        const fbTask = fallbackTaskById.get(fb.id);
+        if (fbTask) {
+          node.kind = "task";
+          node.project_id = fbTask.project_id ?? null;
+          if (
+            fbTask.project_id !== null &&
+            fbTask.project_title !== null &&
+            (!visibility || visibility.canReadId(fbTask.project_id)) &&
+            (!excludeDrafts || fbTask.project_status !== "draft")
+          ) {
+            node.project_title = fbTask.project_title;
+          }
+        }
         rawNodes.push(node);
       }
       for (const fb of visibleFallbacks) {
@@ -547,6 +617,8 @@ export class GraphService {
 
     // concept_stats are current operational counters, not historically versioned;
     // as_of nodes show current stats when the concept still exists and defaults (0.5 / 0) if deleted.
+    // Current `tasks` table is also joined as MVP since a task's project rarely changes.
+    const visibility = acl ? await loadCurrentAclVisibility(this.#storage, acl) : undefined;
     const snapshotStatus = jsonExtractText(this.#storage.dialect, "snapshot", "status");
     const draftFilter = excludeDrafts
       ? `AND (snapshot IS NULL OR COALESCE(${snapshotStatus}, 'published') <> 'draft')`
@@ -559,8 +631,13 @@ export class GraphService {
       salience: number | null;
       reads: number | null;
       current_status: ConceptStatus | null;
+      task_concept_id: string | null;
+      project_id: string | null;
+      project_title: string | null;
+      project_status: ConceptStatus | null;
     }>(
-      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version, c.status AS current_status, s.salience, s.reads
+      `SELECT r.concept_id, r.version, r.snapshot, c.version AS current_version, c.status AS current_status, s.salience, s.reads,
+              t.concept_id AS task_concept_id, t.project_id, pc.title AS project_title, pc.status AS project_status
        FROM concept_revisions r
        INNER JOIN (
          SELECT concept_id, MAX(version) AS max_v
@@ -570,6 +647,8 @@ export class GraphService {
        ) latest ON r.concept_id = latest.concept_id AND r.version = latest.max_v
        LEFT JOIN concepts c ON c.id = r.concept_id
        LEFT JOIN concept_stats s ON s.concept_id = r.concept_id
+       LEFT JOIN tasks t ON t.concept_id = r.concept_id
+       LEFT JOIN concepts pc ON pc.id = t.project_id
        WHERE r.snapshot IS NOT NULL
        ORDER BY r.concept_id`,
       [changeId],
@@ -593,6 +672,18 @@ export class GraphService {
         reads: row.reads ?? 0,
       };
       if (meta.title !== undefined) node.title = meta.title;
+      if (row.task_concept_id !== null) {
+        node.kind = "task";
+        node.project_id = row.project_id ?? null;
+        if (
+          row.project_id !== null &&
+          row.project_title !== null &&
+          (!visibility || visibility.canReadId(row.project_id)) &&
+          (!excludeDrafts || row.project_status !== "draft")
+        ) {
+          node.project_title = row.project_title;
+        }
+      }
       rawNodes.push(node);
 
       if (

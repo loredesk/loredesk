@@ -1,4 +1,5 @@
 import Graph from "graphology";
+import { type GraphColorBy, isTaskNode, projectKeyOfNode } from "./graph-filter-tree.js";
 import type {
   AclAccess,
   GraphAgentViewOutput,
@@ -25,6 +26,8 @@ export interface SigmaNodeAttributes {
   zIndex: number;
   conceptId: string;
   folder: string;
+  clusterKey?: string;
+  isTask?: boolean;
   conceptType: string;
   salience: number;
   reads: number;
@@ -712,6 +715,10 @@ export const FOLDER_PALETTE: readonly string[] = [
   "#c2398f", // magenta
   "#2f7be5", // blue
   "#b08918", // ochre
+  "#0f8b8d", // teal
+  "#8a5cd6", // violet
+  "#a0522d", // sienna
+  "#4d7c0f", // olive
 ];
 
 export const FOLDER_PALETTE_DARK: readonly string[] = [
@@ -721,9 +728,13 @@ export const FOLDER_PALETTE_DARK: readonly string[] = [
   "#e879a8", // runbooks — soft orchid-rose
   "#56b4f9", // specs — clear sky-azure
   "#eab354", // tasks — warm champagne-gold
+  "#2dd4bf", // teal
+  "#b794f6", // violet
+  "#e0a37a", // sienna
+  "#a3c76a", // olive
 ];
 
-const ROOT_FOLDER_COLOR = "#64748b";
+export const ROOT_FOLDER_COLOR = "#64748b";
 export const ROOT_FOLDER_COLOR_DARK = "#8b90a6";
 const GOLDEN_ANGLE_DEG = 137.50776405003785;
 const GOLDEN_ANGLE_RAD = Math.PI * (3 - Math.sqrt(5));
@@ -790,7 +801,7 @@ function hashUnit(key: string, salt: string): number {
 
 /**
  * Assigns distinct, deterministic hex colors to every folder in `folders` by sorted index
- * across the 6-color palette, falling back to golden-angle HSL beyond 6 folders.
+ * across the 10-color palette, falling back to golden-angle HSL beyond 10 folders.
  */
 export function buildFolderColorMap(
   folders: readonly string[],
@@ -802,6 +813,59 @@ export function buildFolderColorMap(
     map.set(folder, paletteColorAt(idx, isDark));
   });
   return map;
+}
+
+/**
+ * Assigns deterministic colors to projects by sorted project id, cycling over the 10-color palette
+ * (never HSL golden-angle neons). `""` maps to the neutral slate color.
+ */
+export function buildProjectColorMap(
+  projectIds: readonly string[],
+  isDark = false,
+): Map<string, string> {
+  const neutral = isDark ? ROOT_FOLDER_COLOR_DARK : ROOT_FOLDER_COLOR;
+  const palette = isDark ? FOLDER_PALETTE_DARK : FOLDER_PALETTE;
+  const map = new Map<string, string>([["", neutral]]);
+  const sorted = [...new Set(projectIds.filter((id) => id !== ""))].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  sorted.forEach((projectId, idx) => {
+    map.set(projectId, palette[idx % palette.length] ?? neutral);
+  });
+  return map;
+}
+
+/**
+ * Returns the spatial cluster key for a graph node:
+ * - task with `project_id` -> `node.project_id`
+ * - task without `project_id` -> `"tasks#none"`
+ * - concept under `projects/<slug>` or `projects/<slug>/...` -> `"projects/<slug>"`
+ * - otherwise -> `node.folder`
+ */
+export function clusterKeyOf(node: GraphNode): string {
+  if (isTaskNode(node)) {
+    const pid = node.project_id?.trim();
+    return pid ? pid : "tasks#none";
+  }
+  const projectKey = projectKeyOfNode(node);
+  if (projectKey !== null) return projectKey;
+  return node.folder;
+}
+
+/** Returns the color lookup key for a node under the selected `colorBy` mode. */
+export function colorKeyOf(node: GraphNode, colorBy: GraphColorBy): string {
+  if (colorBy === "folder") return node.folder;
+  return projectKeyOfNode(node) ?? "";
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m?.[1]) return hex;
+  const int = Number.parseInt(m[1], 16);
+  const r = (int >> 16) & 255;
+  const g = (int >> 8) & 255;
+  const b = int & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 /**
@@ -1164,6 +1228,10 @@ export interface BuildExploreOptions {
   stableFolders?: readonly string[];
   /** Dark theme flag for harmonious folder and edge colors on dark canvas. */
   isDark?: boolean;
+  /** Color assignment mode: `"project"` (project-consistent colors) or `"folder"` (top-level folder). */
+  colorBy?: GraphColorBy;
+  /** Full list of distinct project ids across the desk so project colors and cluster slots stay stable. */
+  projectIds?: readonly string[];
 }
 
 interface PlacedNode {
@@ -1238,13 +1306,14 @@ export function buildExploreGraph(
     .filter((n) => {
       if (options.hideOrphans && n.orphan) return false;
       if (options.hideDrafts && n.status === "draft") return false;
-      if (options.hideTasks && (n.folder === "tasks" || n.id.startsWith("tasks/"))) return false;
+      if (options.hideTasks && isTaskNode(n)) return false;
       return true;
     })
     .slice()
     .sort((a, b) => a.id.localeCompare(b.id));
 
   const sizeBy = options.sizeBy ?? "salience";
+  const colorBy: GraphColorBy = options.colorBy ?? "folder";
   let maxReads = 1;
   let maxDegree = 1;
   if (sizeBy === "reads" || sizeBy === "degree") {
@@ -1254,19 +1323,43 @@ export function buildExploreGraph(
     }
   }
 
-  const folderList = [
-    ...new Set(
-      options.stableFolders && options.stableFolders.length > 0
-        ? options.stableFolders
-        : data.folders,
-    ),
-  ].sort();
+  const hasClusteredProjectsOrTasks = nodes.some((n) => clusterKeyOf(n) !== n.folder);
+  const hasTasks = nodes.some((n) => isTaskNode(n));
+
+  const clusterList = hasClusteredProjectsOrTasks
+    ? [
+        ...new Set([
+          ...nodes.map((n) => clusterKeyOf(n)),
+          ...(options.projectIds ?? []),
+          ...(options.stableFolders ?? []).filter((f) => f !== "projects" && f !== "tasks"),
+        ]),
+      ].sort((a, b) => a.localeCompare(b))
+    : [
+        ...new Set(
+          options.stableFolders && options.stableFolders.length > 0
+            ? options.stableFolders
+            : data.folders,
+        ),
+      ].sort();
 
   const isDark = Boolean(options.isDark);
-  const folderColors = buildFolderColorMap(
-    [...folderList, ...data.folders, ...nodes.map((node) => node.folder)],
-    isDark,
-  );
+  const neutralColor = isDark ? ROOT_FOLDER_COLOR_DARK : ROOT_FOLDER_COLOR;
+  const folderList = [
+    ...new Set([
+      ...(options.stableFolders ?? []),
+      ...data.folders,
+      ...nodes.map((node) => node.folder),
+    ]),
+  ].sort();
+  const folderColors = buildFolderColorMap(folderList, isDark);
+
+  const allProjectIds = [
+    ...new Set([
+      ...(options.projectIds ?? []),
+      ...nodes.map((n) => projectKeyOfNode(n)).filter((pid): pid is string => pid !== null),
+    ]),
+  ].sort((a, b) => a.localeCompare(b));
+  const projectColors = buildProjectColorMap(allProjectIds, isDark);
 
   const metricValue = (n: GraphNode): number => {
     if (sizeBy === "reads") return n.reads;
@@ -1280,84 +1373,93 @@ export function buildExploreGraph(
     b.reads - a.reads ||
     b.salience - a.salience ||
     a.id.localeCompare(b.id);
+  const compareHubCandidate = (a: GraphNode, b: GraphNode): number =>
+    Number(isTaskNode(a)) - Number(isTaskNode(b)) || compareImportance(a, b);
 
-  // Pick the most important node in each top-level folder as its cluster hub
-  const nodesByFolder = new Map<string, GraphNode[]>();
+  // Pick the most important node in each cluster as its hub, preferring concepts over tasks.
+  const nodesByCluster = new Map<string, GraphNode[]>();
   for (const node of nodes) {
-    let list = nodesByFolder.get(node.folder);
+    const ck = clusterKeyOf(node);
+    let list = nodesByCluster.get(ck);
     if (!list) {
       list = [];
-      nodesByFolder.set(node.folder, list);
+      nodesByCluster.set(ck, list);
     }
     list.push(node);
   }
-  const hubByFolder = new Map<string, string>();
+  const hubByCluster = new Map<string, string>();
   const hubNodes: GraphNode[] = [];
-  for (const [folder, folderNodes] of nodesByFolder) {
-    folderNodes.sort(compareImportance);
-    const hub = folderNodes[0];
+  for (const [cluster, clusterNodes] of nodesByCluster) {
+    clusterNodes.sort(compareHubCandidate);
+    const hub = clusterNodes[0];
     if (hub) {
-      hubByFolder.set(folder, hub.id);
-      hubNodes.push(hub);
+      hubByCluster.set(cluster, hub.id);
+      if (!isTaskNode(hub)) {
+        hubNodes.push(hub);
+      }
     }
   }
   hubNodes.sort(compareImportance);
 
-  // Label each cluster hub by default; when maxLabels is explicitly supplied (e.g. single-folder view),
-  // fill remaining slots by importance up to maxLabels.
+  // Label each concept cluster hub by default; tasks never receive default labels (hover/selected still works).
   const hubCap = options.maxLabels ?? 24;
   const labeledIds = new Set<string>(hubNodes.slice(0, hubCap).map((n) => n.id));
   if (options.maxLabels !== undefined && labeledIds.size < options.maxLabels) {
     for (const node of nodes.slice().sort(compareImportance)) {
       if (labeledIds.size >= options.maxLabels) break;
+      if (isTaskNode(node)) continue;
       labeledIds.add(node.id);
     }
   }
 
-  const folderCount = Math.max(1, folderList.length);
-  const avgPerFolder = Math.max(1, data.total_nodes / folderCount);
+  const clusterCount = Math.max(1, clusterList.length);
+  const avgPerCluster = Math.max(1, data.total_nodes / clusterCount);
   const runClusterForce = nodes.length <= 400 && data.total_nodes <= 400;
 
-  // When a desk has >= 5 folders including a central "company" folder, place "company" at the
-  // hub (0, 0) and distribute the remaining folders on an outer circle; deterministic across replay.
-  const centerFolder = folderCount >= 5 && folderList.includes("company") ? "company" : null;
-  const outerFolders = centerFolder ? folderList.filter((f) => f !== centerFolder) : folderList;
-  const outerCount = outerFolders.length;
+  // When a desk has >= 5 clusters including a central "company" cluster, place "company" at the
+  // hub (0, 0) and distribute the remaining clusters on an outer circle; deterministic across replay.
+  const centerCluster = clusterCount >= 5 && clusterList.includes("company") ? "company" : null;
+  const outerClusters = centerCluster
+    ? clusterList.filter((c) => c !== centerCluster)
+    : clusterList;
+  const outerCount = outerClusters.length;
 
   const clusterSpread = runClusterForce
-    ? 44 + Math.sqrt(avgPerFolder) * 10
-    : 44 + Math.sqrt(avgPerFolder) * 7.5;
+    ? 44 + Math.sqrt(avgPerCluster) * 10
+    : 44 + Math.sqrt(avgPerCluster) * 7.5;
   const baseRingRadius = runClusterForce
     ? Math.max(245, Math.min(340, 210 + outerCount * 14))
     : 220 + Math.sqrt(Math.max(10, data.total_nodes)) * 6.5;
-  const minChordRing = outerCount <= 1 ? 0 : (clusterSpread * 2.4) / Math.sin(Math.PI / outerCount);
-  const centerClearance = centerFolder ? clusterSpread * 2.65 : 0;
+  const chordSpreadMult = hasTasks ? 3.2 : 2.4;
+  const minChordRing =
+    outerCount <= 1 ? 0 : (clusterSpread * chordSpreadMult) / Math.sin(Math.PI / outerCount);
+  const centerClearance = centerCluster ? clusterSpread * (hasTasks ? 3.2 : 2.65) : 0;
   const ringRadius = outerCount === 0 ? 0 : Math.max(baseRingRadius, minChordRing, centerClearance);
 
   const clusterCenters = new Map<string, { x: number; y: number }>();
-  if (centerFolder !== null) {
-    clusterCenters.set(centerFolder, { x: 0, y: 0 });
+  if (centerCluster !== null) {
+    clusterCenters.set(centerCluster, { x: 0, y: 0 });
   }
-  outerFolders.forEach((folder, idx) => {
+  outerClusters.forEach((cluster, idx) => {
     // Rotate by half a sector when outerCount is divisible by 4 so no outer cluster sits on the
     // exact horizontal midline of the center hub (prevents horizontal label collisions across midline).
     const halfStep = outerCount >= 4 && outerCount % 4 === 0 ? Math.PI / outerCount : 0;
     const angle = (2 * Math.PI * idx) / Math.max(1, outerCount) - Math.PI / 2 + halfStep;
-    clusterCenters.set(folder, {
+    clusterCenters.set(cluster, {
       x: Math.cos(angle) * ringRadius * 0.94,
       y: Math.sin(angle) * ringRadius * 1.04,
     });
   });
 
-  const getClusterCenter = (folder: string): { x: number; y: number } => {
-    let center = clusterCenters.get(folder);
+  const getClusterCenter = (cluster: string): { x: number; y: number } => {
+    let center = clusterCenters.get(cluster);
     if (!center) {
-      const fallbackAngle = hashUnit(folder, "fa") * Math.PI * 2;
+      const fallbackAngle = hashUnit(cluster, "fa") * Math.PI * 2;
       center = {
         x: Math.cos(fallbackAngle) * ringRadius,
         y: Math.sin(fallbackAngle) * ringRadius,
       };
-      clusterCenters.set(folder, center);
+      clusterCenters.set(cluster, center);
     }
     return center;
   };
@@ -1372,20 +1474,28 @@ export function buildExploreGraph(
     const base = computeNodeSize(metricSalience, sizeBy === "salience" ? node.degree : 0, {
       totalNodes: nodes.length,
     });
-    if (!runClusterForce) return base;
-    if (node.orphan) return Math.max(4.0, Math.min(5.2, base * 0.56));
-    if (hubByFolder.get(node.folder) === node.id) return Math.max(8.5, Math.min(12.5, base * 0.92));
-    return Math.max(4.8, Math.min(8.0, base * 0.68));
+    const conceptSize = !runClusterForce
+      ? base
+      : node.orphan
+        ? Math.max(4.0, Math.min(5.2, base * 0.56))
+        : hubByCluster.get(clusterKeyOf(node)) === node.id
+          ? Math.max(8.5, Math.min(12.5, base * 0.92))
+          : Math.max(4.8, Math.min(8.0, base * 0.68));
+    if (isTaskNode(node)) {
+      return Math.min(4, Math.max(2.2, conceptSize * 0.6));
+    }
+    return conceptSize;
   };
 
   const positions = new Map<string, { x: number; y: number; size: number }>();
 
   if (runClusterForce) {
-    // Deterministic seeded positions per folder cluster, followed by cluster-gravity force layout
+    // Deterministic seeded positions per cluster, followed by cluster-gravity force layout
     const simNodes: Array<{
       id: string;
-      folder: string;
+      cluster: string;
       isHub: boolean;
+      isTask: boolean;
       orphan: boolean;
       size: number;
       cx: number;
@@ -1394,28 +1504,46 @@ export function buildExploreGraph(
       y: number;
       vx: number;
       vy: number;
-      orphanRadius: number;
+      ringTarget: number;
       maxClusterR: number;
     }> = [];
     const indexById = new Map<string, number>();
 
-    for (const [folder, folderNodes] of [...nodesByFolder.entries()].sort((a, b) =>
+    for (const [cluster, clusterNodes] of [...nodesByCluster.entries()].sort((a, b) =>
       a[0].localeCompare(b[0]),
     )) {
-      const center = getClusterCenter(folder);
-      const hubId = hubByFolder.get(folder);
-      const connectedNonHub = folderNodes.filter((n) => n.id !== hubId && !n.orphan);
-      const orphanList = folderNodes.filter((n) => n.id !== hubId && n.orphan);
+      const center = getClusterCenter(cluster);
+      const hubId = hubByCluster.get(cluster);
+      const connectedNonHub = clusterNodes.filter(
+        (n) => n.id !== hubId && !isTaskNode(n) && !n.orphan,
+      );
+      const orphanList = clusterNodes.filter((n) => n.id !== hubId && !isTaskNode(n) && n.orphan);
+      const taskList = clusterNodes.filter((n) => n.id !== hubId && isTaskNode(n));
       const innerR = Math.max(38, 28 + Math.sqrt(Math.max(1, connectedNonHub.length)) * 11);
       const orphanR = innerR + 30 + Math.sqrt(Math.max(1, orphanList.length)) * 8;
-      const maxClusterR = Math.max(70, Math.min(126, 42 + Math.sqrt(folderNodes.length) * 19));
+      // Place tasks on an outer ring (~1.4x concept ring radius) so concepts remain unobstructed.
+      const taskR =
+        Math.max(innerR * 1.4, innerR + 22) + Math.sqrt(Math.max(0, taskList.length)) * 5;
+      const baseMaxClusterR = Math.max(70, Math.min(126, 42 + Math.sqrt(clusterNodes.length) * 19));
+      const taskMaxClusterR = Math.max(baseMaxClusterR, taskR + 26);
 
-      for (const node of folderNodes) {
+      for (const node of clusterNodes) {
         const isHub = node.id === hubId;
+        const task = isTaskNode(node);
         const size = nodeSizeOf(node);
         let x = center.x;
         let y = center.y;
-        if (!isHub && !node.orphan) {
+        let ringTarget = orphanR;
+        if (!isHub && task) {
+          const k = taskList.indexOf(node);
+          const count = taskList.length;
+          const seedOffset = hashUnit(node.id, "ta") * 0.25;
+          const ang = (2 * Math.PI * k) / Math.max(1, count) + seedOffset;
+          const jitterR = taskR * (0.92 + hashUnit(node.id, "tr") * 0.16);
+          x = center.x + Math.cos(ang) * jitterR;
+          y = center.y + Math.sin(ang) * jitterR;
+          ringTarget = jitterR;
+        } else if (!isHub && !node.orphan) {
           const k = connectedNonHub.indexOf(node);
           const count = connectedNonHub.length;
           // Fan connected satellites symmetrically across the upper arc (+y is up in Sigma)
@@ -1435,8 +1563,9 @@ export function buildExploreGraph(
         indexById.set(node.id, simNodes.length);
         simNodes.push({
           id: node.id,
-          folder,
+          cluster,
           isHub,
+          isTask: task,
           orphan: node.orphan,
           size,
           cx: center.x,
@@ -1445,13 +1574,13 @@ export function buildExploreGraph(
           y,
           vx: 0,
           vy: 0,
-          orphanRadius: orphanR,
-          maxClusterR,
+          ringTarget,
+          maxClusterR: task ? taskMaxClusterR : baseMaxClusterR,
         });
       }
     }
 
-    const simEdges: Array<{ a: number; b: number; weight: number; sameFolder: boolean }> = [];
+    const simEdges: Array<{ a: number; b: number; weight: number; sameCluster: boolean }> = [];
     const seenEdgePairs = new Set<string>();
     for (const edge of data.edges) {
       const a = indexById.get(edge.source);
@@ -1467,34 +1596,33 @@ export function buildExploreGraph(
         a,
         b,
         weight: clamp01(edge.weight),
-        sameFolder: na.folder === nb.folder,
+        sameCluster: na.cluster === nb.cluster,
       });
     }
 
-    const hubIndexByFolder = new Map<string, number>();
+    const hubIndexByCluster = new Map<string, number>();
     simNodes.forEach((sn, idx) => {
-      if (sn.isHub) hubIndexByFolder.set(sn.folder, idx);
+      if (sn.isHub) hubIndexByCluster.set(sn.cluster, idx);
     });
 
     const ITERATIONS = 90;
     for (let iter = 0; iter < ITERATIONS; iter++) {
       const cooling = 1 - (iter / ITERATIONS) * 0.65;
 
-      // 1. Cluster gravity (strong anchor for hubs; tight orbit for cluster members)
+      // 1. Cluster gravity (strong anchor for hubs; tight orbit for concepts; outer ring for tasks/orphans)
       for (const n of simNodes) {
         if (n.isHub) {
           n.vx += (n.cx - n.x) * 0.3;
           n.vy += (n.cy - n.y) * 0.3;
-        } else if (n.orphan) {
+        } else if (n.isTask || n.orphan) {
           const dx = n.x - n.cx;
           const dy = n.y - n.cy;
           const d = Math.hypot(dx, dy) || 1;
-          const target = n.orphanRadius;
-          const pull = (target - d) * 0.065;
+          const pull = (n.ringTarget - d) * 0.065;
           n.vx += (dx / d) * pull;
           n.vy += (dy / d) * pull;
         } else {
-          const hubIdx = hubIndexByFolder.get(n.folder);
+          const hubIdx = hubIndexByCluster.get(n.cluster);
           const hub = hubIdx !== undefined ? simNodes[hubIdx] : undefined;
           const tx = hub ? hub.x : n.cx;
           const ty = hub ? hub.y : n.cy;
@@ -1503,7 +1631,7 @@ export function buildExploreGraph(
         }
       }
 
-      // 2. Edge springs: strong intra-folder attraction, gentle cross-folder pull
+      // 2. Edge springs: strong intra-cluster attraction, gentle cross-cluster pull
       for (const e of simEdges) {
         const a = simNodes[e.a];
         const b = simNodes[e.b];
@@ -1511,7 +1639,7 @@ export function buildExploreGraph(
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.hypot(dx, dy) || 0.01;
-        if (e.sameFolder) {
+        if (e.sameCluster) {
           const rest = (a.size + b.size) * 2.1 + 18;
           const f = (dist - rest) * 0.085 * (0.65 + e.weight * 0.35);
           const fx = (dx / dist) * f;
@@ -1547,17 +1675,22 @@ export function buildExploreGraph(
             dy = Math.sin(ang) * 0.5;
             dist = 0.5;
           }
-          const sameFolder = a.folder === b.folder;
-          const minDist = sameFolder ? (a.size + b.size) * 2.2 + 22 : (a.size + b.size) * 2.5 + 40;
+          const sameCluster = a.cluster === b.cluster;
+          const bothTasks = a.isTask && b.isTask;
+          const minDist = sameCluster
+            ? bothTasks
+              ? (a.size + b.size) * 1.8 + 8
+              : (a.size + b.size) * 2.2 + 22
+            : (a.size + b.size) * 2.5 + 40;
           if (dist < minDist) {
-            const push = (minDist - dist) * (sameFolder ? 0.34 : 0.42);
+            const push = (minDist - dist) * (sameCluster ? 0.34 : 0.42);
             const fx = (dx / dist) * push;
             const fy = (dy / dist) * push;
             a.vx -= fx * (a.isHub ? 0.25 : 0.55);
             a.vy -= fy * (a.isHub ? 0.25 : 0.55);
             b.vx += fx * (b.isHub ? 0.25 : 0.55);
             b.vy += fy * (b.isHub ? 0.25 : 0.55);
-          } else if (sameFolder && dist < minDist * 1.75) {
+          } else if (sameCluster && dist < minDist * 1.75) {
             const rep = ((minDist * minDist) / (dist * dist)) * 0.45;
             const fx = (dx / dist) * rep;
             const fy = (dy / dist) * rep;
@@ -1612,8 +1745,13 @@ export function buildExploreGraph(
             dy = 0;
             dist = 1;
           }
-          const req =
-            a.folder === b.folder ? (a.size + b.size) * 2.1 + 18 : (a.size + b.size) * 2.4 + 32;
+          const sameCluster = a.cluster === b.cluster;
+          const bothTasks = a.isTask && b.isTask;
+          const req = sameCluster
+            ? bothTasks
+              ? (a.size + b.size) * 1.6 + 6
+              : (a.size + b.size) * 2.1 + 18
+            : (a.size + b.size) * 2.4 + 32;
           if (dist < req) {
             const overlap = (req - dist) * 0.52;
             const ux = dx / dist;
@@ -1636,21 +1774,26 @@ export function buildExploreGraph(
     }
   } else {
     // Fast O(N) spatial-grid cluster layout for large desks (> 400 nodes) and replay stability
-    const minGap = Math.max(8, Math.min(34, (clusterSpread * 1.35) / Math.sqrt(avgPerFolder)));
+    const minGap = Math.max(8, Math.min(34, (clusterSpread * 1.35) / Math.sqrt(avgPerCluster)));
     const sizeMultiplier = data.total_nodes > 500 ? 1.0 : 1.75;
     const grid = new SpatialGrid(Math.max(minGap, 44));
 
     for (const node of nodes) {
-      const center = getClusterCenter(node.folder);
+      const ck = clusterKeyOf(node);
+      const center = getClusterCenter(ck);
       const size = nodeSizeOf(node);
+      const task = isTaskNode(node);
       const angle = hashUnit(node.id, "ang") * Math.PI * 2;
       const rawR = Math.sqrt(hashUnit(node.id, "rad"));
-      const radialFactor = node.orphan
-        ? 0.72 + rawR * 0.42
-        : Math.max(
-            0.16,
-            (rawR * (1 - clamp01(node.salience) * 0.25)) / (1 + Math.log1p(node.degree) * 0.18),
-          );
+      // Place tasks on an outer ring (~1.4x concept ring radius) around their cluster's concepts.
+      const radialFactor = task
+        ? 0.95 + rawR * 0.55
+        : node.orphan
+          ? 0.72 + rawR * 0.42
+          : Math.max(
+              0.16,
+              (rawR * (1 - clamp01(node.salience) * 0.25)) / (1 + Math.log1p(node.degree) * 0.18),
+            );
       const r = radialFactor * clusterSpread;
 
       const seedX = center.x + Math.cos(angle) * r;
@@ -1658,15 +1801,16 @@ export function buildExploreGraph(
 
       let x = seedX;
       let y = seedY;
-      if (grid.collides(x, y, size, minGap, sizeMultiplier)) {
+      const nodeGap = task ? Math.min(minGap, size * 2.2) : minGap;
+      if (grid.collides(x, y, size, nodeGap, sizeMultiplier)) {
         const baseTheta = hashUnit(node.id, "sep") * Math.PI * 2;
-        const stepRadius = Math.max(minGap * 0.65, size * 1.4);
+        const stepRadius = Math.max(nodeGap * 0.65, size * 1.4);
         for (let attempt = 1; attempt <= 64; attempt++) {
           const theta = baseTheta + attempt * GOLDEN_ANGLE_RAD;
           const dist = stepRadius * Math.sqrt(attempt);
           const cx = seedX + Math.cos(theta) * dist;
           const cy = seedY + Math.sin(theta) * dist;
-          if (!grid.collides(cx, cy, size, minGap, sizeMultiplier)) {
+          if (!grid.collides(cx, cy, size, nodeGap, sizeMultiplier)) {
             x = cx;
             y = cy;
             break;
@@ -1682,7 +1826,15 @@ export function buildExploreGraph(
 
   for (const node of nodes) {
     const pos = positions.get(node.id) ?? { x: 0, y: 0, size: nodeSizeOf(node) };
-    const isHub = hubByFolder.get(node.folder) === node.id;
+    const cluster = clusterKeyOf(node);
+    const isHub = hubByCluster.get(cluster) === node.id;
+    const task = isTaskNode(node);
+    const cKey = colorKeyOf(node, colorBy);
+    const baseColor =
+      colorBy === "project"
+        ? (projectColors.get(cKey) ?? neutralColor)
+        : (folderColors.get(cKey) ?? folderColor(cKey, undefined, isDark));
+    const color = task ? hexToRgba(baseColor, 0.72) : baseColor;
     graph.addNode(node.id, {
       label: node.id,
       ...(node.title ? { title: node.title } : {}),
@@ -1697,11 +1849,13 @@ export function buildExploreGraph(
       x: pos.x,
       y: pos.y,
       size: pos.size,
-      color: folderColors.get(node.folder) ?? folderColor(node.folder, undefined, isDark),
+      color,
       shape: node.orphan ? "orphan" : "circle",
-      zIndex: node.orphan ? 0 : isHub ? 8 : 1 + Math.min(5, node.degree),
+      zIndex: task ? 0 : node.orphan ? 0 : isHub ? 8 : 1 + Math.min(5, node.degree),
       conceptId: node.id,
       folder: node.folder,
+      clusterKey: cluster,
+      isTask: task,
       conceptType: node.type,
       salience: node.salience,
       reads: node.reads,
@@ -1714,9 +1868,13 @@ export function buildExploreGraph(
   for (const edge of data.edges) {
     if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
     if (graph.hasEdge(edge.source, edge.target)) continue;
-    const srcFolder = graph.getNodeAttribute(edge.source, "folder");
-    const dstFolder = graph.getNodeAttribute(edge.target, "folder");
-    const crossFolder = srcFolder !== dstFolder;
+    const srcCluster =
+      graph.getNodeAttribute(edge.source, "clusterKey") ??
+      graph.getNodeAttribute(edge.source, "folder");
+    const dstCluster =
+      graph.getNodeAttribute(edge.target, "clusterKey") ??
+      graph.getNodeAttribute(edge.target, "folder");
+    const crossFolder = srcCluster !== dstCluster;
     const baseEdgeSize = computeEdgeSize(edge.weight, nodes.length);
     const attrs: SigmaEdgeAttributes = {
       size: crossFolder ? Math.max(0.5, baseEdgeSize * 0.42) : Math.max(0.8, baseEdgeSize * 0.65),

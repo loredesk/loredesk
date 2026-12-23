@@ -1,5 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAclView } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
+import { GraphOutputSchema } from "../contracts/rest.js";
 import { createDesk, type Desk } from "../desk.js";
 import { openDatabase } from "../storage/open.js";
 import { isSalienceReady, SALIENCE_READY_MIN_SLEEPS } from "./graph-service.js";
@@ -607,5 +609,200 @@ describe("GraphService and read-only list queries", () => {
 
     await insertSleepWithMeta(0.2, 0.9);
     expect(await isSalienceReady(storage)).toBe(true);
+  });
+
+  it("populates kind, project_id, and project_title on task nodes and omits them on regular concepts", async () => {
+    const { desk } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.changes.write("human:patryk", {
+      id: "company/overview",
+      type: "Concept",
+      title: "Overview",
+      body: "Company overview.",
+    });
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "om-data-plane",
+      title: "OM Data Plane",
+      goal: "Build data plane",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    const taskWithProject = await desk.tasks.taskCreate("human:patryk", {
+      title: "Provision Kafka",
+      body: "Set up brokers.",
+      project: "projects/om-data-plane",
+      priority: 1,
+    });
+    const taskWithoutProject = await desk.tasks.taskCreate("human:patryk", {
+      title: "Standalone chore",
+      body: "No project attached.",
+      priority: 2,
+    });
+
+    const graph = await desk.graph.getGraph();
+    expect(() => GraphOutputSchema.parse(graph)).not.toThrow();
+
+    const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+
+    // Regular concept omits kind, project_id, project_title
+    const regular = byId.get("company/overview");
+    expect(regular).toBeDefined();
+    expect("kind" in (regular ?? {})).toBe(false);
+    expect("project_id" in (regular ?? {})).toBe(false);
+    expect("project_title" in (regular ?? {})).toBe(false);
+
+    // Project concept itself is a regular concept, not a task
+    const projNode = byId.get("projects/om-data-plane");
+    expect(projNode).toBeDefined();
+    expect("kind" in (projNode ?? {})).toBe(false);
+    expect("project_id" in (projNode ?? {})).toBe(false);
+
+    // Task with project returns kind: "task", project_id, project_title
+    expect(byId.get(taskWithProject.id)).toMatchObject({
+      kind: "task",
+      project_id: "projects/om-data-plane",
+      project_title: "OM Data Plane",
+    });
+
+    // Task without project returns kind: "task", project_id: null, and omits project_title
+    const orphanTask = byId.get(taskWithoutProject.id);
+    expect(orphanTask).toMatchObject({
+      kind: "task",
+      project_id: null,
+    });
+    expect("project_title" in (orphanTask ?? {})).toBe(false);
+  });
+
+  it("loads all concepts and task metadata in a single SQL query (no N+1 per task)", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "alpha",
+      title: "Alpha Project",
+      goal: "Alpha",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    for (let i = 0; i < 15; i++) {
+      await desk.tasks.taskCreate("human:patryk", {
+        title: `Task ${i}`,
+        body: `Body ${i}`,
+        ...(i % 3 !== 0 ? { project: "projects/alpha" } : {}),
+        priority: 2,
+      });
+    }
+
+    const spy = vi.spyOn(storage, "all");
+    const graph = await desk.graph.getGraph();
+    expect(graph.nodes.filter((n) => n.kind === "task")).toHaveLength(15);
+
+    const conceptQueries = spy.mock.calls.filter(([sql]) => sql.includes("FROM concepts c"));
+    const taskQueries = spy.mock.calls.filter(
+      ([sql]) => sql.includes("FROM tasks") || sql.includes("JOIN tasks"),
+    );
+    expect(conceptQueries).toHaveLength(1);
+    expect(taskQueries).toHaveLength(1);
+    spy.mockRestore();
+  });
+
+  it("enforces ACL visibility for project_title on task nodes (including as_of)", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "public-proj",
+      title: "Public Project",
+      goal: "Public",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "secret-proj",
+      title: "Top Secret Project Title",
+      goal: "Secret",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+
+    const publicTask = await desk.tasks.taskCreate("human:patryk", {
+      title: "Public task",
+      body: "Visible.",
+      project: "projects/public-proj",
+    });
+    // Create a task initially without a project (c-N), then link it in `tasks` to secret-proj
+    // to verify as_of omits project_title when the actor can read the historical task but NOT its project.
+    const movedTask = await desk.tasks.taskCreate("human:patryk", {
+      title: "Moved task",
+      body: "Initially unprojected.",
+    });
+    const changesBeforeMove = await desk.changes.listChanges({ limit: 1 });
+    const asOfBeforeMove = changesBeforeMove[0]?.id as string;
+
+    await storage.run("UPDATE tasks SET project_id = ? WHERE concept_id = ?", [
+      "projects/secret-proj",
+      movedTask.id,
+    ]);
+
+    const acl = createAclView("agent:limited", [
+      { actor: "agent:limited", prefix: "projects/secret-proj", access: "none" },
+    ]);
+
+    // Live graph: D3 hides tasks in projects/secret-proj; public task keeps project_title
+    const liveGraph = await desk.graph.getGraph({}, { acl });
+    const liveById = new Map(liveGraph.nodes.map((n) => [n.id, n]));
+    expect(liveById.get(publicTask.id)).toMatchObject({
+      kind: "task",
+      project_id: "projects/public-proj",
+      project_title: "Public Project",
+    });
+    expect(liveById.has("projects/secret-proj")).toBe(false);
+    expect(liveById.has(movedTask.id)).toBe(false);
+
+    // Historical as_of: actor can read movedTask (snapshot had no project), but cannot read projects/secret-proj
+    // -> kind and project_id are present, while project_title is strictly omitted.
+    const historicalGraph = await desk.graph.getGraph({ as_of: asOfBeforeMove }, { acl });
+    const histById = new Map(historicalGraph.nodes.map((n) => [n.id, n]));
+    const histMoved = histById.get(movedTask.id);
+    expect(histMoved).toMatchObject({
+      kind: "task",
+      project_id: "projects/secret-proj",
+    });
+    expect("project_title" in (histMoved ?? {})).toBe(false);
+  });
+
+  it("omits project_title when excludeDrafts is true and the project concept is a draft", async () => {
+    const { desk, storage } = await setup("2026-12-16T09:00:00.000Z");
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "stealth",
+      title: "Stealth Draft Project",
+      goal: "Unpublished",
+      owner: "human:patryk",
+      kinds: ["task"],
+    });
+    // Mark project concept as draft while its task remains published
+    await storage.run("UPDATE concepts SET status = 'draft' WHERE id = ?", ["projects/stealth"]);
+
+    const task = await desk.tasks.taskCreate("human:patryk", {
+      title: "Published task under draft project",
+      body: "Work item.",
+      project: "projects/stealth",
+    });
+
+    // Authenticated (excludeDrafts: false) sees project_title
+    const authed = await desk.graph.getGraph();
+    expect(authed.nodes.find((n) => n.id === task.id)).toMatchObject({
+      kind: "task",
+      project_id: "projects/stealth",
+      project_title: "Stealth Draft Project",
+    });
+
+    // excludeDrafts: true omits project_title while keeping task metadata
+    const noDrafts = await desk.graph.getGraph({}, { excludeDrafts: true });
+    const taskNoDrafts = noDrafts.nodes.find((n) => n.id === task.id);
+    expect(taskNoDrafts).toMatchObject({
+      kind: "task",
+      project_id: "projects/stealth",
+    });
+    expect("project_title" in (taskNoDrafts ?? {})).toBe(false);
   });
 });

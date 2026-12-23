@@ -2461,24 +2461,310 @@ form .btn:not(.btn-sm) {
 
 .explore-shell {
   display: grid;
-  grid-template-columns: 224px minmax(0, 1fr) 280px;
+  grid-template-columns: 272px minmax(0, 1fr) 280px;
   flex: 1;
   min-height: 0;
   overflow: hidden;
 }
 
 .explore-shell.no-inspector {
-  grid-template-columns: 224px minmax(0, 1fr) 280px;
+  grid-template-columns: 272px minmax(0, 1fr) 280px;
 }
 
 .explore-sidebar {
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
-  padding: 16px 14px;
-  overflow-y: auto;
+  padding: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  min-height: 0;
+}
+
+.explore-controls-scroll {
+  flex: 0 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.graph-tree-section {
+  flex: 1 1 auto;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.graph-tree-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-sidebar);
+  padding: 12px 14px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.graph-tree-head-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.graph-tree-reset {
+  background: none;
+  border: 0;
+  color: var(--accent-text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 0;
+  cursor: pointer;
+}
+
+.graph-tree-reset:hover {
+  text-decoration: underline;
+}
+
+.graph-tree-truncation {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.graph-tree-filter {
+  width: 100%;
+  height: 30px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface);
+  color: var(--text);
+  padding: 0 8px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+.graph-tree-filter:focus {
+  border-color: var(--accent);
+}
+
+.graph-tree-filter:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.graph-tree {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 6px 10px;
+  margin: 0;
+  list-style: none;
+}
+
+.graph-tree-group {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.graph-tree-item {
+  margin: 0;
+  padding: 0;
+  outline: none;
+}
+
+.graph-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding-right: 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.graph-tree-row:hover {
+  background: var(--bg-hover);
+}
+
+.graph-tree-item:focus-visible > .graph-tree-row {
+  background: var(--bg-hover);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.graph-tree-chev {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 0;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.graph-tree-chev.is-empty {
+  visibility: hidden;
+  cursor: default;
+}
+
+.graph-tree-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.graph-tree-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.graph-tree-dot-task {
+  border-radius: 2px;
+}
+
+.graph-tree-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-body);
+}
+
+.graph-tree-label.is-unchecked {
+  color: var(--text-muted);
+}
+
+.graph-tree-only {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  padding: 0 6px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.graph-tree-only:hover,
+.graph-tree-only.is-active {
+  background: var(--bg-selected);
+  border-color: var(--border-selected);
+}
+
+.graph-tree-row:hover .graph-tree-only,
+.graph-tree-row:focus-within .graph-tree-only,
+.graph-tree-item:focus > .graph-tree-row .graph-tree-only,
+.graph-tree-only.is-active {
+  display: inline-flex;
+}
+
+.graph-tree-count {
+  flex: none;
+  min-width: 24px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.graph-tree-empty {
+  padding: 12px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.graph-color-by-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.graph-color-by-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.graph-color-by-seg {
+  display: inline-flex;
+}
+
+.explore-graph-legend {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  max-width: calc(100% - 170px);
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-muted);
+  pointer-events: auto;
+}
+
+.explore-graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.explore-graph-legend-shape {
+  flex: none;
+  background: var(--text-muted);
+}
+
+.explore-graph-legend-shape.is-concept {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.explore-graph-legend-shape.is-task {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  opacity: 0.72;
 }
 
 .explore-section-title {
@@ -2606,6 +2892,8 @@ form .btn:not(.btn-sm) {
 }
 
 .explore-stats-text {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--text-muted);
   pointer-events: auto;
@@ -4388,9 +4676,17 @@ form .btn:not(.btn-sm) {
   overflow-wrap: anywhere;
 }
 
+@media (max-width: 1199px) {
+  .explore-shell,
+  .explore-shell.no-inspector {
+    grid-template-columns: 224px minmax(0, 1fr) 260px;
+  }
+}
+
 @media (max-width: 1080px) {
-  .explore-shell {
-    grid-template-columns: 200px minmax(0, 1fr);
+  .explore-shell,
+  .explore-shell.no-inspector {
+    grid-template-columns: 220px minmax(0, 1fr);
   }
   .explore-inspector-pane {
     display: none;
@@ -4819,9 +5115,35 @@ form .btn:not(.btn-sm) {
   .explore-sidebar {
     border-right: none;
     border-bottom: 1px solid var(--border);
-    max-height: none;
-    overflow-y: visible;
-    padding: 12px;
+    max-height: 52vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 0;
+  }
+
+  .graph-tree-section {
+    flex: 0 0 auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .graph-tree {
+    flex: 0 0 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .explore-controls-scroll {
+    overflow: visible;
+  }
+
+  .explore-graph-legend {
+    left: 10px;
+    right: 10px;
+    bottom: 52px;
+    max-width: calc(100% - 20px);
+    gap: 6px 8px;
+    font-size: 11px;
   }
 
   .explore-stage {
@@ -11340,15 +11662,17 @@ button.date-chip:hover {
   .graph-mobile-bar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
-    padding: 4px 10px;
+    padding: 8px 12px;
     border-bottom: 1px solid var(--border);
     background: var(--bg-surface);
     flex: 0 0 auto;
   }
 
   .graph-mobile-mode-select {
-    flex: 1 1 auto;
+    flex: 1 1 120px;
+    min-width: 0;
     min-height: 44px;
     font-size: 16px;
   }
@@ -11359,8 +11683,48 @@ button.date-chip:hover {
     white-space: nowrap;
   }
 
+  .graph-mobile-bar .graph-color-by-wrap {
+    flex: 0 0 auto;
+  }
+
+  .graph-mobile-bar .graph-color-by-seg {
+    min-height: 44px;
+  }
+
+  .graph-mobile-bar .graph-color-by-seg .segmented-item {
+    min-height: 42px;
+    font-size: 14px;
+    padding: 0 12px;
+  }
+
   .explore-sidebar-mobile {
     flex: 0 0 auto;
+    max-height: 52vh;
+  }
+
+  .explore-sidebar-mobile .graph-tree-row {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .explore-sidebar-mobile .graph-tree-chev {
+    width: 28px;
+    height: 44px;
+  }
+
+  .explore-sidebar-mobile .graph-tree-checkbox {
+    width: 18px;
+    height: 18px;
+  }
+
+  .explore-sidebar-mobile .graph-tree-only {
+    display: inline-flex;
+    height: 28px;
+  }
+
+  .explore-sidebar-mobile .graph-tree-filter {
+    height: 40px;
+    font-size: 16px;
   }
 
   .explore-sidebar-mobile .folder-check-row,

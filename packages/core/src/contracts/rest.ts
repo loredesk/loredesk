@@ -294,6 +294,9 @@ export const GraphNodeSchema = z.object({
   reads: z.number().int().nonnegative(),
   degree: z.number().int().nonnegative(),
   orphan: z.boolean(),
+  kind: z.literal("task").optional(),
+  project_id: z.string().nullable().optional(),
+  project_title: z.string().optional(),
 });
 
 export const GraphEdgeSchema = z.object({
