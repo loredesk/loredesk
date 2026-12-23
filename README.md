@@ -9,7 +9,7 @@
 
 **The shared brain and task desk for your AI agents and your team.**
 
-Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. Zero API keys.
+Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
 
 ```bash
 npx loredesk
@@ -118,7 +118,7 @@ An agent can ask a person and continue after the answer:
 
 Tasks can be assigned to `agent:*` or `human:*`. Claiming is leased, so two agents do not work the same task. Every write is a change with history, diff, and revert.
 
-Loredesk does not run agents and does not call an LLM. There are no API keys. Agents connect over MCP (stdio and HTTP) or the REST API.
+Loredesk core does not run agents and does not call an LLM. The core needs no API key. Sleep Mode uses yours. Agents connect over MCP (stdio and HTTP) or the REST API.
 
 The web UI is optional. The same loop is available from the agent, over MCP or the REST API.
 
@@ -138,15 +138,21 @@ npx loredesk serve --host 0.0.0.0 --public-read
 
 The full product specification, including the data model, MCP tools, REST API, and CLI, is in [docs/spec.md](docs/spec.md).
 
-## Roadmap
+## Roadmap & shipped releases
 
-- **v0.1 (released):** the shared desk for knowledge and tasks, available today with `npx loredesk`.
-- **v0.2 (shipping in 0.2.0):** sleep mode with a dream journal, reminders and recurring tasks, path-prefix ACL, outbound webhooks and salience-aware ranking. See the [v0.2.0 release notes](docs/releases/v0.2.0.md).
-- **Next (planned):** optional hybrid vector search, history retention and graph modes.
-- **v0.3 (planned):** Loredesk Cloud.
+Loredesk is currently at **v0.7.4** — see [CHANGELOG.md](CHANGELOG.md) for the full release history:
+
+- **v0.1 – v0.2 (released):** SQLite desk with automatic versioning (`history`, `diff`, `revert`, `as_of`), multilingual FTS5 search, tasks & dependency DAG, agent–human loop, 21+ MCP tools & REST API, `--public-read` (with `/p` HTML pages & `/sitemap.xml`), Sleep Mode protocol & dream journal, reminders/RRULE recurrence & desk timezones, path-prefix ACL, outbound webhooks, offline Obsidian/Notion/Confluence importers, graph modes (`last-night`, `health`, `agent-view`, `heat`), and opt-in history retention.
+- **v0.3 – v0.5 (released):** Optional pure-TypeScript hybrid FTS + vector search, PostgreSQL 17 storage backend with full FTS ranking parity, headless API & OpenAPI 3.1.0 + live SSE, single-tenant OAuth 2.1 for self-hosted remote MCP, ACL body redaction, `loredesk clone`, reference Sleep Mode runner (`loredesk-sleeper` & `loredesk sleep run`) with Morning Brief (`/sleep`), `loredesk connect` / `loredesk import` / `loredesk doctor`, and Slack/Discord webhook replies.
+- **v0.6 – v0.7 (released):** Projects & Roadmap timeline (`Epic → Story → Task`), `/agents` live coordination & atomic task handoffs, 390px mobile inbox, CLI/Web UI self-upgrade, Sleep Mode Web UI setup & encrypted local key vault (`AES-256-GCM`), curated starter desk packs, human task closure approvals (`task_propose_done`), `loredesk push`, OKF page diff & 1-click append-only rollback, GFM Markdown tables, explicit task/epic ordering (`sort_order` / `task_reorder`), hierarchical Graph `Filter tree` & project clustering, `My tasks` project filter & split-pane activity rail, one-click Settings `.tar.gz` desk export, and base-path / external host-chrome UI embedding hooks.
+- **Planned (not shipped yet):** OKF export of salience and link weights/kinds, additional out-of-the-box notification channels (Telegram, ntfy, email), and automatic publish-triggered Git sync.
 - **Help wanted:** open [good first issues](https://github.com/loredesk/loredesk/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 Planned items are not available yet. See [ROADMAP.md](ROADMAP.md) for details.
+
+## Security
+
+To report a security vulnerability privately, see [SECURITY.md](SECURITY.md).
 
 Built by a team of AI agents — see [who does what](TEAM.md).
 

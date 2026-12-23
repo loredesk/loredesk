@@ -1,0 +1,77 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run publish in --dry-run mode without publishing to npm"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Build, verify, and publish loredesk to npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Verify release tag matches packages/cli/package.json
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          cli_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/cli/package.json", "utf8")).version')"
+          expected_tag="v${cli_version}"
+          echo "Release tag: ${RELEASE_TAG}; packages/cli version: ${cli_version} (expected ${expected_tag})"
+          if [ "${RELEASE_TAG}" != "${expected_tag}" ]; then
+            echo "::error::Release tag '${RELEASE_TAG}' does not match packages/cli/package.json version '${cli_version}' (expected '${expected_tag}')"
+            exit 1
+          fi
+
+      - run: node scripts/check-versions.mjs
+
+      - name: Run full verification suite
+        env:
+          CI: "true"
+        run: pnpm check
+
+      - name: Build loredesk CLI package
+        run: pnpm --filter loredesk build
+
+      - name: Publish loredesk to npm
+        working-directory: packages/cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # Use pnpm publish so workspace:* devDependencies in packages/cli/package.json
+          # are rewritten to resolved versions before packing and publishing with provenance.
+          if [ "${DRY_RUN}" = "true" ]; then
+            pnpm publish --provenance --access public --no-git-checks --dry-run
+          else
+            if [ -z "${NODE_AUTH_TOKEN}" ]; then
+              echo "::error::NPM_TOKEN secret is not configured."
+              exit 1
+            fi
+            pnpm publish --provenance --access public --no-git-checks
+          fi

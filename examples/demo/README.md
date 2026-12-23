@@ -1,6 +1,6 @@
 # Loredesk Scripted Demo
 
-This folder contains a scripted demo of the core Loredesk handoff loop — **an agent asks a human, the human answers, and the agent finishes its task** — with zero LLM calls and zero API keys required for the automated replay.
+This folder contains a scripted demo of the core Loredesk handoff loop — **an agent asks a human, the human answers, and the agent finishes its task** — offline, with no LLM calls and no API key needed for the automated replay. The core needs no API key. Sleep Mode uses yours.
 
 > **Note:** `docs/demo.gif` in the project README is a separate visual recording. The files here provide repeatable Claude Code session scripts and a deterministic replay script you can run locally.
 

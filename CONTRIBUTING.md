@@ -8,7 +8,8 @@ By contributing, you agree that your contributions are licensed under the [MIT L
 
 - **Report a bug**: open a [bug report](https://github.com/loredesk/loredesk/issues/new?template=bug_report.yml).
 - **Propose a change**: open a [feature request](https://github.com/loredesk/loredesk/issues/new?template=feature_request.yml).
-- **See what is planned**: read the [roadmap](ROADMAP.md), which also lists good first issues.
+- **Report a security vulnerability**: see [SECURITY.md](SECURITY.md) to report privately via GitHub Security Advisories — please do not open a public issue.
+- **See what is shipped and planned**: read the [roadmap](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
 - **Pick up a task**: look for issues labelled [`good first issue`](https://github.com/loredesk/loredesk/labels/good%20first%20issue) or [`help wanted`](https://github.com/loredesk/loredesk/labels/help%20wanted).
 - **Improve the docs**: fixes to `README.md`, `docs/spec.md` or this file are welcome.
 
@@ -32,7 +33,7 @@ pnpm check
 
 | Command | What it does |
 |---|---|
-| `pnpm check` | Everything CI runs: `typecheck`, `lint`, `test`, `check:deps` and `e2e` |
+| `pnpm check` | Everything CI runs: `typecheck`, `lint`, `test`, `check:deps`, `check:docs` and `e2e` |
 | `pnpm typecheck` | TypeScript type checking for the root and all packages |
 | `pnpm lint` | `biome check .` (lint and format check) |
 | `pnpm format` | `biome check --write .` (applies safe fixes and formatting) |
@@ -40,6 +41,7 @@ pnpm check
 | `pnpm test:contracts` | MCP and REST contract tests only |
 | `pnpm e2e` | End-to-end tests: packs the npm tarball and runs the real CLI, MCP and browser UI |
 | `pnpm check:deps` | Fails if any package other than `packages/sleeper` depends on a known AI SDK |
+| `pnpm check:docs` | Fails if `README.md`/`ROADMAP.md` list shipped features as planned or claim "zero API keys" |
 | `pnpm build:ui` | Builds the web UI into `packages/ui/dist` |
 | `pnpm --filter loredesk build` | Builds the `loredesk` npm package into `packages/cli/dist` |
 
@@ -79,4 +81,6 @@ Guidelines:
 
 ## Continuous integration
 
-Every pull request runs the `CI` workflow: `pnpm install --frozen-lockfile` and `pnpm check` on Node 22 and Node 24.
+Every pull request runs the `CI` workflow: `pnpm install --frozen-lockfile` and `pnpm check` on Node 22 and Node 24, PostgreSQL 17 contract tests, `npm pack` smoke tests, headless Playwright Web UI E2E, and security & release hygiene (`check-versions`, `check-docs-sync`, `pnpm audit`, and `gitleaks`).
+
+Publishing a GitHub Release runs `.github/workflows/publish-npm.yml` to verify the release tag, run `pnpm check`, build `packages/cli`, and publish `loredesk` to npm with `--provenance` (also runnable manually via `workflow_dispatch` with `dry_run: true` by default).
