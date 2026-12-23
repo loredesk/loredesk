@@ -1,70 +1,76 @@
 # Roadmap
 
-This page summarizes where Loredesk is and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
+This page summarizes what has shipped in Loredesk through **v0.7.4** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
 
-## v0.1 (released)
+## Shipped (v0.1 – v0.7.4)
 
-[v0.1.0](https://github.com/loredesk/loredesk/releases/tag/v0.1.0) is released and available on npm as [`loredesk`](https://www.npmjs.com/package/loredesk). It ships:
+All of the capabilities below are shipped and available in [`loredesk`](https://www.npmjs.com/package/loredesk) (`npx loredesk`):
 
-- SQLite store with automatic versioning: history, diff, revert and `as_of` reads.
-- Multilingual lexical search and agent scratchpads.
+### v0.1.x (released)
+
+- SQLite store (`node:sqlite`) with automatic versioning: history, diff, revert, and `as_of` reads.
+- Multilingual lexical search (FTS5 BM25 + trigram) and agent scratchpads.
 - Task hierarchy with configurable kinds, and a dependency DAG with a ready queue.
-- The agent–human loop: an agent creates a blocking task for a human, and picks up the answer from its `inbox`.
-- 21 MCP tools (stdio and HTTP) and a REST API.
-- Actor tokens and external agent connect: `local` and `token` auth modes, and `loredesk connect`.
-- Draft-only mode for agents (`--agent-writes draft`): agents write drafts and a human publishes them.
-- OKF import and export, and starter templates.
-- Optional web UI with token login in `token` mode, local graph and Explore graph with time travel.
+- The agent–human loop: an agent creates a blocking task for a human and picks up the answer from its `inbox`.
+- MCP server (stdio and Streamable HTTP) and REST API.
+- Actor tokens and external agent connect: `local`, `token`, and `--public-read` auth modes, plus `loredesk connect`.
+- Draft-only mode for agents (`--agent-writes draft`), OKF import/export, starter templates, usage stats/sections, and optional Web UI with local and Explore graphs.
 
-See the [release notes](https://github.com/loredesk/loredesk/releases/tag/v0.1.0) for details and known limitations.
+### v0.2.x (released)
 
-## v0.2 (shipping in 0.2.0)
+- **Sleep Mode protocol & dream journal:** deterministic dream packets, consolidation ops, draft/human-edit protection, opt-in scratchpad promotion, and atomic single-change rollback.
+- **Salience-aware ranking** as a search tie-breaker, link weights in backlinks and `task_claim` context, and concept-page salience bar gated on real sleep data.
+- **Reminders, due events, RRULE recurring tasks, and optional IANA desk timezones** (`loredesk timezone`).
+- **Path-prefix ACL** for token-authenticated actors and anonymous `--public-read` visitors (`agent:anonymous`), plus indexable public HTML pages (`/p`, `/sitemap.xml`, `/robots.txt`).
+- **Outbound webhooks** with anti-replay HMAC-SHA256 signatures and IP-pinned SSRF protection, plus standalone Slack and GitHub webhook receiver examples in `examples/`.
+- **Offline importers** (`loredesk import --from obsidian|notion|confluence`), one-click MCP install links, Gemini CLI extension, Claude Desktop `.mcpb` bundle, composite GitHub Action (`action.yml`), and standalone agent framework examples.
+- **Graph modes:** `last-night`, `health` (orphans, islands, duplicates with versioned fixes), `agent-view`, and usage `heat`.
+- **Opt-in history retention & JSONL events archive** (`loredesk retention`).
 
-v0.2.0 is published to npm when the `v0.2.0` tag is created; until then `npx loredesk` installs v0.1.x. See the [v0.2.0 release notes](docs/releases/v0.2.0.md), including *Upgrading from 0.1.x* and *Behavior changes*. It ships:
+### v0.3.0 (released)
 
-- **Sleep mode:** dream packet, sleep operations, the dream journal and opt-in scratchpad promotion. A sleeper agent cleans up knowledge while nobody is working, and all of one sleep's changes land as one revertible change.
-- **Draft-only mode** covering sleep, archive and delete.
-- **Salience-aware ranking** as a search tie-breaker, and link weights in backlinks and `task_claim` context.
-- **Reminders and recurring tasks** (`remind_at`, RRULE `recur`, `task.remind` / `task.due` / `task.recurred` events).
-- **Path-prefix ACL** for token-authenticated actors.
-- **Outbound webhooks** with signed deliveries and SSRF protection, and the **GitHub webhook recipe** concept in the `dev` template.
+- **Hybrid search:** optional pure-TypeScript hybrid FTS + vector search with RRF fusion and fail-open lexical fallback (`loredesk embed`, zero native dependencies).
+- **PostgreSQL 17 storage backend:** `PostgresStorage` over `pg` with portable SQL dialect, PostgreSQL migrations, and full FTS + `pg_trgm` ranking parity alongside SQLite.
+- **Headless API & HTTP sidecar:** `--headless`, `--no-mcp`, `--auth`, `LOREDESK_ADMIN_TOKEN`, admin REST CRUD, OpenAPI 3.1.0 (`/api/v1/openapi.json`), typed zero-dependency TypeScript client (`createLoredeskClient`), streaming OKF `.tar.gz` import (`POST /api/v1/import`), and live ACL-filtered SSE (`/api/v1/events/stream`).
+- **Self-hosted remote MCP over HTTPS & OAuth 2.1:** single-tenant OAuth 2.1 authorization server (PKCE `S256`, RFC 9728/8414/7591 discovery) and HTTPS/CORS helpers.
+- **Optional ACL body redaction** (`loredesk acl redact-bodies`).
+- **Public desk badges, iframe embeds, and `loredesk clone`**, plus MCP `initialize` instructions, `waiting_on` in `orient`, CLI `search`/`write`, and responsive 390px mobile Web UI.
 
-### Planned from the original v0.2 scope, not in v0.2.0
+### v0.5.0 (released)
 
-- **Optional hybrid vector search.**
-- **History retention.**
-- **Graph modes:** last night's sleep on the graph, health (orphans, islands, duplicates) with fixes, agent view through ACL, and usage heat.
-- An **example GitHub webhook receiver** in `examples/`.
-- **OKF export** of salience and link weights/kinds.
+- **Zero-friction onboarding & diagnostics:** 1-command `loredesk connect` auto-setup (Claude Code, Cursor, Codex, Gemini CLI), `loredesk import` for Markdown folders, `CLAUDE.md`/`AGENTS.md`, Obsidian provenance, and GitHub issues, first-run `orient` (`getting_started`) & live SSE UI refresh, and `loredesk doctor` / `loredesk status`.
+- **Reference Sleep Mode runner & Morning Brief:** `loredesk-sleeper` engine and `loredesk sleep run` (bring your own provider/API key or local Ollama), salience/freshness/confidence ranking, and the Morning Brief Web UI (`/sleep`) + `sleep_review` safe approval and atomic revert flow.
+- **Webhook notifications & signed inbound replies:** Slack, Discord, and generic webhooks with `blocking_human` filtering and cryptographically verified inbound replies (`POST /api/v1/webhooks/:id/reply`).
 
-## v0.3 (planned)
+### v0.6.0 (released)
 
-- **Loredesk Cloud** on Cloudflare Workers and PostgreSQL (via Hyperdrive), with the same REST API, MCP tools, permission rules and OKF export as the self-hosted version. Self-hosted Loredesk stays on one SQLite file.
-  - Many desks in one shared Postgres schema, isolated per tenant.
-  - PostgreSQL full-text search with ranking on par with the self-hosted SQLite search.
-  - Planned capability for Cloud Premium: pgvector embeddings for vector similarity.
-- **ACL body redaction** (in v0.2 only structured fields are filtered).
+- **Projects & Roadmap:** `Epic → Story → Task` hierarchy with collapse-all epics, project filters, schedule metadata, and the Roadmap timeline view.
+- **Multi-agent coordination & handoffs:** live `/agents` SSE coordination view, atomic `task_handoff`, and `waiting_on` dependency chains.
+- **Fast 390px Mobile Inbox** with 1-tap approvals and agent answers, cool-slate Dark Mode redesign, and **Web UI & CLI self-upgrade** (`loredesk version --check`, `loredesk upgrade`, `/settings` Version & Updates).
 
-## Later (planned, not assigned to a version)
+### v0.7.0 – v0.7.4 (released)
 
-The specification lists these roadmap items without a version:
+- **Sleep Mode Web UI setup & encrypted local key vault:** inline Morning Brief setup and Settings → Credentials / Vault (`AES-256-GCM` in `~/.loredesk/vault.enc` outside `lore.db`, OS Keychain / keyfile fallback, write-only masked API, OpenAI `max_completion_tokens` & reasoning-model compatibility).
+- **Curated starter desk packs** (`saas-engineering`, `solo-founder`, `product-research`) and hardened `loredesk clone`.
+- **Human task closure flow:** `loredesk task done|approve|dismiss`, MCP `task_propose_done`, and Web UI Pending closures with 1-click approval.
+- **OKF page diff & 1-click append-only rollback** (agent vs human revisions) and **`loredesk push`** for remote OKF desk push.
+- **My tasks R2 overhaul:** collapsible per-card comments, full-width split-pane with Activity rail, compact **My tasks project filter**, and updated sidebar navigation.
+- **GFM Markdown tables** in the Web UI, **explicit task & epic ordering (`sort_order` / `task_reorder`)**, **hierarchical Graph `Filter tree` & project clustering** (`Color by: Project | Folder`), **one-click `Export .tar.gz` desk backup** in Settings (`GET /api/v1/export`, fail-closed in `--public-read`), and **opt-in base-path & external host-chrome UI meta hooks** for embedding the Web UI under a subpath or external shell.
 
-- Notifications out of the box: Telegram, ntfy and email, with reply-to-answer for human tasks.
-- Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key).
-- Git sync: mirror the bundle to a repo on every publish.
-- Self-hosted Postgres adapter.
+## Planned (not shipped yet)
 
-## Up next / help wanted
+The following items from the specification have not shipped yet and are not assigned to a specific version:
 
-These open issues are labelled `good first issue`. Comment on an issue before starting, so a maintainer can confirm the approach.
+- **OKF frontmatter export of salience and link weights/kinds:** preserve `concept_stats.salience` and `link_meta` weights/kinds in exported OKF bundles.
+- **Additional notification channels out of the box:** Telegram, ntfy, and email notifications with reply-to-answer for human tasks (Slack, Discord, and generic webhooks already ship).
+- **Git sync:** automatically mirror an exported OKF bundle to a Git repository on publish (CI import/export already ships via `action.yml`).
 
-- [#7 UI: sidebar and content are cut off at 390 px viewport width](https://github.com/loredesk/loredesk/issues/7)
-- [#8 CLI: connect --url can issue a token for the wrong database, which later fails with 401 and no warning](https://github.com/loredesk/loredesk/issues/8)
-- [#9 MCP: server does not send instructions in initialize](https://github.com/loredesk/loredesk/issues/9)
-- [#10 orient does not show tasks the agent is waiting on (blocked tasks)](https://github.com/loredesk/loredesk/issues/10)
-- [#11 Docs: link LICENSE and CONTRIBUTING.md from README.md and docs/spec.md](https://github.com/loredesk/loredesk/issues/11)
+## Help wanted
 
-More: issues labelled [`good first issue`](https://github.com/loredesk/loredesk/labels/good%20first%20issue) or [`help wanted`](https://github.com/loredesk/loredesk/labels/help%20wanted).
+Comment on an open issue before starting so a maintainer can confirm the approach:
+
+- Open [`good first issue`](https://github.com/loredesk/loredesk/labels/good%20first%20issue) issues
+- Open [`help wanted`](https://github.com/loredesk/loredesk/labels/help%20wanted) issues
 
 ## Propose an idea
 
@@ -72,7 +78,7 @@ Open a [feature request](https://github.com/loredesk/loredesk/issues/new?templat
 
 ## Feature ideas
 
-Ideas we are exploring, not commitments. Nothing here is scheduled or assigned to a version, and an idea can change or be dropped. This section is separate from the planned items above.
+Ideas we are exploring, not commitments. Nothing here is scheduled or assigned to a version, and an idea can change or be dropped. This section is separate from the items listed above.
 
 ### 1. Numbers and time series, with a simple stats engine
 

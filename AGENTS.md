@@ -16,7 +16,7 @@ A tiny system of record for AI agents and humans: OKF knowledge concepts, projec
 3. **Adapters are thin.** MCP tools, REST routes and CLI commands only validate input, call a core service and map errors. Business logic lives in `packages/core` only.
 4. **One schema per contract.** Every tool/route input and output is a zod schema in `packages/core/src/contracts/`. MCP input schemas and REST validation are generated from the same schema. Never hand-write a second copy.
 5. **OKF conformance is non-negotiable.** Only `type` is required. Unknown frontmatter keys survive a round trip byte-for-byte in meaning. Broken links, unknown types and a missing `index.md` never fail an import.
-6. **Storage interface is async**, even though `node:sqlite` is sync. PostgreSQL for Loredesk Cloud (v0.3) is async and must slot in without touching core.
+6. **Storage interface is async**, even though `node:sqlite` is sync. `PostgresStorage` (PostgreSQL 17 backend) is async and shares the exact same core services.
 7. **Small dependencies.** Before adding a package, check if Node or an existing dependency already does it. Justify every new runtime dependency in the PR description.
 8. **Nothing is ever hard-deleted** from history. Deletes are tombstone revisions; archives are status changes.
 9. **Public-read redaction is mandatory.** Every new read path (REST `GET` endpoint, MCP read tool, or new field in a read response) must have a filtered anonymous version in `packages/core/src/public-read.ts` (or be explicitly denied to anonymous callers) and be covered by the table-driven anonymous contract test in `packages/server/src/public-read.contract.test.ts`.
@@ -60,7 +60,7 @@ pnpm test:contracts   # MCP + REST contract tests only
 pnpm typecheck
 pnpm lint             # biome check
 pnpm e2e              # builds, runs the real CLI against a temp dir (see below)
-pnpm check            # typecheck + lint + test + check:deps + e2e  ← run before saying you are done
+pnpm check            # typecheck + lint + test + check:deps + check:docs + e2e  ← run before saying you are done
 ```
 
 ## How to verify your own work
@@ -93,7 +93,7 @@ A task is done only when `pnpm check` passes and `docs/spec.md` matches the beha
 ## Things not to do
 
 - Do not add an ORM.
-- Do not add a vector database or embeddings in core (roadmap item, will be a plugin).
+- Do not add a native vector database dependency in core (optional pure-TS hybrid vector search already ships without native dependencies).
 - Do not make the MCP tool list longer than `docs/spec.md` says. Fewer, sharper tools.
 - Do not write Markdown files to disk except in `export`.
 - Do not log concept bodies or tokens.

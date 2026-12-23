@@ -25,7 +25,11 @@ const replacements = [
     "](https://raw.githubusercontent.com/loredesk/loredesk/main/docs/ui-graph.png)",
   ],
   ["](docs/spec.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/spec.md)"],
+  ["](docs/templates.md)", "](https://github.com/loredesk/loredesk/blob/main/docs/templates.md)"],
+  ["](CHANGELOG.md)", "](https://github.com/loredesk/loredesk/blob/main/CHANGELOG.md)"],
   ["](ROADMAP.md)", "](https://github.com/loredesk/loredesk/blob/main/ROADMAP.md)"],
+  ["](SECURITY.md)", "](https://github.com/loredesk/loredesk/blob/main/SECURITY.md)"],
+  ["](TEAM.md)", "](https://github.com/loredesk/loredesk/blob/main/TEAM.md)"],
   ["](LICENSE)", "](https://github.com/loredesk/loredesk/blob/main/LICENSE)"],
 ];
 

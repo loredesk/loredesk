@@ -1,6 +1,6 @@
 # Importers
 
-Import an existing **Obsidian** vault, **Notion** Markdown & CSV export, or **Confluence** HTML space export directly into a Loredesk desk — offline, with zero API keys, and as a single revertible change.
+Import an existing **Obsidian** vault, **Notion** Markdown & CSV export, or **Confluence** HTML space export directly into a Loredesk desk — offline, with no API key needed, and as a single revertible change.
 
 ```bash
 loredesk import <path> --from <okf|obsidian|notion|confluence>

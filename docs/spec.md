@@ -7,7 +7,7 @@ Product specification: data model, MCP contracts, REST, and CLI. The project [RE
 # 📚 Loredesk
 
 **The shared brain and task desk for your AI agents and your team.**
-Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog). Tasks agents hand to other agents or to humans. One command. Zero API keys.
+Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
 
 [![npm](https://img.shields.io/npm/v/loredesk)](https://www.npmjs.com/package/loredesk)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](../LICENSE)
@@ -48,7 +48,7 @@ It is built for **persistent business agents** (sales, ops, support, back office
 | 🔌 **Plug in anywhere** | MCP (stdio + HTTP) for Claude Code, Codex, Cursor, Claude Desktop; plain REST + webhooks for your own runtime. |
 | 🕰️ **Versioned by default, no PRs** | Every write is a change with full history, diff and one-command revert. Read any concept *as it was* at any change or tag. |
 | 😴 **Sleep mode** | Your knowledge base sleeps: a sleeper agent consolidates duplicates, links and weights in one single-transaction, revertible change, and leaves a dream journal you can read in the morning. |
-| 🧠 **Never calls an LLM** | Loredesk is a system of record, not an agent. No API keys, no token bills, deterministic behaviour. Sleep is done by *your* agent; Loredesk prepares the work and guarantees it is safe. |
+| 🧠 **Never calls an LLM** | Loredesk is a system of record, not an agent. The core needs no API key. Sleep Mode uses yours. Deterministic behaviour: Loredesk prepares the work and guarantees it is safe. |
 
 ---
 
@@ -2204,14 +2204,15 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 
 ## Roadmap
 
-- [x] v0.1 (released) – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, 21 MCP tools, REST, actor tokens and external agent connect (`local` vs `token` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, web UI with token login for `token` mode, local graph and Explore graph with time travel
-- [x] v0.2 – Sleep mode (dream packet, ops, dream journal, scratchpad promotion), draft-only coverage of sleep, archive and delete, salience-aware ranking (as a search tie-breaker), reminders and recurring tasks, path-prefix ACL, outbound webhooks, GitHub webhook recipe concept in the `dev` template, optional pure-TS hybrid vector search (`concept_vectors`, RRF fusion, fail-open lexical fallback, `LOREDESK_EMBEDDING_*`, `loredesk embed`, off by default)
-- [ ] Planned from the original v0.2 scope, not shipped in v0.2.0: history retention, graph modes (last night's sleep on the graph, health with fixes, agent view through ACL, usage heat), OKF export of salience and link weights/kinds
-- [ ] v0.3 – Loredesk Cloud on Cloudflare Workers and PostgreSQL (via Hyperdrive), with multi-tenant isolation, PostgreSQL full-text search, and pgvector embeddings planned for Cloud Premium; ACL body redaction
-- [ ] Notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
-- [ ] Reference sleeper agent (`npx loredesk-sleeper`, bring your own model key)
-- [ ] Git sync: mirror the bundle to a repo on every publish
-- [ ] Self-hosted Postgres adapter
+- [x] v0.1 (released) – SQLite store, automatic versioning (history, diff, revert, as_of), multilingual lexical search, agent scratchpads, task hierarchy (configurable kinds) and dependency DAG with ready queue, MCP tools, REST, actor tokens and external agent connect (`local`, `token`, `--public-read` auth modes, `loredesk connect`), draft-only mode (`--agent-writes draft`), OKF import/export, templates, usage stats & sections, web UI with token login and local/Explore graph with time travel
+- [x] v0.2 (released) – Sleep mode protocol (dream packet, ops, dream journal, scratchpad promotion), draft-only coverage of sleep/archive/delete, salience-aware ranking and salience bar, reminders/RRULE recurring tasks and IANA desk timezone (`loredesk timezone`), path-prefix ACL (including anonymous `agent:anonymous`), outbound webhooks + example Slack/GitHub receivers, offline Obsidian/Notion/Confluence importers, public `/p` pages, graph modes (`last-night`, `health` with versioned fixes, `agent-view`, `heat`), and opt-in history retention & JSONL events archive (`loredesk retention`)
+- [x] v0.3 (released) – Optional pure-TS hybrid FTS + vector search (`concept_vectors`, RRF fusion, fail-open lexical fallback, `loredesk embed`, zero native deps), PostgreSQL 17 storage backend (`PostgresStorage` with portable SQL dialect and full FTS/`pg_trgm` ranking parity), headless API & OpenAPI 3.1.0 + live SSE, single-tenant OAuth 2.1 & HTTPS/CORS for self-hosted remote MCP, optional ACL body redaction (`loredesk acl redact-bodies`), public desk badges/embeds & `loredesk clone`, and responsive 390px mobile UI
+- [x] v0.5 (released) – Zero-friction `loredesk connect` / `loredesk import` / `loredesk doctor` / `loredesk status`, reference Sleep Mode runner (`loredesk-sleeper` & `loredesk sleep run`) with Morning Brief (`/sleep`) and safe `sleep_review`, and Slack/Discord/generic webhook notifications with signed inbound replies
+- [x] v0.6 (released) – Projects & Roadmap timeline (`Epic → Story → Task`), `/agents` live coordination & atomic `task_handoff`, 390px mobile inbox, cool-slate dark theme, and Web UI / CLI self-upgrade
+- [x] v0.7 (released, through v0.7.4) – Sleep Mode Web UI setup & encrypted local key vault (`AES-256-GCM` in `~/.loredesk/vault.enc`), curated starter desk packs, human task closure approvals (`task_propose_done`, `loredesk task done|approve|dismiss`), `loredesk push`, OKF page diff & 1-click append-only rollback, My tasks R2 split-pane & project filter, GFM Markdown tables, explicit `sort_order` / `task_reorder`, hierarchical Graph `Filter tree` & project clustering, Settings one-click `.tar.gz` desk export, and opt-in base-path / external host-chrome UI embedding hooks
+- [ ] OKF frontmatter export of salience and link weights/kinds
+- [ ] Additional notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
+- [ ] Git sync: mirror an exported OKF bundle to a repo on publish
 
 ### Non-goals
 
