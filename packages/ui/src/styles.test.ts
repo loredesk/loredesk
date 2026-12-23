@@ -213,4 +213,24 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(inboxMobileIdx).toBeGreaterThan(-1);
     expect(clean.slice(inboxMobileIdx, inboxMobileIdx + 80)).toContain("min-height: 44px;");
   });
+
+  it("styles .md-table-wrap and .markdown table with flat theme tokens and tabular numbers", () => {
+    const clean = stripCssComments(stylesCss);
+
+    const wrapBlock = clean.match(/\.md-table-wrap\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(wrapBlock).toContain("overflow-x: auto;");
+    expect(wrapBlock).toContain("max-width: 100%;");
+    expect(wrapBlock).toContain("margin:");
+
+    const tableBlock = clean.match(/\.markdown\s+table\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(tableBlock).toContain("border-collapse: collapse;");
+    expect(tableBlock).toContain("border: 1px solid var(--border);");
+
+    const theadBlock = clean.match(/\.markdown\s+thead\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(theadBlock).toContain("background: var(--bg-subtle);");
+
+    const cellBlock = clean.match(/\.markdown\s+th,\s*\.markdown\s+td\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(cellBlock).toContain("border: 1px solid var(--border);");
+    expect(cellBlock).toContain("font-variant-numeric: tabular-nums;");
+  });
 });

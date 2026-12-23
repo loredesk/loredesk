@@ -3291,10 +3291,40 @@ form .btn:not(.btn-sm) {
   height: auto;
 }
 
-.markdown table {
-  display: block;
-  max-width: 100%;
+.md-table-wrap {
   overflow-x: auto;
+  max-width: 100%;
+  margin: 0 0 14px;
+}
+
+.markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+}
+
+.markdown thead {
+  background: var(--bg-subtle);
+}
+
+.markdown th,
+.markdown td {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.markdown th {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.markdown td {
+  color: var(--text-body);
 }
 
 .markdown p {
