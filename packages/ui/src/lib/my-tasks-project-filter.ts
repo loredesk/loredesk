@@ -2,6 +2,15 @@ export const NO_PROJECT_FILTER = "__none__";
 
 export type ProjectFilter = string | null;
 
+export type ProjectFilterTab = "needs_you" | "waiting_on_agents" | "created_by_me" | "done" | "all";
+
+export interface ProjectFilterSublineInput {
+  label: string;
+  filteredWaiting: number;
+  unfilteredWaiting: number;
+  isNoProject: boolean;
+}
+
 export interface ProjectFilterTaskLike {
   project?: string | null | undefined;
 }
@@ -124,4 +133,32 @@ export function matchesProjectFilter(task: ProjectFilterTaskLike, filter: Projec
     return project === null;
   }
   return project === filter;
+}
+
+export function projectFilterEmptyMessage(
+  tab: ProjectFilterTab,
+  label: string,
+  isNoProject: boolean,
+): string {
+  if (tab === "needs_you") {
+    return isNoProject ? "No unassigned tasks need you" : `No tasks in ${label} need you`;
+  }
+  return isNoProject ? "No matching unassigned tasks" : `No matching tasks in ${label}`;
+}
+
+export function projectFilterSubline({
+  label,
+  filteredWaiting,
+  unfilteredWaiting,
+  isNoProject,
+}: ProjectFilterSublineInput): string {
+  const scope = isNoProject ? "without a project" : `in ${label}`;
+  if (filteredWaiting === 0) {
+    return unfilteredWaiting > 0
+      ? `0 waiting ${scope} · ${unfilteredWaiting} waiting overall`
+      : `0 waiting ${scope}`;
+  }
+  return unfilteredWaiting > filteredWaiting
+    ? `${filteredWaiting} waiting ${scope} · ${unfilteredWaiting} waiting overall`
+    : `${filteredWaiting} waiting ${scope}`;
 }

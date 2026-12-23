@@ -5,6 +5,8 @@ import {
   matchesProjectFilter,
   NO_PROJECT_FILTER,
   parseProjectFilter,
+  projectFilterEmptyMessage,
+  projectFilterSubline,
   resolveProjectFilterLabel,
   serializeProjectFilter,
 } from "./my-tasks-project-filter.js";
@@ -128,6 +130,103 @@ describe("my-tasks-project-filter", () => {
       expect(parseProjectFilter(encoded)).toBe("projects/foo/sub");
       const noneEncoded = serializeProjectFilter("?task=x", NO_PROJECT_FILTER);
       expect(parseProjectFilter(noneEncoded)).toBe(NO_PROJECT_FILTER);
+    });
+  });
+
+  describe("projectFilterEmptyMessage", () => {
+    it("formats project-scoped messages for needs_you and other tabs", () => {
+      expect(projectFilterEmptyMessage("needs_you", "Alpha", false)).toBe(
+        "No tasks in Alpha need you",
+      );
+      expect(projectFilterEmptyMessage("waiting_on_agents", "Alpha", false)).toBe(
+        "No matching tasks in Alpha",
+      );
+      expect(projectFilterEmptyMessage("created_by_me", "Alpha", false)).toBe(
+        "No matching tasks in Alpha",
+      );
+      expect(projectFilterEmptyMessage("done", "Alpha", false)).toBe("No matching tasks in Alpha");
+      expect(projectFilterEmptyMessage("all", "Alpha", false)).toBe("No matching tasks in Alpha");
+    });
+
+    it("formats unassigned messages when isNoProject is true", () => {
+      expect(projectFilterEmptyMessage("needs_you", "(No project)", true)).toBe(
+        "No unassigned tasks need you",
+      );
+      expect(projectFilterEmptyMessage("waiting_on_agents", "(No project)", true)).toBe(
+        "No matching unassigned tasks",
+      );
+      expect(projectFilterEmptyMessage("created_by_me", "(No project)", true)).toBe(
+        "No matching unassigned tasks",
+      );
+      expect(projectFilterEmptyMessage("done", "(No project)", true)).toBe(
+        "No matching unassigned tasks",
+      );
+      expect(projectFilterEmptyMessage("all", "(No project)", true)).toBe(
+        "No matching unassigned tasks",
+      );
+    });
+  });
+
+  describe("projectFilterSubline", () => {
+    it("shows overall waiting count when filteredWaiting is 0 and unfilteredWaiting > 0", () => {
+      const msg = projectFilterSubline({
+        label: "Alpha",
+        filteredWaiting: 0,
+        unfilteredWaiting: 3,
+        isNoProject: false,
+      });
+      expect(msg).toBe("0 waiting in Alpha · 3 waiting overall");
+      expect(msg).not.toContain("Inbox zero");
+    });
+
+    it("omits overall waiting count when unfilteredWaiting is also 0", () => {
+      const msg = projectFilterSubline({
+        label: "Alpha",
+        filteredWaiting: 0,
+        unfilteredWaiting: 0,
+        isNoProject: false,
+      });
+      expect(msg).toBe("0 waiting in Alpha");
+      expect(msg).not.toContain("Inbox zero");
+    });
+
+    it("uses 'without a project' when isNoProject is true and never mentions Inbox zero", () => {
+      const withOverall = projectFilterSubline({
+        label: "(No project)",
+        filteredWaiting: 0,
+        unfilteredWaiting: 2,
+        isNoProject: true,
+      });
+      expect(withOverall).toBe("0 waiting without a project · 2 waiting overall");
+      expect(withOverall).not.toContain("Inbox zero");
+
+      const zeroOverall = projectFilterSubline({
+        label: "(No project)",
+        filteredWaiting: 0,
+        unfilteredWaiting: 0,
+        isNoProject: true,
+      });
+      expect(zeroOverall).toBe("0 waiting without a project");
+      expect(zeroOverall).not.toContain("Inbox zero");
+    });
+
+    it("formats positive filteredWaiting counts without Inbox zero", () => {
+      expect(
+        projectFilterSubline({
+          label: "Alpha",
+          filteredWaiting: 2,
+          unfilteredWaiting: 5,
+          isNoProject: false,
+        }),
+      ).toBe("2 waiting in Alpha · 5 waiting overall");
+      expect(
+        projectFilterSubline({
+          label: "(No project)",
+          filteredWaiting: 1,
+          unfilteredWaiting: 1,
+          isNoProject: true,
+        }),
+      ).toBe("1 waiting without a project");
     });
   });
 });

@@ -750,6 +750,156 @@ async function main() {
       `ui-playwright-e2e: My tasks project filter ok — selected ${targetProjectValue}, persisted across reload`,
     );
 
+    // Regression: project with 0 Needs you tasks shows project-scoped empty state (never "Inbox zero")
+    console.log(
+      "ui-playwright-e2e: verifying project-scoped empty state & 390px mobile layout on Needs you...",
+    );
+    const emptyProjSlug = `e2e-empty-${randomBytes(3).toString("hex")}`;
+    const createEmptyProjRes = await fetch(`${baseUrl}/api/v1/projects`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        slug: emptyProjSlug,
+        title: "E2E Empty Needs You Project",
+        goal: "Verify project-scoped empty state without global Inbox zero",
+        kinds: ["task"],
+      }),
+    });
+    const createEmptyProjText = await createEmptyProjRes.text();
+    assert.equal(
+      createEmptyProjRes.status,
+      201,
+      `Expected POST /api/v1/projects for ${emptyProjSlug} to return 201, got ${createEmptyProjRes.status}: ${createEmptyProjText}`,
+    );
+    const emptyProjectId = `projects/${emptyProjSlug}`;
+
+    // Create a task in emptyProjectId assigned to agent:e2e-coder (not Needs you for reviewer)
+    const emptyProjTaskRes = await fetch(`${baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        title: "E2E agent-only task in empty-needs-you project",
+        body: "Assigned to agent so Needs you stays empty for the human actor",
+        project: emptyProjectId,
+        assignee: "agent:e2e-coder",
+      }),
+    });
+    const emptyProjTaskText = await emptyProjTaskRes.text();
+    assert.equal(
+      emptyProjTaskRes.status,
+      201,
+      `Expected POST /api/v1/tasks for ${emptyProjectId} to return 201, got ${emptyProjTaskRes.status}: ${emptyProjTaskText}`,
+    );
+
+    // Ensure another project still has a Needs you task for the browser human actor
+    const otherNeedsYouTaskRes = await fetch(`${baseUrl}/api/v1/tasks`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        title: "E2E human decision in other project",
+        body: "Assigned to human reviewer so overall waiting count is non-zero",
+        project: projectId,
+        assignee: reviewer,
+      }),
+    });
+    const otherNeedsYouTaskText = await otherNeedsYouTaskRes.text();
+    assert.equal(
+      otherNeedsYouTaskRes.status,
+      201,
+      `Expected POST /api/v1/tasks for ${projectId} Needs you task to return 201, got ${otherNeedsYouTaskRes.status}: ${otherNeedsYouTaskText}`,
+    );
+
+    const emptyProjectFilterUrl = `${baseUrl}/tasks?project=${encodeURIComponent(emptyProjectId)}`;
+    await page.goto(emptyProjectFilterUrl, { waitUntil: "networkidle" });
+
+    const emptyState = page.locator('[data-testid="tasks-project-filter-empty"]');
+    await emptyState.waitFor({ state: "visible", timeout: 10_000 });
+    const showAllBtn = page.locator('[data-testid="tasks-project-filter-show-all"]');
+    await showAllBtn.waitFor({ state: "visible", timeout: 10_000 });
+    const desktopBodyText = (await page.evaluate(() => document.body?.textContent ?? "")) ?? "";
+    assert.equal(
+      desktopBodyText.includes("Inbox zero"),
+      false,
+      `Expected filtered Needs you view not to include "Inbox zero", got: ${desktopBodyText.slice(0, 400)}`,
+    );
+    await checkDomForCanary(`My tasks project filter empty state (${emptyProjectFilterUrl})`);
+
+    // Mobile 390x844 check: show-all button height >= 44, zero horizontal overflow, Show all restores Needs you
+    const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    try {
+      const mobilePage = await mobileContext.newPage();
+      mobilePage.on("pageerror", (err) => {
+        pageErrors.push(
+          `mobile: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+        );
+      });
+      mobilePage.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(`mobile: ${msg.text()}`);
+        }
+      });
+
+      const mobileEmptyUrl = `${baseUrl}/tasks?as=${encodeURIComponent(reviewer)}&project=${encodeURIComponent(emptyProjectId)}`;
+      await mobilePage.goto(mobileEmptyUrl, { waitUntil: "networkidle" });
+
+      const mobileEmptyState = mobilePage.locator('[data-testid="tasks-project-filter-empty"]');
+      await mobileEmptyState.waitFor({ state: "visible", timeout: 10_000 });
+      const mobileShowAllBtn = mobilePage.locator('[data-testid="tasks-project-filter-show-all"]');
+      await mobileShowAllBtn.waitFor({ state: "visible", timeout: 10_000 });
+
+      const mobileBodyText =
+        (await mobilePage.evaluate(() => document.body?.textContent ?? "")) ?? "";
+      assert.equal(
+        mobileBodyText.includes("Inbox zero"),
+        false,
+        `Expected mobile filtered Needs you view not to include "Inbox zero", got: ${mobileBodyText.slice(0, 400)}`,
+      );
+
+      const showAllBox = await mobileShowAllBtn.boundingBox();
+      assert.ok(showAllBox !== null, "Expected mobile tasks-project-filter-show-all boundingBox");
+      assert.ok(
+        showAllBox.height >= 44,
+        `Expected mobile tasks-project-filter-show-all height >= 44, got ${showAllBox.height}`,
+      );
+
+      const mobileOverflow = await mobilePage.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      assert.equal(
+        mobileOverflow,
+        0,
+        `Expected zero horizontal overflow at 390x844, got ${mobileOverflow}`,
+      );
+
+      await mobileShowAllBtn.click();
+      assert.equal(
+        new URL(mobilePage.url()).searchParams.has("project"),
+        false,
+        `Expected URL to have no project param after clicking Show all projects, got: ${mobilePage.url()}`,
+      );
+      await mobilePage.locator('[data-testid="inbox-card"]').first().waitFor({
+        state: "visible",
+        timeout: 10_000,
+      });
+    } finally {
+      await mobileContext.close();
+    }
+
+    // Desktop Show all projects click clears ?project= and reveals Needs you inbox cards
+    await showAllBtn.click();
+    assert.equal(
+      new URL(page.url()).searchParams.has("project"),
+      false,
+      `Expected desktop URL to have no project param after clicking Show all projects, got: ${page.url()}`,
+    );
+    await page.locator('[data-testid="inbox-card"]').first().waitFor({
+      state: "visible",
+      timeout: 10_000,
+    });
+    console.log(
+      "ui-playwright-e2e: project-scoped empty state & 390px mobile Show all regression ok",
+    );
+
     await Promise.all(pendingResponseChecks);
     await context.close();
 

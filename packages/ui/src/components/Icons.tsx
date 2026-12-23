@@ -75,6 +75,7 @@ export function LoredeskLogo({
 interface IconProps {
   size?: number;
   class?: string;
+  strokeWidth?: number;
 }
 
 export function IconSearch({ size = 14, class: cls }: IconProps) {
@@ -159,7 +160,7 @@ export function IconGraph({ size = 16, class: cls }: IconProps) {
   );
 }
 
-export function IconProjects({ size = 16, class: cls }: IconProps) {
+export function IconProjects({ size = 16, class: cls, strokeWidth = 1.4 }: IconProps) {
   return (
     <svg
       viewBox="0 0 16 16"
@@ -167,7 +168,7 @@ export function IconProjects({ size = 16, class: cls }: IconProps) {
       height={size}
       fill="none"
       stroke="currentColor"
-      stroke-width="1.4"
+      stroke-width={strokeWidth}
       stroke-linecap="round"
       stroke-linejoin="round"
       class={cls}
