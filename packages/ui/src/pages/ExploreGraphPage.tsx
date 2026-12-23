@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { GraphFilterTree } from "../components/GraphFilterTree.js";
 import { IconPause, IconPlay, IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { useIsMobile } from "../components/MobileNavContext.js";
@@ -8,6 +9,16 @@ import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { buildTimelineTicks, folderLabel } from "../lib/format.js";
 import {
+  buildFilterTree,
+  type GraphColorBy,
+  getDefaultExpandedKeys,
+  isTaskNode,
+  parseExcludeParam,
+  projectKeyOfNode,
+  serializeExcludeParam,
+  type TreeKey,
+} from "../lib/graph-filter-tree.js";
+import {
   AGENT_ACCESS_COLORS,
   applyAgentViewOverlay,
   applyHealthOverlay,
@@ -16,12 +27,16 @@ import {
   buildExploreGraph,
   buildFolderColorMap,
   buildLocalGraph,
+  buildProjectColorMap,
+  colorKeyOf,
   folderColor,
   type GraphSizeMetric,
   healthOverlayColors,
   heatColor,
   LAST_NIGHT_EDGE_COLORS,
   lastNightNodeColor,
+  ROOT_FOLDER_COLOR,
+  ROOT_FOLDER_COLOR_DARK,
 } from "../lib/graph-layout.js";
 import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
 import type {
@@ -53,6 +68,28 @@ export interface ExploreGraphPageProps {
 const DEFAULT_LIMIT = 2000;
 const MAX_PANEL_ITEMS = 50;
 const MAX_LINK_SUGGESTIONS = 80;
+const TREE_EXPANDED_STORAGE_KEY = "loredesk.graph.tree.expanded";
+const MAX_LEGEND_ITEMS = 8;
+
+function loadStoredExpandedKeys(): Set<TreeKey> | null {
+  try {
+    const raw = window.localStorage.getItem(TREE_EXPANDED_STORAGE_KEY);
+    if (raw === null) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return new Set(parsed.filter((item): item is string => typeof item === "string"));
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredExpandedKeys(keys: ReadonlySet<TreeKey>): void {
+  try {
+    window.localStorage.setItem(TREE_EXPANDED_STORAGE_KEY, JSON.stringify([...keys]));
+  } catch {
+    // Ignore storage errors (e.g. private mode or SSR)
+  }
+}
 
 const GRAPH_MODES: readonly { id: GraphMode; label: string }[] = [
   { id: "explore", label: "Explore" },
@@ -97,11 +134,22 @@ export function ExploreGraphPage({
   const [centerNodeId, setCenterNodeId] = useState<string | undefined>(initialCenter);
   const [centerDepth, setCenterDepth] = useState<number>(initialDepth ?? 2);
 
-  // Filter state (folders are all checked by default; track unchecked ones)
-  const [excludedFolders, setExcludedFolders] = useState<string[]>([]);
+  // Filter state (tree leaf exclusions synced to URL ?exclude=)
+  const [excludedKeys, setExcludedKeys] = useState<Set<TreeKey>>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      return parseExcludeParam(params.get("exclude"));
+    } catch {
+      return new Set<TreeKey>();
+    }
+  });
+  const [storedExpandedKeys, setStoredExpandedKeys] = useState<Set<TreeKey> | null>(() =>
+    loadStoredExpandedKeys(),
+  );
+  const [colorByPreference, setColorByPreference] = useState<GraphColorBy | null>(null);
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [sizeBy, setSizeBy] = useState<GraphSizeMetric>("reads");
-  const [showTasks, setShowTasks] = useState(true);
+  const [showTasksFallback, setShowTasksFallback] = useState(true);
   const [showDrafts, setShowDrafts] = useState(!readOnly);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [showOrphans, setShowOrphans] = useState(true);
@@ -116,7 +164,6 @@ export function ExploreGraphPage({
   // Base graph data & selection
   const [data, setData] = useState<GraphOutput | null>(null);
   const [stableFolders, setStableFolders] = useState<string[]>([]);
-  const [folderCounts, setFolderCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
@@ -151,8 +198,6 @@ export function ExploreGraphPage({
   const controllerRef = useRef<SigmaCameraController | null>(null);
   const requestIdRef = useRef(0);
   const modeRequestIdRef = useRef(0);
-  const stableFoldersRef = useRef<string[]>([]);
-  stableFoldersRef.current = stableFolders;
 
   const syncQueryParam = useCallback((key: string, value: string | null) => {
     try {
@@ -206,6 +251,10 @@ export function ExploreGraphPage({
     setMode(initialMode ?? "explore");
   }, [initialMode]);
 
+  useEffect(() => {
+    syncQueryParam("exclude", serializeExcludeParam(excludedKeys));
+  }, [excludedKeys, syncQueryParam]);
+
   // Load full change history via cursor pagination for the as_of time slider (oldest first)
   useEffect(() => {
     let alive = true;
@@ -247,39 +296,14 @@ export function ExploreGraphPage({
   const activeAsOf: string | undefined =
     activeChange?.id ?? (asOfIndex === null ? initialAsOf : undefined);
 
-  const includedFolders = useMemo(() => {
-    if (excludedFolders.length === 0 || stableFolders.length === 0) return undefined;
-    return stableFolders.filter((f) => !excludedFolders.includes(f));
-  }, [excludedFolders, stableFolders]);
-
   const loadGraph = useCallback(async () => {
     const reqId = ++requestIdRef.current;
-    // If user unchecked every single folder, display empty graph without querying unfiltered
-    if (includedFolders !== undefined && includedFolders.length === 0) {
-      setData((prev) =>
-        prev
-          ? { ...prev, nodes: [], edges: [], truncated: false }
-          : {
-              nodes: [],
-              edges: [],
-              truncated: false,
-              total_nodes: 0,
-              folders: stableFoldersRef.current,
-              types: [],
-              salience_ready: false,
-            },
-      );
-      setLoading(false);
-      return;
-    }
-
     setLoading(true);
     setError(null);
     try {
       const res = await api.graph({
         ...(centerNodeId ? { center: centerNodeId, depth: centerDepth } : {}),
         ...(activeAsOf ? { as_of: activeAsOf } : {}),
-        ...(includedFolders && includedFolders.length > 0 ? { folders: includedFolders } : {}),
         ...(selectedTypes.length > 0 ? { types: selectedTypes } : {}),
         ...(includeArchived ? { include_archived: true } : {}),
         limit,
@@ -290,37 +314,13 @@ export function ExploreGraphPage({
         const merged = new Set([...prev, ...res.folders]);
         return [...merged].sort();
       });
-      // Update cached per-folder counts from returned nodes
-      setFolderCounts((prev) => {
-        const next = excludedFolders.length === 0 ? {} : { ...prev };
-        const fresh: Record<string, number> = {};
-        for (const n of res.nodes) {
-          fresh[n.folder] = (fresh[n.folder] ?? 0) + 1;
-        }
-        for (const f of res.folders) {
-          if (excludedFolders.length === 0 || !excludedFolders.includes(f)) {
-            next[f] = fresh[f] ?? 0;
-          }
-        }
-        return next;
-      });
     } catch (err: unknown) {
       if (reqId !== requestIdRef.current) return;
       setError(formatApiError(err));
     } finally {
       if (reqId === requestIdRef.current) setLoading(false);
     }
-  }, [
-    api,
-    centerNodeId,
-    centerDepth,
-    activeAsOf,
-    includedFolders,
-    selectedTypes,
-    includeArchived,
-    limit,
-    excludedFolders,
-  ]);
+  }, [api, centerNodeId, centerDepth, activeAsOf, selectedTypes, includeArchived, limit]);
 
   useEffect(() => {
     void loadGraph();
@@ -362,7 +362,6 @@ export function ExploreGraphPage({
     setModeError(null);
     try {
       const filterArgs = {
-        ...(includedFolders && includedFolders.length > 0 ? { folders: includedFolders } : {}),
         ...(selectedTypes.length > 0 ? { types: selectedTypes } : {}),
         ...(includeArchived ? { include_archived: true } : {}),
       };
@@ -409,16 +408,7 @@ export function ExploreGraphPage({
     } finally {
       if (reqId === modeRequestIdRef.current) setModeLoading(false);
     }
-  }, [
-    api,
-    mode,
-    readOnly,
-    includedFolders,
-    selectedTypes,
-    includeArchived,
-    agentActor,
-    heatWindow,
-  ]);
+  }, [api, mode, readOnly, selectedTypes, includeArchived, agentActor, heatWindow]);
 
   useEffect(() => {
     void loadModeData();
@@ -483,7 +473,11 @@ export function ExploreGraphPage({
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.tagName === "BUTTON" ||
+          target.closest('[role="tree"]') !== null)
       ) {
         return;
       }
@@ -507,38 +501,118 @@ export function ExploreGraphPage({
 
   const effectiveShowDrafts = readOnly ? false : showDrafts;
 
-  const baseGraph = useMemo(() => {
-    if (!data) return null;
-    if (centerNodeId) {
-      const filtered: GraphOutput = {
-        ...data,
-        nodes: data.nodes.filter((n) => {
-          if (!showOrphans && n.orphan) return false;
-          if (!effectiveShowDrafts && n.status === "draft") return false;
-          if (!showTasks && (n.folder === "tasks" || n.id.startsWith("tasks/"))) return false;
-          return true;
-        }),
-      };
-      return buildLocalGraph(filtered, centerNodeId, { labelMode: "id", isDark });
+  // All distinct project ids across the loaded desk (kept stable when hiding projects)
+  const deskProjectIds = useMemo(() => {
+    if (!data) return [] as string[];
+    const set = new Set<string>();
+    for (const node of data.nodes) {
+      const pk = projectKeyOfNode(node);
+      if (pk !== null) set.add(pk);
     }
-    return buildExploreGraph(data, {
-      hideOrphans: !showOrphans,
-      hideDrafts: !effectiveShowDrafts,
-      hideTasks: !showTasks,
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [data]);
+
+  const hasProjects = deskProjectIds.length > 0;
+  const effectiveColorBy: GraphColorBy = hasProjects ? (colorByPreference ?? "project") : "folder";
+
+  // Nodes after Show filters (Drafts, Orphans) but before tree leaf exclusion, so tree counts remain accurate
+  const treeSourceNodes = useMemo(() => {
+    if (!data) return [] as GraphNode[];
+    return data.nodes.filter((n) => {
+      if (centerNodeId && n.id === centerNodeId) return true;
+      if (!showOrphans && n.orphan) return false;
+      if (!effectiveShowDrafts && n.status === "draft") return false;
+      return true;
+    });
+  }, [data, centerNodeId, showOrphans, effectiveShowDrafts]);
+
+  const filterTree = useMemo(
+    () => buildFilterTree(treeSourceNodes, effectiveColorBy),
+    [treeSourceNodes, effectiveColorBy],
+  );
+
+  const effectiveExpandedKeys = useMemo(
+    () => storedExpandedKeys ?? getDefaultExpandedKeys(filterTree.roots),
+    [storedExpandedKeys, filterTree.roots],
+  );
+
+  const handleToggleExpanded = useCallback(
+    (key: TreeKey) => {
+      setStoredExpandedKeys((prev) => {
+        const base = prev ?? getDefaultExpandedKeys(filterTree.roots);
+        const next = new Set(base);
+        if (next.has(key)) {
+          next.delete(key);
+        } else {
+          next.add(key);
+        }
+        saveStoredExpandedKeys(next);
+        return next;
+      });
+    },
+    [filterTree.roots],
+  );
+
+  // Sync `Show -> Tasks linking to knowledge` with the `tasks` root in the filter tree
+  const showTasksChecked = useMemo(() => {
+    if (filterTree.taskLeafKeys.length === 0) return showTasksFallback;
+    return !filterTree.taskLeafKeys.every((k) => excludedKeys.has(k));
+  }, [filterTree.taskLeafKeys, excludedKeys, showTasksFallback]);
+
+  const handleToggleShowTasks = useCallback(
+    (checked: boolean) => {
+      setShowTasksFallback(checked);
+      if (filterTree.taskLeafKeys.length === 0) return;
+      setExcludedKeys((prev) => {
+        const next = new Set(prev);
+        for (const key of filterTree.taskLeafKeys) {
+          if (checked) {
+            next.delete(key);
+          } else {
+            next.add(key);
+          }
+        }
+        return next;
+      });
+    },
+    [filterTree.taskLeafKeys],
+  );
+
+  const visibleNodes = useMemo(() => {
+    return treeSourceNodes.filter((n) => {
+      if (centerNodeId && n.id === centerNodeId) return true;
+      const leafKey = filterTree.nodeLeafKeyById.get(n.id);
+      if (leafKey !== undefined && excludedKeys.has(leafKey)) return false;
+      return true;
+    });
+  }, [treeSourceNodes, centerNodeId, filterTree.nodeLeafKeyById, excludedKeys]);
+
+  const visibleData = useMemo<GraphOutput | null>(() => {
+    if (!data) return null;
+    const visibleIds = new Set(visibleNodes.map((n) => n.id));
+    return {
+      ...data,
+      nodes: visibleNodes,
+      edges: data.edges.filter((e) => visibleIds.has(e.source) && visibleIds.has(e.target)),
+    };
+  }, [data, visibleNodes]);
+
+  const baseGraph = useMemo(() => {
+    if (!visibleData) return null;
+    if (centerNodeId) {
+      return buildLocalGraph(visibleData, centerNodeId, { labelMode: "id", isDark });
+    }
+    return buildExploreGraph(visibleData, {
+      hideOrphans: false,
+      hideDrafts: false,
+      hideTasks: false,
       sizeBy,
       stableFolders,
       isDark,
+      colorBy: effectiveColorBy,
+      projectIds: deskProjectIds,
     });
-  }, [
-    data,
-    centerNodeId,
-    showOrphans,
-    effectiveShowDrafts,
-    showTasks,
-    sizeBy,
-    stableFolders,
-    isDark,
-  ]);
+  }, [visibleData, centerNodeId, sizeBy, stableFolders, isDark, effectiveColorBy, deskProjectIds]);
 
   const graph = useMemo(() => {
     if (!baseGraph) return null;
@@ -561,6 +635,36 @@ export function ExploreGraphPage({
     const all = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
     return buildFolderColorMap([...all, ...(data?.folders ?? [])], isDark);
   }, [stableFolders, data, isDark]);
+
+  const projectColorMap = useMemo(
+    () => buildProjectColorMap(deskProjectIds, isDark),
+    [deskProjectIds, isDark],
+  );
+
+  const neutralColor = isDark ? ROOT_FOLDER_COLOR_DARK : ROOT_FOLDER_COLOR;
+
+  const resolveTreeColor = useCallback(
+    (colorKey: string | null): string | null => {
+      if (colorKey === null) return null;
+      if (colorKey === "") return neutralColor;
+      if (effectiveColorBy === "project") {
+        return projectColorMap.get(colorKey) ?? neutralColor;
+      }
+      return folderColorMap.get(colorKey) ?? folderColor(colorKey, undefined, isDark);
+    },
+    [effectiveColorBy, projectColorMap, folderColorMap, neutralColor, isDark],
+  );
+
+  const resolveNodeColor = useCallback(
+    (node: GraphNode): string => {
+      const cKey = colorKeyOf(node, effectiveColorBy);
+      if (effectiveColorBy === "project") {
+        return projectColorMap.get(cKey) ?? neutralColor;
+      }
+      return folderColorMap.get(cKey) ?? folderColor(cKey, undefined, isDark);
+    },
+    [effectiveColorBy, projectColorMap, folderColorMap, neutralColor, isDark],
+  );
 
   const selectedNode: GraphNode | undefined = useMemo(() => {
     if (!data || !selectedNodeId) return undefined;
@@ -593,7 +697,87 @@ export function ExploreGraphPage({
     return { linksIn, linksOut, strongest };
   }, [data, selectedNode]);
 
-  const orphanCount = useMemo(() => (data ? data.nodes.filter((n) => n.orphan).length : 0), [data]);
+  const orphanCount = useMemo(() => visibleNodes.filter((n) => n.orphan).length, [visibleNodes]);
+
+  // Corner legend entries for Explore mode
+  const canvasLegend = useMemo(() => {
+    const hasVisibleTasks = visibleNodes.some((n) => isTaskNode(n));
+    const hasVisibleConcepts = visibleNodes.some((n) => !isTaskNode(n));
+
+    if (effectiveColorBy === "project" && hasProjects) {
+      const counts = new Map<string, { label: string; count: number }>();
+      let hasNoProject = false;
+      for (const node of visibleNodes) {
+        const pk = projectKeyOfNode(node);
+        if (pk !== null) {
+          const existing = counts.get(pk);
+          const candidateLabel =
+            (isTaskNode(node)
+              ? node.project_title
+              : node.id === pk
+                ? node.title
+                : undefined
+            )?.trim() || undefined;
+          if (existing) {
+            existing.count += 1;
+            if (candidateLabel && existing.label === pk.replace(/^projects\//, "")) {
+              existing.label = candidateLabel;
+            }
+          } else {
+            counts.set(pk, {
+              label: candidateLabel || pk.replace(/^projects\//, ""),
+              count: 1,
+            });
+          }
+        } else {
+          hasNoProject = true;
+        }
+      }
+      const sorted = [...counts.entries()].sort(
+        (a, b) => b[1].count - a[1].count || a[1].label.localeCompare(b[1].label),
+      );
+      const items = sorted.slice(0, MAX_LEGEND_ITEMS).map(([key, info]) => ({
+        key,
+        label: info.label,
+        color: projectColorMap.get(key) ?? neutralColor,
+      }));
+      return {
+        hasVisibleConcepts,
+        hasVisibleTasks,
+        items,
+        overflowCount: Math.max(0, sorted.length - items.length),
+        showNoProject: hasNoProject,
+      };
+    }
+
+    const folderCountMap = new Map<string, number>();
+    for (const node of visibleNodes) {
+      folderCountMap.set(node.folder, (folderCountMap.get(node.folder) ?? 0) + 1);
+    }
+    const sortedFolders = [...folderCountMap.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    );
+    const items = sortedFolders.slice(0, MAX_LEGEND_ITEMS).map(([folder]) => ({
+      key: folder,
+      label: folderLabel(folder),
+      color: folderColorMap.get(folder) ?? folderColor(folder, undefined, isDark),
+    }));
+    return {
+      hasVisibleConcepts,
+      hasVisibleTasks,
+      items,
+      overflowCount: Math.max(0, sortedFolders.length - items.length),
+      showNoProject: false,
+    };
+  }, [
+    visibleNodes,
+    effectiveColorBy,
+    hasProjects,
+    projectColorMap,
+    folderColorMap,
+    neutralColor,
+    isDark,
+  ]);
 
   const linkTargetSuggestions = useMemo(() => {
     if (!data) return [] as GraphNode[];
@@ -690,12 +874,6 @@ export function ExploreGraphPage({
     [selectNode],
   );
 
-  const toggleFolderChecked = (folder: string) => {
-    setExcludedFolders((prev) =>
-      prev.includes(folder) ? prev.filter((f) => f !== folder) : [...prev, folder],
-    );
-  };
-
   const toggleType = (type: string) => {
     setSelectedTypes((prev) =>
       prev.includes(type) ? prev.filter((t) => t !== type) : [...prev, type],
@@ -705,8 +883,8 @@ export function ExploreGraphPage({
   const handleFindSubmit = (e: Event) => {
     e.preventDefault();
     const q = searchText.trim().toLowerCase();
-    if (!q || !data) return;
-    const hit = data.nodes.find(
+    if (!q || visibleNodes.length === 0) return;
+    const hit = visibleNodes.find(
       (n) => n.id.toLowerCase().includes(q) || (n.title ?? "").toLowerCase().includes(q),
     );
     if (hit) {
@@ -718,8 +896,6 @@ export function ExploreGraphPage({
   const latestChange = timeline[timeline.length - 1];
 
   const timelineTicks = useMemo(() => buildTimelineTicks(timeline), [timeline]);
-
-  const displayFolders = stableFolders.length > 0 ? stableFolders : (data?.folders ?? []);
 
   const actorOptions = useMemo(() => {
     const ids = new Set<string>();
@@ -1450,28 +1626,62 @@ export function ExploreGraphPage({
     );
   };
 
-  const activeMobileFilterCount = useMemo(() => {
+  const hiddenBranchCount = useMemo(() => {
     let count = 0;
-    if (excludedFolders.length > 0) count += 1;
+    for (const leaf of filterTree.allLeafKeys) {
+      if (excludedKeys.has(leaf)) count += 1;
+    }
     count += selectedTypes.length;
-    if (sizeBy !== "reads") count += 1;
-    if (!showTasks) count += 1;
     if (!readOnly && !showDrafts) count += 1;
-    if (includeArchived) count += 1;
     if (!showOrphans) count += 1;
     return count;
   }, [
-    excludedFolders.length,
+    filterTree.allLeafKeys,
+    excludedKeys,
     selectedTypes.length,
-    sizeBy,
-    showTasks,
     readOnly,
     showDrafts,
-    includeArchived,
     showOrphans,
   ]);
 
   const showFilterPanel = !isMobile || mobileFiltersOpen;
+  const totalLoadedNodes = data?.nodes.length ?? 0;
+  const visibleNodeCount = graph ? graph.order : 0;
+  const isFilteredSubset = totalLoadedNodes > 0 && visibleNodeCount < totalLoadedNodes;
+  const truncatedNotice = data?.truncated
+    ? `Showing ${data.nodes.length.toLocaleString()} of ${data.total_nodes.toLocaleString()} nodes — counts reflect loaded nodes`
+    : undefined;
+
+  const renderColorByControl = (compact: boolean) =>
+    hasProjects ? (
+      <div
+        class={`graph-color-by-wrap${compact ? " is-compact" : ""}`}
+        data-testid="graph-color-by"
+      >
+        {!compact && <span class="graph-color-by-label">Color by</span>}
+        {/* biome-ignore lint/a11y/useSemanticElements: segmented toggle group uses role="group" with aria-pressed buttons */}
+        <div class="segmented graph-color-by-seg" role="group" aria-label="Color by">
+          <button
+            type="button"
+            class={`segmented-item${effectiveColorBy === "project" ? " active" : ""}`}
+            data-testid="graph-color-by-project"
+            aria-pressed={effectiveColorBy === "project"}
+            onClick={() => setColorByPreference("project")}
+          >
+            Project
+          </button>
+          <button
+            type="button"
+            class={`segmented-item${effectiveColorBy === "folder" ? " active" : ""}`}
+            data-testid="graph-color-by-folder"
+            aria-pressed={effectiveColorBy === "folder"}
+            onClick={() => setColorByPreference("folder")}
+          >
+            Folder
+          </button>
+        </div>
+      </div>
+    ) : null;
 
   return (
     <div class="explore-page">
@@ -1499,6 +1709,7 @@ export function ExploreGraphPage({
                 Full desk graph
               </button>
             )}
+            {!isMobile && renderColorByControl(false)}
             {!isMobile && (
               <div class="segmented" role="toolbar" aria-label="Graph modes">
                 {GRAPH_MODES.map((m) => {
@@ -1547,192 +1758,167 @@ export function ExploreGraphPage({
             aria-expanded={mobileFiltersOpen}
             onClick={() => setMobileFiltersOpen((v) => !v)}
           >
-            {activeMobileFilterCount > 0 ? `Filters (${activeMobileFilterCount}) ▾` : "Filters ▾"}
+            {hiddenBranchCount > 0 ? `Filters · ${hiddenBranchCount} hidden` : "Filters"}
           </button>
+          {renderColorByControl(true)}
         </div>
       )}
 
       <div class="explore-shell">
         {/* Left filter panel (collapsible on mobile <= 860px) */}
         {showFilterPanel && (
-          <aside class={`explore-sidebar${isMobile ? " explore-sidebar-mobile" : ""}`}>
-            {error && <div class="banner banner-error">{error}</div>}
-
-            <div>
-              <div class="space-between" style={{ marginBottom: "8px" }}>
-                <span class="explore-section-title" style={{ marginBottom: 0 }}>
-                  Color by folder
-                </span>
-                {excludedFolders.length > 0 && (
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-sm"
-                    style={{ padding: "1px 6px", fontSize: "11px" }}
-                    onClick={() => setExcludedFolders([])}
-                  >
-                    All
-                  </button>
-                )}
-              </div>
-              <div class="folder-check-list">
-                {displayFolders.map((folder) => {
-                  const checked = !excludedFolders.includes(folder);
-                  const count = folderCounts[folder];
-                  return (
-                    <label key={folder} class="folder-check-row">
-                      <span class="folder-check-left">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleFolderChecked(folder)}
-                        />
-                        <span
-                          class="swatch"
-                          style={{
-                            background:
-                              folderColorMap.get(folder) ?? folderColor(folder, undefined, isDark),
-                          }}
-                        />
-                        <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {folderLabel(folder)}
-                        </span>
-                      </span>
-                      {count !== undefined && <span class="folder-check-count">{count}</span>}
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
-              <label
-                for="explore-size-by"
-                class="explore-section-title"
-                style={{ display: "block" }}
-              >
-                Size by
-              </label>
-              <select
-                id="explore-size-by"
-                class="select"
-                value={sizeBy}
-                onChange={(e) => setSizeBy(e.currentTarget.value as GraphSizeMetric)}
-              >
-                <option value="reads">Reads</option>
-                <option value="degree">Degree (links)</option>
-              </select>
-            </div>
-
-            <div>
-              <div class="explore-section-title">Show</div>
-              <div class="show-check-list">
-                <label class="show-check-row">
-                  <input
-                    type="checkbox"
-                    checked={showTasks}
-                    onChange={(e) => setShowTasks(e.currentTarget.checked)}
-                  />
-                  <span>Tasks linking to knowledge</span>
-                </label>
-                {!readOnly && (
-                  <label class="show-check-row">
-                    <input
-                      type="checkbox"
-                      checked={showDrafts}
-                      onChange={(e) => setShowDrafts(e.currentTarget.checked)}
-                    />
-                    <span>Drafts</span>
-                  </label>
-                )}
-                <label class="show-check-row">
-                  <input
-                    type="checkbox"
-                    checked={includeArchived}
-                    onChange={(e) => setIncludeArchived(e.currentTarget.checked)}
-                  />
-                  <span>Archived</span>
-                </label>
-                <label class="show-check-row">
-                  <input
-                    type="checkbox"
-                    checked={showOrphans}
-                    onChange={(e) => setShowOrphans(e.currentTarget.checked)}
-                  />
-                  <span>Orphans</span>
-                </label>
-              </div>
-            </div>
-
-            {(data?.types.length ?? 0) > 1 && (
-              <div>
-                <div class="space-between" style={{ marginBottom: "8px" }}>
-                  <span class="explore-section-title" style={{ marginBottom: 0 }}>
-                    Types
-                  </span>
-                  {selectedTypes.length > 0 && (
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-sm"
-                      style={{ padding: "1px 6px", fontSize: "11px" }}
-                      onClick={() => setSelectedTypes([])}
-                    >
-                      Clear
-                    </button>
-                  )}
-                </div>
-                <div class="row" style={{ gap: "5px" }}>
-                  {(data?.types ?? []).map((type) => {
-                    const active = selectedTypes.includes(type);
-                    return (
-                      <button
-                        key={type}
-                        type="button"
-                        class={`filter-pill${active ? " active" : ""}`}
-                        onClick={() => toggleType(type)}
-                      >
-                        {type}
-                      </button>
-                    );
-                  })}
-                </div>
+          <aside
+            class={`explore-sidebar${isMobile ? " explore-sidebar-mobile" : ""}`}
+            aria-label="Graph filters"
+          >
+            {error && (
+              <div style={{ padding: "12px 14px 0" }}>
+                <div class="banner banner-error">{error}</div>
               </div>
             )}
 
-            <div class="explore-legend-footer">
-              {mode === "explore" && (
-                <>
-                  <div>Node size: {sizeBy}</div>
-                  <div>Line width: link weight</div>
-                  <div>Dashed ring: orphan</div>
-                </>
+            <GraphFilterTree
+              roots={filterTree.roots}
+              allLeafKeys={filterTree.allLeafKeys}
+              excludedKeys={excludedKeys}
+              expandedKeys={effectiveExpandedKeys}
+              resolveColor={resolveTreeColor}
+              onChangeExcluded={setExcludedKeys}
+              onToggleExpanded={handleToggleExpanded}
+              {...(truncatedNotice ? { truncatedNotice } : {})}
+            />
+
+            <div class="explore-controls-scroll">
+              <div>
+                <label
+                  for="explore-size-by"
+                  class="explore-section-title"
+                  style={{ display: "block" }}
+                >
+                  Size by
+                </label>
+                <select
+                  id="explore-size-by"
+                  class="select"
+                  value={sizeBy}
+                  onChange={(e) => setSizeBy(e.currentTarget.value as GraphSizeMetric)}
+                >
+                  <option value="reads">Reads</option>
+                  <option value="degree">Degree (links)</option>
+                </select>
+              </div>
+
+              <div>
+                <div class="explore-section-title">Show</div>
+                <div class="show-check-list">
+                  <label class="show-check-row">
+                    <input
+                      type="checkbox"
+                      checked={showTasksChecked}
+                      onChange={(e) => handleToggleShowTasks(e.currentTarget.checked)}
+                    />
+                    <span>Tasks linking to knowledge</span>
+                  </label>
+                  {!readOnly && (
+                    <label class="show-check-row">
+                      <input
+                        type="checkbox"
+                        checked={showDrafts}
+                        onChange={(e) => setShowDrafts(e.currentTarget.checked)}
+                      />
+                      <span>Drafts</span>
+                    </label>
+                  )}
+                  <label class="show-check-row">
+                    <input
+                      type="checkbox"
+                      checked={includeArchived}
+                      onChange={(e) => setIncludeArchived(e.currentTarget.checked)}
+                    />
+                    <span>Archived</span>
+                  </label>
+                  <label class="show-check-row">
+                    <input
+                      type="checkbox"
+                      checked={showOrphans}
+                      onChange={(e) => setShowOrphans(e.currentTarget.checked)}
+                    />
+                    <span>Orphans</span>
+                  </label>
+                </div>
+              </div>
+
+              {(data?.types.length ?? 0) > 1 && (
+                <div>
+                  <div class="space-between" style={{ marginBottom: "8px" }}>
+                    <span class="explore-section-title" style={{ marginBottom: 0 }}>
+                      Types
+                    </span>
+                    {selectedTypes.length > 0 && (
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        style={{ padding: "1px 6px", fontSize: "11px" }}
+                        onClick={() => setSelectedTypes([])}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <div class="row" style={{ gap: "5px" }}>
+                    {(data?.types ?? []).map((type) => {
+                      const active = selectedTypes.includes(type);
+                      return (
+                        <button
+                          key={type}
+                          type="button"
+                          class={`filter-pill${active ? " active" : ""}`}
+                          onClick={() => toggleType(type)}
+                        >
+                          {type}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
-              {mode === "last-night" && (
-                <>
-                  <div>Emerald: added · Blue: updated</div>
-                  <div>Amber/Rose: weight boosted/decayed</div>
-                  <div>Slate: archived · Dim: untouched</div>
-                </>
-              )}
-              {mode === "health" && (
-                <>
-                  <div>Amber ring: orphan</div>
-                  <div>Violet: small island</div>
-                  <div>Rose: duplicate candidate</div>
-                </>
-              )}
-              {mode === "agent-view" && (
-                <>
-                  <div>Emerald: write access</div>
-                  <div>Blue: read-only access</div>
-                  <div>Muted red: hidden (none)</div>
-                </>
-              )}
-              {mode === "heat" && (
-                <>
-                  <div>Color &amp; size: usage heat ({heatWindow})</div>
-                  <div>Slate (cold) → Red (hot)</div>
-                </>
-              )}
+
+              <div class="explore-legend-footer">
+                {mode === "explore" && (
+                  <>
+                    <div>Node size: {sizeBy}</div>
+                    <div>Line width: link weight</div>
+                    <div>Dashed ring: orphan</div>
+                  </>
+                )}
+                {mode === "last-night" && (
+                  <>
+                    <div>Emerald: added · Blue: updated</div>
+                    <div>Amber/Rose: weight boosted/decayed</div>
+                    <div>Slate: archived · Dim: untouched</div>
+                  </>
+                )}
+                {mode === "health" && (
+                  <>
+                    <div>Amber ring: orphan</div>
+                    <div>Violet: small island</div>
+                    <div>Rose: duplicate candidate</div>
+                  </>
+                )}
+                {mode === "agent-view" && (
+                  <>
+                    <div>Emerald: write access</div>
+                    <div>Blue: read-only access</div>
+                    <div>Muted red: hidden (none)</div>
+                  </>
+                )}
+                {mode === "heat" && (
+                  <>
+                    <div>Color &amp; size: usage heat ({heatWindow})</div>
+                    <div>Slate (cold) → Red (hot)</div>
+                  </>
+                )}
+              </div>
             </div>
           </aside>
         )}
@@ -1764,9 +1950,10 @@ export function ExploreGraphPage({
                 ) : (
                   <>
                     <span data-testid="explore-node-count">
-                      {graph ? graph.order.toLocaleString() : "0"}
-                    </span>{" "}
-                    {graph?.order === 1 ? "concept" : "concepts"} ·{" "}
+                      {visibleNodeCount.toLocaleString()}
+                    </span>
+                    {isFilteredSubset ? ` / ${totalLoadedNodes.toLocaleString()}` : ""}{" "}
+                    {visibleNodeCount === 1 && !isFilteredSubset ? "node" : "nodes"} ·{" "}
                     <span data-testid="explore-edge-count">
                       {graph ? graph.size.toLocaleString() : "0"}
                     </span>{" "}
@@ -1831,6 +2018,50 @@ export function ExploreGraphPage({
                 <TurningPages mode="loop" size={28} />
                 <span>Loading desk graph...</span>
               </div>
+            )}
+
+            {mode === "explore" && graph && graph.order > 0 && (
+              <section
+                class="explore-graph-legend"
+                data-testid="graph-legend"
+                aria-label="Graph legend"
+              >
+                <span class="explore-graph-legend-item">
+                  <span class="explore-graph-legend-shape is-concept" aria-hidden="true" />
+                  <span>Concept</span>
+                </span>
+                {canvasLegend.hasVisibleTasks && (
+                  <span class="explore-graph-legend-item">
+                    <span class="explore-graph-legend-shape is-task" aria-hidden="true" />
+                    <span>Task</span>
+                  </span>
+                )}
+                {canvasLegend.items.map((item) => (
+                  <span key={item.key} class="explore-graph-legend-item">
+                    <span
+                      class="graph-tree-dot"
+                      style={{ background: item.color }}
+                      aria-hidden="true"
+                    />
+                    <span class="mono">{item.label}</span>
+                  </span>
+                ))}
+                {canvasLegend.overflowCount > 0 && (
+                  <span class="explore-graph-legend-item muted">
+                    +{canvasLegend.overflowCount} more
+                  </span>
+                )}
+                {canvasLegend.showNoProject && (
+                  <span class="explore-graph-legend-item">
+                    <span
+                      class="graph-tree-dot"
+                      style={{ background: neutralColor }}
+                      aria-hidden="true"
+                    />
+                    <span>No project</span>
+                  </span>
+                )}
+              </section>
             )}
 
             <div class="explore-toolbar">
@@ -1950,9 +2181,7 @@ export function ExploreGraphPage({
                   <span
                     class="swatch"
                     style={{
-                      background:
-                        folderColorMap.get(selectedNode.folder) ??
-                        folderColor(selectedNode.folder, undefined, isDark),
+                      background: resolveNodeColor(selectedNode),
                     }}
                   />
                   <span class="badge badge-policy">{selectedNode.type}</span>

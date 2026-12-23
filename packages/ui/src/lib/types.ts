@@ -493,6 +493,9 @@ export interface GraphNode {
   reads: number;
   degree: number;
   orphan: boolean;
+  kind?: "task";
+  project_id?: string | null;
+  project_title?: string;
 }
 
 export interface GraphEdge {

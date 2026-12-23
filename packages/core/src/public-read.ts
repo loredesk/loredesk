@@ -3160,8 +3160,23 @@ export class PublicReadService {
       // and never sleep counts, ids, or dream-journal metadata.
       salience_ready: result.salience_ready,
       nodes: result.nodes.map((node) => {
-        if (node.title === undefined) return node;
-        return { ...node, title: ctx.redactText(node.title) };
+        const hideProject =
+          node.project_id !== undefined &&
+          node.project_id !== null &&
+          ctx.isHiddenTargetRef(node.project_id);
+        const titleChanged = node.title !== undefined;
+        const projectTitleChanged = node.project_title !== undefined;
+        if (!titleChanged && !hideProject && !projectTitleChanged) return node;
+        const { project_title: rawProjectTitle, ...rest } = node;
+        const out = {
+          ...rest,
+          ...(node.title !== undefined ? { title: ctx.redactText(node.title) } : {}),
+          ...(hideProject ? { project_id: null } : {}),
+          ...(!hideProject && rawProjectTitle !== undefined
+            ? { project_title: ctx.redactText(rawProjectTitle) }
+            : {}),
+        };
+        return out;
       }),
       edges: result.edges.map((edge) => {
         if (edge.label === undefined) return edge;
