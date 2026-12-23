@@ -5054,11 +5054,13 @@ form .btn:not(.btn-sm) {
     width: 0;
     min-width: 0;
     min-height: 44px;
+    font-size: 16px;
   }
 
   .tasks-project-filter-reset {
     min-height: 44px;
-    width: 36px;
+    width: 44px;
+    min-width: 44px;
   }
 
   .tasks-project-filter-control + .tasks-subline {

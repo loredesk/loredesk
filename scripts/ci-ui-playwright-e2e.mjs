@@ -862,6 +862,22 @@ async function main() {
         `Expected mobile tasks-project-filter-show-all height >= 44, got ${showAllBox.height}`,
       );
 
+      const mobileSelectFontPx = await mobilePage
+        .locator('[data-testid="tasks-project-filter"]')
+        .evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+      assert.ok(
+        mobileSelectFontPx >= 16,
+        `Expected mobile project filter select font-size >= 16px (no iOS zoom), got ${mobileSelectFontPx}`,
+      );
+      const clearBox = await mobilePage
+        .locator('[data-testid="tasks-project-filter-reset"]')
+        .boundingBox();
+      assert.ok(clearBox !== null, "Expected mobile tasks-project-filter-reset boundingBox");
+      assert.ok(
+        clearBox.width >= 44 && clearBox.height >= 44,
+        `Expected mobile clear button >= 44x44, got ${clearBox.width}x${clearBox.height}`,
+      );
+
       const mobileOverflow = await mobilePage.evaluate(
         () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
       );
