@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -310,7 +310,10 @@ async function main() {
 
     console.log("ui-playwright-e2e: launching headless Chromium...");
     browser = await launchBrowser();
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      acceptDownloads: true,
+    });
     const page = await context.newPage();
 
     /** @type {string[]} */
@@ -691,6 +694,92 @@ async function main() {
     );
     await checkDomForCanary(`Project epic order (${projectUrl})`);
     console.log("ui-playwright-e2e: epic sort_order & task_reorder rendering ok");
+
+    // Settings -> Export desk (.tar.gz) E2E flow (desktop 1440px + mobile 390px)
+    console.log("ui-playwright-e2e: verifying Settings Export desk (.tar.gz) flow...");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`${baseUrl}/settings`, { waitUntil: "networkidle" });
+
+    const exportBtn = page.getByRole("button", { name: "Export .tar.gz" });
+    await exportBtn.waitFor({ state: "visible", timeout: 10_000 });
+
+    const desktopOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    assert.ok(
+      desktopOverflow <= 0,
+      `Expected 0px horizontal overflow on /settings at 1440px, got ${desktopOverflow}px`,
+    );
+
+    const [exportResponse, download] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.request().method() === "GET" && new URL(res.url()).pathname === "/api/v1/export",
+        { timeout: 15_000 },
+      ),
+      page.waitForEvent("download", { timeout: 15_000 }),
+      exportBtn.click(),
+    ]);
+
+    assert.equal(
+      exportResponse.status(),
+      200,
+      `Expected GET /api/v1/export to return 200, got ${exportResponse.status()}`,
+    );
+
+    const suggestedFilename = download.suggestedFilename();
+    assert.match(
+      suggestedFilename,
+      /^loredesk-export-\d{4}-\d{2}-\d{2}\.tar\.gz$/,
+      `Expected download filename to match loredesk-export-YYYY-MM-DD.tar.gz, got "${suggestedFilename}"`,
+    );
+
+    const savedExportPath = join(tmpDir, suggestedFilename);
+    await download.saveAs(savedExportPath);
+    const archiveBytes = await readFile(savedExportPath);
+    assert.ok(
+      archiveBytes.length > 0,
+      `Expected downloaded archive ${suggestedFilename} to be non-empty`,
+    );
+    assert.equal(
+      archiveBytes[0],
+      0x1f,
+      `Expected gzip magic byte 0x1f, got 0x${archiveBytes[0]?.toString(16)}`,
+    );
+    assert.equal(
+      archiveBytes[1],
+      0x8b,
+      `Expected gzip magic byte 0x8b, got 0x${archiveBytes[1]?.toString(16)}`,
+    );
+
+    const exportStatus = page.locator('[data-testid="settings-export-status"]');
+    await exportStatus.waitFor({ state: "visible", timeout: 10_000 });
+    assert.equal(
+      ((await exportStatus.textContent()) ?? "").trim(),
+      `Exported ${suggestedFilename}`,
+      `Expected export status to read "Exported ${suggestedFilename}"`,
+    );
+    await checkDomForCanary("Settings Export desk (/settings)");
+
+    // Mobile 390px layout check: 0px horizontal overflow & button >= 44px tall
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.waitForTimeout(100);
+    const mobileOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    assert.ok(
+      mobileOverflow <= 0,
+      `Expected 0px horizontal overflow on /settings at 390px, got ${mobileOverflow}px`,
+    );
+    const exportBtnBox = await exportBtn.boundingBox();
+    assert.ok(exportBtnBox !== null, "Expected Export .tar.gz button bounding box at 390px");
+    assert.ok(
+      exportBtnBox.height >= 44,
+      `Expected Export .tar.gz button height >= 44px at 390px, got ${exportBtnBox.height}px`,
+    );
+    console.log(
+      `ui-playwright-e2e: Settings Export desk ok — downloaded ${suggestedFilename} (${archiveBytes.length} bytes), 0px overflow at 1440px/390px, mobile button ${Math.round(exportBtnBox.height)}px`,
+    );
 
     await Promise.all(pendingResponseChecks);
     await context.close();

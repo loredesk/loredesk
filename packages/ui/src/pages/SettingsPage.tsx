@@ -3,12 +3,14 @@ import {
   IconArrowUp,
   IconCheck,
   IconCopy,
+  IconDownload,
   IconExternalLink,
   IconRefresh,
 } from "../components/Icons.js";
 import { TopBar } from "../components/TopBar.js";
 import { VaultCredentialsSection } from "../components/VaultCredentialsSection.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
+import { formatExportError, triggerBlobDownload } from "../lib/export-bundle.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
 import { navigateTo, type SettingsTab, settingsHref } from "../lib/router.js";
 import type { AgentCoordinationResponse, InstallMethod, SystemUpdateInfo } from "../lib/types.js";
@@ -159,6 +161,9 @@ export function SettingsPage({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [mcpCopied, setMcpCopied] = useState(false);
   const mcpCopyTimerRef = useRef<number | undefined>(undefined);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [upgradePhase, setUpgradePhase] = useState<UpgradePhase>(() => {
     if (updateInfo?.status === "upgrading") return "installing";
     if (updateInfo?.status === "restarting") return "restarting";
@@ -418,6 +423,27 @@ export function SettingsPage({
     }, 2000);
   };
 
+  const handleExportDesk = useCallback(async () => {
+    if (readOnly || exporting) return;
+    setExporting(true);
+    setExportError(null);
+    setExportStatus(null);
+    try {
+      const { blob, filename } = await api.exportBundle();
+      if (!mountedRef.current) return;
+      triggerBlobDownload(blob, filename);
+      setExportStatus(`Exported ${filename}`);
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      setExportStatus(null);
+      setExportError(formatExportError(err));
+    } finally {
+      if (mountedRef.current) {
+        setExporting(false);
+      }
+    }
+  }, [api, exporting, readOnly]);
+
   const handleSelectTab = (tab: SettingsTab) => {
     if (tab === activeTab) return;
     navigateTo(settingsHref(tab));
@@ -510,6 +536,62 @@ export function SettingsPage({
                   </button>
                 </dd>
               </dl>
+            </section>
+
+            <section
+              class="update-card settings-export-card"
+              aria-label="Backup & export"
+              data-testid="settings-export-card"
+            >
+              <div class="settings-export-row">
+                <div class="settings-export-copy">
+                  <h2 class="update-card-title">Export desk</h2>
+                  <p class="update-card-desc">
+                    Download the whole desk — knowledge, projects and tasks — as an OKF .tar.gz
+                    archive for backup or migration.
+                  </p>
+                </div>
+                <div class="settings-export-action">
+                  <button
+                    type="button"
+                    class="btn settings-export-btn"
+                    data-testid="settings-export-btn"
+                    disabled={readOnly || exporting}
+                    aria-busy={exporting}
+                    onClick={() => void handleExportDesk()}
+                  >
+                    <IconDownload size={14} />
+                    <span>{exporting ? "Exporting…" : "Export .tar.gz"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {readOnly && (
+                <p
+                  class="settings-export-readonly-note"
+                  data-testid="settings-export-readonly-note"
+                >
+                  Export requires a signed-in actor. Sign in with a token to download a desk
+                  archive.
+                </p>
+              )}
+
+              {exportError && (
+                <div class="settings-export-error" role="alert" data-testid="settings-export-error">
+                  {exportError}
+                </div>
+              )}
+
+              {exportStatus && !exportError && (
+                <p
+                  class="settings-export-status"
+                  role="status"
+                  aria-live="polite"
+                  data-testid="settings-export-status"
+                >
+                  {exportStatus}
+                </p>
+              )}
             </section>
 
             {!canShowUpdateUI ? (

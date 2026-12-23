@@ -1,3 +1,4 @@
+import { resolveExportFilename } from "./export-bundle.js";
 import type {
   ActorSummary,
   AgentCoordinationResponse,
@@ -161,9 +162,15 @@ export interface ProjectRoadmapParams {
   due_after?: string;
 }
 
+export interface ExportBundleOutput {
+  blob: Blob;
+  filename: string;
+}
+
 export interface ApiClient {
   readonly actor: string;
   health(): Promise<HealthOutput>;
+  exportBundle(): Promise<ExportBundleOutput>;
   getSystemUpdate(options?: { force?: boolean }): Promise<SystemUpdateInfo>;
   triggerSystemUpgrade(targetVersion?: string): Promise<SystemUpgradeResponse>;
   orient(): Promise<OrientOutput>;
@@ -350,20 +357,53 @@ export function createApiClient(
   const onUnauthorized = opts.onUnauthorized;
   const onPublicReadOnly = opts.onPublicReadOnly;
 
-  async function request<T>(
-    method: string,
-    path: string,
-    options: { body?: unknown; headers?: Record<string, string> } = {},
-  ): Promise<T> {
+  function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {};
     if (token) {
       headers.authorization = `Bearer ${token}`;
     } else if (actor) {
       headers["x-loredesk-actor"] = actor;
     }
-    if (options.headers) {
-      Object.assign(headers, options.headers);
+    if (extra) {
+      Object.assign(headers, extra);
     }
+    return headers;
+  }
+
+  async function parseErrorResponse(res: Response): Promise<ApiError> {
+    let code = "HTTP_ERROR";
+    let message = res.statusText ? `HTTP ${res.status} ${res.statusText}` : `HTTP ${res.status}`;
+    let details: Record<string, unknown> | undefined;
+    try {
+      const parsed = (await res.json()) as {
+        error?: { code?: string; message?: string; details?: Record<string, unknown> };
+      };
+      if (parsed.error?.code && parsed.error.message) {
+        code = parsed.error.code;
+        message = parsed.error.message;
+        details = parsed.error.details;
+      }
+    } catch {
+      // Non-JSON response
+    }
+    const isRateLimited = res.status === 429 || code === "RATE_LIMITED";
+    const parsedRetryAfter = parseRetryAfterSeconds(res.headers.get("retry-after"));
+    const retryAfter = isRateLimited
+      ? (parsedRetryAfter ?? DEFAULT_RATE_LIMIT_RETRY_AFTER)
+      : parsedRetryAfter;
+    if (isRateLimited) {
+      if (code === "HTTP_ERROR") code = "RATE_LIMITED";
+      message = formatRateLimitMessage(retryAfter);
+    }
+    return new ApiError(res.status, code, message, details, retryAfter);
+  }
+
+  async function request<T>(
+    method: string,
+    path: string,
+    options: { body?: unknown; headers?: Record<string, string> } = {},
+  ): Promise<T> {
+    const headers = buildAuthHeaders(options.headers);
     const init: RequestInit = { method, headers };
     if (options.body !== undefined) {
       headers["content-type"] = "application/json";
@@ -371,34 +411,10 @@ export function createApiClient(
     }
     const res = await fetch(`${prefix}${path}`, init);
     if (!res.ok) {
-      let code = "HTTP_ERROR";
-      let message = `HTTP ${res.status} ${res.statusText}`;
-      let details: Record<string, unknown> | undefined;
-      try {
-        const parsed = (await res.json()) as {
-          error?: { code?: string; message?: string; details?: Record<string, unknown> };
-        };
-        if (parsed.error?.code && parsed.error.message) {
-          code = parsed.error.code;
-          message = parsed.error.message;
-          details = parsed.error.details;
-        }
-      } catch {
-        // Non-JSON response
-      }
-      const isRateLimited = res.status === 429 || code === "RATE_LIMITED";
-      const parsedRetryAfter = parseRetryAfterSeconds(res.headers.get("retry-after"));
-      const retryAfter = isRateLimited
-        ? (parsedRetryAfter ?? DEFAULT_RATE_LIMIT_RETRY_AFTER)
-        : parsedRetryAfter;
-      if (isRateLimited) {
-        if (code === "HTTP_ERROR") code = "RATE_LIMITED";
-        message = formatRateLimitMessage(retryAfter);
-      }
-      const err = new ApiError(res.status, code, message, details, retryAfter);
-      if (res.status === 401 || code === "UNAUTHORIZED") {
+      const err = await parseErrorResponse(res);
+      if (res.status === 401 || err.code === "UNAUTHORIZED") {
         onUnauthorized?.(err);
-      } else if (res.status === 403 && code === "PUBLIC_READ_ONLY") {
+      } else if (res.status === 403 && err.code === "PUBLIC_READ_ONLY") {
         onPublicReadOnly?.(err);
       }
       throw err;
@@ -410,6 +426,19 @@ export function createApiClient(
     actor,
 
     health: () => request<HealthOutput>("GET", "/api/v1/health"),
+
+    exportBundle: async () => {
+      const res = await fetch(`${prefix}/api/v1/export`, {
+        method: "GET",
+        headers: buildAuthHeaders(),
+      });
+      if (!res.ok) {
+        throw await parseErrorResponse(res);
+      }
+      const blob = await res.blob();
+      const filename = resolveExportFilename(res.headers.get("content-disposition"));
+      return { blob, filename };
+    },
 
     getSystemUpdate: (options) =>
       request<SystemUpdateInfo>(
@@ -434,12 +463,7 @@ export function createApiClient(
         qs.set("types", options.types.join(","));
       }
       const query = qs.toString();
-      const headers: Record<string, string> = { accept: "text/event-stream" };
-      if (token) {
-        headers.authorization = `Bearer ${token}`;
-      } else if (actor) {
-        headers["x-loredesk-actor"] = actor;
-      }
+      const headers = buildAuthHeaders({ accept: "text/event-stream" });
 
       const run = async () => {
         try {

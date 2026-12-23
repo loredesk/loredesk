@@ -633,6 +633,27 @@ export function IconArrowUp({ size = 14, class: cls }: IconProps) {
   );
 }
 
+export function IconDownload({ size = 14, class: cls }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.6"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      class={cls}
+      aria-hidden="true"
+    >
+      <path d="M8 2.5v7.5" />
+      <path d="M4.8 7.2L8 10.4l3.2-3.2" />
+      <path d="M2.5 12.5v.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-.5" />
+    </svg>
+  );
+}
+
 export function IconKey({ size = 16, class: cls }: IconProps) {
   return (
     <svg
