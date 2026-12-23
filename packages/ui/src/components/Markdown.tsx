@@ -207,9 +207,10 @@ function renderBlocks(
   nodes: readonly (RootContent | Content)[],
   conceptId?: string,
   knownConceptIds?: ReadonlySet<string>,
+  keyPrefix = "",
 ): ComponentChildren[] {
   return nodes.map((node, index) => {
-    const key = `${node.type}-${index}`;
+    const key = `${keyPrefix}${node.type}-${index}`;
     switch (node.type) {
       case "heading": {
         const children = renderPhrasing(node.children, conceptId, knownConceptIds);
@@ -265,10 +266,340 @@ function renderBlocks(
   });
 }
 
+export type TableAlignment = "left" | "center" | "right" | null;
+
+interface ParsedTable {
+  headers: PhrasingContent[][];
+  alignments: TableAlignment[];
+  rows: PhrasingContent[][][];
+}
+
+type MarkdownSegment = { kind: "markdown"; tree: Root } | { kind: "table"; table: ParsedTable };
+
+const DELIMITER_CELL_RE = /^:?-+:?$/;
+
+// Disable block-level constructs when parsing table cells so cell values like
+// `-`, `> 100ms`, `# 1`, or `<script>...</script>` stay phrasing content.
+const INLINE_ONLY_OPTIONS: Parameters<typeof fromMarkdown>[1] = {
+  extensions: [
+    {
+      disable: {
+        null: [
+          "blockQuote",
+          "codeFenced",
+          "codeIndented",
+          "headingAtx",
+          "htmlFlow",
+          "list",
+          "setextUnderline",
+          "thematicBreak",
+          "definition",
+        ],
+      },
+    },
+  ],
+};
+
+function isIndentedCodeLine(line: string): boolean {
+  return /^(?: {4}|\t)/.test(line);
+}
+
+function isBlockStarter(line: string): boolean {
+  return (
+    /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) ||
+    /^ {0,3}(?:`{3,}|~{3,})/.test(line) ||
+    /^ {0,3}>/.test(line) ||
+    /^ {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]/.test(line)
+  );
+}
+
+function parseFenceOpen(line: string): { char: "`" | "~"; len: number } | null {
+  const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  const fence = match[1] ?? "";
+  const info = match[2] ?? "";
+  const char = fence[0] as "`" | "~";
+  if (char === "`" && info.includes("`")) return null;
+  return { char, len: fence.length };
+}
+
+function isFenceClose(line: string, fence: { char: "`" | "~"; len: number }): boolean {
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+  if (!match) return false;
+  const run = match[1] ?? "";
+  return run[0] === fence.char && run.length >= fence.len;
+}
+
+/**
+ * Splits a single GFM table row into trimmed cell strings.
+ * Escaped pipes (`\|`) outside inline code spans and pipes inside inline code
+ * spans do not split cells. Returns null if no unescaped pipe exists or no
+ * cells remain after trimming optional outer pipes.
+ */
+function splitTableRow(line: string): string[] | null {
+  const rawCells: string[] = [];
+  let current = "";
+  let pipeCount = 0;
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i] as string;
+
+    if (ch === "\\" && i + 1 < line.length) {
+      const next = line[i + 1] as string;
+      if (next === "|") {
+        current += "|";
+        i += 2;
+        continue;
+      }
+      current += ch + next;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let tickEnd = i;
+      while (tickEnd < line.length && line[tickEnd] === "`") {
+        tickEnd++;
+      }
+      const tickLen = tickEnd - i;
+
+      let closeStart = -1;
+      let j = tickEnd;
+      while (j < line.length) {
+        if (line[j] === "`") {
+          let runEnd = j;
+          while (runEnd < line.length && line[runEnd] === "`") {
+            runEnd++;
+          }
+          if (runEnd - j === tickLen) {
+            closeStart = j;
+            break;
+          }
+          j = runEnd;
+        } else {
+          j++;
+        }
+      }
+
+      if (closeStart !== -1) {
+        current += line.slice(i, closeStart + tickLen);
+        i = closeStart + tickLen;
+      } else {
+        current += line.slice(i, tickEnd);
+        i = tickEnd;
+      }
+      continue;
+    }
+
+    if (ch === "|") {
+      rawCells.push(current);
+      current = "";
+      pipeCount++;
+      i++;
+      continue;
+    }
+
+    current += ch;
+    i++;
+  }
+
+  if (pipeCount === 0) {
+    return null;
+  }
+
+  rawCells.push(current);
+
+  let start = 0;
+  let end = rawCells.length;
+  if (rawCells[0]?.trim() === "") {
+    start = 1;
+  }
+  if (end - start > 0 && rawCells[end - 1]?.trim() === "") {
+    end--;
+  }
+
+  if (end <= start) {
+    return null;
+  }
+
+  return rawCells.slice(start, end).map((cell) => cell.trim());
+}
+
+function parseDelimiterRow(line: string): TableAlignment[] | null {
+  if (isIndentedCodeLine(line)) return null;
+  const cells = splitTableRow(line);
+  if (!cells || cells.length === 0) return null;
+
+  const alignments: TableAlignment[] = [];
+  for (const cell of cells) {
+    if (!DELIMITER_CELL_RE.test(cell)) return null;
+    const startsColon = cell.startsWith(":");
+    const endsColon = cell.endsWith(":");
+    if (startsColon && endsColon) {
+      alignments.push("center");
+    } else if (startsColon) {
+      alignments.push("left");
+    } else if (endsColon) {
+      alignments.push("right");
+    } else {
+      alignments.push(null);
+    }
+  }
+  return alignments;
+}
+
+function parseInlinePhrasing(source: string): PhrasingContent[] {
+  if (source === "") return [];
+  const tree = fromMarkdown(source, INLINE_ONLY_OPTIONS);
+  const out: PhrasingContent[] = [];
+  for (const child of tree.children) {
+    if (child.type === "paragraph") {
+      out.push(...child.children);
+    }
+  }
+  return out;
+}
+
+function parseMarkdownSegments(source: string): MarkdownSegment[] {
+  const segments: MarkdownSegment[] = [];
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  let markdownLines: string[] = [];
+  let activeFence: { char: "`" | "~"; len: number } | null = null;
+
+  const flushMarkdown = () => {
+    if (markdownLines.length === 0) return;
+    const chunk = markdownLines.join("\n");
+    markdownLines = [];
+    if (chunk.trim() !== "") {
+      segments.push({ kind: "markdown", tree: fromMarkdown(chunk) });
+    }
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+
+    if (activeFence) {
+      markdownLines.push(line);
+      if (isFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
+      i++;
+      continue;
+    }
+
+    const fenceOpen = parseFenceOpen(line);
+    if (fenceOpen) {
+      activeFence = fenceOpen;
+      markdownLines.push(line);
+      i++;
+      continue;
+    }
+
+    if (i + 1 < lines.length && !isIndentedCodeLine(line) && !isBlockStarter(line)) {
+      const headerCells = splitTableRow(line);
+      if (headerCells) {
+        const alignments = parseDelimiterRow(lines[i + 1] ?? "");
+        if (alignments && alignments.length === headerCells.length) {
+          flushMarkdown();
+          const colCount = headerCells.length;
+          const rows: PhrasingContent[][][] = [];
+          let j = i + 2;
+
+          while (j < lines.length) {
+            const rowLine = lines[j] ?? "";
+            if (rowLine.trim() === "" || isBlockStarter(rowLine)) {
+              break;
+            }
+            const rowCells = splitTableRow(rowLine);
+            if (!rowCells) {
+              break;
+            }
+            const normalized: PhrasingContent[][] = [];
+            for (let col = 0; col < colCount; col++) {
+              normalized.push(parseInlinePhrasing(rowCells[col] ?? ""));
+            }
+            rows.push(normalized);
+            j++;
+          }
+
+          segments.push({
+            kind: "table",
+            table: {
+              headers: headerCells.map((cell) => parseInlinePhrasing(cell)),
+              alignments,
+              rows,
+            },
+          });
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    markdownLines.push(line);
+    i++;
+  }
+
+  flushMarkdown();
+  return segments;
+}
+
+function renderTable(
+  table: ParsedTable,
+  key: string,
+  conceptId?: string,
+  knownConceptIds?: ReadonlySet<string>,
+): ComponentChildren {
+  return (
+    <div key={key} class="md-table-wrap">
+      <table>
+        <thead>
+          <tr>
+            {table.headers.map((cell, colIdx) => {
+              const align = table.alignments[colIdx];
+              return (
+                <th key={colIdx} style={align ? { textAlign: align } : undefined}>
+                  {renderPhrasing(cell, conceptId, knownConceptIds)}
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        {table.rows.length > 0 && (
+          <tbody>
+            {table.rows.map((row, rowIdx) => (
+              <tr key={rowIdx}>
+                {row.map((cell, colIdx) => {
+                  const align = table.alignments[colIdx];
+                  return (
+                    <td key={colIdx} style={align ? { textAlign: align } : undefined}>
+                      {renderPhrasing(cell, conceptId, knownConceptIds)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        )}
+      </table>
+    </div>
+  );
+}
+
 export function Markdown({ source, conceptId, knownConceptIds }: MarkdownProps) {
-  const tree = useMemo<Root>(() => fromMarkdown(source), [source]);
+  const segments = useMemo<MarkdownSegment[]>(() => parseMarkdownSegments(source), [source]);
   if (source.trim() === "") {
     return <p class="muted">No content.</p>;
   }
-  return <div class="markdown">{renderBlocks(tree.children, conceptId, knownConceptIds)}</div>;
+  return (
+    <div class="markdown">
+      {segments.flatMap((segment, idx) =>
+        segment.kind === "table"
+          ? [renderTable(segment.table, `table-${idx}`, conceptId, knownConceptIds)]
+          : renderBlocks(segment.tree.children, conceptId, knownConceptIds, `seg-${idx}-`),
+      )}
+    </div>
+  );
 }
