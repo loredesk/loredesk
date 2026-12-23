@@ -46,7 +46,7 @@ import {
   validateScheduleRangeInput,
   writeCollapseMap,
 } from "../lib/project-planning.js";
-import { conceptHref, graphHref, tasksHref } from "../lib/router.js";
+import { conceptHref, graphHref, tasksHref, withBasePath } from "../lib/router.js";
 import type { Concept, ProjectRoadmapOutput, TaskListItem } from "../lib/types.js";
 
 export interface ProjectDetailPageProps {
@@ -285,7 +285,7 @@ export function ProjectDetailPage({
         window.location.search,
         nextView,
       );
-      window.history.replaceState(null, "", nextUrl);
+      window.history.replaceState(null, "", withBasePath(nextUrl));
     }
   }, []);
 

@@ -38,7 +38,7 @@ import {
   ROOT_FOLDER_COLOR,
   ROOT_FOLDER_COLOR_DARK,
 } from "../lib/graph-layout.js";
-import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
+import { conceptHref, graphHref, navigateTo, withBasePath } from "../lib/router.js";
 import type {
   ActorSummary,
   ChangeSummary,
@@ -210,7 +210,7 @@ export function ExploreGraphPage({
       const nextPath = `${url.pathname}${url.search}${url.hash}`;
       const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       if (nextPath !== currentPath) {
-        window.history.replaceState(null, "", nextPath);
+        window.history.replaceState(null, "", withBasePath(nextPath));
       }
     } catch {
       // Ignore in non-browser environments

@@ -1,6 +1,76 @@
 import type { GraphMode } from "./types.js";
 
 const VALID_GRAPH_MODES = new Set<string>(["last-night", "health", "agent-view", "heat"]);
+const BASE_PATH_META_SELECTOR = 'meta[name="loredesk-base-path"]';
+
+let cachedBasePath: string | null = null;
+
+function normalizeBasePath(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (trimmed === "") return "";
+  // Reject ASCII control characters, backslashes, and parent-directory traversal.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally rejecting ASCII control chars in mount base path
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  if (trimmed.includes("\\") || trimmed.includes("..")) return "";
+  // Must start with a single "/" (rejects protocol-relative "//" and schemes like "http:" or "javascript:").
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "";
+  return trimmed.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+}
+
+/**
+ * Returns the normalized mount base path from `<meta name="loredesk-base-path">`,
+ * or `""` when absent, empty, root `"/"`, or invalid. Lazily read once and cached.
+ */
+export function getBasePath(): string {
+  if (cachedBasePath !== null) return cachedBasePath;
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+    return "";
+  }
+  const meta = document.querySelector(BASE_PATH_META_SELECTOR);
+  cachedBasePath = normalizeBasePath(meta?.getAttribute("content"));
+  return cachedBasePath;
+}
+
+/** Resets the cached base path (for tests). */
+export function resetBasePathCache(): void {
+  cachedBasePath = null;
+}
+
+/**
+ * Prefixes an app-relative path with the configured mount base path when set.
+ * Leaves external URLs, protocol-relative URLs, relative paths, and already-prefixed paths unchanged.
+ */
+export function withBasePath(path: string): string {
+  const base = getBasePath();
+  if (base === "" || !path.startsWith("/") || path.startsWith("//")) {
+    return path;
+  }
+  if (
+    path === base ||
+    path.startsWith(`${base}/`) ||
+    path.startsWith(`${base}?`) ||
+    path.startsWith(`${base}#`)
+  ) {
+    return path;
+  }
+  return `${base}${path}`;
+}
+
+/**
+ * Removes the configured mount base path prefix from a location pathname.
+ * Returns `"/"` when the pathname matches the base path itself.
+ */
+export function stripBasePath(pathname: string): string {
+  const base = getBasePath();
+  if (base === "") return pathname;
+  if (pathname === base) return "/";
+  if (pathname.startsWith(`${base}/`)) {
+    const rest = pathname.slice(base.length);
+    return rest === "" ? "/" : rest;
+  }
+  return pathname;
+}
 
 export type SettingsTab = "general" | "credentials";
 
@@ -61,7 +131,7 @@ function encodeSegments(id: string): string {
 
 export function parseRoute(pathname: string, search: string): Route {
   const params = new URLSearchParams(search);
-  const clean = pathname.replace(/\/+$/, "") || "/";
+  const clean = stripBasePath(pathname).replace(/\/+$/, "") || "/";
 
   if (clean === "/tasks") {
     const selected = (params.get("selected") ?? params.get("task") ?? "").trim() || undefined;
@@ -260,10 +330,11 @@ export function graphHref(opts?: {
 }
 
 export function navigateTo(path: string, replace = false): void {
+  const target = withBasePath(path);
   if (replace) {
-    window.history.replaceState(null, "", path);
+    window.history.replaceState(null, "", target);
   } else {
-    window.history.pushState(null, "", path);
+    window.history.pushState(null, "", target);
   }
   window.dispatchEvent(new PopStateEvent("popstate"));
 }

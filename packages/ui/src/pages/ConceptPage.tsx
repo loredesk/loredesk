@@ -16,6 +16,7 @@ import {
   navigateTo,
   projectHref,
   tasksHref,
+  withBasePath,
 } from "../lib/router.js";
 import {
   formatSaliencePercent,
@@ -66,7 +67,7 @@ function resolveInitialMode(
 
 function replaceUrlSilently(url: string): void {
   if (typeof window !== "undefined" && window.history?.replaceState) {
-    window.history.replaceState(null, "", url);
+    window.history.replaceState(null, "", withBasePath(url));
   }
 }
 
