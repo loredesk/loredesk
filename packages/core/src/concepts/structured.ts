@@ -30,6 +30,7 @@ export interface TaskRow {
   parent_id: string | null;
   blocks: string | null;
   priority: number;
+  sort_order: number | null;
   start_date: string | null;
   due_at: string | null;
   remind_at: string | null;
@@ -157,6 +158,7 @@ export function taskStateFromRow(row: TaskRow, dependsOn: string[]): TaskState {
   if (row.project_id !== null) task.project = row.project_id;
   if (row.parent_id !== null) task.parent = row.parent_id;
   if (row.blocks !== null) task.blocks = row.blocks;
+  if (row.sort_order !== null) task.sort_order = row.sort_order;
   if (row.start_date !== null) task.start_date = row.start_date;
   if (row.due_at !== null) {
     task.due = row.due_at;
@@ -308,6 +310,7 @@ export async function currentTaskFields(
   if (task.blocks !== undefined && visibility.canReadId(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.sort_order !== undefined) fields.sort_order = task.sort_order;
   if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
   if (task.due_date !== undefined) {
@@ -395,14 +398,14 @@ export async function syncTask(
   if (owner !== null) await ensureActor(tx, owner, at);
   await tx.run(
     `INSERT INTO tasks (concept_id, project_id, state, assignee, created_by, kind, parent_id, blocks,
-       priority, start_date, due_at, remind_at, recur, refs, lease_owner, lease_until, result)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       priority, sort_order, start_date, due_at, remind_at, recur, refs, lease_owner, lease_until, result)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(concept_id) DO UPDATE SET project_id = excluded.project_id, state = excluded.state,
        assignee = excluded.assignee, created_by = excluded.created_by, kind = excluded.kind,
        parent_id = excluded.parent_id, blocks = excluded.blocks, priority = excluded.priority,
-       start_date = excluded.start_date, due_at = excluded.due_at, remind_at = excluded.remind_at,
-       recur = excluded.recur, refs = excluded.refs, lease_owner = excluded.lease_owner,
-       lease_until = excluded.lease_until, result = excluded.result`,
+       sort_order = excluded.sort_order, start_date = excluded.start_date, due_at = excluded.due_at,
+       remind_at = excluded.remind_at, recur = excluded.recur, refs = excluded.refs,
+       lease_owner = excluded.lease_owner, lease_until = excluded.lease_until, result = excluded.result`,
     [
       id,
       task.project ?? null,
@@ -413,6 +416,7 @@ export async function syncTask(
       task.parent ?? null,
       task.blocks ?? null,
       task.priority,
+      task.sort_order ?? null,
       task.start_date ?? null,
       task.due ?? task.due_date ?? null,
       task.remind_at ?? null,

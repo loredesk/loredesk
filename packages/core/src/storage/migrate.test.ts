@@ -81,7 +81,7 @@ describe("bundled migrations", () => {
     const postgresFiles = (await readdir(postgresDir)).sort();
 
     expect(postgresFiles).toEqual(sqliteFiles);
-    expect(postgresFiles).toHaveLength(21);
+    expect(postgresFiles).toHaveLength(22);
     for (const name of postgresFiles) {
       expect(name).toMatch(MIGRATION_FILE);
     }
@@ -97,7 +97,7 @@ describe("bundled migrations", () => {
     const pgSyncBundled = getBundledPostgresMigrations();
     const pgAsyncBundled = await loadBundledPostgresMigrations();
 
-    expect(pgSyncBundled).toHaveLength(21);
+    expect(pgSyncBundled).toHaveLength(22);
     expect(pgSyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
     expect(pgAsyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
 
@@ -122,7 +122,7 @@ describe("bundled migrations", () => {
 
   it("contains no SQLite-only constructs or placeholders in bundled PostgreSQL migrations", () => {
     const pgMigrations = getBundledPostgresMigrations();
-    expect(pgMigrations).toHaveLength(21);
+    expect(pgMigrations).toHaveLength(22);
 
     for (const { id, sql } of pgMigrations) {
       expect(sql, `${id} must not reference fts5`).not.toMatch(/fts5/i);
@@ -166,6 +166,16 @@ describe("bundled migrations", () => {
     expect(pgTaskSchedule?.sql).toContain(
       "CREATE INDEX IF NOT EXISTS tasks_project_schedule ON tasks(project_id, start_date, due_at);",
     );
+    const sqliteTaskSortOrder = getBundledMigrations().find((m) => m.id === "022_task_sort_order");
+    const pgTaskSortOrder = pgMigrations.find((m) => m.id === "022_task_sort_order");
+    expect(sqliteTaskSortOrder?.sql).toContain("ALTER TABLE tasks ADD COLUMN sort_order INTEGER;");
+    expect(sqliteTaskSortOrder?.sql).toContain(
+      "CREATE INDEX IF NOT EXISTS tasks_sort_order ON tasks(project_id, sort_order);",
+    );
+    expect(pgTaskSortOrder?.sql).toContain("ALTER TABLE tasks ADD COLUMN sort_order INTEGER;");
+    expect(pgTaskSortOrder?.sql).toContain(
+      "CREATE INDEX IF NOT EXISTS tasks_sort_order ON tasks(project_id, sort_order);",
+    );
   });
 
   it("applies all bundled migrations and afterSql steps cleanly against a fresh SQLite database", async () => {
@@ -174,7 +184,7 @@ describe("bundled migrations", () => {
     const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
     const migrations = await loadBundledMigrations();
-    expect(migrations).toHaveLength(21);
+    expect(migrations).toHaveLength(22);
     expect(migrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf("function");
     expect(migrations.find((m) => m.id === "016_desk_id")?.afterSql).toBeTypeOf("function");
 

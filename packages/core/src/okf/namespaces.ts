@@ -5,6 +5,7 @@ import { parseRrule } from "../tasks/rrule.js";
 import { extractCalendarDate, isIsoCalendarDate } from "../tasks/schedule.js";
 import {
   DEFAULT_KINDS,
+  isValidSortOrder,
   PROJECT_STATES,
   type ProjectState,
   type ProjectStateName,
@@ -174,6 +175,13 @@ export function parseTaskNamespace(
   if (raw.assignee !== undefined) {
     if (isValidActor(raw.assignee)) task.assignee = raw.assignee;
     else warn(warnings, path, `Invalid task.assignee '${String(raw.assignee)}', ignored`);
+  }
+  if (raw.sort_order !== undefined) {
+    if (isValidSortOrder(raw.sort_order)) {
+      task.sort_order = raw.sort_order;
+    } else {
+      warn(warnings, path, `Invalid task.sort_order '${String(raw.sort_order)}', ignored`);
+    }
   }
   for (const key of ["project", "parent", "blocks"] as const) {
     const value = raw[key];

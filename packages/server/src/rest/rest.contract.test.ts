@@ -21,6 +21,8 @@ import {
   ListEventsOutputSchema,
   ListProjectsOutputSchema,
   ListTasksOutputSchema,
+  MAX_SORT_ORDER,
+  MIN_SORT_ORDER,
   OrientOutputSchema,
   openDatabase,
   ProjectCreateOutputSchema,
@@ -2666,5 +2668,194 @@ describe("REST API contract tests", () => {
     expect(readerWith?.latest_comment?.actor).toBe("agent:coder");
     expect(readerWith?.latest_comment?.comment).not.toContain("secret/plan");
     expect(readerWith?.latest_comment?.comment).toContain("[redacted]");
+  });
+
+  it("supports sort_order on POST/PATCH /api/v1/tasks and transactional POST /api/v1/tasks/reorder", async () => {
+    const clock = createFakeClock("2026-12-23T09:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "rest-order",
+      title: "REST Order",
+      goal: "Test REST sort_order and reorder",
+      kinds: ["epic", "task"],
+    });
+
+    const app = createApp({ desk });
+
+    // POST /api/v1/tasks with sort_order
+    const r1 = await req(app, "POST", "/api/v1/tasks", {
+      actor: "human:patryk",
+      body: {
+        title: "[e01] First",
+        body: "first",
+        project: "projects/rest-order",
+        kind: "epic",
+        sort_order: 20,
+      },
+    });
+    expect(r1.status).toBe(201);
+    const t1 = (await r1.json()) as { id: string };
+
+    clock.advance(60_000);
+    const r2 = await req(app, "POST", "/api/v1/tasks", {
+      actor: "human:patryk",
+      body: {
+        title: "[e02] Second",
+        body: "second",
+        project: "projects/rest-order",
+        kind: "epic",
+        sort_order: 10,
+      },
+    });
+    expect(r2.status).toBe(201);
+    const t2 = (await r2.json()) as { id: string };
+
+    // PATCH /api/v1/tasks/{id} to set & clear sort_order
+    const patchClear = await req(app, "PATCH", `/api/v1/tasks/${t2.id}`, {
+      actor: "human:patryk",
+      body: { sort_order: null },
+    });
+    expect(patchClear.status).toBe(200);
+
+    const listAfterClear = ListTasksOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/tasks?project=projects/rest-order")).json(),
+    );
+    expect(listAfterClear.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+      { id: t1.id, sort_order: 20 },
+      { id: t2.id, sort_order: null },
+    ]);
+
+    // POST /api/v1/tasks/reorder happy path
+    const reorderRes = await req(app, "POST", "/api/v1/tasks/reorder", {
+      actor: "human:patryk",
+      body: { task_ids: [t2.id, t1.id], start: 0 },
+    });
+    expect(reorderRes.status).toBe(200);
+    const reorderJson = (await reorderRes.json()) as {
+      reordered: { id: string; sort_order: number; version: number }[];
+    };
+    expect(
+      reorderJson.reordered.map((item) => ({ id: item.id, sort_order: item.sort_order })),
+    ).toEqual([
+      { id: t2.id, sort_order: 0 },
+      { id: t1.id, sort_order: 1 },
+    ]);
+
+    const listAfterReorder = ListTasksOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/tasks?project=projects/rest-order")).json(),
+    );
+    expect(listAfterReorder.tasks.map((t) => t.id)).toEqual([t2.id, t1.id]);
+
+    // Validation errors on POST /api/v1/tasks/reorder
+    const emptyRes = await req(app, "POST", "/api/v1/tasks/reorder", {
+      actor: "human:patryk",
+      body: { task_ids: [] },
+    });
+    expect(emptyRes.status).toBe(400);
+
+    const dupRes = await req(app, "POST", "/api/v1/tasks/reorder", {
+      actor: "human:patryk",
+      body: { task_ids: [t1.id, t1.id] },
+    });
+    expect(dupRes.status).toBe(400);
+
+    const missingRes = await req(app, "POST", "/api/v1/tasks/reorder", {
+      actor: "human:patryk",
+      body: { task_ids: [t1.id, "tasks/t-zzzzzz"] },
+    });
+    expect(missingRes.status).toBe(404);
+
+    // Signed 32-bit int32 boundary tests on POST /api/v1/tasks
+    const minCreateRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "human:patryk",
+      body: {
+        title: "Min int32",
+        body: "min",
+        project: "projects/rest-order",
+        sort_order: MIN_SORT_ORDER,
+      },
+    });
+    expect(minCreateRes.status).toBe(201);
+
+    const maxCreateRes = await req(app, "POST", "/api/v1/tasks", {
+      actor: "human:patryk",
+      body: {
+        title: "Max int32",
+        body: "max",
+        project: "projects/rest-order",
+        sort_order: MAX_SORT_ORDER,
+      },
+    });
+    expect(maxCreateRes.status).toBe(201);
+
+    for (const badSortOrder of [MAX_SORT_ORDER + 1, MIN_SORT_ORDER - 1]) {
+      const badCreate = await req(app, "POST", "/api/v1/tasks", {
+        actor: "human:patryk",
+        body: {
+          title: "Out of range",
+          body: "bad",
+          project: "projects/rest-order",
+          sort_order: badSortOrder,
+        },
+      });
+      expect(badCreate.status).toBe(400);
+      expect(ErrorEnvelopeSchema.parse(await badCreate.json()).error.code).toBe("INVALID_INPUT");
+
+      const badPatch = await req(app, "PATCH", `/api/v1/tasks/${t1.id}`, {
+        actor: "human:patryk",
+        body: { sort_order: badSortOrder },
+      });
+      expect(badPatch.status).toBe(400);
+      expect(ErrorEnvelopeSchema.parse(await badPatch.json()).error.code).toBe("INVALID_INPUT");
+
+      const badReorderStart = await req(app, "POST", "/api/v1/tasks/reorder", {
+        actor: "human:patryk",
+        body: { task_ids: [t1.id], start: badSortOrder },
+      });
+      expect(badReorderStart.status).toBe(400);
+      expect(ErrorEnvelopeSchema.parse(await badReorderStart.json()).error.code).toBe(
+        "INVALID_INPUT",
+      );
+    }
+
+    // Valid int32 boundary updates via PATCH /api/v1/tasks/{id}
+    expect(
+      (
+        await req(app, "PATCH", `/api/v1/tasks/${t1.id}`, {
+          actor: "human:patryk",
+          body: { sort_order: MIN_SORT_ORDER },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await req(app, "PATCH", `/api/v1/tasks/${t1.id}`, {
+          actor: "human:patryk",
+          body: { sort_order: MAX_SORT_ORDER },
+        })
+      ).status,
+    ).toBe(200);
+
+    // POST /api/v1/tasks/reorder overflow: start = MAX_SORT_ORDER with 2 tasks -> 400 INVALID_INPUT and zero mutations
+    const beforeOverflow = ListTasksOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/tasks?project=projects/rest-order")).json(),
+    );
+    const overflowReorder = await req(app, "POST", "/api/v1/tasks/reorder", {
+      actor: "human:patryk",
+      body: { task_ids: [t2.id, t1.id], start: MAX_SORT_ORDER },
+    });
+    expect(overflowReorder.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await overflowReorder.json()).error.code).toBe(
+      "INVALID_INPUT",
+    );
+    const afterOverflow = ListTasksOutputSchema.parse(
+      await (await req(app, "GET", "/api/v1/tasks?project=projects/rest-order")).json(),
+    );
+    expect(afterOverflow.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual(
+      beforeOverflow.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order })),
+    );
   });
 });

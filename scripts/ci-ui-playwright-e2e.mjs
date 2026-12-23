@@ -608,6 +608,90 @@ async function main() {
       `ui-playwright-e2e: Pending closures flow ok — approved ${taskId}, state=done, card removed`,
     );
 
+    // Explicit epic sort_order / POST /api/v1/tasks/reorder E2E flow
+    console.log("ui-playwright-e2e: verifying epic sort_order & task_reorder rendering...");
+    const projSlug = `e2e-order-${randomBytes(3).toString("hex")}`;
+    const createProjRes = await fetch(`${baseUrl}/api/v1/projects`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({
+        slug: projSlug,
+        title: "E2E Ordered Epics",
+        goal: "Verify explicit epic sort_order rendering in project view",
+        kinds: ["epic", "task"],
+      }),
+    });
+    const createProjText = await createProjRes.text();
+    assert.equal(
+      createProjRes.status,
+      201,
+      `Expected POST /api/v1/projects to return 201, got ${createProjRes.status}: ${createProjText}`,
+    );
+    const projectId = `projects/${projSlug}`;
+
+    const epicIds = [];
+    for (const label of ["[e01] Alpha epic", "[e02] Beta epic", "[e03] Gamma epic"]) {
+      const res = await fetch(`${baseUrl}/api/v1/tasks`, {
+        method: "POST",
+        headers: agentHeaders,
+        body: JSON.stringify({
+          title: label,
+          body: `Epic body for ${label}`,
+          project: projectId,
+          kind: "epic",
+        }),
+      });
+      const text = await res.text();
+      assert.equal(
+        res.status,
+        201,
+        `Expected POST /api/v1/tasks for ${label} to return 201, got ${res.status}: ${text}`,
+      );
+      const json = JSON.parse(text);
+      epicIds.push(json.id);
+    }
+
+    // Reorder epics to [e01], [e02], [e03] even though [e03] was created last
+    const reorderRes = await fetch(`${baseUrl}/api/v1/tasks/reorder`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({ task_ids: epicIds, start: 0 }),
+    });
+    const reorderText = await reorderRes.text();
+    assert.equal(
+      reorderRes.status,
+      200,
+      `Expected POST /api/v1/tasks/reorder to return 200, got ${reorderRes.status}: ${reorderText}`,
+    );
+
+    const projectUrl = `${baseUrl}/projects/${encodeURIComponent(projSlug)}`;
+    await page.goto(projectUrl, { waitUntil: "networkidle" });
+    await page.waitForFunction(
+      () =>
+        (document.body?.textContent?.includes("[e01] Alpha epic") ?? false) &&
+        (document.body?.textContent?.includes("[e02] Beta epic") ?? false) &&
+        (document.body?.textContent?.includes("[e03] Gamma epic") ?? false),
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    const epicPositions = await page.evaluate(() => {
+      const text = document.body?.textContent ?? "";
+      return {
+        e01: text.indexOf("[e01] Alpha epic"),
+        e02: text.indexOf("[e02] Beta epic"),
+        e03: text.indexOf("[e03] Gamma epic"),
+      };
+    });
+    assert.ok(
+      epicPositions.e01 >= 0 &&
+        epicPositions.e02 > epicPositions.e01 &&
+        epicPositions.e03 > epicPositions.e02,
+      `Expected [e01] above [e02] above [e03] in DOM, got indices: ${JSON.stringify(epicPositions)}`,
+    );
+    await checkDomForCanary(`Project epic order (${projectUrl})`);
+    console.log("ui-playwright-e2e: epic sort_order & task_reorder rendering ok");
+
     await Promise.all(pendingResponseChecks);
     await context.close();
 

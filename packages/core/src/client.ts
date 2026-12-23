@@ -44,6 +44,8 @@ import type {
   TaskClaimInput,
   TaskCreateInput,
   TaskCreateResult,
+  TaskReorderInput,
+  TaskReorderResult,
   TaskUpdateResult,
 } from "./tasks/types.js";
 
@@ -189,6 +191,7 @@ export interface LoredeskClient {
       options?: ClientTaskUpdateOptions,
     ): Promise<TaskUpdateResult>;
     handoff(id: string, body: RestTaskHandoffBody): Promise<TaskHandoffOutput>;
+    reorder(body: TaskReorderInput): Promise<TaskReorderResult>;
   };
   agents: {
     coordination(query?: RestAgentCoordinationQuery): Promise<AgentCoordinationOutput>;
@@ -592,6 +595,8 @@ export function createLoredeskClient(options: LoredeskClientOptions): LoredeskCl
         requestJson<TaskHandoffOutput>("POST", `/api/v1/tasks/${encodeConceptPath(id)}/handoff`, {
           body,
         }),
+
+      reorder: (body) => requestJson<TaskReorderResult>("POST", "/api/v1/tasks/reorder", { body }),
     },
 
     agents: {

@@ -68,6 +68,7 @@ import {
   TagInputSchema,
   TaskClaimInputSchema,
   TaskCreateInputSchema,
+  TaskReorderInputSchema,
   type ToolName,
   verifyDiscordInteractionSignature,
   verifySlackWebhookSignature,
@@ -899,6 +900,18 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       const acl = await resolvePrincipalAcl(principal, desk);
       const input = TaskClaimInputSchema.parse(await parseJsonBody(c.req.raw, true));
       return c.json(await desk.tasks.taskClaim(principal.actor, stripUndefined(input), { acl }));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/tasks/reorder (registered before wildcard /api/v1/tasks/*)
+  app.post("/api/v1/tasks/reorder", async (c) => {
+    try {
+      const principal = await actorPrincipalOf(c);
+      const acl = await resolvePrincipalAcl(principal, desk);
+      const input = TaskReorderInputSchema.parse(await parseJsonBody(c.req.raw));
+      return c.json(await desk.tasks.taskReorder(principal.actor, stripUndefined(input), { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }

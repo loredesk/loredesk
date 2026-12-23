@@ -35,8 +35,12 @@ export async function putTask(
   current: CurrentConcept,
   task: TaskState,
   lease: { owner: string; until: string } | null | undefined,
-): Promise<void> {
-  await scope.put(current.row.id, { ...current.state, task }, lease === undefined ? {} : { lease });
+): Promise<number> {
+  return scope.put(
+    current.row.id,
+    { ...current.state, task },
+    lease === undefined ? {} : { lease },
+  );
 }
 
 /** Cascades after a task is done or cancelled. */

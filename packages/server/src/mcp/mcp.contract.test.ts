@@ -2106,4 +2106,81 @@ describe("MCP contract tests", () => {
     const afterRead = await callOk(httpClient, "read", { ids: [created.id] });
     expect(afterRead.concepts[0]?.task?.proposed_closure).toBeUndefined();
   });
+
+  it("supports sort_order on task_create/task_update and transactional task_reorder via MCP", async () => {
+    const clock = createFakeClock("2026-12-23T09:00:00.000Z");
+    const desk = await createDesk({
+      storage: await openDatabase({ path: ":memory:", clock }),
+      clock,
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "mcp-order",
+      title: "MCP Order",
+      goal: "Verify MCP ordering",
+      kinds: ["epic", "task"],
+    });
+
+    const { client, close } = await connectInMemory(desk, "agent:planner", {
+      authenticated: true,
+      scopes: ["mcp:read", "mcp:write"],
+    });
+    cleanups.push(close);
+
+    const e1 = await callOk(client, "task_create", {
+      title: "[e01] First",
+      body: "first",
+      project: "projects/mcp-order",
+      kind: "epic",
+      sort_order: 5,
+    });
+    clock.advance(60_000);
+    const e2 = await callOk(client, "task_create", {
+      title: "[e02] Second",
+      body: "second",
+      project: "projects/mcp-order",
+      kind: "epic",
+    });
+
+    // Set sort_order via task_update
+    await callOk(client, "task_update", { id: e2.id, sort_order: 1 });
+    const list1 = await callOk(client, "task_list", { project: "projects/mcp-order" });
+    expect(list1.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+      { id: e2.id, sort_order: 1 },
+      { id: e1.id, sort_order: 5 },
+    ]);
+
+    // Batch reorder via task_reorder
+    const reordered = await callOk(client, "task_reorder", {
+      task_ids: [e1.id, e2.id],
+      start: 0,
+    });
+    expect(reordered).toEqual({
+      reordered: [
+        { id: e1.id, sort_order: 0, version: 2 },
+        { id: e2.id, sort_order: 1, version: 2 },
+      ],
+    });
+
+    const list2 = await callOk(client, "task_list", { project: "projects/mcp-order" });
+    expect(list2.tasks.map((t) => t.id)).toEqual([e1.id, e2.id]);
+
+    // Clear sort_order via task_update(null)
+    await callOk(client, "task_update", { id: e1.id, sort_order: null });
+    const list3 = await callOk(client, "task_list", { project: "projects/mcp-order" });
+    expect(list3.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+      { id: e2.id, sort_order: 1 },
+      { id: e1.id, sort_order: null },
+    ]);
+
+    // Read-only OAuth scope cannot call task_reorder
+    const readOnly = await connectInMemory(desk, "agent:planner", {
+      authenticated: true,
+      scopes: ["mcp:read"],
+    });
+    cleanups.push(readOnly.close);
+    const denied = await callErr(readOnly.client, "task_reorder", { task_ids: [e1.id, e2.id] });
+    expect(denied.error.code).toBe("FORBIDDEN");
+  });
 });

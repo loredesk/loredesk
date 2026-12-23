@@ -154,6 +154,7 @@ export function taskToFrontmatter(task: TaskState): Record<string, unknown> {
   if (task.blocks !== undefined) out.blocks = task.blocks;
   if (task.depends_on.length > 0) out.depends_on = [...task.depends_on];
   out.priority = task.priority;
+  if (task.sort_order !== undefined) out.sort_order = task.sort_order;
   if (task.start_date !== undefined) out.start_date = task.start_date;
   if (task.due !== undefined) out.due = task.due;
   if (task.due_date !== undefined) out.due_date = task.due_date;

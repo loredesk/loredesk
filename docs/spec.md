@@ -180,7 +180,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
   - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/agents/coordination`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
-  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `agent_coordination`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
+  - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `agent_coordination`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done`, `task_reorder`, `inbox`, `scratch`, `revert`, `tag`, `export`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - unapproved agent closure proposals (`proposed_closure` is stripped from `concept.task` and `task_list`, `GET /api/v1/tasks/{id}/proposal` returns `403 PUBLIC_READ_ONLY`, and `task_list(has_proposal: true)` returns `[]`);
     - scratchpad content (`scratch` table);
@@ -645,6 +645,8 @@ CREATE TABLE tasks (
   parent_id   TEXT REFERENCES tasks(concept_id),-- structure: story under epic, task under story
   blocks      TEXT REFERENCES tasks(concept_id),-- a task waiting for this one (ask-a-human)
   priority    INTEGER NOT NULL DEFAULT 2,       -- 0 urgent … 3 low
+  sort_order  INTEGER,                          -- optional explicit ordering rank (non-null ASC, nulls last)
+  start_date  TEXT,
   due_at      TEXT,
   remind_at   TEXT,                             -- v0.2: emits task.due / task.remind
   recur       TEXT,                             -- v0.2: RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=10
@@ -656,6 +658,7 @@ CREATE TABLE tasks (
 );
 CREATE INDEX tasks_queue ON tasks(assignee, state, ready, priority, due_at);
 CREATE INDEX tasks_tree  ON tasks(parent_id);
+CREATE INDEX tasks_sort_order ON tasks(project_id, sort_order);
 
 -- Dependencies form a DAG (cycles rejected); drives the ready queue
 CREATE TABLE task_deps (
@@ -1094,6 +1097,7 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   blocks?: string;                        // my task that waits for this one
   refs?: { type: string; url?: string; name?: string }[];  // PR, branch, commit, doc…
   priority?: 0 | 1 | 2 | 3;
+  sort_order?: number | null;             // optional explicit signed 32-bit integer rank (-2147483648..2147483647; lower sorts first)
   start_date?: string;                    // ISO calendar date YYYY-MM-DD
   due?: string;                           // ISO 8601 date or timestamp (legacy alias)
   due_date?: string;                      // ISO calendar date YYYY-MM-DD (synced with due)
@@ -1146,6 +1150,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
   start_date?: string | null;              // ISO calendar date YYYY-MM-DD, or null to clear
   due_date?: string | null;                // ISO calendar date YYYY-MM-DD (synced with due), or null to clear
   priority?: 0 | 1 | 2 | 3;
+  sort_order?: number | null;              // explicit signed 32-bit integer ordering rank (-2147483648..2147483647; lower sorts first), or null to clear
   tags_add?: string[]; tags_remove?: string[];
   remind_at?: string | null;               // ISO 8601 date (00:00 UTC) or timestamp, or null to clear
   recur?: string | null;                   // RRULE subset (requires valid due or remind_at), or null to turn off
@@ -1237,6 +1242,27 @@ Propose closing a task assigned to a `human:*` actor without changing its state 
 - Humans approve via `POST /api/v1/tasks/{id}/approve-closure` (or `loredesk task approve <id>`), dismiss via `POST /api/v1/tasks/{id}/dismiss-closure` (or `loredesk task dismiss <id>`), or directly complete open/claimed tasks via `POST /api/v1/tasks/{id}/done` (or `loredesk task done <id>`). All three human-only endpoints fail closed with `403 NOT_ASSIGNED_TO_YOU` for `agent:*` actors.
 
 Errors: `INVALID_INPUT` (`400`, empty `result` or task not assigned to `human:*`), `INVALID_TRANSITION` (`409`, task already `done` or `cancelled`), `FORBIDDEN` (`403`), `PUBLIC_READ_ONLY` (`403`), `NOT_FOUND` (`404`).
+
+### `task_reorder`
+
+Atomically assign sequential integer `sort_order` values (`start + index`, default `start = 0`) to an ordered list of tasks or epics inside a single `ChangeService` transaction. Unavailable to anonymous `public-read` callers (`PUBLIC_READ_ONLY`).
+
+```ts
+// input
+{ task_ids: string[];                   // non-empty list of unique task ids (accepts 'tasks/t-xxxxxx' or 't-xxxxxx')
+  start?: number }                      // optional starting signed 32-bit integer sort_order (-2147483648..2147483647, default 0)
+// output
+{ reordered: {
+    id: string;
+    sort_order: number;
+    version: number;
+  }[] }
+```
+
+- **Ordering semantics:** `task_list` and `project_roadmap` return `sort_order: number | null` on every task/roadmap node and sort by `sort_order IS NULL ASC, sort_order ASC, priority ASC, due_at IS NULL ASC, due_at ASC, updated_at DESC, id ASC` (explicitly ordered items appear first in ascending `sort_order`, followed by unordered items in existing default order). `task_claim` queue selection keeps `priority`, `due_at`, and `assignee` precedence first and uses `sort_order IS NULL, sort_order` as a tie-breaker before `created_at`.
+- **Atomicity & versioning:** verifies every task exists (as a `Task` concept) and the caller has write ACL access before updating any row; if any task is missing or denied, the entire transaction rolls back cleanly. Only tasks whose `sort_order` actually changed receive a new revision and emit `task.reordered` (`{ title, sort_order }`), preserving live leases and all other fields.
+
+Errors: `INVALID_INPUT` (`400`, empty `task_ids`, duplicate task ids, or invalid/out-of-range int32 `start` / `start + task_ids.length - 1`), `FORBIDDEN` (`403`), `PUBLIC_READ_ONLY` (`403`), `NOT_FOUND` (`404`).
 
 ### `inbox`
 
@@ -1564,7 +1590,7 @@ Errors: `NOT_SLEEPER` (`403`), `FORBIDDEN` (`403`), `NOT_FOUND` (`404`), `SLEEP_
 
 ## Events
 
-`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.handed_off` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.done_proposed` · `task.closure_approved` · `task.closure_dismissed` · `task.cancelled` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted` · `sleep.proposal.approved` · `sleep.proposal.rejected` · `sleep.proposal.reverted`
+`concept.written` · `concept.status_changed` · `change.reverted` · `project.created` · `task.created` · `task.assigned` · `task.claimed` · `task.released` · `task.handed_off` · `task.blocked` · `task.unblocked` · `task.commented` · `task.ready` · `task.done` · `task.done_proposed` · `task.closure_approved` · `task.closure_dismissed` · `task.cancelled` · `task.reordered` · `task.due` · `task.remind` · `task.recurred` · `lease.expired` · `sleep.due` · `sleep.committed` · `sleep.aborted` · `sleep.proposal.approved` · `sleep.proposal.rejected` · `sleep.proposal.reverted`
 
 ### Webhooks
 
@@ -1669,11 +1695,12 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/projects` | `project_list` (with task counts by state) |
 | `POST` | `/api/v1/projects` | `project_create` |
 | `GET` | `/api/v1/projects/{id}/roadmap?status=&assignee=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=` | `project_roadmap` (`{id}` accepts `projects/<slug>`, URL-encoded `projects%2F<slug>`, or `<slug>`) |
-| `GET` | `/api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&has_proposal=&due_before=&due_after=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry, schedules, `proposed_closure`, and planning filters) |
+| `GET` | `/api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&has_proposal=&due_before=&due_after=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry, `sort_order`, schedules, `proposed_closure`, and planning filters) |
 | `GET` | `/api/v1/tasks/{id}/proposal` | inspect pending closure proposal (`{ id, state, assignee?, proposed_closure }`; denied to anonymous `public-read` with `403 PUBLIC_READ_ONLY`) |
-| `POST` | `/api/v1/tasks` | `task_create` (supports `start_date`, `due_date`, `due`) |
+| `POST` | `/api/v1/tasks` | `task_create` (supports `sort_order`, `start_date`, `due_date`, `due`) |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |
-| `PATCH` | `/api/v1/tasks/{id}` | `task_update` (supports `start_date`, `due_date`, `priority`, `tags_add`, `tags_remove`) |
+| `POST` | `/api/v1/tasks/reorder` | `task_reorder` (transactional batch `sort_order` assignment; denied anonymously with `403 PUBLIC_READ_ONLY`) |
+| `PATCH` | `/api/v1/tasks/{id}` | `task_update` (supports `sort_order`, `start_date`, `due_date`, `priority`, `tags_add`, `tags_remove`) |
 | `POST` | `/api/v1/tasks/{id}/handoff` | `task_handoff` (atomic reassign or release with optimistic concurrency; `409 HANDOFF_CONFLICT` on stale owner/version) |
 | `POST` | `/api/v1/tasks/{id}/propose-closure` | `task_propose_done` (store pending closure proposal on a `human:*` task without changing state) |
 | `POST` | `/api/v1/tasks/{id}/approve-closure` | approve pending closure proposal and mark task `done` (`human:*` only; fail-closed `403 NOT_ASSIGNED_TO_YOU` for `agent:*`; optional `{ result?, comment? }`) |
@@ -1871,6 +1898,7 @@ loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--expect-o
 loredesk task done <id> [--result "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]                                # directly complete an open/claimed task as human:*
 loredesk task approve <id> [--result "..."] [--note "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]              # approve a pending closure proposal and mark done
 loredesk task dismiss <id> [--reason "..."] [--as human:<name>] [--db <path> | --url <url>] [--json]                             # dismiss a pending closure proposal without closing
+loredesk task reorder <id1> <id2> ... [--start <n>] [--as <actor>] [--db <path> | --url <url>] [--json]                          # atomically assign sequential sort_order values to tasks/epics
 loredesk history <id>         # revisions of a concept
 loredesk diff <id> <v1> <v2>  # what changed
 loredesk revert <c-id|id@v>   # undo a change or restore a concept version

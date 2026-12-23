@@ -101,6 +101,10 @@ import {
   TaskProposalResponseSchema,
   type TaskProposeDoneOutput,
   TaskProposeDoneOutputSchema,
+  type TaskReorderInput,
+  type TaskReorderItem,
+  TaskReorderOutputSchema,
+  type TaskReorderResult,
   type TaskStatusFilter,
   TaskUpdateOutputSchema,
   type ToolInput,
@@ -166,6 +170,9 @@ export type {
   TaskHandoffOutput,
   TaskProposalResponse,
   TaskProposeDoneOutput,
+  TaskReorderInput,
+  TaskReorderItem,
+  TaskReorderResult,
   TaskStatusFilter,
   UpdateStatus,
 };
@@ -311,6 +318,10 @@ export class LoredeskClient {
     return this.#json("PATCH", `/api/v1/tasks/${encodeConceptPath(id)}`, TaskUpdateOutputSchema, {
       body,
     });
+  }
+
+  taskReorder(input: ToolInput<"task_reorder">): Promise<ToolOutput<"task_reorder">> {
+    return this.#json("POST", "/api/v1/tasks/reorder", TaskReorderOutputSchema, { body: input });
   }
 
   getAgentCoordination(

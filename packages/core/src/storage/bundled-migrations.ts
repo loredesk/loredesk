@@ -20,6 +20,7 @@ import pgSql018OAuth from "./migrations/postgres/018_oauth.sql";
 import pgSql019ConceptVectors from "./migrations/postgres/019_concept_vectors.sql";
 import pgSql020WebhookChannels from "./migrations/postgres/020_webhook_channels.sql";
 import pgSql021TaskSchedule from "./migrations/postgres/021_task_schedule.sql";
+import pgSql022TaskSortOrder from "./migrations/postgres/022_task_sort_order.sql";
 import sql001Init from "./migrations/sqlite/001_init.sql";
 import sql002RevisionStorage from "./migrations/sqlite/002_revision_storage.sql";
 import sql003SearchTrigram from "./migrations/sqlite/003_search_trigram.sql";
@@ -41,6 +42,7 @@ import sql018OAuth from "./migrations/sqlite/018_oauth.sql";
 import sql019ConceptVectors from "./migrations/sqlite/019_concept_vectors.sql";
 import sql020WebhookChannels from "./migrations/sqlite/020_webhook_channels.sql";
 import sql021TaskSchedule from "./migrations/sqlite/021_task_schedule.sql";
+import sql022TaskSortOrder from "./migrations/sqlite/022_task_sort_order.sql";
 
 export interface BundledSqlMigration {
   readonly id: string;
@@ -74,6 +76,7 @@ export const BUNDLED_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "019_concept_vectors", sql: sql019ConceptVectors },
   { id: "020_webhook_channels", sql: sql020WebhookChannels },
   { id: "021_task_schedule", sql: sql021TaskSchedule },
+  { id: "022_task_sort_order", sql: sql022TaskSortOrder },
 ];
 
 /**
@@ -102,4 +105,5 @@ export const BUNDLED_POSTGRES_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "019_concept_vectors", sql: pgSql019ConceptVectors },
   { id: "020_webhook_channels", sql: pgSql020WebhookChannels },
   { id: "021_task_schedule", sql: pgSql021TaskSchedule },
+  { id: "022_task_sort_order", sql: pgSql022TaskSortOrder },
 ];

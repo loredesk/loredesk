@@ -51,6 +51,7 @@ export interface TaskFields {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  sort_order?: number | null;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -383,6 +384,7 @@ export interface TaskListItem {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  sort_order?: number | null;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -410,6 +412,7 @@ export interface RoadmapItem {
   lease_until?: string;
   parent?: string;
   priority: number;
+  sort_order?: number | null;
   tags: string[];
   blocked_on_human: boolean;
   is_milestone: boolean;
@@ -430,6 +433,7 @@ export interface RoadmapEpic {
   state: TaskStateName;
   assignee?: string;
   priority: number;
+  sort_order?: number | null;
   tags: string[];
   percent_done: number;
   blocked_on_human_count: number;
@@ -746,6 +750,7 @@ export interface TaskUpdateInput {
   start_date?: string | null;
   due_date?: string | null;
   priority?: number;
+  sort_order?: number | null;
   tags_add?: string[];
   tags_remove?: string[];
 }

@@ -7,6 +7,21 @@ export type ProjectStateName = (typeof PROJECT_STATES)[number];
 /** Default hierarchy when a project does not set one (and for tasks without a project). */
 export const DEFAULT_KINDS: readonly string[] = ["task"];
 
+/** Minimum signed 32-bit integer (`INTEGER` in PostgreSQL) accepted for `tasks.sort_order`. */
+export const MIN_SORT_ORDER = -2147483648;
+/** Maximum signed 32-bit integer (`INTEGER` in PostgreSQL) accepted for `tasks.sort_order`. */
+export const MAX_SORT_ORDER = 2147483647;
+
+/** Returns true when `value` is a finite signed 32-bit integer within `[MIN_SORT_ORDER, MAX_SORT_ORDER]`. */
+export function isValidSortOrder(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_SORT_ORDER &&
+    value <= MAX_SORT_ORDER
+  );
+}
+
 export interface TaskRef {
   type: string;
   url?: string;
@@ -32,6 +47,7 @@ export interface TaskState {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  sort_order?: number;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -99,6 +115,7 @@ export function canonicalTask(task: TaskState): TaskState {
     const value = task[key];
     if (value !== undefined) out[key] = value;
   }
+  if (task.sort_order !== undefined) out.sort_order = task.sort_order;
   if (task.proposed_closure !== undefined) {
     const proposal: ProposedClosure = {
       result: task.proposed_closure.result,
@@ -147,6 +164,7 @@ export interface TaskCreateInput {
   blocks?: string;
   refs?: TaskRef[];
   priority?: number;
+  sort_order?: number | null;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -183,6 +201,7 @@ export interface TaskUpdateInput {
   start_date?: string | null;
   due_date?: string | null;
   priority?: number;
+  sort_order?: number | null;
   tags_add?: string[];
   tags_remove?: string[];
   remind_at?: string | null;
@@ -285,4 +304,19 @@ export interface TaskProposalResult {
   state: TaskStateName;
   assignee?: string;
   proposed_closure: ProposedClosure | null;
+}
+
+export interface TaskReorderInput {
+  task_ids: string[];
+  start?: number;
+}
+
+export interface TaskReorderItem {
+  id: string;
+  sort_order: number;
+  version: number;
+}
+
+export interface TaskReorderResult {
+  reordered: TaskReorderItem[];
 }

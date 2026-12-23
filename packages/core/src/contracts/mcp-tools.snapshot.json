@@ -384,7 +384,7 @@
   },
   {
     "name": "task_create",
-    "description": "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
+    "description": "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -453,6 +453,19 @@
           "minimum": 0,
           "maximum": 3
         },
+        "sort_order": {
+          "description": "Optional explicit integer ordering rank (lower sorts first; null or omit for default order)",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "start_date": {
           "description": "Optional schedule start date (ISO calendar date YYYY-MM-DD)",
           "type": "string"
@@ -515,7 +528,7 @@
   },
   {
     "name": "task_update",
-    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
+    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -601,6 +614,19 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 3
+        },
+        "sort_order": {
+          "description": "Explicit integer ordering rank (lower sorts first), or null to clear",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "tags_add": {
           "description": "Concept tags to add to the task",
@@ -711,11 +737,37 @@
           "description": "Proposed completion outcome or summary for human approval"
         },
         "comment": {
-          "type": "string",
-          "description": "Optional context or note for the human reviewer"
+          "description": "Optional context or note for the human reviewer",
+          "type": "string"
         }
       },
       "required": ["id", "result"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "task_reorder",
+    "description": "Atomically assign sequential sort_order values (start, start+1, ...) to an ordered list of tasks or epics in one transaction. Use this to control the explicit display order of epics and tasks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "task_ids": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Ordered list of task concept ids (e.g. ['tasks/t-aaaaaa', 'tasks/t-bbbbbb'])"
+        },
+        "start": {
+          "description": "Starting integer sort_order for the first item (default 0)",
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        }
+      },
+      "required": ["task_ids"],
       "additionalProperties": false
     }
   },
@@ -859,9 +911,9 @@
         },
         "expected_version": {
           "description": "Optional optimistic concurrency check: expected current latest version when reverting '<concept-id>@<version>'",
+          "type": "integer",
           "exclusiveMinimum": 0,
-          "maximum": 9007199254740991,
-          "type": "integer"
+          "maximum": 9007199254740991
         }
       },
       "required": ["target"],

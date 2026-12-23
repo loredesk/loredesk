@@ -777,6 +777,7 @@ interface PublicTaskRecord {
   parent?: string;
   blocks?: string;
   priority: number;
+  sort_order: number | null;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -925,6 +926,7 @@ async function loadPublicTaskIndex(
       kind: row.kind,
       created_by: row.created_by,
       priority: row.priority,
+      sort_order: row.sort_order ?? null,
       tags: (JSON.parse(row.tags) as string[]).map((tag) => ctx.redactText(tag)),
       effectiveState,
       depends_on: rawDepsByTask.get(row.concept_id) ?? [],
@@ -973,6 +975,7 @@ async function loadPublicTaskIndex(
       kind: task.kind,
       created_by: task.created_by,
       priority: task.priority,
+      sort_order: task.sort_order ?? null,
       tags: fb.state.tags.map((tag) => ctx.redactText(tag)),
       effectiveState,
       depends_on: uniqueInOrder(task.depends_on).sort(),
@@ -1055,6 +1058,7 @@ async function currentPublicTaskFields(
   if (task.blocks !== undefined && !taskIndex.isHiddenDraft(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.sort_order !== undefined) fields.sort_order = task.sort_order;
   if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
   if (task.due_date !== undefined) {
@@ -1121,6 +1125,7 @@ function historicalPublicTaskFields(
   if (task.blocks !== undefined && byId.has(task.blocks)) {
     fields.blocks = task.blocks;
   }
+  if (task.sort_order !== undefined) fields.sort_order = task.sort_order;
   if (task.start_date !== undefined) fields.start_date = task.start_date;
   if (task.due !== undefined) fields.due = task.due;
   if (task.due_date !== undefined) {
@@ -2380,6 +2385,12 @@ export class PublicReadService {
       });
 
       filtered.sort((a, b) => {
+        const aNoSort = a.sort_order === null ? 1 : 0;
+        const bNoSort = b.sort_order === null ? 1 : 0;
+        if (aNoSort !== bNoSort) return aNoSort - bNoSort;
+        if (a.sort_order !== null && b.sort_order !== null && a.sort_order !== b.sort_order) {
+          return a.sort_order - b.sort_order;
+        }
         if (a.priority !== b.priority) return a.priority - b.priority;
         const aNoDue = a.due === undefined ? 1 : 0;
         const bNoDue = b.due === undefined ? 1 : 0;
@@ -2401,6 +2412,7 @@ export class PublicReadService {
           created_by: task.created_by,
           depends_on: task.depends_on,
           priority: task.priority,
+          sort_order: task.sort_order,
           tags: task.tags,
           ...(schedule !== undefined ? { schedule } : {}),
           ready: task.ready,
@@ -2489,6 +2501,12 @@ export class PublicReadService {
       const sortedProjectTasks = taskIndex.tasks
         .filter((t) => t.project === input.project)
         .sort((a, b) => {
+          const aNoSort = a.sort_order === null ? 1 : 0;
+          const bNoSort = b.sort_order === null ? 1 : 0;
+          if (aNoSort !== bNoSort) return aNoSort - bNoSort;
+          if (a.sort_order !== null && b.sort_order !== null && a.sort_order !== b.sort_order) {
+            return a.sort_order - b.sort_order;
+          }
           if (a.priority !== b.priority) return a.priority - b.priority;
           const aNoDue = a.due === undefined ? 1 : 0;
           const bNoDue = b.due === undefined ? 1 : 0;
@@ -2514,6 +2532,7 @@ export class PublicReadService {
           state: t.effectiveState,
           ready: t.ready,
           priority: t.priority,
+          sort_order: t.sort_order,
           tags: t.tags,
           blocked_on_human: blockedOnHuman,
         };

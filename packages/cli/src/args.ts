@@ -12,6 +12,8 @@ import {
   LoredeskError,
   MAX_RETENTION_DAYS,
   MAX_SEARCH_LIMIT,
+  MAX_SORT_ORDER,
+  MIN_SORT_ORDER,
   parseSleepDuration,
   type SleepConfig,
   type SleepProtectMode,
@@ -127,6 +129,7 @@ export interface ParsedCli {
     expectOwner: string | undefined;
     expectVersion: number | undefined;
     leaseSeconds: number | undefined;
+    start: number | undefined;
     check: boolean;
     yes: boolean;
     target: string | undefined;
@@ -349,6 +352,27 @@ function parseCommaTagsFlag(raw: string | undefined): string[] | undefined {
   return tags;
 }
 
+function parseOptionalSignedIntFlag(flagName: string, raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected signed 32-bit integer between ${MIN_SORT_ORDER} and ${MAX_SORT_ORDER})`,
+      { flag: flagName, value: raw, min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
+    );
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < MIN_SORT_ORDER || value > MAX_SORT_ORDER) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected signed 32-bit integer between ${MIN_SORT_ORDER} and ${MAX_SORT_ORDER})`,
+      { flag: flagName, value: raw, min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
+    );
+  }
+  return value;
+}
+
 function parseOptionalSleeperIntFlag(
   flagName: string,
   raw: string | undefined,
@@ -452,6 +476,7 @@ const STRING_OPTION_NAMES = new Set([
   "expect-owner",
   "expect-version",
   "lease-seconds",
+  "start",
   "target",
   "remote",
   "mode",
@@ -593,6 +618,7 @@ function parseRawArgs(argv: readonly string[]) {
         "expect-owner": { type: "string" },
         "expect-version": { type: "string" },
         "lease-seconds": { type: "string" },
+        start: { type: "string" },
         remote: { type: "string" },
         mode: { type: "string" },
         connect: { type: "string" },
@@ -782,6 +808,7 @@ export function parseCliArgs(
       expectOwner: values["expect-owner"],
       expectVersion: parseOptionalSleeperIntFlag("--expect-version", values["expect-version"]),
       leaseSeconds: parseOptionalSleeperIntFlag("--lease-seconds", values["lease-seconds"]),
+      start: parseOptionalSignedIntFlag("--start", values.start),
       check: values.check,
       yes: values.yes,
       target: targetVersionFlag,

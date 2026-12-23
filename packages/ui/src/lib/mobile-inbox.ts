@@ -129,8 +129,9 @@ export function filterInboxTasks(
  * Sorts waiting inbox tasks:
  * 1. Deep-linked `selectedId` hoisted to index 0 (matches full or short id).
  * 2. Tasks blocking an agent (`blocks` present) before non-blocking tasks.
- * 3. Higher priority first (`priority` ASC: 0 Urgent -> 3 Low).
- * 4. Longest waiting first (`updated_at` ASC).
+ * 3. Explicit `sort_order` ASC (non-null first, nulls last).
+ * 4. Higher priority first (`priority` ASC: 0 Urgent -> 3 Low).
+ * 5. Longest waiting first (`updated_at` ASC).
  */
 export function sortInboxTasks(
   tasks: readonly TaskListItem[],
@@ -146,6 +147,13 @@ export function sortInboxTasks(
     const aBlocks = a.blocks ? 0 : 1;
     const bBlocks = b.blocks ? 0 : 1;
     if (aBlocks !== bBlocks) return aBlocks - bBlocks;
+
+    const aHasSort = typeof a.sort_order === "number" && Number.isFinite(a.sort_order);
+    const bHasSort = typeof b.sort_order === "number" && Number.isFinite(b.sort_order);
+    if (aHasSort !== bHasSort) return aHasSort ? -1 : 1;
+    if (aHasSort && bHasSort && a.sort_order !== b.sort_order) {
+      return (a.sort_order as number) - (b.sort_order as number);
+    }
 
     if (a.priority !== b.priority) return a.priority - b.priority;
 
