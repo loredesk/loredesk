@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: SaaS Engineering Desk
 description: Multi-agent SaaS engineering desk with agent operating rules, system architecture, ADRs, incident and release runbooks, and a Billing & Usage Metering v2 delivery plan.
 ---

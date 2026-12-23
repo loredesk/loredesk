@@ -1,5 +1,6 @@
 import { parse, stringify } from "yaml";
 import type { Concept } from "./concepts/types.js";
+import { normalizeOkfVerified, parseOkfGenerated } from "./okf/v02.js";
 import type { ProjectState, TaskState } from "./tasks/types.js";
 
 export type ConceptStatus = "draft" | "published" | "archived";
@@ -191,7 +192,7 @@ export function projectToFrontmatter(project: ProjectState): Record<string, unkn
   return out;
 }
 
-/** Converts a Concept into an OKF ConceptDocument ready for serializeConceptFile. */
+/** Converts a Concept into an OKF v0.2 ConceptDocument ready for serializeConceptFile. */
 export function conceptToDocument(concept: Concept): ConceptDocument & { type: string } {
   const loredesk: Record<string, unknown> = {};
   if (concept.author !== undefined) loredesk.author = concept.author;
@@ -206,6 +207,32 @@ export function conceptToDocument(concept: Concept): ConceptDocument & { type: s
     }
     delete extra.loredesk;
   }
+
+  // OKF v0.2 Breaking Change #1: emit `generated: { by, at }` instead of legacy `timestamp`.
+  const existingGenerated = parseOkfGenerated(extra.generated);
+  if (existingGenerated !== undefined) {
+    const generatedObj: Record<string, unknown> = {
+      ...(extra.generated as Record<string, unknown>),
+      by: existingGenerated.by,
+    };
+    const at = existingGenerated.at ?? concept.timestamp;
+    if (at !== undefined) generatedObj.at = at;
+    extra.generated = generatedObj;
+  } else if (concept.timestamp !== undefined) {
+    extra.generated = {
+      by: concept.author ?? "process:loredesk",
+      at: concept.timestamp,
+    };
+  }
+
+  // OKF v0.2 §5.2 & §11 MUST rule: emit `verified` in canonical list form.
+  if (isPlainObject(extra.verified)) {
+    const normalizedVerified = normalizeOkfVerified(extra.verified);
+    if (normalizedVerified !== undefined) {
+      extra.verified = normalizedVerified;
+    }
+  }
+
   const doc: ConceptDocument & { type: string } = {
     type: concept.type,
     tags: [...concept.tags],
@@ -216,7 +243,6 @@ export function conceptToDocument(concept: Concept): ConceptDocument & { type: s
   if (concept.title !== undefined) doc.title = concept.title;
   if (concept.description !== undefined) doc.description = concept.description;
   if (concept.resource !== undefined) doc.resource = concept.resource;
-  if (concept.timestamp !== undefined) doc.timestamp = concept.timestamp;
   if (concept.task !== undefined) doc.task = taskToFrontmatter(concept.task);
   if (concept.project !== undefined) doc.project = projectToFrontmatter(concept.project);
   return doc;

@@ -840,7 +840,7 @@ describe("PublicReadService public page queries", () => {
       expect(roadmapMd).not.toContain("agent:writer");
 
       const indexMd = bundle.files.get("index.md") ?? "";
-      expect(indexMd).toContain('okf_version: "0.1"');
+      expect(indexMd).toContain('okf_version: "0.2"');
       expect(indexMd).toContain("## company/");
       expect(indexMd).toContain("Company docs");
       expect(indexMd).not.toContain("internal/secret-draft");

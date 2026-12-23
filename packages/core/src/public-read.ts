@@ -3563,7 +3563,7 @@ export class PublicReadService {
   }
 
   /**
-   * Renders a redacted OKF v0.1 bundle containing ONLY published knowledge concepts
+   * Renders a redacted OKF v0.2 bundle containing ONLY published knowledge concepts
    * visible to anonymous visitors (no drafts, archived concepts, tasks, projects,
    * ACL-hidden concepts, actor ids, or private event history). Uses published-fallback
    * revisions when a published concept has a newer pending draft.
@@ -3635,6 +3635,10 @@ export class PublicReadService {
 function stripAuthorMetadata(concept: Concept): Concept {
   const { author: _ignored, ...rest } = concept;
   let extra = concept.extra;
+  const ensureMutableExtra = (): Record<string, unknown> => {
+    if (extra === concept.extra) extra = { ...concept.extra };
+    return extra;
+  };
   if (
     extra.loredesk !== null &&
     typeof extra.loredesk === "object" &&
@@ -3642,12 +3646,24 @@ function stripAuthorMetadata(concept: Concept): Concept {
   ) {
     const loredeskExtra = { ...(extra.loredesk as Record<string, unknown>) };
     delete loredeskExtra.author;
-    extra = { ...extra };
+    const next = ensureMutableExtra();
     if (Object.keys(loredeskExtra).length === 0) {
-      delete extra.loredesk;
+      delete next.loredesk;
     } else {
-      extra.loredesk = loredeskExtra;
+      next.loredesk = loredeskExtra;
     }
+  }
+  if (
+    extra.generated !== null &&
+    typeof extra.generated === "object" &&
+    !Array.isArray(extra.generated)
+  ) {
+    const generatedExtra = { ...(extra.generated as Record<string, unknown>) };
+    generatedExtra.by = "process:loredesk";
+    ensureMutableExtra().generated = generatedExtra;
+  }
+  if (Object.hasOwn(extra, "verified")) {
+    delete ensureMutableExtra().verified;
   }
   return { ...rest, extra };
 }

@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Personal Life OS
 description: Starter personal desk with home, family, finance, health, contracts, preferences, and life admin tasks.
 ---

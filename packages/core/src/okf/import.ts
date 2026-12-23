@@ -29,6 +29,7 @@ import {
   type ImportResult,
   type ImportWarning,
 } from "./types.js";
+import { extractLegacyCitations, normalizeOkfVerified, parseOkfGenerated } from "./v02.js";
 
 const BROKEN_LINK_CHUNK = 400;
 const DRY_RUN_SAMPLE_LIMIT = 10;
@@ -899,6 +900,23 @@ export async function importFiles(
     ) {
       extra.loredesk = { merged_into: doc.loredesk.merged_into };
     }
+
+    // OKF v0.2 Breaking Change #2 fallback (§13.1): extract legacy `# Citations` / `## Citations` list when `sources` is absent.
+    if (extra.sources === undefined) {
+      const legacySources = extractLegacyCitations(doc.body);
+      if (legacySources.length > 0) {
+        extra.sources = legacySources;
+      }
+    }
+
+    // OKF v0.2 §5.2 & §11 MUST rule: normalize a bare `verified: { by, at }` mapping into a 1-element list.
+    if (isPlainRecord(extra.verified)) {
+      const normalizedVerified = normalizeOkfVerified(extra.verified);
+      if (normalizedVerified !== undefined) {
+        extra.verified = normalizedVerified;
+      }
+    }
+
     const state: ConceptState = {
       type,
       tags: doc.tags,
@@ -909,7 +927,14 @@ export async function importFiles(
     if (doc.title !== undefined) state.title = doc.title;
     if (doc.description !== undefined) state.description = doc.description;
     if (doc.resource !== undefined) state.resource = doc.resource;
-    if (doc.timestamp !== undefined) state.timestamp = doc.timestamp;
+
+    // OKF v0.2 Breaking Change #1 (§13.1): `generated.at` takes precedence over legacy `timestamp`.
+    const generated = parseOkfGenerated(extra.generated);
+    if (generated?.at !== undefined) {
+      state.timestamp = generated.at;
+    } else if (doc.timestamp !== undefined) {
+      state.timestamp = doc.timestamp;
+    }
     if (doc.project !== undefined) {
       state.project = parseProjectNamespace(doc.project, relPath, warnings);
     }

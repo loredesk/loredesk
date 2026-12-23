@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Customer Support Desk
 description: Starter customer support desk with product documentation, SLA and refund policies, triage playbooks, reply templates, customer profiles, and an ask-a-human escalation flow.
 ---
