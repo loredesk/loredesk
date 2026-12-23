@@ -7,6 +7,21 @@ export type ProjectStateName = (typeof PROJECT_STATES)[number];
 /** Default hierarchy when a project does not set one (and for tasks without a project). */
 export const DEFAULT_KINDS: readonly string[] = ["task"];
 
+/** Minimum signed 32-bit integer (`INTEGER` in PostgreSQL) accepted for `tasks.sort_order`. */
+export const MIN_SORT_ORDER = -2147483648;
+/** Maximum signed 32-bit integer (`INTEGER` in PostgreSQL) accepted for `tasks.sort_order`. */
+export const MAX_SORT_ORDER = 2147483647;
+
+/** Returns true when `value` is a finite signed 32-bit integer within `[MIN_SORT_ORDER, MAX_SORT_ORDER]`. */
+export function isValidSortOrder(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= MIN_SORT_ORDER &&
+    value <= MAX_SORT_ORDER
+  );
+}
+
 export interface TaskRef {
   type: string;
   url?: string;

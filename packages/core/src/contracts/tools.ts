@@ -12,6 +12,7 @@ import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep
 import { MAX_STALE_AFTER_HOURS, MIN_STALE_AFTER_HOURS } from "../tasks/coordination-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
+import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import { AclRuleSchema } from "./acl.js";
 import {
   ConceptSchema,
@@ -251,7 +252,7 @@ export const RoadmapItemSchema = z.object({
   lease_until: z.string().optional(),
   parent: z.string().optional(),
   priority: z.number().int().min(0).max(3),
-  sort_order: z.number().int().nullable(),
+  sort_order: z.number().int().min(MIN_SORT_ORDER).max(MAX_SORT_ORDER).nullable(),
   tags: z.array(z.string()),
   blocked_on_human: z.boolean(),
   is_milestone: z.boolean(),
@@ -272,7 +273,7 @@ export const ProjectRoadmapEpicSchema = z.object({
   state: TaskStateNameSchema,
   assignee: z.string().optional(),
   priority: z.number().int().min(0).max(3),
-  sort_order: z.number().int().nullable(),
+  sort_order: z.number().int().min(MIN_SORT_ORDER).max(MAX_SORT_ORDER).nullable(),
   tags: z.array(z.string()),
   percent_done: z.number().min(0).max(100),
   blocked_on_human_count: z.number().int().nonnegative(),
@@ -374,7 +375,7 @@ export const TaskListItemSchema = z.object({
   blocks: z.string().optional(),
   depends_on: z.array(z.string()),
   priority: z.number().int().min(0).max(3),
-  sort_order: z.number().int().nullable(),
+  sort_order: z.number().int().min(MIN_SORT_ORDER).max(MAX_SORT_ORDER).nullable(),
   start_date: z.string().optional(),
   due: z.string().optional(),
   due_date: z.string().optional(),
@@ -426,6 +427,8 @@ export const TaskCreateInputSchema = z.object({
   sort_order: z
     .number()
     .int()
+    .min(MIN_SORT_ORDER)
+    .max(MAX_SORT_ORDER)
     .nullable()
     .optional()
     .describe(
@@ -529,6 +532,8 @@ export const TaskUpdateInputSchema = z.object({
   sort_order: z
     .number()
     .int()
+    .min(MIN_SORT_ORDER)
+    .max(MAX_SORT_ORDER)
     .nullable()
     .optional()
     .describe("Explicit integer ordering rank (lower sorts first), or null to clear"),
@@ -724,13 +729,15 @@ export const TaskReorderInputSchema = z.object({
   start: z
     .number()
     .int()
+    .min(MIN_SORT_ORDER)
+    .max(MAX_SORT_ORDER)
     .optional()
     .describe("Starting integer sort_order for the first item (default 0)"),
 });
 
 export const TaskReorderItemSchema = z.object({
   id: z.string(),
-  sort_order: z.number().int(),
+  sort_order: z.number().int().min(MIN_SORT_ORDER).max(MAX_SORT_ORDER),
   version: z.number().int().min(1),
 });
 

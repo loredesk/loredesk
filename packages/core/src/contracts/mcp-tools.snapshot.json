@@ -458,8 +458,8 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": -9007199254740991,
-              "maximum": 9007199254740991
+              "minimum": -2147483648,
+              "maximum": 2147483647
             },
             {
               "type": "null"
@@ -620,8 +620,8 @@
           "anyOf": [
             {
               "type": "integer",
-              "minimum": -9007199254740991,
-              "maximum": 9007199254740991
+              "minimum": -2147483648,
+              "maximum": 2147483647
             },
             {
               "type": "null"
@@ -763,8 +763,8 @@
         "start": {
           "description": "Starting integer sort_order for the first item (default 0)",
           "type": "integer",
-          "minimum": -9007199254740991,
-          "maximum": 9007199254740991
+          "minimum": -2147483648,
+          "maximum": 2147483647
         }
       },
       "required": ["task_ids"],

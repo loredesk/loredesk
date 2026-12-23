@@ -1097,7 +1097,7 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   blocks?: string;                        // my task that waits for this one
   refs?: { type: string; url?: string; name?: string }[];  // PR, branch, commit, doc…
   priority?: 0 | 1 | 2 | 3;
-  sort_order?: number | null;             // optional explicit integer rank (lower sorts first)
+  sort_order?: number | null;             // optional explicit signed 32-bit integer rank (-2147483648..2147483647; lower sorts first)
   start_date?: string;                    // ISO calendar date YYYY-MM-DD
   due?: string;                           // ISO 8601 date or timestamp (legacy alias)
   due_date?: string;                      // ISO calendar date YYYY-MM-DD (synced with due)
@@ -1150,7 +1150,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
   start_date?: string | null;              // ISO calendar date YYYY-MM-DD, or null to clear
   due_date?: string | null;                // ISO calendar date YYYY-MM-DD (synced with due), or null to clear
   priority?: 0 | 1 | 2 | 3;
-  sort_order?: number | null;              // explicit integer ordering rank (lower sorts first), or null to clear
+  sort_order?: number | null;              // explicit signed 32-bit integer ordering rank (-2147483648..2147483647; lower sorts first), or null to clear
   tags_add?: string[]; tags_remove?: string[];
   remind_at?: string | null;               // ISO 8601 date (00:00 UTC) or timestamp, or null to clear
   recur?: string | null;                   // RRULE subset (requires valid due or remind_at), or null to turn off
@@ -1250,7 +1250,7 @@ Atomically assign sequential integer `sort_order` values (`start + index`, defau
 ```ts
 // input
 { task_ids: string[];                   // non-empty list of unique task ids (accepts 'tasks/t-xxxxxx' or 't-xxxxxx')
-  start?: number }                      // optional starting integer sort_order (default 0)
+  start?: number }                      // optional starting signed 32-bit integer sort_order (-2147483648..2147483647, default 0)
 // output
 { reordered: {
     id: string;
@@ -1262,7 +1262,7 @@ Atomically assign sequential integer `sort_order` values (`start + index`, defau
 - **Ordering semantics:** `task_list` and `project_roadmap` return `sort_order: number | null` on every task/roadmap node and sort by `sort_order IS NULL ASC, sort_order ASC, priority ASC, due_at IS NULL ASC, due_at ASC, updated_at DESC, id ASC` (explicitly ordered items appear first in ascending `sort_order`, followed by unordered items in existing default order). `task_claim` queue selection keeps `priority`, `due_at`, and `assignee` precedence first and uses `sort_order IS NULL, sort_order` as a tie-breaker before `created_at`.
 - **Atomicity & versioning:** verifies every task exists (as a `Task` concept) and the caller has write ACL access before updating any row; if any task is missing or denied, the entire transaction rolls back cleanly. Only tasks whose `sort_order` actually changed receive a new revision and emit `task.reordered` (`{ title, sort_order }`), preserving live leases and all other fields.
 
-Errors: `INVALID_INPUT` (`400`, empty `task_ids`, duplicate task ids, or non-integer `start`), `FORBIDDEN` (`403`), `PUBLIC_READ_ONLY` (`403`), `NOT_FOUND` (`404`).
+Errors: `INVALID_INPUT` (`400`, empty `task_ids`, duplicate task ids, or invalid/out-of-range int32 `start` / `start + task_ids.length - 1`), `FORBIDDEN` (`403`), `PUBLIC_READ_ONLY` (`403`), `NOT_FOUND` (`404`).
 
 ### `inbox`
 

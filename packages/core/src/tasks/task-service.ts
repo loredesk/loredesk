@@ -68,6 +68,9 @@ import { floatingMsToUtcMs, loadDeskTimezone, utcMsToFloatingMs } from "./timezo
 import {
   canonicalTask,
   DEFAULT_KINDS,
+  isValidSortOrder,
+  MAX_SORT_ORDER,
+  MIN_SORT_ORDER,
   type ProposedClosure,
   type TaskApproveClosureInput,
   type TaskApproveClosureResult,
@@ -117,11 +120,11 @@ function clampLease(seconds: number | undefined): number {
 }
 
 function validateSortOrder(value: unknown, field = "sort_order"): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+  if (!isValidSortOrder(value)) {
     throw new LoredeskError(
       "INVALID_INPUT",
-      `Invalid ${field} '${String(value)}' (expected a finite safe integer)`,
-      { field },
+      `Invalid ${field} '${String(value)}' (expected signed 32-bit integer between ${MIN_SORT_ORDER} and ${MAX_SORT_ORDER})`,
+      { field, min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
     );
   }
   return value;
@@ -1029,11 +1032,11 @@ export class TaskService {
       });
     }
     const start = input.start !== undefined ? validateSortOrder(input.start, "start") : 0;
-    if (!Number.isSafeInteger(start + input.task_ids.length - 1)) {
+    if (start + input.task_ids.length - 1 > MAX_SORT_ORDER) {
       throw new LoredeskError(
         "INVALID_INPUT",
-        "start + task_ids.length exceeds safe integer range",
-        { field: "start" },
+        `start + task_ids.length - 1 exceeds maximum signed 32-bit integer (${MAX_SORT_ORDER})`,
+        { field: "start", min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
       );
     }
     const normalizedIds: string[] = [];

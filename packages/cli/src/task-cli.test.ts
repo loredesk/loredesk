@@ -392,6 +392,34 @@ describe("CLI: task done / approve / dismiss (Issue #184)", () => {
     ).toBe(1);
     expect(missingIo.stderr).toContain("does not exist");
 
+    // Out-of-range int32 --start flags and batch overflow fail cleanly with exit code 1
+    const highStartIo = captureIo();
+    expect(
+      await runCli(
+        ["task", "reorder", e1.id, "--start", "2147483648", "--db", dbPath],
+        highStartIo.io,
+      ),
+    ).toBe(1);
+    expect(highStartIo.stderr).toContain("signed 32-bit integer");
+
+    const lowStartIo = captureIo();
+    expect(
+      await runCli(
+        ["task", "reorder", e1.id, "--start=-2147483649", "--db", dbPath],
+        lowStartIo.io,
+      ),
+    ).toBe(1);
+    expect(lowStartIo.stderr).toContain("signed 32-bit integer");
+
+    const overflowIo = captureIo();
+    expect(
+      await runCli(
+        ["task", "reorder", e1.id, e2.id, "--start", "2147483647", "--db", dbPath],
+        overflowIo.io,
+      ),
+    ).toBe(1);
+    expect(overflowIo.stderr).toContain("2147483647");
+
     // Remote --url reorder
     const remoteDesk = createDesk({ storage: await openDatabase({ path: ":memory:" }) });
     cleanups.push(() => remoteDesk.close());

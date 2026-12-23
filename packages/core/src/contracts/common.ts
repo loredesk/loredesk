@@ -2,7 +2,7 @@ import { z } from "zod";
 import { CONCEPT_STATUSES } from "../frontmatter.js";
 import { SCRATCH_OPS } from "../scratch/scratch-service.js";
 import { TASK_STATUS_FILTERS } from "../tasks/schedule.js";
-import { PROJECT_STATES, TASK_STATES } from "../tasks/types.js";
+import { MAX_SORT_ORDER, MIN_SORT_ORDER, PROJECT_STATES, TASK_STATES } from "../tasks/types.js";
 
 export const ConceptStatusSchema = z.enum(CONCEPT_STATUSES);
 export const TaskStateNameSchema = z.enum(TASK_STATES);
@@ -99,7 +99,7 @@ export const TaskFieldsSchema = z.object({
   blocks: z.string().optional(),
   depends_on: z.array(z.string()),
   priority: z.number().int().min(0).max(3),
-  sort_order: z.number().int().optional(),
+  sort_order: z.number().int().min(MIN_SORT_ORDER).max(MAX_SORT_ORDER).optional(),
   start_date: z.string().optional(),
   due: z.string().optional(),
   due_date: z.string().optional(),

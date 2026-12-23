@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { ERROR_CODES, LoredeskError } from "../errors.js";
+import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import {
   AclAccessSchema,
   AclListOutputSchema,
@@ -18,6 +19,7 @@ import {
   ExportInputSchema,
   formatErrorEnvelope,
   generateMcpTools,
+  generateOpenApiSpec,
   generateSleeperMcpTools,
   HistoryInputSchema,
   InboxInputSchema,
@@ -53,6 +55,7 @@ import {
   TaskCompleteHumanOutputSchema,
   TaskCreateInputSchema,
   TaskDismissClosureOutputSchema,
+  TaskFieldsSchema,
   TaskListInputSchema,
   TaskProposalResponseSchema,
   TaskProposeDoneInputSchema,
@@ -357,10 +360,30 @@ describe("MCP tool contracts", () => {
       TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 1, sort_order: 0 }),
     ).toMatchObject({ priority: 1, sort_order: 0 });
     expect(
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: MIN_SORT_ORDER }),
+    ).toMatchObject({ sort_order: MIN_SORT_ORDER });
+    expect(
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: MAX_SORT_ORDER }),
+    ).toMatchObject({ sort_order: MAX_SORT_ORDER });
+    expect(
       TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: null }),
     ).toMatchObject({ sort_order: null });
     expect(() =>
       TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: 1.5 }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskCreateInputSchema.parse({
+        title: "Do it",
+        body: "Details",
+        sort_order: MAX_SORT_ORDER + 1,
+      }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskCreateInputSchema.parse({
+        title: "Do it",
+        body: "Details",
+        sort_order: MIN_SORT_ORDER - 1,
+      }),
     ).toThrow(z.ZodError);
     expect(() =>
       TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 4 }),
@@ -375,10 +398,28 @@ describe("MCP tool contracts", () => {
       task_ids: ["tasks/t-aaaaaa"],
       start: 10,
     });
+    expect(
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: MIN_SORT_ORDER }),
+    ).toEqual({
+      task_ids: ["tasks/t-aaaaaa"],
+      start: MIN_SORT_ORDER,
+    });
+    expect(
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: MAX_SORT_ORDER }),
+    ).toEqual({
+      task_ids: ["tasks/t-aaaaaa"],
+      start: MAX_SORT_ORDER,
+    });
     expect(() => TaskReorderInputSchema.parse({ task_ids: [] })).toThrow(z.ZodError);
     expect(() => TaskReorderInputSchema.parse({ task_ids: [""] })).toThrow(z.ZodError);
     expect(() =>
       TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: 1.5 }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: MAX_SORT_ORDER + 1 }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: MIN_SORT_ORDER - 1 }),
     ).toThrow(z.ZodError);
     expect(
       TaskReorderOutputSchema.parse({
@@ -387,6 +428,45 @@ describe("MCP tool contracts", () => {
     ).toEqual({
       reordered: [{ id: "tasks/t-aaaaaa", sort_order: 0, version: 2 }],
     });
+    expect(() =>
+      TaskReorderOutputSchema.parse({
+        reordered: [{ id: "tasks/t-aaaaaa", sort_order: MAX_SORT_ORDER + 1, version: 2 }],
+      }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskFieldsSchema.parse({
+        kind: "task",
+        state: "open",
+        created_by: "human:patryk",
+        depends_on: [],
+        priority: 2,
+        sort_order: MIN_SORT_ORDER - 1,
+        refs: [],
+        ready: true,
+      }),
+    ).toThrow(z.ZodError);
+
+    expect(
+      TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", sort_order: MIN_SORT_ORDER }),
+    ).toEqual({ id: "tasks/t-abcdef", sort_order: MIN_SORT_ORDER });
+    expect(
+      TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", sort_order: MAX_SORT_ORDER }),
+    ).toEqual({ id: "tasks/t-abcdef", sort_order: MAX_SORT_ORDER });
+    expect(() =>
+      TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", sort_order: MAX_SORT_ORDER + 1 }),
+    ).toThrow(z.ZodError);
+    expect(() =>
+      TaskUpdateInputSchema.parse({ id: "tasks/t-abcdef", sort_order: MIN_SORT_ORDER - 1 }),
+    ).toThrow(z.ZodError);
+
+    const openApi = generateOpenApiSpec();
+    const reorderProps = (
+      openApi.components.schemas.TaskReorderInput as {
+        properties?: { start?: { minimum?: number; maximum?: number } };
+      }
+    ).properties;
+    expect(reorderProps?.start?.minimum).toBe(MIN_SORT_ORDER);
+    expect(reorderProps?.start?.maximum).toBe(MAX_SORT_ORDER);
 
     expect(TaskClaimInputSchema.parse({ lease_seconds: 900 })).toEqual({ lease_seconds: 900 });
     expect(() => TaskClaimInputSchema.parse({ lease_seconds: 7201 })).toThrow(z.ZodError);

@@ -4,6 +4,8 @@ import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
 import { isLoredeskError } from "../errors.js";
+import { parseTaskNamespace } from "../okf/namespaces.js";
+import type { ImportWarning } from "../okf/types.js";
 import {
   type EmbeddingProvider,
   getConceptEmbedding,
@@ -11,6 +13,7 @@ import {
   upsertConceptEmbedding,
 } from "../search/embeddings.js";
 import { computeEmbeddingContentHash } from "../search/vector.js";
+import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import { defineStorageContractTests } from "./contract.js";
 import { DESK_ID_PATTERN, readDeskId } from "./desk-id.js";
 import { sumInt } from "./dialect.js";
@@ -635,6 +638,76 @@ if (!POSTGRES_URL) {
         await desk.tasks.taskUpdate("human:patryk", { id: e1.id, sort_order: null });
         const afterClear = await desk.tasks.listTasks({ project: "projects/pg-order" });
         expect(afterClear.map((t) => t.id)).toEqual([e2.id, e3.id, unordered.id, e1.id]);
+
+        // Signed 32-bit int32 boundaries succeed on PostgreSQL INTEGER column
+        const minTask = await desk.tasks.taskCreate("human:patryk", {
+          title: "Min int32",
+          body: "min",
+          project: "projects/pg-order",
+          sort_order: MIN_SORT_ORDER,
+        });
+        const maxTask = await desk.tasks.taskCreate("human:patryk", {
+          title: "Max int32",
+          body: "max",
+          project: "projects/pg-order",
+          sort_order: MAX_SORT_ORDER,
+        });
+        const readBounds = await desk.changes.read({ ids: [minTask.id, maxTask.id] });
+        const byBoundId = new Map(readBounds.concepts.map((c) => [c.id, c]));
+        expect(byBoundId.get(minTask.id)?.task?.sort_order).toBe(MIN_SORT_ORDER);
+        expect(byBoundId.get(maxTask.id)?.task?.sort_order).toBe(MAX_SORT_ORDER);
+
+        await desk.tasks.taskUpdate("human:patryk", { id: minTask.id, sort_order: MAX_SORT_ORDER });
+        await desk.tasks.taskUpdate("human:patryk", { id: maxTask.id, sort_order: MIN_SORT_ORDER });
+
+        // Out-of-range values reject with LoredeskError INVALID_INPUT (never PG SQLSTATE 22003)
+        for (const bad of [MAX_SORT_ORDER + 1, MIN_SORT_ORDER - 1]) {
+          await expect(
+            desk.tasks.taskCreate("human:patryk", {
+              title: "Out of range",
+              body: "bad",
+              project: "projects/pg-order",
+              sort_order: bad,
+            }),
+          ).rejects.toSatisfy(
+            (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
+          );
+          await expect(
+            desk.tasks.taskUpdate("human:patryk", { id: e1.id, sort_order: bad }),
+          ).rejects.toSatisfy(
+            (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
+          );
+          await expect(
+            desk.tasks.taskReorder("human:patryk", { task_ids: [e1.id], start: bad }),
+          ).rejects.toSatisfy(
+            (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
+          );
+        }
+
+        // taskReorder overflow: start = MAX_SORT_ORDER with 2 tasks fails before any mutation
+        const snapshotBefore = await desk.tasks.listTasks({ project: "projects/pg-order" });
+        await expect(
+          desk.tasks.taskReorder("human:patryk", {
+            task_ids: [e2.id, e3.id],
+            start: MAX_SORT_ORDER,
+          }),
+        ).rejects.toSatisfy((err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT");
+        const snapshotAfter = await desk.tasks.listTasks({ project: "projects/pg-order" });
+        expect(snapshotAfter.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual(
+          snapshotBefore.map((t) => ({ id: t.id, sort_order: t.sort_order })),
+        );
+
+        // parseTaskNamespace rejects out-of-range int32 sort_order
+        const warnings: ImportWarning[] = [];
+        expect(
+          parseTaskNamespace(
+            { sort_order: MAX_SORT_ORDER + 1 },
+            "human:patryk",
+            "tasks/t-pgbad.md",
+            warnings,
+          ).sort_order,
+        ).toBeUndefined();
+        expect(warnings).toHaveLength(1);
       });
     });
   });

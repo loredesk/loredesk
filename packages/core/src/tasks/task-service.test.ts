@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createAclView } from "../acl/index.js";
 import { createDesk } from "../desk.js";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
+import { parseTaskNamespace } from "../okf/namespaces.js";
+import type { ImportWarning } from "../okf/types.js";
 import { jsonExtractText } from "../storage/dialect.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
 import { InboxService } from "./inbox-service.js";
 import { ProjectService } from "./project-service.js";
 import { TaskService } from "./task-service.js";
+import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "./types.js";
 
 const AGENT = "agent:sales";
 const OTHER = "agent:ops";
@@ -2649,14 +2652,26 @@ describe("task closure proposals & human completion (Issue #184)", () => {
         body: "no explicit rank",
         sort_order: null,
       });
+      const tMin = await tasks.taskCreate(AGENT, {
+        title: "Min int32 rank",
+        body: "rank min int32",
+        sort_order: MIN_SORT_ORDER,
+      });
+      const tMax = await tasks.taskCreate(AGENT, {
+        title: "Max int32 rank",
+        body: "rank max int32",
+        sort_order: MAX_SORT_ORDER,
+      });
 
-      const read0 = await desk.changes.read({ ids: [t0.id, tNeg.id, tNull.id] });
+      const read0 = await desk.changes.read({ ids: [t0.id, tNeg.id, tNull.id, tMin.id, tMax.id] });
       const byId = new Map(read0.concepts.map((c) => [c.id, c]));
       expect(byId.get(t0.id)?.task?.sort_order).toBe(0);
       expect(byId.get(tNeg.id)?.task?.sort_order).toBe(-5);
       expect(byId.get(tNull.id)?.task?.sort_order).toBeUndefined();
+      expect(byId.get(tMin.id)?.task?.sort_order).toBe(MIN_SORT_ORDER);
+      expect(byId.get(tMax.id)?.task?.sort_order).toBe(MAX_SORT_ORDER);
 
-      // Reject float and NaN on taskCreate
+      // Reject float, NaN, and out-of-range int32 bounds on taskCreate
       expect(
         await errorCode(() =>
           tasks.taskCreate(AGENT, { title: "Bad float", body: "x", sort_order: 1.5 }),
@@ -2667,23 +2682,59 @@ describe("task closure proposals & human completion (Issue #184)", () => {
           tasks.taskCreate(AGENT, { title: "Bad NaN", body: "x", sort_order: Number.NaN }),
         ),
       ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(AGENT, {
+            title: "Overflow int32",
+            body: "x",
+            sort_order: MAX_SORT_ORDER + 1,
+          }),
+        ),
+      ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(AGENT, {
+            title: "Underflow int32",
+            body: "x",
+            sort_order: MIN_SORT_ORDER - 1,
+          }),
+        ),
+      ).toBe("INVALID_INPUT");
 
-      // Update sort_order to positive int, then clear with null
+      // Update sort_order to positive int and int32 boundaries, then clear with null
       await tasks.taskUpdate(AGENT, { id: tNull.id, sort_order: 42 });
       expect((await desk.changes.read({ ids: [tNull.id] })).concepts[0]?.task?.sort_order).toBe(42);
+      await tasks.taskUpdate(AGENT, { id: tNull.id, sort_order: MIN_SORT_ORDER });
+      expect((await desk.changes.read({ ids: [tNull.id] })).concepts[0]?.task?.sort_order).toBe(
+        MIN_SORT_ORDER,
+      );
+      await tasks.taskUpdate(AGENT, { id: tNull.id, sort_order: MAX_SORT_ORDER });
+      expect((await desk.changes.read({ ids: [tNull.id] })).concepts[0]?.task?.sort_order).toBe(
+        MAX_SORT_ORDER,
+      );
 
       await tasks.taskUpdate(AGENT, { id: tNull.id, sort_order: null });
       expect(
         (await desk.changes.read({ ids: [tNull.id] })).concepts[0]?.task?.sort_order,
       ).toBeUndefined();
 
-      // Reject invalid float / Infinity on taskUpdate
+      // Reject invalid float / Infinity / out-of-range int32 on taskUpdate
       expect(await errorCode(() => tasks.taskUpdate(AGENT, { id: t0.id, sort_order: 2.75 }))).toBe(
         "INVALID_INPUT",
       );
       expect(
         await errorCode(() =>
           tasks.taskUpdate(AGENT, { id: t0.id, sort_order: Number.POSITIVE_INFINITY }),
+        ),
+      ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskUpdate(AGENT, { id: t0.id, sort_order: MAX_SORT_ORDER + 1 }),
+        ),
+      ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskUpdate(AGENT, { id: t0.id, sort_order: MIN_SORT_ORDER - 1 }),
         ),
       ).toBe("INVALID_INPUT");
     });
@@ -2890,6 +2941,50 @@ describe("task closure proposals & human completion (Issue #184)", () => {
       expect(
         await errorCode(() => tasks.taskReorder(HUMAN, { task_ids: [a.id], start: 1.5 })),
       ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskReorder(HUMAN, { task_ids: [a.id], start: MIN_SORT_ORDER - 1 }),
+        ),
+      ).toBe("INVALID_INPUT");
+      expect(
+        await errorCode(() =>
+          tasks.taskReorder(HUMAN, { task_ids: [a.id], start: MAX_SORT_ORDER + 1 }),
+        ),
+      ).toBe("INVALID_INPUT");
+      // Overflow across batch: start = MAX_SORT_ORDER with 2 tasks fails before any mutation
+      expect(
+        await errorCode(() =>
+          tasks.taskReorder(HUMAN, { task_ids: [a.id, b.id], start: MAX_SORT_ORDER }),
+        ),
+      ).toBe("INVALID_INPUT");
+
+      const afterOverflow = await tasks.listTasks({ project: "projects/reorder-proj" });
+      expect(afterOverflow.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+        { id: a.id, sort_order: 10 },
+        { id: b.id, sort_order: 11 },
+        { id: c.id, sort_order: 12 },
+      ]);
+      const readAfterOverflow = await desk.changes.read({ ids: [a.id, b.id, c.id] });
+      expect(readAfterOverflow.concepts.map((item) => item.version)).toEqual([2, 2, 2]);
+
+      // Exact boundary values on taskReorder succeed
+      const atMin = await tasks.taskReorder(HUMAN, {
+        task_ids: [a.id],
+        start: MIN_SORT_ORDER,
+      });
+      expect(atMin).toEqual({
+        reordered: [{ id: a.id, sort_order: MIN_SORT_ORDER, version: 3 }],
+      });
+      const atMax = await tasks.taskReorder(HUMAN, {
+        task_ids: [c.id],
+        start: MAX_SORT_ORDER,
+      });
+      expect(atMax).toEqual({
+        reordered: [{ id: c.id, sort_order: MAX_SORT_ORDER, version: 3 }],
+      });
+
+      // Restore 10, 11, 12 before missing-id rollback assertion
+      await tasks.taskReorder(HUMAN, { task_ids: [a.id, b.id, c.id], start: 10 });
 
       // Atomicity: missing ID in the batch rolls back ALL changes (no task modified)
       expect(
@@ -2908,7 +3003,7 @@ describe("task closure proposals & human completion (Issue #184)", () => {
         { id: c.id, sort_order: 12 },
       ]);
       const readC = await desk.changes.read({ ids: [c.id] });
-      expect(readC.concepts[0]?.version).toBe(2);
+      expect(readC.concepts[0]?.version).toBe(4);
     });
 
     it("preserves task.sort_order across OKF frontmatter export and import, warning on invalid values", async () => {
@@ -2950,6 +3045,52 @@ describe("task closure proposals & human completion (Issue #184)", () => {
         );
         const badRead = await freshDesk.changes.read({ ids: ["tasks/t-badord"] });
         expect(badRead.concepts[0]?.task?.sort_order).toBeUndefined();
+
+        // Direct parseTaskNamespace int32 boundary checks
+        const validWarnings: ImportWarning[] = [];
+        expect(
+          parseTaskNamespace({ sort_order: MIN_SORT_ORDER }, HUMAN, "tasks/t-min.md", validWarnings)
+            .sort_order,
+        ).toBe(MIN_SORT_ORDER);
+        expect(
+          parseTaskNamespace({ sort_order: MAX_SORT_ORDER }, HUMAN, "tasks/t-max.md", validWarnings)
+            .sort_order,
+        ).toBe(MAX_SORT_ORDER);
+        expect(validWarnings).toEqual([]);
+
+        const highWarnings: ImportWarning[] = [];
+        expect(
+          parseTaskNamespace(
+            { sort_order: MAX_SORT_ORDER + 1 },
+            HUMAN,
+            "tasks/t-high.md",
+            highWarnings,
+          ).sort_order,
+        ).toBeUndefined();
+        expect(highWarnings).toEqual([
+          {
+            code: "INVALID_NAMESPACE",
+            path: "tasks/t-high.md",
+            message: `Invalid task.sort_order '${MAX_SORT_ORDER + 1}', ignored`,
+          },
+        ]);
+
+        const lowWarnings: ImportWarning[] = [];
+        expect(
+          parseTaskNamespace(
+            { sort_order: MIN_SORT_ORDER - 1 },
+            HUMAN,
+            "tasks/t-low.md",
+            lowWarnings,
+          ).sort_order,
+        ).toBeUndefined();
+        expect(lowWarnings).toEqual([
+          {
+            code: "INVALID_NAMESPACE",
+            path: "tasks/t-low.md",
+            message: `Invalid task.sort_order '${MIN_SORT_ORDER - 1}', ignored`,
+          },
+        ]);
       } finally {
         await freshDesk.storage.close();
       }

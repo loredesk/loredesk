@@ -854,7 +854,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
               "TaskReorderOutput",
             ),
             "400": errorResponseDoc(
-              "Invalid input (empty task_ids, duplicates, or non-integer start)",
+              "Invalid input (empty task_ids, duplicates, or invalid/out-of-range int32 start)",
             ),
             "401": errorResponseDoc("Unauthorized"),
             "403": errorResponseDoc("Forbidden or public-read-only"),

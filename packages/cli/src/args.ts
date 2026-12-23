@@ -12,6 +12,8 @@ import {
   LoredeskError,
   MAX_RETENTION_DAYS,
   MAX_SEARCH_LIMIT,
+  MAX_SORT_ORDER,
+  MIN_SORT_ORDER,
   parseSleepDuration,
   type SleepConfig,
   type SleepProtectMode,
@@ -354,11 +356,19 @@ function parseOptionalSignedIntFlag(flagName: string, raw: string | undefined): 
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) {
-    throw new Error(`Invalid ${flagName} value: '${raw}' (expected integer)`);
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected signed 32-bit integer between ${MIN_SORT_ORDER} and ${MAX_SORT_ORDER})`,
+      { flag: flagName, value: raw, min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
+    );
   }
   const value = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(value)) {
-    throw new Error(`Invalid ${flagName} value: '${raw}' (expected safe integer)`);
+  if (!Number.isSafeInteger(value) || value < MIN_SORT_ORDER || value > MAX_SORT_ORDER) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${flagName} value: '${raw}' (expected signed 32-bit integer between ${MIN_SORT_ORDER} and ${MAX_SORT_ORDER})`,
+      { flag: flagName, value: raw, min: MIN_SORT_ORDER, max: MAX_SORT_ORDER },
+    );
   }
   return value;
 }
