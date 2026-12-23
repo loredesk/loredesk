@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -21,7 +21,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACTOR_HEADER } from "../actor.js";
+import { ACTOR_HEADER, LOCAL_BROWSER_SESSION_COOKIE } from "../actor.js";
 import { discoveryFilePath } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
 import { createMcpServer, MCP_SERVER_INSTRUCTIONS } from "./server.js";
@@ -2182,5 +2182,193 @@ describe("MCP contract tests", () => {
     cleanups.push(readOnly.close);
     const denied = await callErr(readOnly.client, "task_reorder", { task_ids: [e1.id, e2.id] });
     expect(denied.error.code).toBe("FORBIDDEN");
+  });
+
+  it("defaults unidentified HTTP /mcp callers to agent:local, rejects unauthenticated human:* on /mcp and stdio, and ignores browser session cookies", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-p0-mcp-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const uiDir = join(dir, "ui");
+    const dbPath = join(dir, "lore.db");
+    const embeddedDbPath = join(dir, "embedded.db");
+
+    const clock = createFakeClock("2026-12-23T12:00:00.000Z");
+    const desk = await openDesk({ path: dbPath, clock });
+    const humanLocal = await desk.actors.addActor("human:local", {
+      name: "Local Human",
+      withToken: true,
+    });
+    const humanPatryk = await desk.actors.addActor("human:patryk", {
+      name: "Patryk",
+      withToken: true,
+    });
+    const humanLocalTask = await desk.tasks.taskCreate("agent:planner", {
+      title: "Human approval required",
+      body: "Confirm release checklist",
+      assignee: "human:local",
+    });
+    await desk.tasks.taskClaim("human:local", { id: humanLocalTask.id });
+    const patrykTask = await desk.tasks.taskCreate("agent:planner", {
+      title: "Patryk sign-off",
+      body: "Approve deployment",
+      assignee: "human:patryk",
+    });
+
+    await mkdir(uiDir, { recursive: true });
+    await writeFile(join(uiDir, "index.html"), "<!doctype html><html><body>UI</body></html>");
+
+    const server = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      uiDir,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    // Fetch a real local browser session cookie from GET /
+    const uiRes = await fetch(`${server.url}/`);
+    expect(uiRes.status).toBe(200);
+    const setCookie = uiRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain(`${LOCAL_BROWSER_SESSION_COOKIE}=`);
+    const cookiePair = setCookie.split(";")[0] ?? "";
+
+    // 1. Unidentified HTTP /mcp caller (no Authorization, no X-Loredesk-Actor) resolves to agent:local, NOT human:local
+    const anonMcpClient = new Client({ name: "unidentified-mcp", version: "0.1.0" });
+    await anonMcpClient.connect(new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`)));
+    cleanups.push(() => anonMcpClient.close());
+
+    const anonOrient = await callOk(anonMcpClient, "orient", {});
+    expect(anonOrient.actor).toBe("agent:local");
+
+    // 2. Unidentified HTTP /mcp caller cannot complete/approve a task assigned to human:local
+    const deniedUpdate = await callErr(anonMcpClient, "task_update", {
+      id: humanLocalTask.id,
+      state: "done",
+      result: "Attempted unauthorized close",
+    });
+    expect(deniedUpdate.error.code).toBe("NOT_ASSIGNED_TO_YOU");
+
+    // 3. Unauthenticated X-Loredesk-Actor: human:* on /mcp is rejected with HTTP 401 UNAUTHORIZED
+    for (const spoofedHuman of ["human:local", "human:patryk"]) {
+      const spoofRes = await fetch(`${server.url}/mcp`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          [ACTOR_HEADER]: spoofedHuman,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "spoof", version: "0.1.0" },
+          },
+        }),
+      });
+      expect(spoofRes.status).toBe(401);
+      expect(spoofRes.headers.get("www-authenticate")).toBeTruthy();
+      expect(ErrorEnvelopeSchema.parse(await spoofRes.json()).error.code).toBe("UNAUTHORIZED");
+    }
+
+    // 4. /mcp ignores a valid loredesk_local_session cookie (still resolves unidentified to agent:local and rejects human:*)
+    const cookieMcpClient = new Client({ name: "cookie-mcp", version: "0.1.0" });
+    await cookieMcpClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: { headers: { cookie: cookiePair } },
+      }),
+    );
+    cleanups.push(() => cookieMcpClient.close());
+    expect((await callOk(cookieMcpClient, "orient", {})).actor).toBe("agent:local");
+
+    const cookieSpoofHuman = await fetch(`${server.url}/mcp`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        cookie: cookiePair,
+        [ACTOR_HEADER]: "human:local",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "cookie-spoof", version: "0.1.0" },
+        },
+      }),
+    });
+    expect(cookieSpoofHuman.status).toBe(401);
+    expect(ErrorEnvelopeSchema.parse(await cookieSpoofHuman.json()).error.code).toBe(
+      "UNAUTHORIZED",
+    );
+
+    // 5. Valid human Bearer token CAN resolve as human:* and complete their assigned task
+    const humanClient = new Client({ name: "authed-human-mcp", version: "0.1.0" });
+    await humanClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: {
+          headers: { authorization: `Bearer ${humanPatryk.token as string}` },
+        },
+      }),
+    );
+    cleanups.push(() => humanClient.close());
+
+    expect((await callOk(humanClient, "orient", {})).actor).toBe("human:patryk");
+    await callOk(humanClient, "task_claim", { id: patrykTask.id });
+    const completed = await callOk(humanClient, "task_update", {
+      id: patrykTask.id,
+      state: "done",
+      result: "Approved by Patryk via Bearer token",
+    });
+    expect(completed.state).toBe("done");
+
+    const humanLocalClient = new Client({ name: "authed-human-local-mcp", version: "0.1.0" });
+    await humanLocalClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+        requestInit: {
+          headers: { authorization: `Bearer ${humanLocal.token as string}` },
+        },
+      }),
+    );
+    cleanups.push(() => humanLocalClient.close());
+    expect((await callOk(humanLocalClient, "orient", {})).actor).toBe("human:local");
+    const completedLocal = await callOk(humanLocalClient, "task_update", {
+      id: humanLocalTask.id,
+      state: "done",
+      result: "Approved by human:local via Bearer token",
+    });
+    expect(completedLocal.state).toBe("done");
+
+    // 6. createMcpProxyServer and startStdioMcp reject actor: "human:local" without token (proxy & embedded modes)
+    await expect(
+      createMcpProxyServer({
+        serverUrl: server.url,
+        actor: "human:local",
+      }),
+    ).rejects.toThrow(/requires an actor token.*loredesk connect human:local/i);
+
+    const [, proxyFailTransport] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        url: server.url,
+        actor: "human:local",
+        transport: proxyFailTransport,
+      }),
+    ).rejects.toThrow(/requires an actor token.*loredesk connect human:local/i);
+
+    const [, embeddedFailTransport] = InMemoryTransport.createLinkedPair();
+    await expect(
+      startStdioMcp({
+        dbPath: embeddedDbPath,
+        actor: "human:local",
+        port: 1,
+        transport: embeddedFailTransport,
+      }),
+    ).rejects.toThrow(/requires an actor token.*loredesk connect human:local/i);
   });
 });

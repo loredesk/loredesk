@@ -87,6 +87,8 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
+  type HttpPrincipal,
+  isVerifiedHumanPrincipal,
   type ResolveBearerToken,
   resolveHttpActor,
   resolveHttpPrincipal,
@@ -107,6 +109,7 @@ export interface RegisterRestOptions {
   desk: Desk;
   defaultActor?: string;
   authMode?: AuthMode;
+  browserSessionSecret?: string;
   version?: string;
   resolveBearerToken?: ResolveBearerToken;
   sleepRunner?: SleepRunner;
@@ -342,6 +345,26 @@ function assertPublicReadAllowed(tool: ToolName): void {
   }
 }
 
+function requireVerifiedHumanApproval(
+  principal: HttpPrincipal,
+  nonHumanMessage: string,
+  id: string,
+): void {
+  if (principal.kind !== "actor" || parseActorId(principal.actor).kind !== "human") {
+    throw new LoredeskError("NOT_ASSIGNED_TO_YOU", nonHumanMessage, {
+      id,
+      actor: principal.kind === "actor" ? principal.actor : "anonymous",
+    });
+  }
+  if (!isVerifiedHumanPrincipal(principal)) {
+    throw new LoredeskError(
+      "UNAUTHORIZED",
+      "Human approvals require a verified Bearer token or local Web UI browser session.",
+      { id, actor: principal.actor },
+    );
+  }
+}
+
 function setNoStore(c: Context): void {
   c.header("Cache-Control", "no-store");
 }
@@ -432,6 +455,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   const actorOptions = {
     authMode,
     defaultActor,
+    ...(options.browserSessionSecret !== undefined
+      ? { browserSessionSecret: options.browserSessionSecret }
+      : {}),
     ...(options.resolveBearerToken !== undefined
       ? { resolveBearerToken: options.resolveBearerToken }
       : {}),
@@ -969,13 +995,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       if (rawTail.endsWith("/approve-closure") && rawTail.length > "/approve-closure".length) {
         const principal = await actorPrincipalOf(c);
         const id = normalizeTaskIdParam(rawTail.slice(0, -"/approve-closure".length));
-        if (parseActorId(principal.actor).kind !== "human") {
-          throw new LoredeskError(
-            "NOT_ASSIGNED_TO_YOU",
-            "Only human actors can approve a proposed task closure",
-            { id, actor: principal.actor },
-          );
-        }
+        requireVerifiedHumanApproval(
+          principal,
+          "Only human actors can approve a proposed task closure",
+          id,
+        );
         const acl = await resolvePrincipalAcl(principal, desk);
         const body = RestTaskApproveClosureBodySchema.parse(await parseJsonBody(c.req.raw, true));
         const result = await desk.tasks.taskApproveClosure(
@@ -988,13 +1012,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       if (rawTail.endsWith("/dismiss-closure") && rawTail.length > "/dismiss-closure".length) {
         const principal = await actorPrincipalOf(c);
         const id = normalizeTaskIdParam(rawTail.slice(0, -"/dismiss-closure".length));
-        if (parseActorId(principal.actor).kind !== "human") {
-          throw new LoredeskError(
-            "NOT_ASSIGNED_TO_YOU",
-            "Only human actors can dismiss a proposed task closure",
-            { id, actor: principal.actor },
-          );
-        }
+        requireVerifiedHumanApproval(
+          principal,
+          "Only human actors can dismiss a proposed task closure",
+          id,
+        );
         const acl = await resolvePrincipalAcl(principal, desk);
         const body = RestTaskDismissClosureBodySchema.parse(await parseJsonBody(c.req.raw, true));
         const result = await desk.tasks.taskDismissClosure(
@@ -1007,13 +1029,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       if (rawTail.endsWith("/done") && rawTail.length > "/done".length) {
         const principal = await actorPrincipalOf(c);
         const id = normalizeTaskIdParam(rawTail.slice(0, -"/done".length));
-        if (parseActorId(principal.actor).kind !== "human") {
-          throw new LoredeskError(
-            "NOT_ASSIGNED_TO_YOU",
-            "Only human actors can complete a task with task done",
-            { id, actor: principal.actor },
-          );
-        }
+        requireVerifiedHumanApproval(
+          principal,
+          "Only human actors can complete a task with task done",
+          id,
+        );
         const acl = await resolvePrincipalAcl(principal, desk);
         const body = RestTaskDoneBodySchema.parse(await parseJsonBody(c.req.raw, true));
         const result = await desk.tasks.taskCompleteHuman(

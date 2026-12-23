@@ -70,7 +70,11 @@ function isRegularFile(path: string): boolean {
  * Serves the pre-built Preact web UI from `uiDir` with SPA fallback to `index.html`.
  * Never shadows `/api/*` or `/mcp`.
  */
-export function registerStaticUi(app: Hono, uiDirOption?: string | false): void {
+export function registerStaticUi(
+  app: Hono,
+  uiDirOption?: string | false,
+  options?: { setCookie?: string },
+): void {
   if (uiDirOption === false) return;
   const resolved = uiDirOption !== undefined ? resolve(uiDirOption) : resolveDefaultUiDir();
   if (!resolved) return;
@@ -85,12 +89,16 @@ export function registerStaticUi(app: Hono, uiDirOption?: string | false): void 
       const isImmutable = pathname.startsWith("/assets/");
       const cacheControl = isImmutable ? "public, max-age=31536000, immutable" : "no-cache";
       const body = headOnly ? null : await readFile(requested);
+      const headers: Record<string, string> = {
+        "content-type": contentType,
+        "cache-control": cacheControl,
+      };
+      if (contentType === "text/html; charset=utf-8" && !headOnly && options?.setCookie) {
+        headers["set-cookie"] = options.setCookie;
+      }
       return new Response(body, {
         status: 200,
-        headers: {
-          "content-type": contentType,
-          "cache-control": cacheControl,
-        },
+        headers,
       });
     }
 
@@ -105,12 +113,16 @@ export function registerStaticUi(app: Hono, uiDirOption?: string | false): void 
 
     // SPA client-side routes (/concepts/..., /tasks, /projects/..., /graph) serve index.html.
     const html = headOnly ? null : await readFile(indexPath);
+    const headers: Record<string, string> = {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-cache",
+    };
+    if (!headOnly && options?.setCookie) {
+      headers["set-cookie"] = options.setCookie;
+    }
     return new Response(html, {
       status: 200,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "cache-control": "no-cache",
-      },
+      headers,
     });
   };
 
@@ -119,7 +131,7 @@ export function registerStaticUi(app: Hono, uiDirOption?: string | false): void 
     if (pathname === "/mcp" || pathname.startsWith("/api/")) {
       return next();
     }
-    return servePath(pathname, false);
+    return servePath(pathname, c.req.method === "HEAD");
   });
 
   app.on("HEAD", "*", async (c, next) => {

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   type Desk,
   hasReadRestrictions,
@@ -15,6 +16,8 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import {
   type AuthMode,
   DEFAULT_LOCAL_ACTOR,
+  DEFAULT_MCP_ACTOR,
+  formatLocalBrowserSessionCookie,
   type ResolveBearerToken,
   resolveHttpPrincipal,
   resolvePrincipalAcl,
@@ -112,6 +115,8 @@ export interface CreateAppOptions {
   allowSelfUpgrade?: boolean;
   /** Optional injected SystemUpdateService (created on demand when `allowSelfUpgrade: true`). */
   systemUpdate?: SystemUpdateService;
+  /** Optional per-server secret for the `loredesk_local_session` cookie in `local` mode (random 32-byte hex by default). */
+  browserSessionSecret?: string;
 }
 
 /**
@@ -121,6 +126,10 @@ export function createApp(options: CreateAppOptions): Hono {
   const app = new Hono();
   const defaultActor = options.defaultActor ?? DEFAULT_LOCAL_ACTOR;
   const authMode: AuthMode = options.authMode ?? "local";
+  const browserSessionSecret =
+    authMode === "local"
+      ? (options.browserSessionSecret ?? randomBytes(32).toString("hex"))
+      : undefined;
   const publicRateLimit = options.publicRateLimit ?? DEFAULT_PUBLIC_RATE_LIMIT;
   const trustProxy = options.trustProxy ?? false;
   const publicUrl =
@@ -423,6 +432,7 @@ export function createApp(options: CreateAppOptions): Hono {
     defaultActor,
     authMode,
     allowLocalVault,
+    ...(browserSessionSecret !== undefined ? { browserSessionSecret } : {}),
     ...(options.version !== undefined ? { version: options.version } : {}),
     ...(effectiveResolveBearerToken !== undefined
       ? { resolveBearerToken: effectiveResolveBearerToken }
@@ -460,7 +470,7 @@ export function createApp(options: CreateAppOptions): Hono {
       const resourceMetadataUrl = resolveResourceMetadataUrl(c.req.raw);
       return handleMcpHttpRequest(c.req.raw, {
         desk: options.desk,
-        defaultActor,
+        defaultActor: DEFAULT_MCP_ACTOR,
         authMode,
         sleeperConfigured: await mcpSleeperConfigured(),
         ...(options.version !== undefined ? { version: options.version } : {}),
@@ -485,7 +495,13 @@ export function createApp(options: CreateAppOptions): Hono {
       });
     }
 
-    registerStaticUi(app, options.uiDir);
+    registerStaticUi(
+      app,
+      options.uiDir,
+      browserSessionSecret !== undefined
+        ? { setCookie: formatLocalBrowserSessionCookie(browserSessionSecret) }
+        : undefined,
+    );
 
     if (!mcpEnabled) {
       app.notFound((c) => {

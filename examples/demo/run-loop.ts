@@ -54,8 +54,31 @@ function initTemplateDb(cliPath: string, template: string, dbPath: string): void
   });
 }
 
-async function openMcpClient(cliPath: string, dbPath: string, actor: string): Promise<McpClient> {
-  const child = spawn(process.execPath, [cliPath, "mcp", "--as", actor, "--db", dbPath], {
+function issueActorToken(cliPath: string, dbPath: string, actor: string): string {
+  const out = execFileSync(
+    process.execPath,
+    [cliPath, "actor", "add", actor, "--print-token", "--db", dbPath, "--json"],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const parsed = JSON.parse(out) as { token?: string };
+  assert.ok(parsed.token, `Expected bearer token when registering ${actor}`);
+  return parsed.token;
+}
+
+async function openMcpClient(
+  cliPath: string,
+  dbPath: string,
+  actor: string,
+  token?: string,
+): Promise<McpClient> {
+  const args = [cliPath, "mcp", "--as", actor, "--db", dbPath];
+  if (token !== undefined) {
+    args.push("--token", token);
+  }
+  const child = spawn(process.execPath, args, {
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -131,6 +154,7 @@ async function waitForUnblocked(
 async function runBusinessDemo(cliPath: string, demoDir: string): Promise<void> {
   const dbPath = join(demoDir, "business.db");
   initTemplateDb(cliPath, "business", dbPath);
+  const ownerToken = issueActorToken(cliPath, dbPath, "human:owner");
   console.log("=== Demo 1: business template (pre-seeded approval handoff) ===");
 
   const humanAnswer = "Approved - proceed with 12% for 6 months";
@@ -152,7 +176,7 @@ async function runBusinessDemo(cliPath: string, demoDir: string): Promise<void> 
       `[agent:sales] Waiting for human:owner on tasks/t-b00003 ... ("${question.title ?? ""}")`,
     );
 
-    const owner = await openMcpClient(cliPath, dbPath, "human:owner");
+    const owner = await openMcpClient(cliPath, dbPath, "human:owner", ownerToken);
     try {
       await owner.call("task_claim", { id: "tasks/t-b00003" });
       await owner.call("task_update", {
@@ -201,6 +225,7 @@ async function runBusinessDemo(cliPath: string, demoDir: string): Promise<void> 
 async function runDevDemo(cliPath: string, demoDir: string): Promise<void> {
   const dbPath = join(demoDir, "dev.db");
   initTemplateDb(cliPath, "dev", dbPath);
+  const leadToken = issueActorToken(cliPath, dbPath, "human:lead");
   console.log("=== Demo 2: dev template (live agent question) ===");
 
   const leadAnswer =
@@ -232,7 +257,7 @@ async function runDevDemo(cliPath: string, demoDir: string): Promise<void> {
     );
     console.log(`[agent:coder] Asked human:lead via ${created.id} (blocks ${claimed.task.id})`);
 
-    const lead = await openMcpClient(cliPath, dbPath, "human:lead");
+    const lead = await openMcpClient(cliPath, dbPath, "human:lead", leadToken);
     try {
       await lead.call("task_claim", { id: created.id });
       await lead.call("task_update", {

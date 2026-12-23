@@ -72,6 +72,9 @@ export async function createMcpProxyServer(options: McpProxyOptions): Promise<Mc
   if (token === undefined && actor === undefined) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
   }
+  if (token === undefined && actor !== undefined && parseActorId(actor).kind === "human") {
+    throw tokenRequiredError(options.serverUrl, actor);
+  }
 
   const baseUrl = options.serverUrl.replace(/\/+$/, "");
   const mcpUrl = new URL(`${baseUrl}/mcp`);
@@ -208,6 +211,9 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
     if (token === undefined && actor === undefined) {
       throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
     }
+    if (token === undefined && actor !== undefined && parseActorId(actor).kind === "human") {
+      throw tokenRequiredError(running.url, actor);
+    }
     const proxy = await createMcpProxyServer({
       serverUrl: running.url,
       ...(actor !== undefined ? { actor } : {}),
@@ -227,6 +233,9 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
   }
   if (token === undefined && actor === undefined) {
     throw new Error("Missing actor: pass --as agent:<name> (or set LOREDESK_AS)");
+  }
+  if (token === undefined && actor !== undefined && parseActorId(actor).kind === "human") {
+    throw tokenRequiredError(localHintUrl, actor);
   }
 
   const embedded = await startNodeServer({
