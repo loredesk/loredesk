@@ -287,6 +287,10 @@ export async function callTool(
         ...(options.uiBaseUrl !== undefined ? { uiBaseUrl: options.uiBaseUrl } : {}),
       });
     }
+    case "task_reorder": {
+      const input = TOOL_CONTRACTS.task_reorder.input.parse(args);
+      return desk.tasks.taskReorder(actor, stripUndefined(input), { acl });
+    }
     case "inbox": {
       const input = TOOL_CONTRACTS.inbox.input.parse(args);
       return desk.inbox.inbox(actor, stripUndefined(input), { acl });

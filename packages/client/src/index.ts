@@ -47,6 +47,9 @@ export {
   type TaskHandoffOutput,
   type TaskProposalResponse,
   type TaskProposeDoneOutput,
+  type TaskReorderInput,
+  type TaskReorderItem,
+  type TaskReorderResult,
   type TaskStatusFilter,
   type UpdateStatus,
 } from "./client.js";

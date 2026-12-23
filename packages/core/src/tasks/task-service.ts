@@ -85,6 +85,9 @@ import {
   type TaskProposeDoneInput,
   type TaskProposeDoneResult,
   type TaskRef,
+  type TaskReorderInput,
+  type TaskReorderItem,
+  type TaskReorderResult,
   type TaskState,
   type TaskStateName,
   type TaskUpdateInput,
@@ -111,6 +114,25 @@ function addSeconds(iso: string, seconds: number): string {
 function clampLease(seconds: number | undefined): number {
   const value = Math.trunc(seconds ?? DEFAULT_LEASE_SECONDS);
   return Math.min(Math.max(value, 1), MAX_LEASE_SECONDS);
+}
+
+function validateSortOrder(value: unknown, field = "sort_order"): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid ${field} '${String(value)}' (expected a finite safe integer)`,
+      { field },
+    );
+  }
+  return value;
+}
+
+function normalizeTaskId(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^t-[a-z2-7]{6}$/.test(trimmed)) {
+    return `tasks/${trimmed}`;
+  }
+  return trimmed;
 }
 
 function parseEventPayload(raw: string | Record<string, unknown>): Record<string, unknown> {
@@ -248,6 +270,10 @@ export class TaskService {
   ): Promise<TaskCreateResult> {
     parseActorId(actor);
     if (input.assignee !== undefined) parseActorId(input.assignee);
+    const sortOrder =
+      input.sort_order !== undefined && input.sort_order !== null
+        ? validateSortOrder(input.sort_order)
+        : undefined;
     const startDate =
       input.start_date !== undefined
         ? parseIsoCalendarDate(input.start_date, "start_date")
@@ -389,6 +415,7 @@ export class TaskService {
       if (projectId !== undefined) task.project = projectId;
       if (input.parent !== undefined) task.parent = input.parent;
       if (input.blocks !== undefined) task.blocks = input.blocks;
+      if (sortOrder !== undefined) task.sort_order = sortOrder;
       if (startDate !== undefined) task.start_date = startDate;
       if (resolvedDue !== undefined) task.due = resolvedDue;
       if (resolvedDueDate !== undefined) task.due_date = resolvedDueDate;
@@ -571,6 +598,9 @@ export class TaskService {
     }
     if (typeof input.due_date === "string") {
       parseIsoCalendarDate(input.due_date, "due_date");
+    }
+    if (input.sort_order !== undefined && input.sort_order !== null) {
+      validateSortOrder(input.sort_order);
     }
     const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
     const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
@@ -842,6 +872,14 @@ export class TaskService {
         next.priority = input.priority;
       }
 
+      if (input.sort_order !== undefined) {
+        if (input.sort_order === null) {
+          delete next.sort_order;
+        } else {
+          next.sort_order = validateSortOrder(input.sort_order);
+        }
+      }
+
       let nextTags = [...loaded.current.state.tags];
       if (input.tags_remove !== undefined || input.tags_add !== undefined) {
         const toRemove = new Set(input.tags_remove ?? []);
@@ -971,6 +1009,117 @@ export class TaskService {
         await maybeAutoComplete(scope, oldParent);
       }
       return result;
+    });
+  }
+
+  /**
+   * Atomically assigns sequential `sort_order` values (`start + index`) to a list of tasks
+   * inside a single `ChangeService` transaction. Rejects empty arrays, duplicate IDs,
+   * missing tasks, or ACL-denied tasks with full rollback.
+   */
+  async taskReorder(
+    actor: string,
+    input: TaskReorderInput,
+    options: { acl?: AclView | null } = {},
+  ): Promise<TaskReorderResult> {
+    parseActorId(actor);
+    if (!Array.isArray(input.task_ids) || input.task_ids.length === 0) {
+      throw new LoredeskError("INVALID_INPUT", "task_ids must be a non-empty array of task ids", {
+        field: "task_ids",
+      });
+    }
+    const start = input.start !== undefined ? validateSortOrder(input.start, "start") : 0;
+    if (!Number.isSafeInteger(start + input.task_ids.length - 1)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "start + task_ids.length exceeds safe integer range",
+        { field: "start" },
+      );
+    }
+    const normalizedIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of input.task_ids) {
+      if (typeof rawId !== "string" || rawId.trim() === "") {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Every entry in task_ids must be a non-empty string",
+          {
+            field: "task_ids",
+          },
+        );
+      }
+      const id = normalizeTaskId(rawId);
+      if (seen.has(id)) {
+        throw new LoredeskError("INVALID_INPUT", `Duplicate task id '${id}' in task_ids`, {
+          field: "task_ids",
+          id,
+        });
+      }
+      seen.add(id);
+      normalizedIds.push(id);
+    }
+
+    const writeAcl = hasWriteRestrictions(options.acl) ? options.acl : null;
+    await this.expireLeases();
+    return this.#changes.transact(actor, "task", "reorder tasks", async (scope) => {
+      if (scope.tx.dialect === "postgres") {
+        // Lock task rows in deterministic id order to avoid deadlocks under concurrent reorders.
+        for (const id of [...normalizedIds].sort()) {
+          await this.#lockTaskForUpdate(scope, id);
+        }
+      }
+
+      const loadedTasks: LoadedTask[] = [];
+      for (const id of normalizedIds) {
+        if (writeAcl !== null) {
+          const idAccess = writeAcl.accessFor(id);
+          if (idAccess === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+          }
+          if (idAccess === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+          }
+        }
+        const loaded = await loadTask(scope, id);
+        if (writeAcl !== null) {
+          const access = effectiveTaskAccess(writeAcl, id, loaded.task.project);
+          if (access === "none") {
+            throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+          }
+          if (access === "read") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+          }
+        }
+        loadedTasks.push(loaded);
+      }
+
+      const reordered: TaskReorderItem[] = [];
+      for (let i = 0; i < normalizedIds.length; i += 1) {
+        const id = normalizedIds[i] as string;
+        const loaded = loadedTasks[i] as LoadedTask;
+        const sortOrder = start + i;
+        let version = loaded.current.row.version;
+        if (loaded.task.sort_order !== sortOrder) {
+          const next: TaskState = {
+            ...loaded.task,
+            state: loaded.effective,
+            sort_order: sortOrder,
+          };
+          version = await putTask(
+            scope,
+            loaded.current,
+            next,
+            loaded.effective === "claimed" ? undefined : null,
+          );
+          await scope.event("task.reordered", id, {
+            title: loaded.current.row.title,
+            sort_order: sortOrder,
+          });
+        }
+        reordered.push({ id, sort_order: sortOrder, version });
+      }
+
+      return { reordered };
     });
   }
 
@@ -1793,7 +1942,7 @@ export class TaskService {
            FROM tasks t
            JOIN concepts c ON c.id = t.concept_id
            LEFT JOIN concept_revisions r ON r.concept_id = t.concept_id AND r.version = c.version
-           ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
+           ORDER BY t.sort_order IS NULL ASC, t.sort_order ASC, t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
         ),
       ]);
       const today = todayCalendarDate(now, timeZone);
@@ -1990,6 +2139,7 @@ export class TaskService {
           created_by: row.created_by,
           depends_on: depsByTask.get(entry.id) ?? [],
           priority: row.priority,
+          sort_order: row.sort_order ?? null,
           tags: entry.tags,
           schedule,
           ready: row.ready === 1,
@@ -2085,7 +2235,7 @@ export class TaskService {
           `SELECT t.*, c.title, c.tags, c.updated_at
            FROM tasks t
            JOIN concepts c ON c.id = t.concept_id
-           ORDER BY t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
+           ORDER BY t.sort_order IS NULL ASC, t.sort_order ASC, t.priority ASC, t.due_at IS NULL ASC, t.due_at ASC, c.updated_at DESC, t.concept_id ASC`,
         ),
       ]);
       const today = todayCalendarDate(now, timeZone);
@@ -2149,6 +2299,7 @@ export class TaskService {
           state: effectiveState,
           ready: row.ready === 1,
           priority: row.priority,
+          sort_order: row.sort_order ?? null,
           tags,
           blocked_on_human: blockedOnHuman,
         };
@@ -2194,13 +2345,13 @@ export class TaskService {
       params.push(input.kind);
     }
     // ASSUMPTION: queue order is priority, then due date (none last), then tasks
-    // assigned to me before unassigned ones, then oldest first.
+    // assigned to me before unassigned ones, then explicit sort_order (none last), then oldest first.
     if (acl === null) {
       const row = await scope.tx.get<{ concept_id: string }>(
         `SELECT t.concept_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
          WHERE (t.state = 'open' OR (t.state = 'claimed' AND (t.lease_until IS NULL OR t.lease_until <= ?)))
            AND t.ready = 1 AND (t.assignee = ? OR t.assignee IS NULL)${filters}
-         ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id
+         ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, t.sort_order IS NULL, t.sort_order, c.created_at, c.id
          LIMIT 1`,
         params,
       );
@@ -2210,7 +2361,7 @@ export class TaskService {
       `SELECT t.concept_id, t.project_id FROM tasks t JOIN concepts c ON c.id = t.concept_id
        WHERE (t.state = 'open' OR (t.state = 'claimed' AND (t.lease_until IS NULL OR t.lease_until <= ?)))
          AND t.ready = 1 AND (t.assignee = ? OR t.assignee IS NULL)${filters}
-       ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, c.created_at, c.id`,
+       ORDER BY t.priority, t.due_at IS NULL, t.due_at, t.assignee IS NULL, t.sort_order IS NULL, t.sort_order, c.created_at, c.id`,
       params,
     );
     for (const row of rows) {
@@ -2369,6 +2520,7 @@ export class TaskService {
     };
     if (completedTask.assignee !== undefined) nextTask.assignee = completedTask.assignee;
     if (completedTask.project !== undefined) nextTask.project = completedTask.project;
+    if (completedTask.sort_order !== undefined) nextTask.sort_order = completedTask.sort_order;
     const nextDueDate = nextDue !== undefined ? extractCalendarDate(nextDue) : undefined;
     if (nextDue !== undefined) nextTask.due = nextDue;
     if (nextDueDate !== undefined) nextTask.due_date = nextDueDate;

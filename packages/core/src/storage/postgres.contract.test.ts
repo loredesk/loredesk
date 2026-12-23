@@ -76,13 +76,13 @@ if (!POSTGRES_URL) {
         }
       });
 
-      it("applies all 21 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
+      it("applies all 22 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
         const storage = await createStorage();
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
         const sqliteMigrations = getBundledMigrations();
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(21);
+        expect(pgMigrations).toHaveLength(22);
         expect(pgMigrations.map((m) => m.id)).toEqual(sqliteMigrations.map((m) => m.id));
         expect(pgMigrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf(
           "function",
@@ -251,7 +251,7 @@ if (!POSTGRES_URL) {
 
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(21);
+        expect(pgMigrations).toHaveLength(22);
 
         const [a1, a2, a3] = await Promise.all([
           migrate(s1, pgMigrations, () => clock.now()),
@@ -566,6 +566,75 @@ if (!POSTGRES_URL) {
         expect(snap.summary.claimed_tasks).toBe(2);
         expect(snap.summary.waiting_chains).toBe(1);
         expect(snap.waiting_chains[0]?.root_owner).toBe("human:patryk");
+      });
+
+      it("persists sort_order, orders listTasks with sort_order IS NULL ASC, sort_order ASC, and runs taskReorder atomically on PostgreSQL", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-23T09:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+
+        const desk = createDesk({ storage, clock });
+        await desk.actors.addActor("human:patryk", { name: "Patryk" });
+        await desk.projects.projectCreate("human:patryk", {
+          slug: "pg-order",
+          title: "PG Order",
+          goal: "Verify sort_order on PG 17",
+          kinds: ["epic", "task"],
+        });
+
+        const e1 = await desk.tasks.taskCreate("human:patryk", {
+          title: "[e01] First",
+          body: "first",
+          project: "projects/pg-order",
+          kind: "epic",
+        });
+        clock.advance(60_000);
+        const e2 = await desk.tasks.taskCreate("human:patryk", {
+          title: "[e02] Second",
+          body: "second",
+          project: "projects/pg-order",
+          kind: "epic",
+        });
+        clock.advance(60_000);
+        const e3 = await desk.tasks.taskCreate("human:patryk", {
+          title: "[e03] Third",
+          body: "third",
+          project: "projects/pg-order",
+          kind: "epic",
+        });
+        clock.advance(60_000);
+        const unordered = await desk.tasks.taskCreate("human:patryk", {
+          title: "[e99] Unordered urgent",
+          body: "urgent",
+          project: "projects/pg-order",
+          kind: "epic",
+          priority: 0,
+        });
+
+        const reordered = await desk.tasks.taskReorder("human:patryk", {
+          task_ids: [e1.id, e2.id, e3.id],
+          start: 1,
+        });
+        expect(reordered).toEqual({
+          reordered: [
+            { id: e1.id, sort_order: 1, version: 2 },
+            { id: e2.id, sort_order: 2, version: 2 },
+            { id: e3.id, sort_order: 3, version: 2 },
+          ],
+        });
+
+        const listed = await desk.tasks.listTasks({ project: "projects/pg-order" });
+        expect(listed.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+          { id: e1.id, sort_order: 1 },
+          { id: e2.id, sort_order: 2 },
+          { id: e3.id, sort_order: 3 },
+          { id: unordered.id, sort_order: null },
+        ]);
+
+        // Clearing sort_order with null moves e1 behind e2 and e3
+        await desk.tasks.taskUpdate("human:patryk", { id: e1.id, sort_order: null });
+        const afterClear = await desk.tasks.listTasks({ project: "projects/pg-order" });
+        expect(afterClear.map((t) => t.id)).toEqual([e2.id, e3.id, unordered.id, e1.id]);
       });
     });
   });

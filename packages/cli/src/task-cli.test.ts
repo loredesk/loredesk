@@ -9,6 +9,7 @@ import {
   TaskApproveClosureOutputSchema,
   TaskCompleteHumanOutputSchema,
   TaskDismissClosureOutputSchema,
+  TaskReorderOutputSchema,
 } from "@loredesk/core";
 import { startNodeServer } from "@loredesk/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -322,6 +323,115 @@ describe("CLI: task done / approve / dismiss (Issue #184)", () => {
       state: "done",
       result: "Closed remotely",
       completed_by: "human:patryk",
+    });
+  });
+
+  it("reorders tasks via `loredesk task reorder` locally and remotely, and reports errors cleanly", async () => {
+    const dbPath = await createTempDb();
+    const desk = await openDesk({ path: dbPath });
+    await desk.projects.projectCreate("human:patryk", {
+      slug: "cli-order",
+      title: "CLI Order",
+      goal: "Verify task reorder CLI",
+      kinds: ["epic", "task"],
+    });
+    const e1 = await desk.tasks.taskCreate("human:patryk", {
+      title: "[e01] First",
+      body: "one",
+      project: "projects/cli-order",
+      kind: "epic",
+    });
+    const e2 = await desk.tasks.taskCreate("human:patryk", {
+      title: "[e02] Second",
+      body: "two",
+      project: "projects/cli-order",
+      kind: "epic",
+    });
+    await desk.close();
+
+    // Happy path with --start and --json (using bare short id for e2)
+    const okIo = captureIo();
+    const shortE2 = e2.id.replace(/^tasks\//, "");
+    const okCode = await runCli(
+      [
+        "task",
+        "reorder",
+        e1.id,
+        shortE2,
+        "--start",
+        "10",
+        "--as",
+        "human:patryk",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      okIo.io,
+    );
+    expect(okCode).toBe(0);
+    const parsed = TaskReorderOutputSchema.parse(JSON.parse(okIo.stdout));
+    expect(parsed).toEqual({
+      reordered: [
+        { id: e1.id, sort_order: 10, version: 2 },
+        { id: e2.id, sort_order: 11, version: 2 },
+      ],
+    });
+
+    // Error cases: no ids, duplicate ids, missing id
+    const emptyIo = captureIo();
+    expect(await runCli(["task", "reorder", "--db", dbPath], emptyIo.io)).toBe(1);
+    expect(emptyIo.stderr).toContain("Usage: loredesk task reorder");
+
+    const dupIo = captureIo();
+    expect(await runCli(["task", "reorder", e1.id, e1.id, "--db", dbPath], dupIo.io)).toBe(1);
+    expect(dupIo.stderr).toContain("Duplicate task id");
+
+    const missingIo = captureIo();
+    expect(
+      await runCli(["task", "reorder", e1.id, "tasks/t-zzzzzz", "--db", dbPath], missingIo.io),
+    ).toBe(1);
+    expect(missingIo.stderr).toContain("does not exist");
+
+    // Remote --url reorder
+    const remoteDesk = createDesk({ storage: await openDatabase({ path: ":memory:" }) });
+    cleanups.push(() => remoteDesk.close());
+    const human = await remoteDesk.actors.addActor("human:patryk", {
+      name: "Patryk",
+      withToken: true,
+    });
+    const r1 = await remoteDesk.tasks.taskCreate("human:patryk", { title: "R1", body: "1" });
+    const r2 = await remoteDesk.tasks.taskCreate("human:patryk", { title: "R2", body: "2" });
+    const server = await startNodeServer({
+      desk: remoteDesk,
+      host: "127.0.0.1",
+      port: 0,
+      requireToken: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const remoteIo = captureIo();
+    const remoteCode = await runCli(
+      [
+        "task",
+        "reorder",
+        r2.id,
+        r1.id,
+        "--url",
+        server.url,
+        "--token",
+        human.token as string,
+        "--json",
+      ],
+      remoteIo.io,
+    );
+    expect(remoteCode).toBe(0);
+    expect(TaskReorderOutputSchema.parse(JSON.parse(remoteIo.stdout))).toEqual({
+      reordered: [
+        { id: r2.id, sort_order: 0, version: 2 },
+        { id: r1.id, sort_order: 1, version: 2 },
+      ],
     });
   });
 });

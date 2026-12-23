@@ -175,6 +175,13 @@ export function parseTaskNamespace(
     if (isValidActor(raw.assignee)) task.assignee = raw.assignee;
     else warn(warnings, path, `Invalid task.assignee '${String(raw.assignee)}', ignored`);
   }
+  if (raw.sort_order !== undefined) {
+    if (typeof raw.sort_order === "number" && Number.isSafeInteger(raw.sort_order)) {
+      task.sort_order = raw.sort_order;
+    } else {
+      warn(warnings, path, `Invalid task.sort_order '${String(raw.sort_order)}', ignored`);
+    }
+  }
   for (const key of ["project", "parent", "blocks"] as const) {
     const value = raw[key];
     if (value === undefined) continue;

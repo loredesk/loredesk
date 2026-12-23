@@ -251,6 +251,7 @@ export const RoadmapItemSchema = z.object({
   lease_until: z.string().optional(),
   parent: z.string().optional(),
   priority: z.number().int().min(0).max(3),
+  sort_order: z.number().int().nullable(),
   tags: z.array(z.string()),
   blocked_on_human: z.boolean(),
   is_milestone: z.boolean(),
@@ -271,6 +272,7 @@ export const ProjectRoadmapEpicSchema = z.object({
   state: TaskStateNameSchema,
   assignee: z.string().optional(),
   priority: z.number().int().min(0).max(3),
+  sort_order: z.number().int().nullable(),
   tags: z.array(z.string()),
   percent_done: z.number().min(0).max(100),
   blocked_on_human_count: z.number().int().nonnegative(),
@@ -372,6 +374,7 @@ export const TaskListItemSchema = z.object({
   blocks: z.string().optional(),
   depends_on: z.array(z.string()),
   priority: z.number().int().min(0).max(3),
+  sort_order: z.number().int().nullable(),
   start_date: z.string().optional(),
   due: z.string().optional(),
   due_date: z.string().optional(),
@@ -420,6 +423,14 @@ export const TaskCreateInputSchema = z.object({
     .max(3)
     .optional()
     .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  sort_order: z
+    .number()
+    .int()
+    .nullable()
+    .optional()
+    .describe(
+      "Optional explicit integer ordering rank (lower sorts first; null or omit for default order)",
+    ),
   start_date: z
     .string()
     .optional()
@@ -515,6 +526,12 @@ export const TaskUpdateInputSchema = z.object({
     .max(3)
     .optional()
     .describe("Priority: 0 urgent, 1 high, 2 normal, 3 low"),
+  sort_order: z
+    .number()
+    .int()
+    .nullable()
+    .optional()
+    .describe("Explicit integer ordering rank (lower sorts first), or null to clear"),
   tags_add: z.array(z.string()).optional().describe("Concept tags to add to the task"),
   tags_remove: z.array(z.string()).optional().describe("Concept tags to remove from the task"),
   remind_at: z
@@ -695,6 +712,30 @@ export const TaskProposeDoneOutputSchema = z.object({
   version: z.number().int().min(1),
   cli_hint: z.string(),
   ui_url: z.string(),
+});
+
+// --- 11e. task_reorder ---
+
+export const TaskReorderInputSchema = z.object({
+  task_ids: z
+    .array(z.string().min(1))
+    .min(1)
+    .describe("Ordered list of task concept ids (e.g. ['tasks/t-aaaaaa', 'tasks/t-bbbbbb'])"),
+  start: z
+    .number()
+    .int()
+    .optional()
+    .describe("Starting integer sort_order for the first item (default 0)"),
+});
+
+export const TaskReorderItemSchema = z.object({
+  id: z.string(),
+  sort_order: z.number().int(),
+  version: z.number().int().min(1),
+});
+
+export const TaskReorderOutputSchema = z.object({
+  reordered: z.array(TaskReorderItemSchema),
 });
 
 /**
@@ -1368,6 +1409,7 @@ export const TOOL_NAMES = [
   "agent_coordination",
   "task_handoff",
   "task_propose_done",
+  "task_reorder",
   "inbox",
   "scratch",
   "history",
@@ -1493,7 +1535,7 @@ export const TOOL_CONTRACTS = {
   task_create: {
     name: "task_create",
     description:
-      "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
+      "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     input: TaskCreateInputSchema,
     output: TaskCreateOutputSchema,
   },
@@ -1507,7 +1549,7 @@ export const TOOL_CONTRACTS = {
   task_update: {
     name: "task_update",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
+      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
   },
@@ -1531,6 +1573,13 @@ export const TOOL_CONTRACTS = {
       "Propose completing a task assigned to a human:* actor without changing its state. Stores a pending completion proposal for the human to approve or dismiss via CLI or Web UI, and returns a CLI command hint and Web UI URL.",
     input: TaskProposeDoneInputSchema,
     output: TaskProposeDoneOutputSchema,
+  },
+  task_reorder: {
+    name: "task_reorder",
+    description:
+      "Atomically assign sequential sort_order values (start, start+1, ...) to an ordered list of tasks or epics in one transaction. Use this to control the explicit display order of epics and tasks.",
+    input: TaskReorderInputSchema,
+    output: TaskReorderOutputSchema,
   },
   inbox: {
     name: "inbox",

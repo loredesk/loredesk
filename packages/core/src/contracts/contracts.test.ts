@@ -57,6 +57,8 @@ import {
   TaskProposalResponseSchema,
   TaskProposeDoneInputSchema,
   TaskProposeDoneOutputSchema,
+  TaskReorderInputSchema,
+  TaskReorderOutputSchema,
   TaskUpdateInputSchema,
   TOOL_CONTRACTS,
   TOOL_NAMES,
@@ -64,7 +66,7 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 26 tools from docs/spec.md in order", () => {
+  it("defines exactly the 27 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
@@ -81,6 +83,7 @@ describe("MCP tool contracts", () => {
       "agent_coordination",
       "task_handoff",
       "task_propose_done",
+      "task_reorder",
       "inbox",
       "scratch",
       "history",
@@ -351,11 +354,39 @@ describe("MCP tool contracts", () => {
     ).toMatchObject({ slug: "acme" });
 
     expect(
-      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 1 }),
-    ).toMatchObject({ priority: 1 });
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 1, sort_order: 0 }),
+    ).toMatchObject({ priority: 1, sort_order: 0 });
+    expect(
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: null }),
+    ).toMatchObject({ sort_order: null });
+    expect(() =>
+      TaskCreateInputSchema.parse({ title: "Do it", body: "Details", sort_order: 1.5 }),
+    ).toThrow(z.ZodError);
     expect(() =>
       TaskCreateInputSchema.parse({ title: "Do it", body: "Details", priority: 4 }),
     ).toThrow(z.ZodError);
+
+    expect(
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa", "tasks/t-bbbbbb"] }),
+    ).toEqual({
+      task_ids: ["tasks/t-aaaaaa", "tasks/t-bbbbbb"],
+    });
+    expect(TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: 10 })).toEqual({
+      task_ids: ["tasks/t-aaaaaa"],
+      start: 10,
+    });
+    expect(() => TaskReorderInputSchema.parse({ task_ids: [] })).toThrow(z.ZodError);
+    expect(() => TaskReorderInputSchema.parse({ task_ids: [""] })).toThrow(z.ZodError);
+    expect(() =>
+      TaskReorderInputSchema.parse({ task_ids: ["tasks/t-aaaaaa"], start: 1.5 }),
+    ).toThrow(z.ZodError);
+    expect(
+      TaskReorderOutputSchema.parse({
+        reordered: [{ id: "tasks/t-aaaaaa", sort_order: 0, version: 2 }],
+      }),
+    ).toEqual({
+      reordered: [{ id: "tasks/t-aaaaaa", sort_order: 0, version: 2 }],
+    });
 
     expect(TaskClaimInputSchema.parse({ lease_seconds: 900 })).toEqual({ lease_seconds: 900 });
     expect(() => TaskClaimInputSchema.parse({ lease_seconds: 7201 })).toThrow(z.ZodError);

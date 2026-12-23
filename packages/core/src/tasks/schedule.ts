@@ -355,6 +355,7 @@ export interface RoadmapItem {
   lease_until?: string;
   parent?: string;
   priority: number;
+  sort_order: number | null;
   tags: string[];
   blocked_on_human: boolean;
   is_milestone: boolean;
@@ -375,6 +376,7 @@ export interface ProjectRoadmapEpic {
   state: TaskStateName;
   assignee?: string;
   priority: number;
+  sort_order: number | null;
   tags: string[];
   percent_done: number;
   blocked_on_human_count: number;
@@ -418,6 +420,7 @@ export interface RoadmapTaskInput {
   lease_until?: string;
   parent?: string;
   priority: number;
+  sort_order?: number | null;
   tags: string[];
   start_date?: IsoCalendarDate;
   due_date?: IsoCalendarDate;
@@ -432,6 +435,7 @@ function toRoadmapItem(task: RoadmapTaskInput, schedule: TaskDerivedSchedule): R
     state: task.state,
     ready: task.ready,
     priority: task.priority,
+    sort_order: task.sort_order ?? null,
     tags: [...task.tags],
     blocked_on_human: task.blocked_on_human,
     is_milestone: Boolean(task.due_date !== undefined && task.start_date === undefined),
@@ -629,6 +633,7 @@ export function buildProjectRoadmap(input: {
       kind: root.kind,
       state: root.state,
       priority: root.priority,
+      sort_order: root.sort_order ?? null,
       tags: [...root.tags],
       percent_done: percentDone,
       blocked_on_human_count: epicBlocked,

@@ -83,6 +83,8 @@ import {
   TaskCreateInputSchema,
   TaskCreateOutputSchema,
   TaskHandoffOutputSchema,
+  TaskReorderInputSchema,
+  TaskReorderOutputSchema,
   TaskUpdateOutputSchema,
   WriteOutputSchema,
 } from "./tools.js";
@@ -328,6 +330,8 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   TaskCreateOutput: TaskCreateOutputSchema,
   TaskClaimInput: TaskClaimInputSchema,
   TaskClaimOutput: TaskClaimOutputSchema,
+  TaskReorderInput: TaskReorderInputSchema,
+  TaskReorderOutput: TaskReorderOutputSchema,
   RestTaskUpdateBody: RestTaskUpdateBodySchema,
   TaskUpdateOutput: TaskUpdateOutputSchema,
   AgentCoordinationOutput: AgentCoordinationOutputSchema,
@@ -835,6 +839,26 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             "403": errorResponseDoc("Forbidden or public-read-only"),
             "404": errorResponseDoc("Nothing to claim"),
             "409": errorResponseDoc("Lease held or not ready"),
+          },
+        },
+      },
+      "/api/v1/tasks/reorder": {
+        post: {
+          operationId: "reorderTasks",
+          summary: "Atomically assign sequential sort_order values to an ordered list of tasks",
+          tags: ["Tasks"],
+          requestBody: jsonRequestBody("TaskReorderInput"),
+          responses: {
+            "200": jsonResponse(
+              "Reordered tasks with new sort_order and version",
+              "TaskReorderOutput",
+            ),
+            "400": errorResponseDoc(
+              "Invalid input (empty task_ids, duplicates, or non-integer start)",
+            ),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "404": errorResponseDoc("One or more task ids not found"),
           },
         },
       },

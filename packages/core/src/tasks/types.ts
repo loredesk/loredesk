@@ -32,6 +32,7 @@ export interface TaskState {
   blocks?: string;
   depends_on: string[];
   priority: number;
+  sort_order?: number;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -99,6 +100,7 @@ export function canonicalTask(task: TaskState): TaskState {
     const value = task[key];
     if (value !== undefined) out[key] = value;
   }
+  if (task.sort_order !== undefined) out.sort_order = task.sort_order;
   if (task.proposed_closure !== undefined) {
     const proposal: ProposedClosure = {
       result: task.proposed_closure.result,
@@ -147,6 +149,7 @@ export interface TaskCreateInput {
   blocks?: string;
   refs?: TaskRef[];
   priority?: number;
+  sort_order?: number | null;
   start_date?: string;
   due?: string;
   due_date?: string;
@@ -183,6 +186,7 @@ export interface TaskUpdateInput {
   start_date?: string | null;
   due_date?: string | null;
   priority?: number;
+  sort_order?: number | null;
   tags_add?: string[];
   tags_remove?: string[];
   remind_at?: string | null;
@@ -285,4 +289,19 @@ export interface TaskProposalResult {
   state: TaskStateName;
   assignee?: string;
   proposed_closure: ProposedClosure | null;
+}
+
+export interface TaskReorderInput {
+  task_ids: string[];
+  start?: number;
+}
+
+export interface TaskReorderItem {
+  id: string;
+  sort_order: number;
+  version: number;
+}
+
+export interface TaskReorderResult {
+  reordered: TaskReorderItem[];
 }

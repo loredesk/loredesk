@@ -42,6 +42,7 @@ import {
   type TaskCompleteHumanOutput,
   type TaskDismissClosureOutput,
   type TaskHandoffResult,
+  type TaskReorderResult,
   type ToolOutput,
   validateAclAccess,
   validateConceptId,
@@ -225,6 +226,7 @@ export function formatHelp(): string {
     "  loredesk task done <id>       Complete an open or claimed task as a human:* actor (--result <text>, --as human:<name>, --db | --url, --json)",
     "  loredesk task approve <id>    Approve an agent-proposed task closure and mark done (--result <text>, --note <text>, --as human:<name>, --db | --url, --json)",
     "  loredesk task dismiss <id>    Dismiss a pending closure proposal while keeping the task open (--reason <text>, --as human:<name>, --db | --url, --json)",
+    "  loredesk task reorder <id1> <id2> ...  Atomically assign sequential sort_order values to tasks/epics (--start <n>, --as <actor>, --db | --url, --json)",
     "  loredesk history <id>         Show revision history of a concept",
     "  loredesk diff <id> <v1> <v2>  Show frontmatter and body diff between two versions",
     "  loredesk revert <c-id|id@v>   Undo a change or restore a concept version",
@@ -267,6 +269,7 @@ export function formatHelp(): string {
     "  --token <token>               Bearer token for `status`, `doctor`, `mcp`, `search`, `write`, `task`, or `push` (LOREDESK_TOKEN; `push` uses LOREDESK_REMOTE_TOKEN)",
     "  --result <text>               Completion result for `task done` or override for `task approve`",
     "  --reason <text>               Dismissal reason for `task dismiss`",
+    "  --start <n>                   Starting integer sort_order for `task reorder` (default 0)",
     "  --rotate                      Rotate an existing actor's token (with `connect --url`)",
     "  --client <names>              Target specific AI clients for `connect` (claude-code, cursor, codex, claude-desktop, gemini-cli; comma-separated)",
     "  --config <path>               Override target client config file path for `connect` (requires a single target client)",
@@ -2406,8 +2409,55 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           return 0;
         }
 
+        if (sub === "reorder") {
+          const rawIds = positionals.slice(1);
+          if (rawIds.length === 0) {
+            throw new Error(
+              "Usage: loredesk task reorder <id1> <id2> ... [--start <n>] [--as <actor>] [--db <path> | --url <url>] [--json]",
+            );
+          }
+          const task_ids = rawIds.map((rawId) =>
+            /^t-[a-z2-7]{6}$/.test(rawId) ? `tasks/${rawId}` : rawId,
+          );
+          const input = {
+            task_ids,
+            ...(flags.start !== undefined ? { start: flags.start } : {}),
+          };
+
+          let result: TaskReorderResult;
+          if (config.url !== undefined) {
+            const client = createRemoteClient(config);
+            result = await client.taskReorder(input);
+          } else {
+            const actor = parseActorId(defaultActor).id;
+            let localResult: TaskReorderResult | undefined;
+            await runWithDesk(
+              config,
+              async (desk) => {
+                const acl = await desk.acl.viewFor(actor);
+                localResult = await desk.tasks.taskReorder(actor, input, { acl });
+              },
+              io.env ?? process.env,
+            );
+            if (!localResult) {
+              throw new Error("Failed to reorder tasks");
+            }
+            result = localResult;
+          }
+
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return 0;
+          }
+          io.stdout(`Reordered ${result.reordered.length} task(s):\n`);
+          for (const item of result.reordered) {
+            io.stdout(`  ${item.id}  sort_order=${item.sort_order}  (v${item.version})\n`);
+          }
+          return 0;
+        }
+
         throw new Error(
-          'Usage: loredesk task <handoff|done|approve|dismiss> <id> [options]\n  loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--json]\n  loredesk task done <id> [--result "..."] [--as human:<name>] [--json]\n  loredesk task approve <id> [--result "..."] [--note "..."] [--as human:<name>] [--json]\n  loredesk task dismiss <id> [--reason "..."] [--as human:<name>] [--json]',
+          'Usage: loredesk task <handoff|done|approve|dismiss|reorder> <id> [options]\n  loredesk task handoff <id> [--to <actor> | --release] [--note "..."] [--json]\n  loredesk task done <id> [--result "..."] [--as human:<name>] [--json]\n  loredesk task approve <id> [--result "..."] [--note "..."] [--as human:<name>] [--json]\n  loredesk task dismiss <id> [--reason "..."] [--as human:<name>] [--json]\n  loredesk task reorder <id1> <id2> ... [--start <n>] [--as <actor>] [--json]',
         );
       }
 

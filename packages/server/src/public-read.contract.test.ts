@@ -306,6 +306,7 @@ describe("public-read auth mode contract tests", () => {
       ["POST", "/api/v1/projects", { slug: "p2", title: "P2", goal: "g" }],
       ["POST", "/api/v1/tasks", { title: "T", body: "b" }],
       ["POST", "/api/v1/tasks/claim", {}],
+      ["POST", "/api/v1/tasks/reorder", { task_ids: [taskId] }],
       ["PATCH", `/api/v1/tasks/${taskId}`, { comment: "sneaky" }],
       ["POST", `/api/v1/tasks/${taskId}/handoff`, { action: "release" }],
       ["GET", `/api/v1/tasks/${taskId}/proposal`],
@@ -744,6 +745,7 @@ describe("public-read auth mode contract tests", () => {
       ["task_update", { id: taskId, comment: "hi" }],
       ["task_handoff", { id: taskId, action: "release" }],
       ["task_propose_done", { id: taskId, result: "hi" }],
+      ["task_reorder", { task_ids: [taskId] }],
       ["inbox", {}],
       ["scratch", { op: "list" }],
       ["revert", { target: "c-1" }],
@@ -4955,5 +4957,72 @@ describe("public-read auth mode contract tests", () => {
     expect(mcpItem).toBeDefined();
     expect("latest_comment" in (mcpItem ?? {})).toBe(false);
     expect("comment_count" in (mcpItem ?? {})).toBe(false);
+  });
+
+  it("anonymous public-read projects sort_order and orders tasks & roadmap by sort_order ASC (nulls last)", async () => {
+    const clock = createFakeClock("2026-12-23T09:00:00.000Z");
+    const desk = createDesk({
+      storage: await openDatabase({ path: ":memory:", clock }),
+      clock,
+    });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "public-ordered",
+      title: "Public Ordered",
+      goal: "Public epic order",
+      kinds: ["epic", "task"],
+    });
+    const e1 = await desk.tasks.taskCreate("human:owner", {
+      title: "[e01] First",
+      body: "one",
+      project: "projects/public-ordered",
+      kind: "epic",
+    });
+    clock.advance(60_000);
+    const e2 = await desk.tasks.taskCreate("human:owner", {
+      title: "[e02] Second",
+      body: "two",
+      project: "projects/public-ordered",
+      kind: "epic",
+    });
+    clock.advance(60_000);
+    const eUnordered = await desk.tasks.taskCreate("human:owner", {
+      title: "[e99] Unordered urgent",
+      body: "urgent",
+      project: "projects/public-ordered",
+      kind: "epic",
+      priority: 0,
+    });
+    await desk.tasks.taskReorder("human:owner", { task_ids: [e1.id, e2.id], start: 1 });
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    const tasksRes = await app.request("/api/v1/tasks?project=projects/public-ordered");
+    expect(tasksRes.status).toBe(200);
+    const tasksBody = (await tasksRes.json()) as {
+      tasks: { id: string; sort_order: number | null }[];
+    };
+    expect(tasksBody.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+      { id: e1.id, sort_order: 1 },
+      { id: e2.id, sort_order: 2 },
+      { id: eUnordered.id, sort_order: null },
+    ]);
+
+    const roadmapRes = await app.request("/api/v1/projects/public-ordered/roadmap");
+    expect(roadmapRes.status).toBe(200);
+    const roadmapBody = (await roadmapRes.json()) as {
+      epics: { id: string; sort_order: number | null }[];
+    };
+    expect(roadmapBody.epics.map((e) => ({ id: e.id, sort_order: e.sort_order }))).toEqual([
+      { id: e1.id, sort_order: 1 },
+      { id: e2.id, sort_order: 2 },
+      { id: eUnordered.id, sort_order: null },
+    ]);
+
+    const conceptRes = await app.request(`/api/v1/concepts/${e1.id}`);
+    expect(conceptRes.status).toBe(200);
+    const conceptBody = (await conceptRes.json()) as { task?: { sort_order?: number } };
+    expect(conceptBody.task?.sort_order).toBe(1);
   });
 });

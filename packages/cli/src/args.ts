@@ -127,6 +127,7 @@ export interface ParsedCli {
     expectOwner: string | undefined;
     expectVersion: number | undefined;
     leaseSeconds: number | undefined;
+    start: number | undefined;
     check: boolean;
     yes: boolean;
     target: string | undefined;
@@ -349,6 +350,19 @@ function parseCommaTagsFlag(raw: string | undefined): string[] | undefined {
   return tags;
 }
 
+function parseOptionalSignedIntFlag(flagName: string, raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${flagName} value: '${raw}' (expected integer)`);
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`Invalid ${flagName} value: '${raw}' (expected safe integer)`);
+  }
+  return value;
+}
+
 function parseOptionalSleeperIntFlag(
   flagName: string,
   raw: string | undefined,
@@ -452,6 +466,7 @@ const STRING_OPTION_NAMES = new Set([
   "expect-owner",
   "expect-version",
   "lease-seconds",
+  "start",
   "target",
   "remote",
   "mode",
@@ -593,6 +608,7 @@ function parseRawArgs(argv: readonly string[]) {
         "expect-owner": { type: "string" },
         "expect-version": { type: "string" },
         "lease-seconds": { type: "string" },
+        start: { type: "string" },
         remote: { type: "string" },
         mode: { type: "string" },
         connect: { type: "string" },
@@ -782,6 +798,7 @@ export function parseCliArgs(
       expectOwner: values["expect-owner"],
       expectVersion: parseOptionalSleeperIntFlag("--expect-version", values["expect-version"]),
       leaseSeconds: parseOptionalSleeperIntFlag("--lease-seconds", values["lease-seconds"]),
+      start: parseOptionalSignedIntFlag("--start", values.start),
       check: values.check,
       yes: values.yes,
       target: targetVersionFlag,

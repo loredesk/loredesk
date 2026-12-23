@@ -497,4 +497,60 @@ describe("@loredesk/client", () => {
     expect(released.state).toBe("open");
     expect(released.lease_owner).toBeNull();
   });
+
+  it("supports taskReorder and sort_order via LoredeskClient", async () => {
+    const clock = createFakeClock("2026-12-23T09:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const client = createClient({ baseUrl: server.url, actor: "human:patryk" });
+    await client.projectCreate({
+      slug: "client-order",
+      title: "Client Order",
+      goal: "Test taskReorder on client",
+      kinds: ["epic", "task"],
+    });
+
+    const e1 = await client.taskCreate({
+      title: "[e01] One",
+      body: "one",
+      project: "projects/client-order",
+      kind: "epic",
+    });
+    clock.advance(10_000);
+    const e2 = await client.taskCreate({
+      title: "[e02] Two",
+      body: "two",
+      project: "projects/client-order",
+      kind: "epic",
+    });
+    clock.advance(10_000);
+    const e3 = await client.taskCreate({
+      title: "[e03] Three",
+      body: "three",
+      project: "projects/client-order",
+      kind: "epic",
+    });
+
+    const res = await client.taskReorder({ task_ids: [e1.id, e2.id, e3.id], start: 1 });
+    expect(res).toEqual({
+      reordered: [
+        { id: e1.id, sort_order: 1, version: 2 },
+        { id: e2.id, sort_order: 2, version: 2 },
+        { id: e3.id, sort_order: 3, version: 2 },
+      ],
+    });
+
+    const listed = await client.listTasks({ project: "projects/client-order" });
+    expect(listed.tasks.map((t) => ({ id: t.id, sort_order: t.sort_order }))).toEqual([
+      { id: e1.id, sort_order: 1 },
+      { id: e2.id, sort_order: 2 },
+      { id: e3.id, sort_order: 3 },
+    ]);
+  });
 });

@@ -284,6 +284,8 @@ export function summarizeEvent(
         : `${String(payload.dismissed_by ?? who)} dismissed closure proposal for "${title}"`;
     case "task.cancelled":
       return `${who} cancelled "${title}"`;
+    case "task.reordered":
+      return `${who} reordered "${title}"`;
     case "task.remind":
       return `Reminder for "${title}" (${String(payload.remind_at ?? "")})`;
     case "task.due":

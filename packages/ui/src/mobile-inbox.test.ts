@@ -185,6 +185,59 @@ describe("Fast Mobile Inbox (#159)", () => {
     ]);
   });
 
+  it("sortInboxTasks respects sort_order (non-null ASC, nulls last) while keeping selectedId and blocks first", () => {
+    const tNullUrgent = makeTask({
+      id: "tasks/t-null-p0",
+      priority: 0,
+      sort_order: null,
+      updated_at: "2026-12-20T05:00:00.000Z",
+    });
+    const tOrder2 = makeTask({
+      id: "tasks/t-ord-2",
+      priority: 2,
+      sort_order: 2,
+      updated_at: "2026-12-20T06:00:00.000Z",
+    });
+    const tOrder0 = makeTask({
+      id: "tasks/t-ord-0",
+      priority: 3,
+      sort_order: 0,
+      updated_at: "2026-12-20T08:00:00.000Z",
+    });
+    const tBlockingNull = makeTask({
+      id: "tasks/t-block-null",
+      blocks: "tasks/t-parent",
+      priority: 2,
+      sort_order: null,
+      updated_at: "2026-12-20T09:00:00.000Z",
+    });
+    const tBlockingOrder1 = makeTask({
+      id: "tasks/t-block-1",
+      blocks: "tasks/t-parent-2",
+      priority: 3,
+      sort_order: 1,
+      updated_at: "2026-12-20T09:30:00.000Z",
+    });
+
+    const input = [tNullUrgent, tOrder2, tOrder0, tBlockingNull, tBlockingOrder1];
+    expect(sortInboxTasks(input).map((t) => t.id)).toEqual([
+      "tasks/t-block-1",
+      "tasks/t-block-null",
+      "tasks/t-ord-0",
+      "tasks/t-ord-2",
+      "tasks/t-null-p0",
+    ]);
+
+    // selectedId pinning still wins over both blocks and sort_order
+    expect(sortInboxTasks(input, "t-null-p0").map((t) => t.id)).toEqual([
+      "tasks/t-null-p0",
+      "tasks/t-block-1",
+      "tasks/t-block-null",
+      "tasks/t-ord-0",
+      "tasks/t-ord-2",
+    ]);
+  });
+
   it("formats wait durations and urgency buckets accurately", () => {
     const now = Date.parse("2026-12-20T10:00:00.000Z");
 
