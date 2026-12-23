@@ -11,6 +11,7 @@ import { createTestDesk, errorCode } from "../testing.js";
 import { exportBundle, renderBundle } from "./export.js";
 import { importBundle, importFiles, walkMarkdownFiles } from "./import.js";
 import { DEFAULT_CONCEPT_TYPE, OKF_VERSION } from "./types.js";
+import { parseOkfGenerated } from "./v02.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
 const ACTOR = "human:patryk";
@@ -50,17 +51,34 @@ function structuralDiff(
     if (exp.type !== expectedType) {
       fileDiffs.push({ path, reason: `type: ${exp.type} !== ${expectedType}` });
     }
-    for (const key of ["title", "description", "resource", "timestamp"] as const) {
+    for (const key of ["title", "description", "resource"] as const) {
       if (exp[key] !== orig[key]) {
         fileDiffs.push({ path, reason: `${key}: ${String(exp[key])} !== ${String(orig[key])}` });
       }
+    }
+    if (exp.timestamp !== undefined) {
+      fileDiffs.push({
+        path,
+        reason: `unexpected legacy timestamp emitted: ${exp.timestamp}`,
+      });
+    }
+    const expExtraComparable: Record<string, unknown> = { ...exp.extra };
+    if (orig.timestamp !== undefined && orig.extra.generated === undefined) {
+      const migrated = parseOkfGenerated(expExtraComparable.generated);
+      if (!migrated || migrated.at !== orig.timestamp) {
+        fileDiffs.push({
+          path,
+          reason: `timestamp ${orig.timestamp} did not migrate to generated.at`,
+        });
+      }
+      delete expExtraComparable.generated;
     }
     if (JSON.stringify(exp.tags) !== JSON.stringify(orig.tags)) {
       fileDiffs.push({ path, reason: `tags differ` });
     }
     if (
-      JSON.stringify(exp.extra) !== JSON.stringify(orig.extra) ||
-      JSON.stringify(Object.keys(exp.extra)) !== JSON.stringify(Object.keys(orig.extra))
+      JSON.stringify(expExtraComparable) !== JSON.stringify(orig.extra) ||
+      JSON.stringify(Object.keys(expExtraComparable)) !== JSON.stringify(Object.keys(orig.extra))
     ) {
       fileDiffs.push({ path, reason: `extra frontmatter keys or values differ` });
     }
@@ -137,7 +155,7 @@ describe("OKF golden round-trip tests", () => {
         const indexText = await readFile(join(exportDir1, "index.md"), "utf8");
         const indexMeta = parseRootIndexFrontmatter(indexText);
         expect(indexMeta.okf_version).toBe(OKF_VERSION);
-        expect(indexText).toContain('okf_version: "0.1"');
+        expect(indexText).toContain('okf_version: "0.2"');
         for (const id of imp1.concepts) {
           expect(indexText).toContain(`(${id}.md)`);
         }
@@ -166,7 +184,7 @@ describe("OKF golden round-trip tests", () => {
 });
 
 describe("exportBundle features", () => {
-  it("regenerates index.md by folder with section descriptions and okf_version 0.1", async () => {
+  it("regenerates index.md by folder with section descriptions and okf_version 0.2", async () => {
     const desk = await createTestDesk();
     await importBundle(desk.changes, ACTOR, { dir: resolve(FIXTURES_DIR, "google-style") });
 
@@ -182,7 +200,7 @@ describe("exportBundle features", () => {
 
     const index = bundle.files.get("index.md") ?? "";
     expect(parseRootIndexFrontmatter(index)).toEqual({
-      okf_version: "0.1",
+      okf_version: "0.2",
       title: "Cloud Desk",
       description: "Internal cloud knowledge catalog.",
     });
@@ -293,7 +311,7 @@ describe("exportBundle features", () => {
     expect(beforeAll.concepts).toBe(0);
     expect(beforeAll.events).toBe(0);
     expect(parseRootIndexFrontmatter(beforeAll.files.get("index.md") ?? "").okf_version).toBe(
-      "0.1",
+      "0.2",
     );
     expect(beforeAll.files.get("log.md")).toContain("No events recorded.");
 

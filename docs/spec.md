@@ -7,11 +7,11 @@ Product specification: data model, MCP contracts, REST, and CLI. The project [RE
 # 📚 Loredesk
 
 **The shared brain and task desk for your AI agents and your team.**
-Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog). Tasks agents hand to other agents or to humans. One command. Zero API keys.
+Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. Zero API keys.
 
 [![npm](https://img.shields.io/npm/v/loredesk)](https://www.npmjs.com/package/loredesk)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](../LICENSE)
-[![OKF v0.1](https://img.shields.io/badge/OKF-v0.1-blue)](#okf-compatibility)
+[![OKF v0.2](https://img.shields.io/badge/OKF-v0.2-blue)](#okf-compatibility)
 [![MCP](https://img.shields.io/badge/MCP-ready-purple)](#mcp-tools)
 
 ```bash
@@ -210,7 +210,7 @@ When `public-read` mode is active, Loredesk also serves indexable, server-render
   - `/p/og-image.png` — default 512×512 PNG preview image (embedded from `mcpb/icon.png`) served with `Content-Type: image/png` and a long `Cache-Control`.
   - `/p/badge.svg` — self-contained `"Knowledge by Loredesk"` SVG badge (`?theme=light|dark`, default `light`) with zero `<script>` or `<style>` elements, served with `Content-Type: image/svg+xml; charset=utf-8`, `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: public, max-age=86400`.
   - `/p/embed`, `/p/embed/`, and `/p/embed/<concept-id>` — compact, iframe-ready zero-JS HTML views (`?theme=light|dark` override or `prefers-color-scheme`) served with `Content-Security-Policy: default-src 'none'; img-src 'self' http: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors *` (while `/p/` and `/p/<concept-id>` keep `frame-ancestors 'none'`). Internal links stay within `/p/embed/<id>` (preserving `?theme=`), while external links, `"Open full desk"`/`"Open full page"`, and the `"Knowledge by Loredesk"` footer link open with `target="_blank" rel="noopener noreferrer"`. Absent, invalid, or hidden ids return an identical compact `404` page (`Cache-Control: no-cache`).
-  - `/p/bundle.tar.gz` — redacted public OKF v0.1 `.tar.gz` archive built exclusively through `PublicReadService.renderPublicBundle()` containing only published knowledge concepts (no drafts, archived concepts, tasks, projects, or ACL-hidden concepts; published fallback used when a concept has a newer pending draft), with actor ids (`author` and `extra.loredesk.author`) stripped, folder descriptions filtered to exported folders and redacted, and an empty `log.md` (`events: 0`). Served with `Content-Type: application/gzip`, `Content-Disposition: attachment; filename="loredesk-public-bundle.tar.gz"`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: public, max-age=60`. Anonymous `GET /api/v1/export` remains `403 PUBLIC_READ_ONLY`.
+  - `/p/bundle.tar.gz` — redacted public OKF v0.2 `.tar.gz` archive built exclusively through `PublicReadService.renderPublicBundle()` containing only published knowledge concepts (no drafts, archived concepts, tasks, projects, or ACL-hidden concepts; published fallback used when a concept has a newer pending draft), with actor ids (`author`, `extra.loredesk.author`, and `extra.verified`) stripped and `extra.generated.by` normalized to `process:loredesk`, folder descriptions filtered to exported folders and redacted, and an empty `log.md` (`events: 0`). Served with `Content-Type: application/gzip`, `Content-Disposition: attachment; filename="loredesk-public-bundle.tar.gz"`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: public, max-age=60`. Anonymous `GET /api/v1/export` remains `403 PUBLIC_READ_ONLY`.
   - `/sitemap.xml` — XML sitemap (`sitemaps.org` 0.9, capped at 50,000 URLs) listing `/p/` and every public knowledge concept page with `<lastmod>` set to the exposed revision's `updated_at` (never a pending draft timestamp).
   - `/robots.txt` — allows `/p/`, disallows `/api/` and `/mcp`, and advertises `Sitemap: <base>/sitemap.xml`.
 - **Redaction and cache safety:** all page, embed, and public bundle data comes exclusively through `PublicReadService` using the exact same redaction, anonymous ACL, and published-fallback rules as anonymous REST reads (drafts, scratchpads, tasks, projects, actor ids, tokens/hashes, and redacted sleep messages never appear). Routes always render the anonymous view even if a request carries a valid `Authorization: Bearer` token, keeping responses cache-safe.
@@ -771,12 +771,14 @@ CREATE INDEX webhook_deliveries_webhook_seq
 
 ### OKF compatibility
 
-Loredesk is an OKF v0.1 producer and consumer:
+Loredesk is an [OKF v0.2](https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/main/SPEC.md) producer and consumer:
 
-- Only `type` is required; `title`, `description`, `resource`, `tags`, `timestamp` map to columns.
-- Unknown frontmatter keys are stored in `extra` and written back unchanged on export.
+- Only `type` is required; `title`, `description`, `resource`, `tags`, and `generated.at` (with v0.1 `timestamp` fallback) map to columns.
+- Exported bundles emit `okf_version: "0.2"` in `index.md` and provenance via `generated: { by, at }` instead of legacy top-level `timestamp`.
+- OKF v0.2 metadata fields (`generated`, `sources`, `verified`, `status`, `stale_after`, `usage_window`) and any unknown frontmatter keys are stored in `extra` and preserved cleanly across round trips. Per OKF v0.2 §5.2 & §11, a bare `verified: { by, at }` mapping is normalized to a 1-element list `[{ by, at }]` on import and export.
+- Backward-compatible OKF v0.1 import fallbacks (§13.1): legacy top-level `timestamp` populates concept timestamps when `generated.at` is absent (`generated.at` takes precedence when both exist), and legacy `# Citations` / `## Citations` Markdown body lists are extracted into structured `sources` entries when frontmatter `sources` is absent (without modifying the body).
 - Broken links, missing `index.md` and unknown types never fail an import.
-- `export` generates `index.md` (table of contents by folder) and `log.md` (from `events`, newest first, grouped by `YYYY-MM-DD`).
+- `export` generates `index.md` (`okf_version: "0.2"`, table of contents by folder) and `log.md` (from `events`, newest first, grouped by `YYYY-MM-DD`).
 
 Projects and tasks export with namespaced extension fields (`project:` and `task:`, including `kind`, `parent`, `depends_on` and `refs`), so other OKF tools simply ignore them:
 
@@ -785,7 +787,9 @@ Projects and tasks export with namespaced extension fields (`project:` and `task
 type: Task
 title: Approve 12% discount for ACME
 description: Sales agent needs a yes/no before sending the quote.
-timestamp: 2026-12-15T22:40:00Z
+generated:
+  by: agent:sales
+  at: 2026-12-15T22:40:00Z
 tags: [sales, approval]
 loredesk:
   author: agent:sales

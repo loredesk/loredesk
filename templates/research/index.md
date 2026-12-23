@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Research Desk
 description: Starter research desk with hypotheses, cited sources, literature notes, study protocol, findings, open questions, and a project/question/task workflow.
 ---

@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Small Business Desk
 description: Starter company desk with company policies, offer, clients, processes, decisions, and an ask-a-human approval workflow.
 ---

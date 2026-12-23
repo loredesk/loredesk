@@ -2,7 +2,10 @@ import type { AclView } from "../acl/index.js";
 import type { ConceptStatus } from "../frontmatter.js";
 
 export const DEFAULT_CONCEPT_TYPE = "Concept";
-export const OKF_VERSION = "0.1";
+export const OKF_VERSION = "0.2";
+export const OKF_REPO_URL = "https://github.com/GoogleCloudPlatform/open-knowledge-format";
+export const OKF_SPEC_URL =
+  "https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/main/SPEC.md";
 
 /** One file to import, with a bundle-relative POSIX path (e.g. "company/pricing.md"). */
 export interface BundleFile {

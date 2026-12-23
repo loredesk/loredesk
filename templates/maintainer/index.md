@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Open-Source Maintainer Desk
 description: Starter open-source maintainer desk with roadmap principles, security reporting policy, issue triage rules, PR review checklist, contributor onboarding, release runbook, and GitHub issue/PR refs.
 ---

@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Sales Pipeline Desk
 description: Starter sales desk with ICP, qualification criteria, pipeline stages, discovery guide, objection handling, follow-up cadence, fictional accounts, and a pipeline/deal/step hierarchy.
 ---

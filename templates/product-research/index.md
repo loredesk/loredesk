@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Product & Research Desk
 description: Evidence-driven product discovery desk linking user interviews, competitor benchmarks, activation decisions, PRDs, and research tasks.
 ---

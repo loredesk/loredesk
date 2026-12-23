@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Solo Founder Desk
 description: Lean solo-founder operating system with agent boundaries, ICP strategy, operating cadence, pricing and distribution decisions, design partner notes, and a Public Beta Launch bet.
 ---

@@ -1,5 +1,5 @@
 ---
-okf_version: "0.1"
+okf_version: "0.2"
 title: Software Engineering Desk
 description: Starter engineering desk with conventions, environments, checkout-api ADRs, and an epic/story/task DAG.
 ---

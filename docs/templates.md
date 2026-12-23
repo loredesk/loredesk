@@ -2,7 +2,7 @@
 
 # Loredesk Template Gallery
 
-Starter templates give you a ready-to-use Loredesk desk in one command. Each template is a valid OKF v0.1 bundle with realistic example concepts, a project, sample tasks, suggested actors, and recommended flags.
+Starter templates give you a ready-to-use Loredesk desk in one command. Each template is a valid OKF v0.2 bundle with realistic example concepts, a project, sample tasks, suggested actors, and recommended flags.
 
 ```bash
 npx loredesk init --template <name>
@@ -470,7 +470,7 @@ npx loredesk init --template support
 Community templates are welcome via pull request:
 
 1. Create a directory at `templates/<name>/` (lowercase slug matching `^[a-z0-9][a-z0-9-_]*$`) with a `loredesk.template.json` manifest whose `name` matches the directory name.
-2. Follow the OKF v0.1 bundle format: an `index.md` (`okf_version: "0.1"`) linking every concept, Markdown concepts with YAML frontmatter and relative links, at least one `Project` concept, and sample tasks under `tasks/` (`type: Task`, `task:` frontmatter block, ids like `tasks/t-xxxxxx` with 6 characters after `t-`, and no path segment named `index` or `log`).
+2. Follow the OKF v0.2 bundle format: an `index.md` (`okf_version: "0.2"`) linking every concept, Markdown concepts with YAML frontmatter and relative links, at least one `Project` concept, and sample tasks under `tasks/` (`type: Task`, `task:` frontmatter block, ids like `tasks/t-xxxxxx` with 6 characters after `t-`, and no path segment named `index` or `log`).
 3. Keep all content published (no `loredesk.status: draft`) and strictly fictional—no real personal data, customer data, secrets, API tokens, or placeholder lorem ipsum.
 4. Regenerate this gallery page with `pnpm templates:gallery` and verify everything passes (manifest validation, zero import warnings, clean OKF round-trip, and e2e checks) with `pnpm check`.
 5. Open a pull request describing the workflow your template models.
