@@ -1,6 +1,6 @@
 {
   "name": "loredesk-sleeper",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Reference sleeper agent for Loredesk: dedupe, contradiction detection, scratchpad promotion & stale flagging",
   "license": "MIT",
   "type": "module",

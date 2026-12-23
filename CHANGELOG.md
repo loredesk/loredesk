@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-23
+
+### Highlights
+
+- **GFM Markdown tables in the Web UI** (#201): Full GitHub Flavored Markdown table rendering in knowledge pages, Dream Journal summaries, and task views.
+- **Explicit task & epic ordering (`task_reorder`)** (#202): Added `tasks.sort_order` with transactional `task_reorder` support across MCP, REST, CLI, and Web UI.
+- **Hierarchical Graph `Filter tree` & project clustering** (#203): Expandable folder/project filter tree and `Color by: Project | Folder` project-based clustering in the Graph view.
+- **`My tasks` project filter & updated sidebar navigation** (#204): Compact project filter in the `My tasks` header with project-scoped empty states (and mobile-friendly touch targets), plus reordered sidebar navigation (`My tasks`, `Projects`, `Knowledge`, `Graph`, `Agents`, `Morning Brief`, `History`).
+- **One-click `Export .tar.gz` desk backup in Settings** (#205): Download a full OKF `.tar.gz` backup archive directly from Settings (`GET /api/v1/export`), with double-click protection and fail-closed behavior in `--public-read` mode.
+
 ## [0.7.3] - 2026-12-23
 
 ### Highlights
