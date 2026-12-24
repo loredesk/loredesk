@@ -105,3 +105,56 @@ export function generateTaskId(random: RandomBytes = cryptoRandomBytes): string 
 export function isTasksNamespaceId(id: string): boolean {
   return id === "tasks" || id.startsWith("tasks/");
 }
+
+const EXPLICIT_TASK_ID_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9-_]*$/;
+
+/**
+ * Validates and normalizes an optional explicit task id (e.g. `E02-S04`, `tasks/E02-S04`,
+ * `plan/e02-s04`) into canonical `tasks/<lowercase-path>` concept-id format.
+ * Throws `INVALID_ID` or `RESERVED_ID`.
+ */
+export function normalizeExplicitTaskId(raw: string): string {
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new LoredeskError("INVALID_ID", "Explicit task id must be a non-empty string", {
+      id: raw,
+    });
+  }
+  if (
+    raw.includes("\0") ||
+    raw.includes("\\") ||
+    /\s/.test(raw) ||
+    raw.startsWith("/") ||
+    raw.endsWith("/") ||
+    /\.md$/i.test(raw)
+  ) {
+    throw new LoredeskError(
+      "INVALID_ID",
+      "Explicit task id must use ASCII [A-Za-z0-9-_] segments joined by '/', without whitespace or .md",
+      { id: raw },
+    );
+  }
+  const segments = raw.split("/");
+  for (const segment of segments) {
+    if (
+      segment.length === 0 ||
+      segment === "." ||
+      segment === ".." ||
+      !EXPLICIT_TASK_ID_SEGMENT.test(segment)
+    ) {
+      throw new LoredeskError(
+        "INVALID_ID",
+        "Explicit task id must use ASCII [A-Za-z0-9-_] segments starting with [A-Za-z0-9] joined by '/'",
+        { id: raw },
+      );
+    }
+  }
+  const lower = raw.toLowerCase();
+  if (lower === "tasks") {
+    throw new LoredeskError("INVALID_ID", "Explicit task id cannot be bare 'tasks'", {
+      id: raw,
+    });
+  }
+  const normalized = lower.startsWith("tasks/") ? lower : `tasks/${lower}`;
+  validateConceptId(normalized);
+  return normalized;
+}

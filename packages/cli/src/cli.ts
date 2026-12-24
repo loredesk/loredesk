@@ -201,7 +201,7 @@ export function formatHelp(): string {
     "  loredesk version [--check]    Show Loredesk version (or check npm registry for updates with --check)",
     "  loredesk upgrade [<version>]  Upgrade global Loredesk install (or print manual command for npx/docker/source)",
     "  loredesk mcp --as <actor>     Run MCP over stdio (proxies to running server if present)",
-    "  loredesk import [<path>]      Auto-detect and import Markdown files, CLAUDE.md/AGENTS.md, Markdown folders, Notion exports, Obsidian vaults, or OKF bundles (--from, --on-existing, --prefix, --state, --dry-run)",
+    "  loredesk import [<path>]      Auto-detect and import Markdown files, CLAUDE.md/AGENTS.md, Markdown folders, Notion exports, Obsidian vaults, or OKF bundles/.zip/.tar.gz archives (--from, --on-conflict skip|overwrite, --on-existing, --prefix, --state, --dry-run)",
     "  loredesk clone <source>       Clone a public desk URL, GitHub repo (github:owner/repo[@ref][/subpath]), archive, or dir [--force] [--allow-private] [--on-existing skip|update|error] [--db <path>] [--as <actor>] [--json]",
     "  loredesk export <dir>         Export a clean OKF bundle with index.md and log.md",
     "  loredesk push --remote <url>  Push local desk to a remote Loredesk server (--token | LOREDESK_REMOTE_TOKEN, --db, --mode merge|replace, --dry-run, --connect <tool>, --json)",
@@ -290,6 +290,7 @@ export function formatHelp(): string {
     "  --allow-private               Allow loopback/private HTTP(S) targets for `clone` (LOREDESK_CLONE_ALLOW_PRIVATE=1; metadata/link-local stay blocked)",
     "  --force                       Allow `clone` into a non-empty desk (or force `embed` reindex)",
     "  --from <source>               Override auto-detected import format: okf | markdown | agents-md | obsidian | notion | confluence | github (auto-detected when omitted)",
+    "  --on-conflict <policy>        Conflict policy for `import`: skip | overwrite (cannot be combined with --on-existing)",
     "  --on-existing <strategy>      Existing concept policy: update (idempotent default for import) | skip (default for clone) | error",
     "  --prefix <path>               Prefix prepended to imported concept ids (e.g. --prefix docs/imported)",
     "  --state <state>               GitHub issues filter for `--from github`: open | closed | all (default all)",
@@ -475,6 +476,16 @@ function parseOnExisting(
   if (raw === undefined) return defaultStrategy;
   if (raw === "skip" || raw === "update" || raw === "error") return raw;
   throw new Error(`Invalid --on-existing value: '${raw}' (expected skip, update, or error)`);
+}
+
+function parseOnConflict(raw: string): ImportExistingStrategy {
+  if (raw === "skip") return "skip";
+  if (raw === "overwrite") return "update";
+  throw new LoredeskError(
+    "INVALID_INPUT",
+    `Invalid --on-conflict value '${raw}': expected 'skip' or 'overwrite'`,
+    { flag: "--on-conflict", value: raw },
+  );
 }
 
 function parseRoleFlag(raw: string | undefined): ActorRole | undefined {
@@ -1941,11 +1952,20 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         const sourcePath = positionals[0] ?? (flags.from === "agents-md" ? "." : undefined);
         if (!sourcePath) {
           throw new Error(
-            "Usage: loredesk import <path> [--from okf|markdown|agents-md|obsidian|notion|confluence|github] [--on-existing update|skip|error] [--prefix <path>] [--state open|closed|all] [--dry-run] (auto-detects source format when --from is omitted)",
+            "Usage: loredesk import <path> [--from okf|markdown|agents-md|obsidian|notion|confluence|github] [--on-conflict skip|overwrite | --on-existing update|skip|error] [--prefix <path>] [--state open|closed|all] [--dry-run] (auto-detects source format when --from is omitted)",
           );
         }
+        if (flags.onConflict !== undefined && flags.onExisting !== undefined) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            "Cannot combine --on-conflict and --on-existing",
+          );
+        }
+        const onExisting =
+          flags.onConflict !== undefined
+            ? parseOnConflict(flags.onConflict)
+            : parseOnExisting(flags.onExisting, "update");
         const from = flags.from ?? (await detectImportSource(sourcePath));
-        const onExisting = parseOnExisting(flags.onExisting, "update");
         const env = io.env ?? process.env;
         const formatImportOutput = (
           result: ImportResult & { skipped_sources?: { path: string; reason: string }[] },

@@ -820,10 +820,15 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           tags: ["Tasks"],
           requestBody: jsonRequestBody("TaskCreateInput"),
           responses: {
+            "200": jsonResponse(
+              "Existing task returned unchanged when on_conflict is 'skip'",
+              "TaskCreateOutput",
+            ),
             "201": jsonResponse("Task created", "TaskCreateOutput"),
-            "400": errorResponseDoc("Invalid input or INVALID_SCHEDULE"),
+            "400": errorResponseDoc("Invalid input, INVALID_ID, or INVALID_SCHEDULE"),
             "401": errorResponseDoc("Unauthorized"),
             "403": errorResponseDoc("Forbidden or public-read-only"),
+            "409": errorResponseDoc("Task already exists (ALREADY_EXISTS) or conflict"),
           },
         },
       },

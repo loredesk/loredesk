@@ -1,6 +1,7 @@
 /** Error codes from docs/spec.md. Adding a code means updating docs/spec.md. */
 export const ERROR_CODES = [
   "NOT_FOUND",
+  "ALREADY_EXISTS",
   "VERSION_CONFLICT",
   "CONFLICT",
   "LAST_ADMIN",

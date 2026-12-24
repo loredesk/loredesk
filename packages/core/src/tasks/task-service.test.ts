@@ -3096,4 +3096,239 @@ describe("task closure proposals & human completion (Issue #184)", () => {
       }
     });
   });
+
+  describe("explicit id and on_conflict (Issue #211)", () => {
+    it("normalizes explicit repo-style task ids under tasks/ and returns created/skipped flags", async () => {
+      const a = await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        title: "Story 4",
+        body: "Implement story 4",
+      });
+      expect(a).toEqual({
+        id: "tasks/e02-s04",
+        state: "open",
+        ready: true,
+        created: true,
+        skipped: false,
+      });
+
+      const b = await tasks.taskCreate(AGENT, {
+        id: "E03",
+        title: "Epic 3",
+        body: "Epic 3 body",
+      });
+      expect(b.id).toBe("tasks/e03");
+      expect(b.created).toBe(true);
+      expect(b.skipped).toBe(false);
+
+      const c = await tasks.taskCreate(AGENT, {
+        id: "tasks/TASK-42",
+        title: "Task 42",
+        body: "Task 42 body",
+      });
+      expect(c.id).toBe("tasks/task-42");
+
+      const d = await tasks.taskCreate(AGENT, {
+        id: "plan/E02-S05",
+        title: "Nested Story 5",
+        body: "Nested",
+      });
+      expect(d.id).toBe("tasks/plan/e02-s05");
+    });
+
+    it("rejects invalid and reserved explicit task ids", async () => {
+      const invalidIds = [
+        "",
+        "../evil",
+        "E02 S04",
+        "tasks",
+        "tasks/e02.md",
+        "E02.MD",
+        "a\\b",
+        "/e01",
+        "e01/",
+        "a//b",
+        "a\0b",
+        "a".repeat(201),
+        "a".repeat(195), // 6 + 195 = 201 after tasks/ prefix
+      ];
+      for (const badId of invalidIds) {
+        expect(
+          await errorCode(() => tasks.taskCreate(AGENT, { id: badId, title: "bad", body: "bad" })),
+          `Expected INVALID_ID for ${JSON.stringify(badId)}`,
+        ).toBe("INVALID_ID");
+      }
+
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(AGENT, { id: "tasks/index", title: "reserved", body: "bad" }),
+        ),
+      ).toBe("RESERVED_ID");
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(AGENT, { id: "log", title: "reserved", body: "bad" }),
+        ),
+      ).toBe("RESERVED_ID");
+    });
+
+    it("rejects collisions with ALREADY_EXISTS under default on_conflict: 'error' without mutating", async () => {
+      await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        title: "Original title",
+        body: "Original body",
+      });
+
+      const changesBefore = await desk.storage.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM changes",
+      );
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(AGENT, {
+            id: "tasks/e02-s04",
+            title: "Overwriting title",
+            body: "Overwriting body",
+          }),
+        ),
+      ).toBe("ALREADY_EXISTS");
+
+      const [existing] = (await desk.changes.read({ ids: ["tasks/e02-s04"] })).concepts;
+      expect(existing?.title).toBe("Original title");
+      expect(existing?.body).toBe("Original body");
+      const changesAfter = await desk.storage.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM changes",
+      );
+      expect(changesAfter).toEqual(changesBefore);
+    });
+
+    it("preserves closed task state, body, result, dependencies, and refs under on_conflict: 'skip' with zero new changes or events", async () => {
+      const dep = await tasks.taskCreate(AGENT, {
+        id: "E02-S01",
+        title: "Dependency",
+        body: "Dep body",
+      });
+      await tasks.taskClaim(AGENT, { id: dep.id });
+      await tasks.taskUpdate(AGENT, { id: dep.id, state: "done", result: "Dep finished" });
+
+      const blockerTarget = await tasks.taskCreate(AGENT, {
+        id: "E02-S09",
+        title: "Unrelated open task",
+        body: "Should stay open",
+      });
+
+      const story = await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        title: "Original story",
+        body: "Original story body",
+        depends_on: [dep.id],
+        refs: [{ type: "pr", url: "https://example.com/pr/1", name: "PR 1" }],
+      });
+      await tasks.taskClaim(AGENT, { id: story.id });
+      await tasks.taskUpdate(AGENT, {
+        id: story.id,
+        state: "done",
+        result: "Shipped in v1",
+      });
+
+      const changesBefore = await desk.storage.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM changes",
+      );
+      const eventsBefore = await desk.storage.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM events",
+      );
+
+      const skipped = await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        on_conflict: "skip",
+        title: "New title that must be ignored",
+        body: "New body that must be ignored",
+        blocks: blockerTarget.id,
+        refs: [{ type: "pr", url: "https://example.com/pr/999" }],
+      });
+      expect(skipped).toEqual({
+        id: "tasks/e02-s04",
+        state: "done",
+        ready: true,
+        created: false,
+        skipped: true,
+      });
+
+      const changesAfter = await desk.storage.get<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM changes",
+      );
+      const eventsAfter = await desk.storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM events");
+      expect(changesAfter).toEqual(changesBefore);
+      expect(eventsAfter).toEqual(eventsBefore);
+
+      const [stored] = (await desk.changes.read({ ids: ["tasks/e02-s04"] })).concepts;
+      expect(stored?.title).toBe("Original story");
+      expect(stored?.body).toBe("Original story body");
+      expect(stored?.task?.state).toBe("done");
+      expect(stored?.task?.result).toBe("Shipped in v1");
+      expect(stored?.task?.depends_on).toEqual(["tasks/e02-s01"]);
+      expect(stored?.task?.refs).toEqual([
+        { type: "pr", url: "https://example.com/pr/1", name: "PR 1" },
+      ]);
+
+      // blocks target must NOT have been touched
+      expect((await task(blockerTarget.id)).state).toBe("open");
+    });
+
+    it("skips existing explicit tasks/t-<base32> ids during auto-id generation", async () => {
+      let callCount = 0;
+      const deterministicRandom = (length: number): Uint8Array => {
+        callCount += 1;
+        // First draw -> all 0s -> 'aaaaaa'; second draw -> all 1s -> 'bbbbbb'
+        return new Uint8Array(length).fill(callCount === 1 ? 0 : 1);
+      };
+      const deterministicTasks = new TaskService({
+        changes: desk.changes,
+        random: deterministicRandom,
+      });
+
+      const explicit = await deterministicTasks.taskCreate(AGENT, {
+        id: "tasks/t-aaaaaa",
+        title: "Explicit base32 task",
+        body: "Pre-occupies t-aaaaaa",
+      });
+      expect(explicit.id).toBe("tasks/t-aaaaaa");
+
+      const generated = await deterministicTasks.taskCreate(AGENT, {
+        title: "Auto-generated task",
+        body: "Must skip t-aaaaaa and pick t-bbbbbb",
+      });
+      expect(generated.id).toBe("tasks/t-bbbbbb");
+      expect(callCount).toBe(2);
+    });
+
+    it("enforces ACL before existence checks for explicit task ids", async () => {
+      await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        title: "Existing",
+        body: "Body",
+      });
+      const hiddenAcl = createAclView(OTHER, [{ actor: OTHER, prefix: "tasks/", access: "none" }]);
+      const readOnlyAcl = createAclView(OTHER, [
+        { actor: OTHER, prefix: "tasks/", access: "read" },
+      ]);
+
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(
+            OTHER,
+            { id: "E02-S04", on_conflict: "skip", title: "x", body: "y" },
+            { acl: hiddenAcl },
+          ),
+        ),
+      ).toBe("NOT_FOUND");
+      expect(
+        await errorCode(() =>
+          tasks.taskCreate(
+            OTHER,
+            { id: "E02-S04", on_conflict: "skip", title: "x", body: "y" },
+            { acl: readOnlyAcl },
+          ),
+        ),
+      ).toBe("FORBIDDEN");
+    });
+  });
 });

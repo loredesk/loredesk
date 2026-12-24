@@ -69,7 +69,7 @@ import {
 } from "./index.js";
 
 describe("MCP tool contracts", () => {
-  it("defines exactly the 27 tools from docs/spec.md in order", () => {
+  it("defines exactly the 28 tools from docs/spec.md in order", () => {
     expect(TOOL_NAMES).toEqual([
       "orient",
       "search",
@@ -98,6 +98,7 @@ describe("MCP tool contracts", () => {
       "actors",
       "export",
       "sleep_review",
+      "okf_import",
     ]);
     expect(Object.keys(TOOL_CONTRACTS)).toEqual([...TOOL_NAMES]);
   });

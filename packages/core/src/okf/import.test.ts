@@ -3,9 +3,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDesk } from "../desk.js";
+import { buildTestZip } from "../importers/test-zip.js";
 import { SearchService } from "../search/search-service.js";
 import { createTestDesk, errorCode } from "../testing.js";
 import { importBundle, importFiles, walkMarkdownFiles } from "./import.js";
+import { createTarGz } from "./tar.js";
 
 const FIXTURES_DIR = resolve(import.meta.dirname, "../../../../fixtures/okf");
 const ACTOR = "human:patryk";
@@ -765,5 +767,117 @@ task:
     expect(noop.deleted).toBeUndefined();
 
     await desk.close();
+  });
+
+  it("importBundle supports wrapped .zip and .tar.gz archives, stripping a single root folder and keeping links intact", async () => {
+    const base = await mkdtemp(join(tmpdir(), "loredesk-bundle-archives-"));
+    try {
+      const indexMd = "# My Plan\n";
+      const taskMd = [
+        "---",
+        "type: Task",
+        "title: Build Architecture",
+        "task:",
+        "  state: open",
+        "---",
+        "",
+        "Implements [Architecture](../concepts/arch.md).",
+        "",
+      ].join("\n");
+      const archMd = [
+        "---",
+        "type: Concept",
+        "title: Architecture",
+        "---",
+        "",
+        "Tracked in [E01](../tasks/e01.md).",
+        "",
+      ].join("\n");
+
+      // 1. Wrapped .zip archive (including macOS junk)
+      const zipPath = join(base, "my-plan.zip");
+      await writeFile(
+        zipPath,
+        buildTestZip([
+          { name: "my-plan/index.md", data: indexMd },
+          { name: "my-plan/tasks/e01.md", data: taskMd },
+          { name: "my-plan/concepts/arch.md", data: archMd },
+          { name: "__MACOSX/my-plan/._index.md", data: "junk" },
+          { name: ".DS_Store", data: "junk" },
+        ]),
+      );
+
+      const deskZip = await createTestDesk();
+      const resZip = await importBundle(deskZip.changes, ACTOR, { dir: zipPath });
+      expect(resZip.created).toBe(2);
+      expect(resZip.concepts).toEqual(["concepts/arch", "tasks/e01"]);
+      expect(resZip.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+      const readZip = await deskZip.changes.read({ ids: ["tasks/e01", "concepts/arch"] });
+      const zipById = new Map(readZip.concepts.map((c) => [c.id, c]));
+      expect(zipById.get("tasks/e01")?.links).toEqual(["concepts/arch"]);
+      expect(zipById.get("concepts/arch")?.links).toEqual(["tasks/e01"]);
+
+      // 2. Wrapped .tar.gz archive (including macOS junk)
+      const tgzPath = join(base, "my-plan.tar.gz");
+      await writeFile(
+        tgzPath,
+        createTarGz(
+          new Map([
+            ["my-plan/index.md", indexMd],
+            ["my-plan/tasks/e01.md", taskMd],
+            ["my-plan/concepts/arch.md", archMd],
+            ["__MACOSX/my-plan/._index.md", "junk"],
+            [".DS_Store", "junk"],
+          ]),
+          "2026-12-20T00:00:00.000Z",
+        ),
+      );
+
+      const deskTgz = await createTestDesk();
+      const resTgz = await importBundle(deskTgz.changes, ACTOR, { dir: tgzPath });
+      expect(resTgz.created).toBe(2);
+      expect(resTgz.concepts).toEqual(["concepts/arch", "tasks/e01"]);
+      expect(resTgz.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+      const readTgz = await deskTgz.changes.read({ ids: ["tasks/e01", "concepts/arch"] });
+      const tgzById = new Map(readTgz.concepts.map((c) => [c.id, c]));
+      expect(tgzById.get("tasks/e01")?.links).toEqual(["concepts/arch"]);
+      expect(tgzById.get("concepts/arch")?.links).toEqual(["tasks/e01"]);
+
+      // 3. Multi-root .zip archive: paths must NOT be stripped
+      const multiZipPath = join(base, "multi-root.zip");
+      await writeFile(
+        multiZipPath,
+        buildTestZip([
+          { name: "tasks/e01.md", data: taskMd },
+          { name: "concepts/arch.md", data: archMd },
+        ]),
+      );
+      const deskMulti = await createTestDesk();
+      const resMulti = await importBundle(deskMulti.changes, ACTOR, { dir: multiZipPath });
+      expect(resMulti.concepts).toEqual(["concepts/arch", "tasks/e01"]);
+      expect(resMulti.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+      // 4. Depth-0 file alongside a folder in .zip: paths must NOT be stripped
+      const depthZeroZipPath = join(base, "depth-zero.zip");
+      await writeFile(
+        depthZeroZipPath,
+        buildTestZip([
+          { name: "overview.md", data: "---\ntype: Concept\n---\n\nRoot overview.\n" },
+          { name: "my-plan/concepts/arch.md", data: "---\ntype: Concept\n---\n\nNested.\n" },
+        ]),
+      );
+      const deskDepth0 = await createTestDesk();
+      const resDepth0 = await importBundle(deskDepth0.changes, ACTOR, { dir: depthZeroZipPath });
+      expect(resDepth0.concepts).toEqual(["my-plan/concepts/arch", "overview"]);
+
+      // 5. Symlinked archive path is rejected with INVALID_INPUT
+      const linkZip = join(base, "link.zip");
+      await symlink(zipPath, linkZip);
+      expect(await errorCode(() => importBundle(deskZip.changes, ACTOR, { dir: linkZip }))).toBe(
+        "INVALID_INPUT",
+      );
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 });

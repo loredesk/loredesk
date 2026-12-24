@@ -243,6 +243,7 @@ export {
   generateTaskId,
   isValidConceptId,
   MAX_CONCEPT_ID_LENGTH,
+  normalizeExplicitTaskId,
   parseActorId,
   parseChangeId,
   projectId,
@@ -288,7 +289,12 @@ export {
 } from "./importers/index.js";
 export { type ExtractedLink, extractLinks, resolveLinkTarget } from "./links.js";
 export { exportBundle, renderBundle } from "./okf/export.js";
-export { importBundle, importFiles, walkMarkdownFiles } from "./okf/import.js";
+export {
+  importBundle,
+  importFiles,
+  validateImportFilePath,
+  walkMarkdownFiles,
+} from "./okf/import.js";
 export {
   createTarGz,
   DEFAULT_MAX_ARCHIVE_BYTES,
@@ -297,6 +303,7 @@ export {
   DEFAULT_MAX_TOTAL_BYTES,
   type ExtractTarGzOptions,
   extractTarGz,
+  stripSingleTopLevelDir,
 } from "./okf/tar.js";
 export {
   type BundleFile,
@@ -311,6 +318,9 @@ export {
   type ImportResult,
   type ImportWarning,
   type ImportWarningCode,
+  MAX_MCP_IMPORT_FILE_BYTES,
+  MAX_MCP_IMPORT_FILES,
+  MAX_MCP_IMPORT_TOTAL_BYTES,
   OKF_REPO_URL,
   OKF_SPEC_URL,
   OKF_VERSION,
@@ -866,6 +876,7 @@ export {
   type ProjectState,
   type ProjectStateName,
   type ProposedClosure,
+  TASK_CREATE_ON_CONFLICT,
   TASK_STATES,
   type TaskApproveClosureInput,
   type TaskApproveClosureResult,
@@ -873,6 +884,7 @@ export {
   type TaskCompleteHumanInput,
   type TaskCompleteHumanResult,
   type TaskCreateInput,
+  type TaskCreateOnConflict,
   type TaskCreateResult,
   type TaskDismissClosureInput,
   type TaskDismissClosureResult,

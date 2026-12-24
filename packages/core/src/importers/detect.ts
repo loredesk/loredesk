@@ -3,6 +3,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { LoredeskError } from "../errors.js";
 import { isValidConceptId } from "../ids.js";
+import { stripSingleTopLevelDir } from "../okf/tar.js";
 import { stripNotionIdSuffix } from "./notion.js";
 import { readSource } from "./source.js";
 import type { ImportFromFormat } from "./types.js";
@@ -68,6 +69,27 @@ function zipPathHasNotionId(relPath: string): boolean {
   return false;
 }
 
+function hasOkfFrontmatterText(raw: string): boolean {
+  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) {
+    return false;
+  }
+  const lines = text.split("\n");
+  let foundMarker = false;
+  for (let i = 1; i < lines.length; i++) {
+    const rawLine = lines[i] ?? "";
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const trimmedEnd = line.trimEnd();
+    if (trimmedEnd === "---" || trimmedEnd === "...") {
+      return foundMarker;
+    }
+    if (/^(?:type|loredesk|task|project):(?:\s|$)/.test(line)) {
+      foundMarker = true;
+    }
+  }
+  return false;
+}
+
 async function hasOkfFrontmatter(filePath: string): Promise<boolean> {
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -76,24 +98,7 @@ async function hasOkfFrontmatter(filePath: string): Promise<boolean> {
     const { bytesRead } = await handle.read(buf, 0, MAX_SNIFF_BYTES, 0);
     if (bytesRead === 0) return false;
     const raw = buf.subarray(0, bytesRead).toString("utf8");
-    const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
-    if (!text.startsWith("---\n") && !text.startsWith("---\r\n")) {
-      return false;
-    }
-    const lines = text.split("\n");
-    let foundMarker = false;
-    for (let i = 1; i < lines.length; i++) {
-      const rawLine = lines[i] ?? "";
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      const trimmedEnd = line.trimEnd();
-      if (trimmedEnd === "---" || trimmedEnd === "...") {
-        return foundMarker;
-      }
-      if (/^(?:type|loredesk):(?:\s|$)/.test(line)) {
-        foundMarker = true;
-      }
-    }
-    return false;
+    return hasOkfFrontmatterText(raw);
   } catch {
     return false;
   } finally {
@@ -102,8 +107,8 @@ async function hasOkfFrontmatter(filePath: string): Promise<boolean> {
 }
 
 /**
- * Safely auto-detects the import source format for a local file, directory, or `.zip`
- * archive without following symlinks or reading unbounded data.
+ * Safely auto-detects the import source format for a local file, directory, `.zip`,
+ * or `.tar.gz`/`.tgz` archive without following symlinks or reading unbounded data.
  */
 export async function detectImportSource(
   sourcePath: string,
@@ -136,18 +141,36 @@ export async function detectImportSource(
     if (lowerName.endsWith(".md") || lowerName.endsWith(".markdown")) {
       return "markdown";
     }
+    if (lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")) {
+      return "okf";
+    }
     if (lowerName.endsWith(".zip")) {
       const read = await readSource(sourcePath, { maxFiles: ZIP_DETECT_MAX_FILES });
+      const strippedFiles = stripSingleTopLevelDir(read.files);
       for (const file of read.files) {
         if (zipPathHasNotionId(file.path)) {
           return "notion";
+        }
+      }
+      for (const file of strippedFiles) {
+        const lower = file.path.toLowerCase();
+        if (!file.path.includes("/") && (lower === "index.md" || lower === "log.md")) {
+          return "okf";
+        }
+      }
+      const mdFiles = strippedFiles.filter((file) => file.path.toLowerCase().endsWith(".md"));
+      for (const file of mdFiles.slice(0, MAX_SNIFF_FILES)) {
+        const slice = file.bytes.subarray(0, MAX_SNIFF_BYTES);
+        const raw = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength).toString("utf8");
+        if (hasOkfFrontmatterText(raw)) {
+          return "okf";
         }
       }
       return "markdown";
     }
     throw new LoredeskError(
       "INVALID_INPUT",
-      `Source path must be a directory, Markdown file, or .zip archive: ${sourcePath}`,
+      `Source path must be a directory, Markdown file, or .zip/.tar.gz archive: ${sourcePath}`,
       { path: sourcePath },
     );
   }
@@ -155,7 +178,7 @@ export async function detectImportSource(
   if (!rootStat.isDirectory()) {
     throw new LoredeskError(
       "INVALID_INPUT",
-      `Source path must be a directory, Markdown file, or .zip archive: ${sourcePath}`,
+      `Source path must be a directory, Markdown file, or .zip/.tar.gz archive: ${sourcePath}`,
       { path: sourcePath },
     );
   }

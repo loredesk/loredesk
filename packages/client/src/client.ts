@@ -9,6 +9,7 @@ import {
   ConceptSchema,
   type DiffOutput,
   DiffOutputSchema,
+  ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
   type GraphOutput,
   GraphOutputSchema,
@@ -31,6 +32,7 @@ import {
   type ListTasksOutput,
   ListTasksOutputSchema,
   type ListTasksQuery,
+  OkfImportOutputSchema,
   OrientOutputSchema,
   type OrientSleepBrief,
   ProjectCreateOutputSchema,
@@ -551,6 +553,49 @@ export class LoredeskClient {
     const qs = params.toString();
     const res = await this.#raw("GET", `/api/v1/export${qs ? `?${qs}` : ""}`);
     return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async okfImport(input: ToolInput<"okf_import">): Promise<ToolOutput<"okf_import">> {
+    const res = await this.#raw("POST", "/mcp", {
+      headers: { accept: "application/json, text/event-stream" },
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "okf_import",
+          arguments: input,
+        },
+      },
+    });
+    const rpc = (await res.json()) as {
+      result?: {
+        isError?: boolean;
+        content?: { type: string; text?: string }[];
+      };
+      error?: { code?: number; message?: string };
+    };
+    if (rpc.error) {
+      throw new LoredeskClientError(400, "MCP_ERROR", rpc.error.message ?? "MCP request failed");
+    }
+    const text = rpc.result?.content?.[0]?.text;
+    if (typeof text !== "string") {
+      throw new LoredeskClientError(500, "INVALID_RESPONSE", "Empty MCP tool response");
+    }
+    const payload = JSON.parse(text) as unknown;
+    if (rpc.result?.isError === true) {
+      const parsedErr = ErrorEnvelopeSchema.safeParse(payload);
+      if (parsedErr.success) {
+        const { code, message, details } = parsedErr.data.error;
+        const status =
+          code in ERROR_HTTP_STATUS
+            ? ERROR_HTTP_STATUS[code as keyof typeof ERROR_HTTP_STATUS]
+            : 400;
+        throw new LoredeskClientError(status, code, message, details);
+      }
+      throw new LoredeskClientError(400, "MCP_TOOL_ERROR", text);
+    }
+    return OkfImportOutputSchema.parse(payload);
   }
 
   graph(query: GraphQueryInput = {}): Promise<GraphOutput> {

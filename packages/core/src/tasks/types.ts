@@ -153,7 +153,12 @@ export interface ProjectCreateResult {
   version: number;
 }
 
+export const TASK_CREATE_ON_CONFLICT = ["error", "skip"] as const;
+export type TaskCreateOnConflict = (typeof TASK_CREATE_ON_CONFLICT)[number];
+
 export interface TaskCreateInput {
+  id?: string;
+  on_conflict?: TaskCreateOnConflict;
   title: string;
   body: string;
   assignee?: string;
@@ -175,9 +180,11 @@ export interface TaskCreateInput {
 
 export interface TaskCreateResult {
   id: string;
-  state: "open";
+  state: TaskStateName;
   ready: boolean;
   blocked_parent?: string;
+  created?: boolean;
+  skipped?: boolean;
 }
 
 export interface TaskClaimInput {

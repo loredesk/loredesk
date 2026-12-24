@@ -553,4 +553,90 @@ describe("@loredesk/client", () => {
       { id: e3.id, sort_order: 3 },
     ]);
   });
+
+  it("supports explicit id/on_conflict on taskCreate and transactional okfImport via LoredeskClient (Issue #211)", async () => {
+    const clock = createFakeClock("2026-12-24T13:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const agent = createClient({ baseUrl: server.url, actor: "agent:planner" });
+
+    const created = await agent.taskCreate({
+      id: "E02-S04",
+      title: "Client explicit story",
+      body: "Story body",
+      assignee: "agent:planner",
+    });
+    expect(created).toEqual({
+      id: "tasks/e02-s04",
+      state: "open",
+      ready: true,
+      created: true,
+      skipped: false,
+    });
+
+    await expect(
+      agent.taskCreate({
+        id: "tasks/E02-S04",
+        title: "Duplicate",
+        body: "Duplicate",
+      }),
+    ).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 409,
+      code: "ALREADY_EXISTS",
+    } satisfies Partial<LoredeskClientError>);
+
+    await agent.taskClaim({ id: created.id });
+    await agent.taskUpdate({ id: created.id, state: "done", result: "Shipped" });
+
+    const skipped = await agent.taskCreate({
+      id: "E02-S04",
+      on_conflict: "skip",
+      title: "Ignored",
+      body: "Ignored",
+    });
+    expect(skipped).toEqual({
+      id: "tasks/e02-s04",
+      state: "done",
+      ready: true,
+      created: false,
+      skipped: true,
+    });
+
+    const dry = await agent.okfImport({
+      files: [{ path: "docs/imported.md", content: "---\ntype: Note\ntitle: Imported\n---\n\nHi" }],
+      dry_run: true,
+    });
+    expect(dry.dry_run).toBe(true);
+    expect(dry.created).toBe(1);
+
+    const imp = await agent.okfImport({
+      files: [
+        { path: "docs/imported.md", content: "---\ntype: Note\ntitle: Imported\n---\n\nHi" },
+        {
+          path: "tasks/e02-s04.md",
+          content: "---\ntype: Task\ntitle: Clobber\ntask:\n  state: open\n---\n\nNo",
+        },
+      ],
+    });
+    expect(imp.created).toBe(1);
+    expect(imp.skipped).toContain("tasks/e02-s04.md");
+    expect((await agent.readConcept("docs/imported")).title).toBe("Imported");
+
+    await expect(
+      agent.okfImport({
+        files: [{ path: "../evil.md", content: "# bad" }],
+      }),
+    ).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 400,
+      code: "INVALID_INPUT",
+    } satisfies Partial<LoredeskClientError>);
+  });
 });

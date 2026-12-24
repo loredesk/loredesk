@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { LoredeskError } from "../errors.js";
+import { stripSingleTopLevelDir } from "../okf/tar.js";
 import {
   MAX_SOURCE_DEPTH,
   MAX_SOURCE_FILE_BYTES,
@@ -263,12 +264,18 @@ export async function readSource(
     }
     const raw = await readFile(sourcePath);
     const label = stripZipExtension(basename(sourcePath)) || sourcePath;
-    return readZipWithOneNestedLevel(raw, label, {
+    const result = readZipWithOneNestedLevel(raw, label, {
       ...limits,
       maxFiles,
       maxFileBytes,
       maxTotalBytes,
     });
+    if (limits.stripSingleRootDir === true) {
+      const stripped = stripSingleTopLevelDir(result.files);
+      stripped.sort((a, b) => comparePaths(a.path, b.path));
+      return { ...result, files: stripped };
+    }
+    return result;
   }
 
   if (!rootStat.isDirectory()) {

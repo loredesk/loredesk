@@ -1,7 +1,7 @@
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { LoredeskError } from "../errors.js";
-import { createTarGz, extractTarGz } from "./tar.js";
+import { createTarGz, extractTarGz, stripSingleTopLevelDir } from "./tar.js";
 
 const BLOCK_SIZE = 512;
 
@@ -245,5 +245,178 @@ describe("OKF tar.gz createTarGz & extractTarGz", () => {
       () => extractTarGz(bomb, { maxTotalBytes: 4096, maxFiles: 10 }),
       /maximum decompressed size/i,
     );
+  });
+
+  it("stripSingleTopLevelDir strips a single common wrapper dir while ignoring OS junk", () => {
+    const entries = [
+      { path: "my-plan/index.md", content: "# Index", extra: 1 },
+      { path: "my-plan/tasks/e01.md", content: "# E01", extra: 2 },
+      { path: "__MACOSX/my-plan/._index.md", content: "junk", extra: 3 },
+      { path: ".DS_Store", content: "junk", extra: 4 },
+      { path: "my-plan/.DS_Store", content: "junk", extra: 5 },
+      { path: "my-plan/tasks/._e01.md", content: "junk", extra: 6 },
+    ];
+
+    expect(stripSingleTopLevelDir(entries)).toEqual([
+      { path: "index.md", content: "# Index", extra: 1 },
+      { path: "tasks/e01.md", content: "# E01", extra: 2 },
+    ]);
+  });
+
+  it("stripSingleTopLevelDir preserves paths when files exist at depth 0, multiple top-level dirs exist, or only junk exists", () => {
+    const withRootFile = [
+      { path: "my-plan/tasks/e01.md", content: "a" },
+      { path: "readme.md", content: "b" },
+    ];
+    expect(stripSingleTopLevelDir(withRootFile)).toEqual(withRootFile);
+
+    const multiRoot = [
+      { path: "tasks/e01.md", content: "a" },
+      { path: "concepts/arch.md", content: "b" },
+    ];
+    expect(stripSingleTopLevelDir(multiRoot)).toEqual(multiRoot);
+
+    const onlyJunk = [
+      { path: "__MACOSX/._a.md", content: "j1" },
+      { path: ".DS_Store", content: "j2" },
+    ];
+    expect(stripSingleTopLevelDir(onlyJunk)).toEqual(onlyJunk);
+    expect(stripSingleTopLevelDir([])).toEqual([]);
+  });
+
+  it("stripSingleTopLevelDir does not strip a single concept folder without markers or nested subdirs", () => {
+    const singleConcept = [{ path: "company/pricing.md", content: "# Pricing" }];
+    expect(stripSingleTopLevelDir(singleConcept)).toEqual(singleConcept);
+
+    const flatConceptFolderWithJunk = [
+      { path: "company/pricing.md", content: "# Pricing" },
+      { path: "company/about.md", content: "# About" },
+      { path: "company/.DS_Store", content: "junk" },
+    ];
+    expect(stripSingleTopLevelDir(flatConceptFolderWithJunk)).toEqual(flatConceptFolderWithJunk);
+
+    const singleArchive = createTarGz(
+      new Map([["company/pricing.md", "# Pricing\n"]]),
+      "2026-12-16T10:00:00.000Z",
+    );
+    expect(extractTarGz(singleArchive, { stripSingleRootDir: true })).toEqual([
+      { path: "company/pricing.md", content: "# Pricing\n" },
+    ]);
+  });
+
+  it("stripSingleTopLevelDir does not strip reserved Loredesk namespaces (tasks, projects)", () => {
+    const tasksArchiveEntries = [
+      { path: "tasks/e01.md", content: "# E01" },
+      { path: "tasks/sub/e02.md", content: "# E02" },
+    ];
+    expect(stripSingleTopLevelDir(tasksArchiveEntries)).toEqual(tasksArchiveEntries);
+
+    const tasksWithIndex = [
+      { path: "Tasks/index.md", content: "# Tasks" },
+      { path: "Tasks/e01.md", content: "# E01" },
+    ];
+    expect(stripSingleTopLevelDir(tasksWithIndex)).toEqual(tasksWithIndex);
+
+    const projectsArchiveEntries = [
+      { path: "projects/alpha/spec.md", content: "# Alpha" },
+      { path: "projects/beta.md", content: "# Beta" },
+    ];
+    expect(stripSingleTopLevelDir(projectsArchiveEntries)).toEqual(projectsArchiveEntries);
+
+    const tasksTar = createTarGz(
+      new Map([
+        ["tasks/e01.md", "# E01\n"],
+        ["tasks/sub/e02.md", "# E02\n"],
+      ]),
+      "2026-12-16T10:00:00.000Z",
+    );
+    expect(extractTarGz(tasksTar, { stripSingleRootDir: true })).toEqual([
+      { path: "tasks/e01.md", content: "# E01\n" },
+      { path: "tasks/sub/e02.md", content: "# E02\n" },
+    ]);
+  });
+
+  it("stripSingleTopLevelDir strips wrapped bundles with index.md/log.md or nested subdirs", () => {
+    const wrappedWithIndex = [
+      { path: "my-plan/index.md", content: "# Index" },
+      { path: "my-plan/pricing.md", content: "# Pricing" },
+    ];
+    expect(stripSingleTopLevelDir(wrappedWithIndex)).toEqual([
+      { path: "index.md", content: "# Index" },
+      { path: "pricing.md", content: "# Pricing" },
+    ]);
+
+    const wrappedWithLog = [
+      { path: "my-plan/LOG.MD", content: "# Log" },
+      { path: "my-plan/pricing.md", content: "# Pricing" },
+    ];
+    expect(stripSingleTopLevelDir(wrappedWithLog)).toEqual([
+      { path: "LOG.MD", content: "# Log" },
+      { path: "pricing.md", content: "# Pricing" },
+    ]);
+
+    const wrappedWithNestedDirs = [
+      { path: "my-plan/tasks/e01.md", content: "# E01" },
+      { path: "my-plan/concepts/arch.md", content: "# Arch" },
+    ];
+    expect(stripSingleTopLevelDir(wrappedWithNestedDirs)).toEqual([
+      { path: "tasks/e01.md", content: "# E01" },
+      { path: "concepts/arch.md", content: "# Arch" },
+    ]);
+  });
+
+  it("extractTarGz strips single common top-level wrapper dir only when stripSingleRootDir is true", () => {
+    const wrapped = createTarGz(
+      new Map([
+        ["my-plan/index.md", "# Index\n"],
+        ["my-plan/tasks/e01.md", "# Task E01\n"],
+        ["my-plan/concepts/arch.md", "# Arch\n"],
+        ["__MACOSX/my-plan/._index.md", "mac junk"],
+        [".DS_Store", "ds store"],
+      ]),
+      "2026-12-16T10:00:00.000Z",
+    );
+
+    // Default remains lossless
+    expect(extractTarGz(wrapped).map((f) => f.path)).toEqual([
+      ".DS_Store",
+      "__MACOSX/my-plan/._index.md",
+      "my-plan/concepts/arch.md",
+      "my-plan/index.md",
+      "my-plan/tasks/e01.md",
+    ]);
+
+    // Opt-in strips wrapper and drops OS junk
+    expect(extractTarGz(wrapped, { stripSingleRootDir: true })).toEqual([
+      { path: "concepts/arch.md", content: "# Arch\n" },
+      { path: "index.md", content: "# Index\n" },
+      { path: "tasks/e01.md", content: "# Task E01\n" },
+    ]);
+
+    // Does NOT strip when a non-junk file is at depth 0
+    const withDepthZero = createTarGz(
+      new Map([
+        ["my-plan/tasks/e01.md", "# Task E01\n"],
+        ["index.md", "# Root Index\n"],
+      ]),
+      "2026-12-16T10:00:00.000Z",
+    );
+    expect(extractTarGz(withDepthZero, { stripSingleRootDir: true }).map((f) => f.path)).toEqual([
+      "index.md",
+      "my-plan/tasks/e01.md",
+    ]);
+
+    // Does NOT strip when multiple distinct top-level directories exist
+    const multiTop = createTarGz(
+      new Map([
+        ["tasks/e01.md", "# Task E01\n"],
+        ["concepts/arch.md", "# Arch\n"],
+      ]),
+      "2026-12-16T10:00:00.000Z",
+    );
+    expect(extractTarGz(multiTop, { stripSingleRootDir: true }).map((f) => f.path)).toEqual([
+      "concepts/arch.md",
+      "tasks/e01.md",
+    ]);
   });
 });

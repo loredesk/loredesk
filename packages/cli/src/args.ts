@@ -79,6 +79,7 @@ export interface ParsedCli {
     prefix: string | undefined;
     state: GitHubIssueStateFilter | undefined;
     githubToken: string | undefined;
+    onConflict: string | undefined;
     onExisting: string | undefined;
     log: string | undefined;
     name: string | undefined;
@@ -432,6 +433,7 @@ const STRING_OPTION_NAMES = new Set([
   "prefix",
   "state",
   "github-token",
+  "on-conflict",
   "on-existing",
   "log",
   "name",
@@ -568,6 +570,7 @@ function parseRawArgs(argv: readonly string[]) {
         prefix: { type: "string" },
         state: { type: "string" },
         "github-token": { type: "string" },
+        "on-conflict": { type: "string" },
         "on-existing": { type: "string" },
         log: { type: "string" },
         name: { type: "string" },
@@ -748,6 +751,7 @@ export function parseCliArgs(
       prefix: values.prefix,
       state: parseGitHubStateFlag(values.state),
       githubToken: values["github-token"],
+      onConflict: values["on-conflict"],
       onExisting: values["on-existing"],
       log: values.log,
       name: values.name,

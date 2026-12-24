@@ -1,9 +1,57 @@
+import { Buffer } from "node:buffer";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDesk } from "@loredesk/core";
+import { crc32, deflateRawSync } from "node:zlib";
+import { createTarGz, openDesk } from "@loredesk/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseCliArgs, runCli } from "./index.js";
+
+function buildCliTestZip(entries: readonly { name: string; data: string }[]): Uint8Array {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const rawData = Buffer.from(entry.data, "utf8");
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const compressed = deflateRawSync(rawData);
+    const crc = crc32(rawData) >>> 0;
+
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0, 6);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(compressed.byteLength, 18);
+    lh.writeUInt32LE(rawData.byteLength, 22);
+    lh.writeUInt16LE(nameBuf.byteLength, 26);
+    localParts.push(lh, nameBuf, compressed);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE((3 << 8) | 20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(compressed.byteLength, 20);
+    cd.writeUInt32LE(rawData.byteLength, 24);
+    cd.writeUInt16LE(nameBuf.byteLength, 28);
+    cd.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+    cd.writeUInt32LE(offset, 42);
+    cdParts.push(cd, nameBuf);
+    offset += lh.byteLength + nameBuf.byteLength + compressed.byteLength;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.byteLength, 12);
+  eocd.writeUInt32LE(offset, 16);
+  const out = Buffer.concat([...localParts, cdBuf, eocd]);
+  return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+}
 
 function captureCli(
   argv: string[],
@@ -710,6 +758,280 @@ describe("loredesk CLI zero-flag import auto-detection, idempotency, and securit
       expect(byId.get("empty")?.title).toBe("Empty");
     } finally {
       await desk.close();
+    }
+  });
+
+  it("supports --on-conflict skip|overwrite (including --dry-run) and rejects invalid/conflicting flag combinations", async () => {
+    const base = await makeTempDir("loredesk-cli-on-conflict-");
+    const bundleDir = join(base, "bundle");
+    const dbPath = join(base, "lore.db");
+    await mkdir(join(bundleDir, "tasks"), { recursive: true });
+    await mkdir(join(bundleDir, "concepts"), { recursive: true });
+
+    const taskFile = join(bundleDir, "tasks", "e01-s01.md");
+    const conceptFile = join(bundleDir, "concepts", "arch.md");
+    await writeFile(
+      taskFile,
+      [
+        "---",
+        "type: Task",
+        "title: Initial task",
+        "task:",
+        "  state: open",
+        "---",
+        "",
+        "Initial task body.",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      conceptFile,
+      "---\ntype: Concept\ntitle: Arch v1\n---\n\nOriginal architecture.\n",
+    );
+
+    // Seed initial desk and close the task as done with a result
+    const initial = await captureCli(["import", bundleDir, "--db", dbPath, "--json"]);
+    expect(initial.code).toBe(0);
+
+    const deskSeed = await openDesk({ path: dbPath });
+    try {
+      await deskSeed.tasks.taskCompleteHuman("human:patryk", {
+        id: "tasks/e01-s01",
+        result: "Shipped in PR #42",
+      });
+    } finally {
+      await deskSeed.close();
+    }
+
+    // Mutate source bundle: tries to reopen task and update concept + add a new concept
+    await writeFile(
+      taskFile,
+      [
+        "---",
+        "type: Task",
+        "title: Reopened by stale export",
+        "task:",
+        "  state: open",
+        "---",
+        "",
+        "Stale body.",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      conceptFile,
+      "---\ntype: Concept\ntitle: Arch v2\n---\n\nUpdated architecture.\n",
+    );
+    await writeFile(
+      join(bundleDir, "concepts", "new-doc.md"),
+      "---\ntype: Concept\ntitle: New Doc\n---\n\nBrand new.\n",
+    );
+
+    // 1. --on-conflict skip --dry-run previews without writing
+    const drySkip = await captureCli([
+      "import",
+      bundleDir,
+      "--on-conflict",
+      "skip",
+      "--dry-run",
+      "--db",
+      dbPath,
+      "--json",
+    ]);
+    expect(drySkip.code).toBe(0);
+    const parsedDrySkip = JSON.parse(drySkip.stdout) as {
+      dry_run: boolean;
+      created: number;
+      updated: number;
+      skipped: string[];
+      change?: string;
+    };
+    expect(parsedDrySkip.dry_run).toBe(true);
+    expect(parsedDrySkip.change).toBeUndefined();
+    expect(parsedDrySkip.created).toBe(1);
+    expect(parsedDrySkip.updated).toBe(0);
+    expect(parsedDrySkip.skipped).toEqual(["concepts/arch.md", "tasks/e01-s01.md"]);
+
+    const deskAfterDry = await openDesk({ path: dbPath });
+    try {
+      const readDry = await deskAfterDry.changes.read({ ids: ["concepts/new-doc"] });
+      expect(readDry.concepts).toEqual([]);
+    } finally {
+      await deskAfterDry.close();
+    }
+
+    // 2. --on-conflict skip protects closed done task and its result, only creating new-doc
+    const skipRes = await captureCli([
+      "import",
+      bundleDir,
+      "--on-conflict",
+      "skip",
+      "--db",
+      dbPath,
+      "--json",
+    ]);
+    expect(skipRes.code).toBe(0);
+    const parsedSkip = JSON.parse(skipRes.stdout) as {
+      created: number;
+      updated: number;
+      skipped: string[];
+    };
+    expect(parsedSkip.created).toBe(1);
+    expect(parsedSkip.updated).toBe(0);
+    expect(parsedSkip.skipped).toEqual(["concepts/arch.md", "tasks/e01-s01.md"]);
+
+    const deskAfterSkip = await openDesk({ path: dbPath });
+    try {
+      const read = await deskAfterSkip.changes.read({
+        ids: ["tasks/e01-s01", "concepts/arch", "concepts/new-doc"],
+      });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("tasks/e01-s01")?.task?.state).toBe("done");
+      expect(byId.get("tasks/e01-s01")?.task?.result).toBe("Shipped in PR #42");
+      expect(byId.get("concepts/arch")?.title).toBe("Arch v1");
+      expect(byId.get("concepts/new-doc")?.title).toBe("New Doc");
+    } finally {
+      await deskAfterSkip.close();
+    }
+
+    // 3. --on-conflict overwrite updates existing concepts and tasks
+    const overwriteRes = await captureCli([
+      "import",
+      bundleDir,
+      "--on-conflict",
+      "overwrite",
+      "--db",
+      dbPath,
+      "--json",
+    ]);
+    expect(overwriteRes.code).toBe(0);
+    const parsedOverwrite = JSON.parse(overwriteRes.stdout) as {
+      created: number;
+      updated: number;
+      unchanged: number;
+    };
+    expect(parsedOverwrite.created).toBe(0);
+    expect(parsedOverwrite.updated).toBe(2);
+    expect(parsedOverwrite.unchanged).toBe(1);
+
+    const deskAfterOverwrite = await openDesk({ path: dbPath });
+    try {
+      const read = await deskAfterOverwrite.changes.read({
+        ids: ["tasks/e01-s01", "concepts/arch"],
+      });
+      const byId = new Map(read.concepts.map((c) => [c.id, c]));
+      expect(byId.get("tasks/e01-s01")?.title).toBe("Reopened by stale export");
+      expect(byId.get("tasks/e01-s01")?.task?.state).toBe("open");
+      expect(byId.get("concepts/arch")?.title).toBe("Arch v2");
+    } finally {
+      await deskAfterOverwrite.close();
+    }
+
+    // 4. Rejects combining --on-conflict and --on-existing
+    const combined = await captureCli([
+      "import",
+      bundleDir,
+      "--on-conflict",
+      "skip",
+      "--on-existing",
+      "update",
+      "--db",
+      dbPath,
+    ]);
+    expect(combined.code).toBe(1);
+    expect(combined.stderr).toContain("INVALID_INPUT");
+    expect(combined.stderr).toContain("Cannot combine --on-conflict and --on-existing");
+
+    // 5. Rejects invalid --on-conflict values
+    const invalid = await captureCli([
+      "import",
+      bundleDir,
+      "--on-conflict",
+      "merge",
+      "--db",
+      dbPath,
+    ]);
+    expect(invalid.code).toBe(1);
+    expect(invalid.stderr).toContain("INVALID_INPUT");
+    expect(invalid.stderr).toContain("Invalid --on-conflict value 'merge'");
+  });
+
+  it("imports wrapped .zip and .tar.gz OKF archives with auto-stripped root folder and intact links", async () => {
+    const base = await makeTempDir("loredesk-cli-wrapped-archives-");
+    const dbZip = join(base, "zip.db");
+    const dbTgz = join(base, "tgz.db");
+
+    const indexMd = "# Project Plan\n";
+    const taskMd = [
+      "---",
+      "type: Task",
+      "title: Implement Auth",
+      "task:",
+      "  state: open",
+      "---",
+      "",
+      "See [Architecture](../concepts/arch.md).",
+      "",
+    ].join("\n");
+    const archMd = [
+      "---",
+      "type: Concept",
+      "title: Auth Architecture",
+      "---",
+      "",
+      "Tracked in [E01](../tasks/e01.md).",
+      "",
+    ].join("\n");
+
+    const zipPath = join(base, "my-plan.zip");
+    await writeFile(
+      zipPath,
+      buildCliTestZip([
+        { name: "my-plan/index.md", data: indexMd },
+        { name: "my-plan/tasks/e01.md", data: taskMd },
+        { name: "my-plan/concepts/arch.md", data: archMd },
+        { name: "__MACOSX/my-plan/._index.md", data: "junk" },
+      ]),
+    );
+
+    const tgzPath = join(base, "my-plan.tar.gz");
+    await writeFile(
+      tgzPath,
+      createTarGz(
+        new Map([
+          ["my-plan/index.md", indexMd],
+          ["my-plan/tasks/e01.md", taskMd],
+          ["my-plan/concepts/arch.md", archMd],
+          ["__MACOSX/my-plan/._index.md", "junk"],
+        ]),
+        "2026-12-20T00:00:00.000Z",
+      ),
+    );
+
+    for (const [archivePath, dbPath] of [
+      [zipPath, dbZip],
+      [tgzPath, dbTgz],
+    ] as const) {
+      const res = await captureCli(["import", archivePath, "--db", dbPath, "--json"]);
+      expect(res.code).toBe(0);
+      const parsed = JSON.parse(res.stdout) as {
+        created: number;
+        concepts: string[];
+        warnings: { code: string }[];
+      };
+      expect(parsed.created).toBe(2);
+      expect(parsed.concepts).toEqual(["concepts/arch", "tasks/e01"]);
+      expect(parsed.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+      const desk = await openDesk({ path: dbPath });
+      try {
+        const read = await desk.changes.read({ ids: ["concepts/arch", "tasks/e01"] });
+        const byId = new Map(read.concepts.map((c) => [c.id, c]));
+        expect(byId.get("tasks/e01")?.links).toEqual(["concepts/arch"]);
+        expect(byId.get("concepts/arch")?.links).toEqual(["tasks/e01"]);
+      } finally {
+        await desk.close();
+      }
     }
   });
 });

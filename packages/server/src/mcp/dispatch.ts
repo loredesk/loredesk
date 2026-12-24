@@ -1,8 +1,12 @@
 import {
   assertNoDueInTaskUpdate,
   type Desk,
+  importFiles,
   isPublicReadTool,
   LoredeskError,
+  MAX_MCP_IMPORT_FILE_BYTES,
+  MAX_MCP_IMPORT_FILES,
+  MAX_MCP_IMPORT_TOTAL_BYTES,
   PUBLIC_READ_ONLY_MESSAGE,
   renderBundle,
   SLEEPER_TOOL_CONTRACTS,
@@ -352,6 +356,44 @@ export async function callTool(
         encoding: "base64",
         data: Buffer.from(archive).toString("base64"),
       };
+    }
+    case "okf_import": {
+      const input = TOOL_CONTRACTS.okf_import.input.parse(args);
+      if (input.files.length > MAX_MCP_IMPORT_FILES) {
+        throw new LoredeskError(
+          "PAYLOAD_TOO_LARGE",
+          `okf_import exceeds maximum file count (${MAX_MCP_IMPORT_FILES})`,
+          { max_files: MAX_MCP_IMPORT_FILES, count: input.files.length },
+        );
+      }
+      let totalBytes = 0;
+      for (const file of input.files) {
+        const fileBytes = Buffer.byteLength(file.content, "utf8");
+        if (fileBytes > MAX_MCP_IMPORT_FILE_BYTES) {
+          throw new LoredeskError(
+            "PAYLOAD_TOO_LARGE",
+            `File '${file.path}' exceeds maximum size (${MAX_MCP_IMPORT_FILE_BYTES} bytes)`,
+            { path: file.path, bytes: fileBytes, max_file_bytes: MAX_MCP_IMPORT_FILE_BYTES },
+          );
+        }
+        totalBytes += fileBytes;
+        if (totalBytes > MAX_MCP_IMPORT_TOTAL_BYTES) {
+          throw new LoredeskError(
+            "PAYLOAD_TOO_LARGE",
+            `okf_import exceeds maximum total size (${MAX_MCP_IMPORT_TOTAL_BYTES} bytes)`,
+            { bytes: totalBytes, max_total_bytes: MAX_MCP_IMPORT_TOTAL_BYTES },
+          );
+        }
+      }
+      const onExisting = input.conflict_policy === "overwrite" ? "update" : "skip";
+      return importFiles(desk.changes, actor, input.files, {
+        onExisting,
+        dryRun: input.dry_run === true,
+        strictPaths: true,
+        acl,
+        ...(input.prefix !== undefined ? { prefix: input.prefix } : {}),
+        ...(input.log !== undefined ? { log: input.log } : {}),
+      });
     }
     case "sleep_review": {
       const input = TOOL_CONTRACTS.sleep_review.input.parse(args);

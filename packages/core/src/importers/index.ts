@@ -166,7 +166,9 @@ export async function importFrom(
     if (options.importedAt !== undefined) convertOptions.importedAt = options.importedAt;
     converted = convertAgentsMd(read.files, convertOptions);
   } else {
-    const read = await readSource(options.path);
+    const read = await readSource(options.path, {
+      stripSingleRootDir: options.source === "markdown" || options.source === "obsidian",
+    });
     label = read.label;
     readSkipped = read.skipped;
     const convertOptions: ConvertOptions = {

@@ -752,6 +752,7 @@ describe("public-read auth mode contract tests", () => {
       ["tag", { name: "v1" }],
       ["export", {}],
       ["sleep_review", { action: "list" }],
+      ["okf_import", { files: [{ path: "notes/x.md", content: "# x" }] }],
       ["sleep_begin", {}],
       ["future_tool_xyz", {}],
     ];

@@ -3,6 +3,11 @@ import { basename, join, sep } from "node:path";
 import type { Nodes } from "mdast";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import {
+  canWriteSectionPath,
+  effectiveConceptStateAccess,
+  hasWriteRestrictions,
+} from "../acl/index.js";
+import {
   type ChangeService,
   type ConceptRow,
   type CurrentConcept,
@@ -13,13 +18,22 @@ import type { ConceptState } from "../concepts/types.js";
 import { LoredeskError } from "../errors.js";
 import { isConceptStatus, parseConceptFile } from "../frontmatter.js";
 import { isValidConceptId, parseActorId, RESERVED_SEGMENTS, validateConceptId } from "../ids.js";
+import { decodeUtf8 } from "../importers/common.js";
 import { sha256Prefixed } from "../importers/provenance.js";
+import { readZipWithOneNestedLevel } from "../importers/source.js";
 import { extractLinks } from "../links.js";
 import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskState } from "../tasks/types.js";
 import { parseLoredeskStatus, parseProjectNamespace, parseTaskNamespace } from "./namespaces.js";
-import { DEFAULT_MAX_FILES, DEFAULT_MAX_TOTAL_BYTES } from "./tar.js";
+import {
+  DEFAULT_MAX_ARCHIVE_BYTES,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  extractTarGz,
+  stripSingleTopLevelDir,
+} from "./tar.js";
 import {
   type BundleFile,
   DEFAULT_CONCEPT_TYPE,
@@ -119,6 +133,52 @@ function normalizeRelPath(relPath: string): string {
     .replaceAll("\\", "/")
     .replace(/^(\.\/)+/, "")
     .replace(/^\/+/, "");
+}
+
+/**
+ * Strictly validates an untrusted bundle-relative POSIX file path (e.g. from MCP `okf_import`).
+ * Rejects empty strings, NUL bytes, backslashes, leading `/`, Windows drive prefixes, and `.`/`..` segments.
+ */
+export function validateImportFilePath(rawPath: string): void {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    throw new LoredeskError("INVALID_INPUT", "Import file path must be a non-empty string", {
+      path: rawPath,
+    });
+  }
+  if (rawPath.includes("\0")) {
+    throw new LoredeskError("INVALID_INPUT", "Import file path must not contain NUL bytes", {
+      path: rawPath,
+    });
+  }
+  if (rawPath.includes("\\")) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Import file path must use POSIX '/' separators: '${rawPath}'`,
+      { path: rawPath },
+    );
+  }
+  if (rawPath.startsWith("/")) {
+    throw new LoredeskError("INVALID_INPUT", `Import file path must be relative: '${rawPath}'`, {
+      path: rawPath,
+    });
+  }
+  if (/^[a-zA-Z]:/.test(rawPath)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Import file path must not contain a drive prefix: '${rawPath}'`,
+      { path: rawPath },
+    );
+  }
+  const segments = rawPath.split("/");
+  for (const segment of segments) {
+    if (segment === "" || segment === "." || segment === "..") {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Import file path contains invalid segment '${segment}': '${rawPath}'`,
+        { path: rawPath },
+      );
+    }
+  }
 }
 
 function isHiddenPath(relPath: string): boolean {
@@ -797,6 +857,12 @@ export async function importFiles(
   }
   const prefix = normalizeImportPrefix(options.prefix);
 
+  if (options.strictPaths === true) {
+    for (const file of files) {
+      validateImportFilePath(file.path);
+    }
+  }
+
   const warnings: ImportWarning[] = [];
   const skipped: string[] = [];
   const parsed: ParsedEntry[] = [];
@@ -978,6 +1044,27 @@ export async function importFiles(
     sectionDescriptions.set(folder, desc);
   }
 
+  const acl = hasWriteRestrictions(options.acl) ? options.acl : null;
+  if (acl !== null) {
+    if (!acl.rules.some((r) => r.access === "write") && !acl.canWrite("a")) {
+      throw new LoredeskError("FORBIDDEN", "Write access denied for import");
+    }
+    for (const entry of parsed) {
+      if (effectiveConceptStateAccess(acl, entry.id, entry.state) !== "write") {
+        throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
+          id: entry.id,
+        });
+      }
+    }
+    for (const folder of sectionDescriptions.keys()) {
+      if (!canWriteSectionPath(acl, folder)) {
+        throw new LoredeskError("FORBIDDEN", `Write access denied for section '${folder}'`, {
+          path: folder,
+        });
+      }
+    }
+  }
+
   const attachProvenance = (entries: readonly ParsedEntry[], defaultImportedAt: string): void => {
     const provenance = options.provenance;
     if (provenance === undefined) return;
@@ -1021,6 +1108,16 @@ export async function importFiles(
         skipped,
         warnings,
       );
+
+      if (acl !== null) {
+        for (const entry of orderedEntries) {
+          if (effectiveConceptStateAccess(acl, entry.id, entry.state) !== "write") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
+              id: entry.id,
+            });
+          }
+        }
+      }
 
       const importedIds: string[] = [];
       const createIds: string[] = [];
@@ -1119,6 +1216,16 @@ export async function importFiles(
       warnings,
     );
 
+    if (acl !== null) {
+      for (const entry of orderedEntries) {
+        if (effectiveConceptStateAccess(acl, entry.id, entry.state) !== "write") {
+          throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
+            id: entry.id,
+          });
+        }
+      }
+    }
+
     const importedIds: string[] = [];
     const pathById = new Map<string, string>();
     let created = 0;
@@ -1190,16 +1297,89 @@ export async function importFiles(
 }
 
 /**
- * Walks a directory on disk and imports all OKF/Markdown concepts as a single `import` change.
+ * Walks a directory or unpacks a `.zip` / `.tar.gz` / `.tgz` archive on disk and imports
+ * all OKF/Markdown concepts as a single `import` change.
  */
 export async function importBundle(
   changes: ChangeService,
   actor: string,
   options: ImportBundleOptions,
 ): Promise<ImportResult> {
-  const files = await walkMarkdownFiles(options.dir);
+  if (options.dir.includes("\0")) {
+    throw new LoredeskError("INVALID_INPUT", "Bundle path must not contain NUL bytes");
+  }
+
+  let entryStat: Awaited<ReturnType<typeof lstat>>;
+  try {
+    entryStat = await lstat(options.dir);
+  } catch {
+    throw new LoredeskError("NOT_FOUND", `Directory does not exist: ${options.dir}`, {
+      dir: options.dir,
+    });
+  }
+
+  if (entryStat.isSymbolicLink()) {
+    throw new LoredeskError("INVALID_INPUT", `Bundle path must not be a symlink: ${options.dir}`, {
+      dir: options.dir,
+    });
+  }
+
   const { dir, ...rest } = options;
   const label = basename(dir) || dir;
+  let files: BundleFile[];
+
+  if (entryStat.isFile()) {
+    const lowerName = basename(dir).toLowerCase();
+    if (lowerName.endsWith(".zip")) {
+      if (entryStat.size > DEFAULT_MAX_ARCHIVE_BYTES) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Archive exceeds maximum compressed size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+        );
+      }
+      const raw = await readFile(dir);
+      if (raw.byteLength > DEFAULT_MAX_ARCHIVE_BYTES) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Archive exceeds maximum compressed size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+        );
+      }
+      const unpacked = readZipWithOneNestedLevel(raw, label, {
+        maxFiles: DEFAULT_MAX_FILES,
+        maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+        maxTotalBytes: DEFAULT_MAX_TOTAL_BYTES,
+      });
+      const stripped = stripSingleTopLevelDir(unpacked.files);
+      files = [];
+      for (const file of stripped) {
+        if (!file.path.toLowerCase().endsWith(".md")) continue;
+        files.push({ path: file.path, content: decodeUtf8(file.bytes) });
+      }
+    } else if (lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")) {
+      if (entryStat.size > DEFAULT_MAX_ARCHIVE_BYTES) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Archive exceeds maximum compressed size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+        );
+      }
+      const raw = await readFile(dir);
+      if (raw.byteLength > DEFAULT_MAX_ARCHIVE_BYTES) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          `Archive exceeds maximum compressed size (${DEFAULT_MAX_ARCHIVE_BYTES} bytes)`,
+        );
+      }
+      files = extractTarGz(raw, {
+        maxArchiveBytes: DEFAULT_MAX_ARCHIVE_BYTES,
+        stripSingleRootDir: true,
+      });
+    } else {
+      files = await walkMarkdownFiles(dir);
+    }
+  } else {
+    files = await walkMarkdownFiles(dir);
+  }
+
   return importFiles(changes, actor, files, {
     ...rest,
     log: options.log ?? `import ${label}`,
