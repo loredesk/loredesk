@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { createAclView } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
 import { createDesk } from "../desk.js";
 import { isLoredeskError } from "../errors.js";
+import { importFiles } from "../okf/import.js";
 import { parseTaskNamespace } from "../okf/namespaces.js";
 import type { ImportWarning } from "../okf/types.js";
 import {
@@ -13,6 +15,7 @@ import {
   upsertConceptEmbedding,
 } from "../search/embeddings.js";
 import { computeEmbeddingContentHash } from "../search/vector.js";
+import { TaskService } from "../tasks/task-service.js";
 import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import { defineStorageContractTests } from "./contract.js";
 import { DESK_ID_PATTERN, readDeskId } from "./desk-id.js";
@@ -708,6 +711,145 @@ if (!POSTGRES_URL) {
           ).sort_order,
         ).toBeUndefined();
         expect(warnings).toHaveLength(1);
+      });
+
+      it("supports explicit task_create id, on_conflict='error'|'skip', auto-ID non-collision, and transactional importFiles with ACL on PostgreSQL (Issue #211)", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-24T12:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+        const desk = createDesk({ storage, clock });
+
+        // 1. Explicit task_create id + on_conflict: 'error' | 'skip'
+        const created = await desk.tasks.taskCreate("agent:planner", {
+          id: "E02-S04",
+          title: "PG Explicit Story",
+          body: "Story body",
+          assignee: "agent:planner",
+        });
+        expect(created).toEqual({
+          id: "tasks/e02-s04",
+          state: "open",
+          ready: true,
+          created: true,
+          skipped: false,
+        });
+
+        await desk.tasks.taskClaim("agent:planner", { id: created.id });
+        await desk.tasks.taskUpdate("agent:planner", {
+          id: created.id,
+          state: "done",
+          result: "Done on PG",
+        });
+
+        await expect(
+          desk.tasks.taskCreate("agent:planner", {
+            id: "tasks/E02-S04",
+            title: "Collision",
+            body: "Should fail",
+          }),
+        ).rejects.toSatisfy(
+          (err: unknown) => isLoredeskError(err) && err.code === "ALREADY_EXISTS",
+        );
+
+        const changesBefore = await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes");
+        const skipped = await desk.tasks.taskCreate("agent:planner", {
+          id: "E02-S04",
+          on_conflict: "skip",
+          title: "Ignored",
+          body: "Ignored",
+        });
+        expect(skipped).toEqual({
+          id: "tasks/e02-s04",
+          state: "done",
+          ready: true,
+          created: false,
+          skipped: true,
+        });
+        expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes")).toEqual(
+          changesBefore,
+        );
+
+        // 2. Auto-ID non-collision against explicit tasks/t-<base32>
+        let draws = 0;
+        const detTasks = new TaskService({
+          changes: desk.changes,
+          storage,
+          random: (len) => {
+            draws += 1;
+            return new Uint8Array(len).fill(draws === 1 ? 0 : 1);
+          },
+        });
+        await detTasks.taskCreate("agent:planner", {
+          id: "tasks/t-aaaaaa",
+          title: "Explicit base32",
+          body: "Occupied",
+        });
+        const auto = await detTasks.taskCreate("agent:planner", {
+          title: "Auto",
+          body: "Skips t-aaaaaa",
+        });
+        expect(auto.id).toBe("tasks/t-bbbbbb");
+
+        // 3. importFiles dryRun, onExisting: 'skip' | 'update', and ACL enforcement on PG
+        const files = [
+          {
+            path: "docs/pg-guide.md",
+            content: "---\ntype: Guide\ntitle: PG Guide v1\n---\n\nHello PG.\n",
+          },
+          {
+            path: "tasks/e02-s04.md",
+            content:
+              "---\ntype: Task\ntitle: Attempt Clobber\ntask:\n  kind: task\n  state: open\n---\n\nNope.\n",
+          },
+        ];
+
+        const viewerAcl = createAclView("agent:viewer", [
+          { actor: "agent:viewer", prefix: "", access: "read" },
+        ]);
+        await expect(
+          importFiles(desk.changes, "agent:viewer", files, {
+            onExisting: "skip",
+            dryRun: true,
+            strictPaths: true,
+            acl: viewerAcl,
+          }),
+        ).rejects.toSatisfy((err: unknown) => isLoredeskError(err) && err.code === "FORBIDDEN");
+
+        const dry = await importFiles(desk.changes, "agent:planner", files, {
+          onExisting: "skip",
+          dryRun: true,
+          strictPaths: true,
+        });
+        expect(dry.dry_run).toBe(true);
+        expect(dry.created).toBe(1);
+        expect(dry.skipped).toContain("tasks/e02-s04.md");
+
+        const impSkip = await importFiles(desk.changes, "agent:planner", files, {
+          onExisting: "skip",
+          strictPaths: true,
+        });
+        expect(impSkip.created).toBe(1);
+        expect(impSkip.updated).toBe(0);
+        expect(impSkip.skipped).toContain("tasks/e02-s04.md");
+
+        const [doneTask] = (await desk.changes.read({ ids: ["tasks/e02-s04"] })).concepts;
+        expect(doneTask?.task?.state).toBe("done");
+        expect(doneTask?.task?.result).toBe("Done on PG");
+
+        const impUpdate = await importFiles(
+          desk.changes,
+          "agent:planner",
+          [
+            {
+              path: "docs/pg-guide.md",
+              content: "---\ntype: Guide\ntitle: PG Guide v2\n---\n\nUpdated PG.\n",
+            },
+          ],
+          { onExisting: "update", strictPaths: true },
+        );
+        expect(impUpdate.updated).toBe(1);
+        const [guide] = (await desk.changes.read({ ids: ["docs/pg-guide"] })).concepts;
+        expect(guide?.title).toBe("PG Guide v2");
       });
     });
   });

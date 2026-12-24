@@ -87,6 +87,8 @@ export interface SourceLimits {
   maxTotalBytes?: number;
   maxFileBytes?: number;
   maxDepth?: number;
+  /** Strip a single common top-level wrapper directory when reading `.zip` archives. */
+  stripSingleRootDir?: boolean;
 }
 
 export interface SourceFile {

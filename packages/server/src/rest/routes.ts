@@ -958,7 +958,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         },
         { acl },
       );
-      return c.json(result, 201);
+      return c.json(result, result.skipped ? 200 : 201);
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -2332,7 +2332,10 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         throw new LoredeskError("INVALID_INPUT", "Import archive body must not be empty");
       }
 
-      const files = extractTarGz(archiveBytes, { maxArchiveBytes: MAX_IMPORT_ARCHIVE_BYTES });
+      const files = extractTarGz(archiveBytes, {
+        maxArchiveBytes: MAX_IMPORT_ARCHIVE_BYTES,
+        stripSingleRootDir: true,
+      });
       const result = await importFiles(
         desk.changes,
         actor,

@@ -7,6 +7,10 @@ export const OKF_REPO_URL = "https://github.com/GoogleCloudPlatform/open-knowled
 export const OKF_SPEC_URL =
   "https://github.com/GoogleCloudPlatform/open-knowledge-format/blob/main/SPEC.md";
 
+export const MAX_MCP_IMPORT_FILES = 500;
+export const MAX_MCP_IMPORT_FILE_BYTES = 1 * 1024 * 1024;
+export const MAX_MCP_IMPORT_TOTAL_BYTES = 10 * 1024 * 1024;
+
 /** One file to import, with a bundle-relative POSIX path (e.g. "company/pricing.md"). */
 export interface BundleFile {
   path: string;
@@ -59,6 +63,10 @@ export interface ImportFilesOptions {
   dryRun?: boolean;
   /** Optional provenance metadata attached to every imported concept's `extra.provenance`. */
   provenance?: CloneProvenanceOptions;
+  /** Optional ACL view; when present with write restrictions, rejects unauthorized writes with FORBIDDEN. */
+  acl?: AclView | null;
+  /** When true, strictly validates every input file path before processing. */
+  strictPaths?: boolean;
 }
 
 export interface ImportBundleOptions extends ImportFilesOptions {

@@ -24,7 +24,13 @@ import type { Concept, ConceptState } from "../concepts/types.js";
 import type { ListTasksQuery, ProjectRoadmapInput, TaskListItem } from "../contracts/rest.js";
 import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
 import { LoredeskError } from "../errors.js";
-import { cryptoRandomBytes, generateTaskId, parseActorId, type RandomBytes } from "../ids.js";
+import {
+  cryptoRandomBytes,
+  generateTaskId,
+  normalizeExplicitTaskId,
+  parseActorId,
+  type RandomBytes,
+} from "../ids.js";
 import { loadTaskScratch } from "../scratch/scratch-service.js";
 import type { SqlValue, Storage } from "../storage/types.js";
 import {
@@ -78,6 +84,7 @@ import {
   type TaskCompleteHumanInput,
   type TaskCompleteHumanResult,
   type TaskCreateInput,
+  type TaskCreateOnConflict,
   type TaskCreateResult,
   type TaskDismissClosureInput,
   type TaskDismissClosureResult,
@@ -273,6 +280,15 @@ export class TaskService {
   ): Promise<TaskCreateResult> {
     parseActorId(actor);
     if (input.assignee !== undefined) parseActorId(input.assignee);
+    const onConflict: TaskCreateOnConflict = input.on_conflict ?? "error";
+    if (onConflict !== "error" && onConflict !== "skip") {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        `Invalid on_conflict '${String(onConflict)}' (expected 'error' or 'skip')`,
+        { field: "on_conflict", on_conflict: onConflict },
+      );
+    }
+    const explicitId = input.id !== undefined ? normalizeExplicitTaskId(input.id) : undefined;
     const sortOrder =
       input.sort_order !== undefined && input.sort_order !== null
         ? validateSortOrder(input.sort_order)
@@ -333,7 +349,7 @@ export class TaskService {
       }
       // ASSUMPTION: omitting project on a child inherits its parent's project.
       const projectId = input.project ?? parent?.task.project;
-      const id = await this.#newTaskId(scope);
+      const id = explicitId ?? (await this.#newTaskId(scope));
       if (acl !== null) {
         if (projectId !== undefined && !acl.canRead(projectId)) {
           throw new LoredeskError("NOT_FOUND", `Project ${projectId} does not exist`, {
@@ -349,6 +365,42 @@ export class TaskService {
           throw new LoredeskError("FORBIDDEN", `Write access denied for '${deniedTarget}'`, {
             id: deniedTarget,
           });
+        }
+      }
+      if (explicitId !== undefined) {
+        const existing = await scope.load(id);
+        if (existing !== undefined) {
+          if (acl !== null) {
+            const existingAccess = effectiveTaskAccess(acl, id, existing.state.task?.project);
+            if (existingAccess === "none") {
+              throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+            }
+            if (existingAccess === "read") {
+              throw new LoredeskError("FORBIDDEN", `Write access denied for '${id}'`, { id });
+            }
+          }
+          if (onConflict === "error") {
+            throw new LoredeskError("ALREADY_EXISTS", `Task ${id} already exists`, { id });
+          }
+          if (existing.state.task === undefined) {
+            throw new LoredeskError(
+              "ALREADY_EXISTS",
+              `Concept ${id} already exists and is not a task`,
+              { id },
+            );
+          }
+          const taskRow = await loadTaskRow(scope.tx, id);
+          const live = taskRow ? leaseLive(taskRow, scope.now) : false;
+          const effectiveState: TaskStateName =
+            existing.state.task.state === "claimed" && !live ? "open" : existing.state.task.state;
+          const ready = taskRow ? taskRow.ready === 1 : true;
+          return {
+            id,
+            state: effectiveState,
+            ready,
+            created: false,
+            skipped: true,
+          };
         }
       }
       const kinds = await loadProjectKinds(scope, projectId);
@@ -442,7 +494,14 @@ export class TaskService {
         await scope.event("task.assigned", id, { title: input.title, assignee: input.assignee });
       }
 
-      const result: TaskCreateResult = { id, state: "open", ready: true };
+      const result: TaskCreateResult = {
+        id,
+        state: "open",
+        ready: true,
+        ...(input.id !== undefined || input.on_conflict !== undefined
+          ? { created: true, skipped: false }
+          : {}),
+      };
       if (blocked) {
         const next = { ...blocked.task, state: transition(blocked.effective, "block") };
         await putTask(scope, blocked.current, next, null);

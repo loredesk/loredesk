@@ -18,6 +18,82 @@ export interface ExtractTarGzOptions {
   maxFiles?: number;
   /** Maximum size in bytes of a single extracted file. Default: 10 MiB. */
   maxFileBytes?: number;
+  /** Strip a single common top-level wrapper directory (ignoring OS junk entries). Default: false. */
+  stripSingleRootDir?: boolean;
+}
+
+function isOsJunkPath(path: string): boolean {
+  if (path.startsWith("__MACOSX/") || path === ".DS_Store" || path.endsWith("/.DS_Store")) {
+    return true;
+  }
+  const slash = path.lastIndexOf("/");
+  const base = slash >= 0 ? path.slice(slash + 1) : path;
+  return base.startsWith("._");
+}
+
+const RESERVED_TOP_LEVEL_NAMESPACES = new Set(["tasks", "projects"]);
+
+/**
+ * Strips a single common top-level wrapper directory from archive entries when every
+ * non-OS-junk entry lives under the same root folder and that folder looks like an
+ * archive wrapper rather than a legitimate single concept namespace (e.g.
+ * `my-plan/index.md`, `my-plan/tasks/e01.md` -> `index.md`, `tasks/e01.md`).
+ *
+ * Only strips `rootDir/` when `rootDir` (case-insensitive) is not a reserved Loredesk
+ * top-level namespace (`tasks`, `projects`) and `rootDir/` contains either a root OKF
+ * marker file (`index.md` or `log.md`, case-insensitive) or at least one nested
+ * subdirectory entry.
+ *
+ * Returns entries unchanged otherwise (including when there are no non-junk entries,
+ * any non-junk entry sits at root depth 0, or non-junk entries span multiple distinct
+ * top-level directories). When stripping occurs, OS junk entries (`__MACOSX/`,
+ * `.DS_Store`, `._*`) are omitted.
+ */
+export function stripSingleTopLevelDir<T extends { path: string }>(entries: readonly T[]): T[] {
+  const nonJunk = entries.filter((entry) => !isOsJunkPath(entry.path));
+  if (nonJunk.length === 0) {
+    return [...entries];
+  }
+
+  const firstSegments = new Set<string>();
+  for (const entry of nonJunk) {
+    const slash = entry.path.indexOf("/");
+    if (slash <= 0) {
+      return [...entries];
+    }
+    firstSegments.add(entry.path.slice(0, slash));
+    if (firstSegments.size > 1) {
+      return [...entries];
+    }
+  }
+
+  if (firstSegments.size !== 1) {
+    return [...entries];
+  }
+
+  const [rootDir] = firstSegments;
+  if (rootDir === undefined) {
+    return [...entries];
+  }
+
+  if (RESERVED_TOP_LEVEL_NAMESPACES.has(rootDir.toLowerCase())) {
+    return [...entries];
+  }
+
+  const prefix = `${rootDir}/`;
+  const looksLikeBundleRoot = nonJunk.some((entry) => {
+    const rel = entry.path.slice(prefix.length);
+    const relLower = rel.toLowerCase();
+    return relLower === "index.md" || relLower === "log.md" || rel.includes("/");
+  });
+  if (!looksLikeBundleRoot) {
+    return [...entries];
+  }
+
+  return nonJunk.map((entry) => ({
+    ...entry,
+    path: entry.path.slice(prefix.length),
+  }));
 }
 
 function writeString(buf: Uint8Array, offset: number, length: number, value: string): void {
@@ -371,6 +447,7 @@ export function extractTarGz(archive: Uint8Array, options: ExtractTarGzOptions =
     offset += paddedSize;
   }
 
-  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return files;
+  const output = options.stripSingleRootDir === true ? stripSingleTopLevelDir(files) : files;
+  output.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return output;
 }

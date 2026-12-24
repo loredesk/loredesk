@@ -399,6 +399,18 @@ export const TaskListOutputSchema = z.object({
 // --- 9. task_create ---
 
 export const TaskCreateInputSchema = z.object({
+  id: z
+    .string()
+    .optional()
+    .describe(
+      "Optional explicit task id (e.g. 'E02-S04' or 'tasks/e02-s04'); lowercased and normalized under 'tasks/'",
+    ),
+  on_conflict: z
+    .enum(["error", "skip"])
+    .optional()
+    .describe(
+      "Conflict behaviour when explicit id already exists: 'error' (default, throws ALREADY_EXISTS) or 'skip' (idempotent no-op preserving existing task)",
+    ),
   title: z.string().describe("Task title"),
   body: z.string().describe("What needs doing, with relative Markdown links to context"),
   assignee: z
@@ -458,9 +470,11 @@ export const TaskCreateInputSchema = z.object({
 
 export const TaskCreateOutputSchema = z.object({
   id: z.string(),
-  state: z.literal("open"),
+  state: TaskStateNameSchema,
   ready: z.boolean(),
   blocked_parent: z.string().optional(),
+  created: z.boolean().optional(),
+  skipped: z.boolean().optional(),
 });
 
 // --- 10. task_claim ---
@@ -1005,6 +1019,72 @@ export const ExportOutputSchema = z.object({
   data: z.string(),
 });
 
+// --- 21b. okf_import ---
+
+export const OkfImportFileSchema = z.object({
+  path: z
+    .string()
+    .min(1)
+    .describe("Relative POSIX path inside the OKF bundle (e.g. 'tasks/e02-s04.md')"),
+  content: z.string().describe("UTF-8 Markdown content of the file"),
+});
+
+export const OkfImportInputSchema = z.object({
+  files: z
+    .array(OkfImportFileSchema)
+    .min(1)
+    .describe("OKF bundle files (relative POSIX paths + UTF-8 markdown content)"),
+  conflict_policy: z
+    .enum(["skip_existing", "overwrite"])
+    .optional()
+    .describe(
+      "Conflict policy for existing concepts/tasks: 'skip_existing' (default, protects closed tasks/results) or 'overwrite'",
+    ),
+  dry_run: z
+    .boolean()
+    .optional()
+    .describe(
+      "When true, validate, detect conflicts, and check links without writing to storage (default false)",
+    ),
+  prefix: z.string().optional().describe("Optional path prefix prepended to imported concept ids"),
+  log: z.string().optional().describe("Optional change log message"),
+});
+
+export const OkfImportWarningSchema = z.object({
+  code: z.enum([
+    "BROKEN_LINK",
+    "INVALID_FRONTMATTER",
+    "INVALID_ID",
+    "MISSING_TYPE",
+    "INVALID_NAMESPACE",
+    "SKIPPED_EXISTING",
+    "ID_COLLISION",
+  ]),
+  path: z.string(),
+  message: z.string(),
+  target: z.string().optional(),
+});
+
+export const OkfImportOutputSchema = z.object({
+  change: z.string().optional(),
+  concepts: z.array(z.string()),
+  created: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  unchanged: z.number().int().nonnegative(),
+  deleted: z.number().int().nonnegative().optional(),
+  sections_updated: z.number().int().nonnegative().optional(),
+  skipped: z.array(z.string()),
+  warnings: z.array(OkfImportWarningSchema),
+  dry_run: z.boolean().optional(),
+  samples: z
+    .object({
+      create: z.array(z.string()),
+      update: z.array(z.string()),
+      skip: z.array(z.string()),
+    })
+    .optional(),
+});
+
 // --- 22. sleep_review ---
 
 export const SleepReviewProposalKindSchema = z.enum(SLEEP_REVIEW_PROPOSAL_KINDS);
@@ -1428,6 +1508,7 @@ export const TOOL_NAMES = [
   "actors",
   "export",
   "sleep_review",
+  "okf_import",
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -1542,7 +1623,7 @@ export const TOOL_CONTRACTS = {
   task_create: {
     name: "task_create",
     description:
-      "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
+      "Create a task assigned to an agent, human, or anyone. Supports optional explicit id (normalized under tasks/) with on_conflict ('error' or idempotent 'skip'), project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     input: TaskCreateInputSchema,
     output: TaskCreateOutputSchema,
   },
@@ -1662,6 +1743,13 @@ export const TOOL_CONTRACTS = {
       "Review and decide Morning Brief sleep consolidation proposals: list pending/all proposals with diffs and evidence, approve (with optional edited body/title), reject without touching concepts, bulk approve_safe (never approving human-protected or conflict proposals), or atomically revert an approved proposal.",
     input: SleepReviewInputSchema,
     output: SleepReviewOutputSchema,
+  },
+  okf_import: {
+    name: "okf_import",
+    description:
+      "Atomically import an OKF bundle (projects, tasks with explicit ids/hierarchy/deps/refs, and knowledge concepts) in a single transaction. Defaults to conflict_policy='skip_existing' to protect closed tasks and results; supports dry_run preview.",
+    input: OkfImportInputSchema,
+    output: OkfImportOutputSchema,
   },
 } as const satisfies Record<ToolName, ToolContract>;
 

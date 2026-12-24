@@ -2371,4 +2371,318 @@ describe("MCP contract tests", () => {
       }),
     ).rejects.toThrow(/requires an actor token.*loredesk connect human:local/i);
   });
+
+  it("supports task_create explicit id, on_conflict='error'|'skip' over MCP (Issue #211 Part 1)", async () => {
+    const clock = createFakeClock("2026-12-24T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    const agent = await connectInMemory(desk, "agent:planner");
+    cleanups.push(() => agent.close());
+
+    const created = await callOk(agent.client, "task_create", {
+      id: "E02-S04",
+      title: "Explicit MCP Story",
+      body: "Original body",
+      assignee: "agent:planner",
+    });
+    expect(created).toEqual({
+      id: "tasks/e02-s04",
+      state: "open",
+      ready: true,
+      created: true,
+      skipped: false,
+    });
+
+    // Claim and complete the task with a result
+    await callOk(agent.client, "task_claim", { id: created.id });
+    await callOk(agent.client, "task_update", {
+      id: created.id,
+      state: "done",
+      result: "Completed cleanly",
+    });
+
+    // Collision with default on_conflict='error' -> ALREADY_EXISTS
+    const collision = await callErr(agent.client, "task_create", {
+      id: "tasks/E02-S04",
+      title: "Duplicate",
+      body: "Duplicate body",
+    });
+    expect(collision.error.code).toBe("ALREADY_EXISTS");
+
+    // Idempotent on_conflict='skip' -> preserves done state & result
+    const skipped = await callOk(agent.client, "task_create", {
+      id: "E02-S04",
+      on_conflict: "skip",
+      title: "Should not overwrite",
+      body: "Should not overwrite",
+    });
+    expect(skipped).toEqual({
+      id: "tasks/e02-s04",
+      state: "done",
+      ready: true,
+      created: false,
+      skipped: true,
+    });
+
+    const readBack = await callOk(agent.client, "read", { ids: ["tasks/e02-s04"] });
+    expect(readBack.concepts[0]?.title).toBe("Explicit MCP Story");
+    expect(readBack.concepts[0]?.task?.state).toBe("done");
+    expect(readBack.concepts[0]?.task?.result).toBe("Completed cleanly");
+  });
+
+  it("supports transactional okf_import over MCP with conflict_policy, dry_run, ACL, public-read, OAuth scopes, and DoS/path guards (Issue #211 Part 2)", async () => {
+    const clock = createFakeClock("2026-12-24T11:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.actors.addActor("agent:importer", { name: "Importer", withToken: true });
+    await desk.actors.addActor("agent:viewer", { name: "Viewer", withToken: true });
+    await desk.acl.set("agent:viewer", "", "read");
+
+    const bundleFiles = [
+      {
+        path: "projects/roadmap.md",
+        content: [
+          "---",
+          "type: Project",
+          "title: Roadmap Q1",
+          "project:",
+          "  state: active",
+          "  owner: agent:importer",
+          "  kinds: [epic, story, task]",
+          "---",
+          "",
+          "Deliver Q1 goals. See [Architecture](../docs/arch.md).",
+        ].join("\n"),
+      },
+      {
+        path: "docs/arch.md",
+        content: [
+          "---",
+          "type: Architecture",
+          "title: System Architecture",
+          "tags: [core]",
+          "---",
+          "",
+          "Core design doc.",
+        ].join("\n"),
+      },
+      {
+        path: "tasks/e01.md",
+        content: [
+          "---",
+          "type: Task",
+          "title: Epic 1",
+          "task:",
+          "  kind: epic",
+          "  state: open",
+          "  project: projects/roadmap",
+          "  assignee: agent:importer",
+          "  priority: 1",
+          "---",
+          "",
+          "Top-level epic.",
+        ].join("\n"),
+      },
+      {
+        path: "tasks/e01-s01.md",
+        content: [
+          "---",
+          "type: Task",
+          "title: Story 1",
+          "task:",
+          "  kind: story",
+          "  state: open",
+          "  project: projects/roadmap",
+          "  parent: tasks/e01",
+          "  assignee: agent:importer",
+          "  refs:",
+          "    - type: doc",
+          "      name: arch",
+          "---",
+          "",
+          "Depends on [Architecture](../docs/arch.md).",
+        ].join("\n"),
+      },
+      {
+        path: "tasks/e01-s02.md",
+        content: [
+          "---",
+          "type: Task",
+          "title: Story 2",
+          "task:",
+          "  kind: story",
+          "  state: open",
+          "  project: projects/roadmap",
+          "  parent: tasks/e01",
+          "  depends_on: [tasks/e01-s01]",
+          "---",
+          "",
+          "Wait for Story 1 and see [Missing](../docs/missing.md).",
+        ].join("\n"),
+      },
+    ];
+
+    const importer = await connectInMemory(desk, "agent:importer", { authenticated: true });
+    cleanups.push(() => importer.close());
+
+    // 1. dry_run=true previews creates and broken links with ZERO DB writes
+    const dryRes = await callOk(importer.client, "okf_import", {
+      files: bundleFiles,
+      dry_run: true,
+    });
+    expect(dryRes.dry_run).toBe(true);
+    expect(dryRes.created).toBe(5);
+    expect(dryRes.updated).toBe(0);
+    expect(
+      dryRes.warnings.some((w) => w.code === "BROKEN_LINK" && w.target === "docs/missing"),
+    ).toBe(true);
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM concepts")).toEqual({
+      n: 0,
+    });
+    expect(await storage.get<{ n: number }>("SELECT COUNT(*) AS n FROM changes")).toEqual({ n: 0 });
+
+    // 2. Real transactional import creates project, tasks (hierarchy + deps + refs), and concepts in one change
+    const imported = await callOk(importer.client, "okf_import", {
+      files: bundleFiles,
+      log: "initial roadmap import",
+    });
+    expect(imported.change).toBe("c-1");
+    expect(imported.created).toBe(5);
+    expect(imported.updated).toBe(0);
+
+    const readBundle = await callOk(importer.client, "read", {
+      ids: ["projects/roadmap", "docs/arch", "tasks/e01", "tasks/e01-s01", "tasks/e01-s02"],
+    });
+    const byId = new Map(readBundle.concepts.map((c) => [c.id, c]));
+    expect(byId.get("projects/roadmap")?.links).toEqual(["docs/arch"]);
+    expect(byId.get("tasks/e01-s01")?.task?.parent).toBe("tasks/e01");
+    expect(byId.get("tasks/e01-s01")?.task?.refs).toEqual([{ type: "doc", name: "arch" }]);
+    expect(byId.get("tasks/e01-s02")?.task?.depends_on).toEqual(["tasks/e01-s01"]);
+    expect(byId.get("tasks/e01-s02")?.task?.ready).toBe(false);
+
+    // 3. Complete Story 1, then re-import with default conflict_policy='skip_existing' -> preserves closed task & result
+    await callOk(importer.client, "task_claim", { id: "tasks/e01-s01" });
+    await callOk(importer.client, "task_update", {
+      id: "tasks/e01-s01",
+      state: "done",
+      result: "Story 1 shipped",
+    });
+
+    const reimportSkip = await callOk(importer.client, "okf_import", {
+      files: [
+        {
+          path: "tasks/e01-s01.md",
+          content: [
+            "---",
+            "type: Task",
+            "title: Clobbered Story 1",
+            "task:",
+            "  kind: story",
+            "  state: open",
+            "  project: projects/roadmap",
+            "---",
+            "",
+            "Should be skipped.",
+          ].join("\n"),
+        },
+        {
+          path: "docs/new-note.md",
+          content: "---\ntype: Note\ntitle: New Note\n---\n\nFresh content.\n",
+        },
+      ],
+    });
+    expect(reimportSkip.created).toBe(1);
+    expect(reimportSkip.updated).toBe(0);
+    expect(reimportSkip.skipped).toContain("tasks/e01-s01.md");
+
+    const s1AfterSkip = (await callOk(importer.client, "read", { ids: ["tasks/e01-s01"] }))
+      .concepts[0];
+    expect(s1AfterSkip?.task?.state).toBe("done");
+    expect(s1AfterSkip?.task?.result).toBe("Story 1 shipped");
+    expect(s1AfterSkip?.title).toBe("Story 1");
+
+    // 4. conflict_policy='overwrite' updates existing concept
+    const reimportOverwrite = await callOk(importer.client, "okf_import", {
+      files: [
+        {
+          path: "docs/arch.md",
+          content: "---\ntype: Architecture\ntitle: System Architecture v2\n---\n\nUpdated body.\n",
+        },
+      ],
+      conflict_policy: "overwrite",
+    });
+    expect(reimportOverwrite.updated).toBe(1);
+    const archAfter = (await callOk(importer.client, "read", { ids: ["docs/arch"] })).concepts[0];
+    expect(archAfter?.title).toBe("System Architecture v2");
+    expect(archAfter?.body.trim()).toBe("Updated body.");
+
+    // 5. ACL rejection for read-only/viewer actor (both real and dry_run=true)
+    const viewer = await connectInMemory(desk, "agent:viewer", { authenticated: true });
+    cleanups.push(() => viewer.close());
+    const viewerRealErr = await callErr(viewer.client, "okf_import", {
+      files: [{ path: "docs/forbidden.md", content: "---\ntype: Note\n---\n\nNope" }],
+    });
+    expect(viewerRealErr.error.code).toBe("FORBIDDEN");
+    const viewerDryErr = await callErr(viewer.client, "okf_import", {
+      files: [{ path: "docs/forbidden.md", content: "---\ntype: Note\n---\n\nNope" }],
+      dry_run: true,
+    });
+    expect(viewerDryErr.error.code).toBe("FORBIDDEN");
+
+    // 6. OAuth read-only scope (mcp:read without mcp:write) -> FORBIDDEN
+    const readScope = await connectInMemory(desk, "agent:importer", {
+      authenticated: true,
+      scopes: ["mcp:read"],
+    });
+    cleanups.push(() => readScope.close());
+    const scopeErr = await callErr(readScope.client, "okf_import", {
+      files: [{ path: "docs/scoped.md", content: "---\ntype: Note\n---\n\nNope" }],
+    });
+    expect(scopeErr.error.code).toBe("FORBIDDEN");
+
+    // 7. Anonymous public-read caller -> PUBLIC_READ_ONLY
+    const pubServer = await startNodeServer({
+      desk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      uiDir: false,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => pubServer.close());
+    const anonClient = new Client({ name: "anon-okf-import", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${pubServer.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+    const pubErr = await callErr(anonClient, "okf_import", {
+      files: [{ path: "docs/anon.md", content: "---\ntype: Note\n---\n\nNope" }],
+    });
+    expect(pubErr.error.code).toBe("PUBLIC_READ_ONLY");
+
+    // 8. Path traversal & invalid paths -> INVALID_INPUT
+    for (const badPath of ["../escape.md", "/abs.md", "a\\b.md", "C:drive.md", "a/./b.md"]) {
+      const pathErr = await callErr(importer.client, "okf_import", {
+        files: [{ path: badPath, content: "---\ntype: Note\n---\n\nBad" }],
+      });
+      expect(pathErr.error.code, `Expected INVALID_INPUT for ${badPath}`).toBe("INVALID_INPUT");
+    }
+
+    // 9. DoS caps: > 500 files and > 1 MiB single file -> PAYLOAD_TOO_LARGE
+    const tooManyFiles = Array.from({ length: 501 }, (_, i) => ({
+      path: `notes/n${i}.md`,
+      content: "---\ntype: Note\n---\n\nok",
+    }));
+    const countErr = await callErr(importer.client, "okf_import", { files: tooManyFiles });
+    expect(countErr.error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    const oversizedFile = {
+      path: "notes/huge.md",
+      content: "x".repeat(1 * 1024 * 1024 + 1),
+    };
+    const sizeErr = await callErr(importer.client, "okf_import", { files: [oversizedFile] });
+    expect(sizeErr.error.code).toBe("PAYLOAD_TOO_LARGE");
+  });
 });

@@ -384,10 +384,19 @@
   },
   {
     "name": "task_create",
-    "description": "Create a task assigned to an agent, human, or anyone. Supports project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
+    "description": "Create a task assigned to an agent, human, or anyone. Supports optional explicit id (normalized under tasks/) with on_conflict ('error' or idempotent 'skip'), project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     "inputSchema": {
       "type": "object",
       "properties": {
+        "id": {
+          "description": "Optional explicit task id (e.g. 'E02-S04' or 'tasks/e02-s04'); lowercased and normalized under 'tasks/'",
+          "type": "string"
+        },
+        "on_conflict": {
+          "description": "Conflict behaviour when explicit id already exists: 'error' (default, throws ALREADY_EXISTS) or 'skip' (idempotent no-op preserving existing task)",
+          "type": "string",
+          "enum": ["error", "skip"]
+        },
         "title": {
           "type": "string",
           "description": "Task title"
@@ -1056,6 +1065,55 @@
         }
       },
       "required": ["action"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "okf_import",
+    "description": "Atomically import an OKF bundle (projects, tasks with explicit ids/hierarchy/deps/refs, and knowledge concepts) in a single transaction. Defaults to conflict_policy='skip_existing' to protect closed tasks and results; supports dry_run preview.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Relative POSIX path inside the OKF bundle (e.g. 'tasks/e02-s04.md')"
+              },
+              "content": {
+                "type": "string",
+                "description": "UTF-8 Markdown content of the file"
+              }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+          },
+          "description": "OKF bundle files (relative POSIX paths + UTF-8 markdown content)"
+        },
+        "conflict_policy": {
+          "description": "Conflict policy for existing concepts/tasks: 'skip_existing' (default, protects closed tasks/results) or 'overwrite'",
+          "type": "string",
+          "enum": ["skip_existing", "overwrite"]
+        },
+        "dry_run": {
+          "description": "When true, validate, detect conflicts, and check links without writing to storage (default false)",
+          "type": "boolean"
+        },
+        "prefix": {
+          "description": "Optional path prefix prepended to imported concept ids",
+          "type": "string"
+        },
+        "log": {
+          "description": "Optional change log message",
+          "type": "string"
+        }
+      },
+      "required": ["files"],
       "additionalProperties": false
     }
   }

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { GraphService } from "../graph/graph-service.js";
+import { createTarGz } from "../okf/tar.js";
 import { createTestDesk } from "../testing.js";
 import {
   convertNotion,
@@ -729,5 +730,71 @@ describe("importers (Obsidian, Notion, Confluence)", () => {
     const linkPath = join(base, "symlink-docs");
     await symlink(mdDir, linkPath);
     await expect(detectImportSource(linkPath)).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    // Wrapped OKF .zip (via index.md and via OKF frontmatter) and .tar.gz / .tgz -> "okf"
+    const okfZipIndexPath = join(base, "okf-wrapped-index.zip");
+    await writeFile(
+      okfZipIndexPath,
+      buildTestZip([
+        { name: "my-plan/index.md", data: "# Plan Index\n" },
+        { name: "my-plan/concepts/arch.md", data: "# Arch\n" },
+      ]),
+    );
+    expect(await detectImportSource(okfZipIndexPath)).toBe("okf");
+
+    const okfZipFmPath = join(base, "okf-wrapped-fm.zip");
+    await writeFile(
+      okfZipFmPath,
+      buildTestZip([
+        {
+          name: "my-plan/tasks/e01.md",
+          data: "---\ntask:\n  state: open\n---\n\nTask body.\n",
+        },
+      ]),
+    );
+    expect(await detectImportSource(okfZipFmPath)).toBe("okf");
+
+    const okfTarGzPath = join(base, "my-plan.tar.gz");
+    await writeFile(
+      okfTarGzPath,
+      createTarGz(new Map([["my-plan/concepts/arch.md", "---\ntype: Concept\n---\n\nHi\n"]])),
+    );
+    expect(await detectImportSource(okfTarGzPath)).toBe("okf");
+
+    const okfTgzPath = join(base, "my-plan.tgz");
+    await writeFile(
+      okfTgzPath,
+      createTarGz(new Map([["my-plan/concepts/arch.md", "---\ntype: Concept\n---\n\nHi\n"]])),
+    );
+    expect(await detectImportSource(okfTgzPath)).toBe("okf");
+  });
+
+  it("strips single root wrapper directory for markdown .zip imports and preserves internal links", async () => {
+    const base = await mkdtemp(join(tmpdir(), "loredesk-md-zip-wrap-"));
+    cleanups.push(() => rm(base, { recursive: true, force: true }));
+
+    const zipPath = join(base, "my-notes.zip");
+    await writeFile(
+      zipPath,
+      buildTestZip([
+        { name: "my-notes/guide.md", data: "# Guide\n\nSee [Ref](sub/ref.md).\n" },
+        { name: "my-notes/sub/ref.md", data: "# Ref\n\nBack to [Guide](../guide.md).\n" },
+        { name: "__MACOSX/my-notes/._guide.md", data: "junk" },
+      ]),
+    );
+
+    const desk = await createTestDesk();
+    const res = await importFrom(desk.changes, ACTOR, {
+      source: "markdown",
+      path: zipPath,
+    });
+    expect(res.created).toBe(2);
+    expect(res.concepts).toEqual(["guide", "sub/ref"]);
+    expect(res.warnings.filter((w) => w.code === "BROKEN_LINK")).toEqual([]);
+
+    const read = await desk.changes.read({ ids: ["guide", "sub/ref"] });
+    const byId = new Map(read.concepts.map((c) => [c.id, c]));
+    expect(byId.get("guide")?.links).toEqual(["sub/ref"]);
+    expect(byId.get("sub/ref")?.links).toEqual(["guide"]);
   });
 });
