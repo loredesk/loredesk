@@ -7,7 +7,7 @@ The core needs no API key. The local MCP server makes no external network reques
 ## Local Files & Runtime
 
 - **Database file:** reads and writes `./lore.db` in the active workspace by default (or the path configured in `db_path`), creating the SQLite file automatically on first use.
-- **Launch command:** starts the version-pinned CLI via `npx -y loredesk@0.8.0 mcp` over stdio.
+- **Launch command:** starts the version-pinned CLI via `npx -y loredesk@0.8.1 mcp` over stdio.
 - **Requirements:** Node.js >= 22.16.
 
 ## Configuration (`userConfig`)
