@@ -865,17 +865,26 @@ async function main() {
         `Expected mobile tasks-project-filter-show-all height >= 44, got ${showAllBox.height}`,
       );
 
-      const mobileSelectFontPx = await mobilePage
-        .locator('[data-testid="tasks-project-filter"]')
-        .evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+      const mobileFilterToggle = mobilePage.locator(".tasks-filter-toggle");
+      if (await mobileFilterToggle.isVisible()) {
+        await mobileFilterToggle.click();
+        await mobilePage
+          .locator("#tasks-filter-panel")
+          .waitFor({ state: "visible", timeout: 10_000 });
+      }
+      const mobileProjectFilter = mobilePage.locator('[data-testid="tasks-project-filter"]');
+      await mobileProjectFilter.waitFor({ state: "visible", timeout: 10_000 });
+      const mobileSelectFontPx = await mobileProjectFilter.evaluate((el) =>
+        Number.parseFloat(getComputedStyle(el).fontSize),
+      );
       assert.ok(
         mobileSelectFontPx >= 16,
         `Expected mobile project filter select font-size >= 16px (no iOS zoom), got ${mobileSelectFontPx}`,
       );
-      const clearBox = await mobilePage
-        .locator('[data-testid="tasks-project-filter-reset"]')
-        .boundingBox();
-      assert.ok(clearBox !== null, "Expected mobile tasks-project-filter-reset boundingBox");
+      const mobileClearBtn = mobilePage.locator('[data-testid="tasks-filter-clear"]');
+      await mobileClearBtn.waitFor({ state: "visible", timeout: 10_000 });
+      const clearBox = await mobileClearBtn.boundingBox();
+      assert.ok(clearBox !== null, "Expected mobile tasks-filter-clear boundingBox");
       assert.ok(
         clearBox.width >= 44 && clearBox.height >= 44,
         `Expected mobile clear button >= 44x44, got ${clearBox.width}x${clearBox.height}`,
