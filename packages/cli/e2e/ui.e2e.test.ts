@@ -2098,4 +2098,105 @@ describeUi("loredesk Web UI browser e2e", () => {
 
     expect(pageErrors).toEqual([]);
   }, 90_000);
+
+  it("paginates /tasks beyond 100 items, shows accurate All total, and resolves ?selected= directly without silent fallback (Issue #215)", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-pagination-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "pagination.db");
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const seedClient = createClient({ baseUrl: server.url, actor: "agent:seeder" });
+    const TOTAL = 115;
+    const pageTwoTargetId = "tasks/t-p2t105";
+    const pageTwoTargetTitle = "Page Two Target Task 105";
+
+    // Seed 115 tasks in one atomic okf_import: 100 high-priority on page 1, 15 lower-priority on page 2
+    const importFiles = Array.from({ length: TOTAL }, (_, idx) => {
+      const num = String(idx).padStart(3, "0");
+      const isTarget = idx === 105;
+      const path = isTarget ? `${pageTwoTargetId}.md` : `tasks/t-pg${num}.md`;
+      const title = isTarget ? pageTwoTargetTitle : `Seeded Task ${num}`;
+      const priority = idx < 100 ? 1 : 3;
+      return {
+        path,
+        content: `---\ntype: Task\ntitle: "${title}"\ntask:\n  kind: task\n  state: open\n  created_by: agent:worker\n  assignee: agent:worker\n  priority: ${priority}\n  sort_order: ${idx}\n---\n\nDetailed body for ${title}.\n`,
+      };
+    });
+    const imported = await seedClient.okfImport({ files: importFiles });
+    expect(imported.created).toBe(TOTAL);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    // 1. Direct ?selected=<page-2-task-id> resolves THAT EXACT task and shows outside-view notice
+    await page.goto(`${server.url}/tasks?selected=${encodeURIComponent(pageTwoTargetId)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .locator(".task-detail-title", { hasText: pageTwoTargetTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    expect(await page.locator(".task-detail-crumb").textContent()).toContain(pageTwoTargetId);
+    expect(await page.locator(".task-detail-title").textContent()).toBe(pageTwoTargetTitle);
+    const outsideNotice = page.getByTestId("selected-outside-view-notice");
+    await outsideNotice.waitFor({ state: "visible" });
+    expect(await outsideNotice.textContent()).toContain(
+      "Task is outside the currently loaded page.",
+    );
+
+    // 2. Direct ?selected=tasks%2Ft-does-not-exist shows task-not-found-state and NEVER falls back to task 0
+    await page.goto(`${server.url}/tasks?selected=tasks%2Ft-does-not-exist`, {
+      waitUntil: "domcontentloaded",
+    });
+    const notFound = page.getByTestId("task-not-found-state");
+    await notFound.waitFor({ state: "visible", timeout: 20_000 });
+    expect(await notFound.textContent()).toContain("tasks/t-does-not-exist");
+    expect(await page.locator(".task-detail-title").count()).toBe(0);
+
+    // 3. Open /tasks, switch to All, assert All tab shows 115, click Load more -> all 115 load
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    const allTab = page.getByRole("tab", { name: /^All\b/ });
+    await allTab.waitFor({ state: "visible", timeout: 20_000 });
+    await expect.poll(() => allTab.textContent()).toContain("115");
+    await allTab.click();
+
+    await expect.poll(() => page.locator(".task-card").count()).toBe(100);
+    const loadMoreBar = page.getByTestId("tasks-load-more-bar");
+    await loadMoreBar.waitFor({ state: "visible" });
+    expect(await loadMoreBar.textContent()).toContain("Showing 100 of 115 tasks");
+
+    await page.getByTestId("tasks-load-more").click();
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 20_000 }).toBe(115);
+    await page
+      .locator(".task-card", { hasText: pageTwoTargetTitle })
+      .first()
+      .waitFor({ state: "visible" });
+    expect(await page.getByTestId("tasks-load-more").count()).toBe(0);
+
+    // Check zero horizontal overflow on desktop 1440px
+    const desktopOverflow = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        innerWidth: number;
+        document: { documentElement: { scrollWidth: number } };
+      };
+      return g.document.documentElement.scrollWidth - g.innerWidth;
+    });
+    expect(desktopOverflow).toBeLessThanOrEqual(0);
+
+    expect(pageErrors).toEqual([]);
+  }, 90_000);
 });

@@ -53,6 +53,7 @@ import type {
   ListChangesQuery,
   ListConceptsQuery,
   ListEventsQuery,
+  ListTasksOutput,
   ListTasksQuery,
   ProjectRoadmapInput,
   ProjectSummary,
@@ -146,6 +147,7 @@ import {
   validateTaskFilterDates,
 } from "./tasks/schedule.js";
 import { isFinished } from "./tasks/state.js";
+import { encodeTaskListCursor, resolveTaskListOffset } from "./tasks/task-service.js";
 import { loadDeskTimezone } from "./tasks/timezone.js";
 import type {
   ProjectStateName,
@@ -2299,9 +2301,15 @@ export class PublicReadService {
   }
 
   async listTasks(query: ListTasksQuery = {}): Promise<TaskListItem[]> {
+    return (await this.listTasksPage(query)).tasks;
+  }
+
+  async listTasksPage(query: ListTasksQuery = {}): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
+    const startOffset = resolveTaskListOffset(query);
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
     if (query.has_proposal === true) {
-      return [];
+      return { tasks: [], total: 0, has_more: false };
     }
     return this.#changes.readOnly(async (db, now) => {
       const acl = await loadAnonymousAcl(db);
@@ -2315,7 +2323,7 @@ export class PublicReadService {
         (query.parent !== undefined && taskIndex.isHiddenDraft(query.parent)) ||
         (query.blocks !== undefined && taskIndex.isHiddenDraft(query.blocks))
       ) {
-        return [];
+        return { tasks: [], total: 0, has_more: false };
       }
 
       const today = todayCalendarDate(now, timeZone);
@@ -2342,7 +2350,6 @@ export class PublicReadService {
       }
 
       const scheduleById = new Map<string, ReturnType<typeof computeDerivedSchedule>>();
-      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
       const filtered = taskIndex.tasks.filter((task) => {
         if (query.project !== undefined && task.project !== query.project) return false;
         if (query.kind !== undefined && task.kind !== query.kind) return false;
@@ -2402,7 +2409,12 @@ export class PublicReadService {
         return a.id.localeCompare(b.id);
       });
 
-      return filtered.slice(0, limit).map((task) => {
+      const total = filtered.length;
+      const page = filtered.slice(startOffset, startOffset + limit);
+      const has_more = startOffset + page.length < total;
+      const next_cursor = has_more ? encodeTaskListCursor(startOffset + page.length) : undefined;
+
+      const tasks = page.map((task) => {
         const schedule = scheduleById.get(task.id);
         const item: TaskListItem = {
           id: task.id,
@@ -2436,6 +2448,82 @@ export class PublicReadService {
         }
         return item;
       });
+
+      return {
+        tasks,
+        total,
+        has_more,
+        ...(next_cursor !== undefined ? { next_cursor } : {}),
+      };
+    });
+  }
+
+  async getTaskItem(rawId: string): Promise<TaskListItem> {
+    const trimmed = rawId.trim();
+    const id = /^t-[a-z2-7]{6}$/.test(trimmed) ? `tasks/${trimmed}` : trimmed;
+    return this.#changes.readOnly(async (db, now) => {
+      const acl = await loadAnonymousAcl(db);
+      const [ctx, timeZone] = await Promise.all([
+        loadRedactionContext(db, acl),
+        loadDeskTimezone(db),
+      ]);
+      const taskIndex = await loadPublicTaskIndex(db, now, ctx);
+      const task = taskIndex.tasks.find((t) => t.id === id);
+      if (!task) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+      const today = todayCalendarDate(now, timeZone);
+      const visibleById = new Map(taskIndex.tasks.map((t) => [t.id, t]));
+      const childrenByParent = new Map<string, PublicTaskRecord[]>();
+      for (const t of taskIndex.tasks) {
+        if (t.parent !== undefined && visibleById.has(t.parent)) {
+          let kids = childrenByParent.get(t.parent);
+          if (!kids) {
+            kids = [];
+            childrenByParent.set(t.parent, kids);
+          }
+          kids.push(t);
+        }
+      }
+      const descendantDates = collectDescendantScheduleDates(task.id, childrenByParent);
+      const schedule = computeDerivedSchedule({
+        ...(task.start_date !== undefined ? { start_date: task.start_date } : {}),
+        ...(task.due_date !== undefined ? { due_date: task.due_date } : {}),
+        state: task.effectiveState,
+        today,
+        descendantDates,
+      });
+      const item: TaskListItem = {
+        id: task.id,
+        body: task.body,
+        state: task.effectiveState,
+        kind: task.kind,
+        created_by: task.created_by,
+        depends_on: task.depends_on,
+        priority: task.priority,
+        sort_order: task.sort_order,
+        tags: task.tags,
+        schedule,
+        ready: task.ready,
+        updated_at: task.updated_at,
+      };
+      if (task.title !== undefined) item.title = task.title;
+      if (task.assignee !== undefined) item.assignee = task.assignee;
+      if (task.project !== undefined) item.project = task.project;
+      if (task.parent !== undefined) item.parent = task.parent;
+      if (task.blocks !== undefined) item.blocks = task.blocks;
+      if (task.start_date !== undefined) item.start_date = task.start_date;
+      if (task.due !== undefined) item.due = task.due;
+      if (task.due_date !== undefined) item.due_date = task.due_date;
+      if (task.leaseOwner !== undefined) item.lease_owner = task.leaseOwner;
+      if (task.leaseUntil !== undefined) item.lease_until = task.leaseUntil;
+      if (task.result !== undefined) item.result = task.result;
+      const childStates = taskIndex.childStatesByParent.get(task.id);
+      if (childStates) {
+        const rollup = computeTaskRollup(childStates);
+        if (rollup) item.children = rollup;
+      }
+      return item;
     });
   }
 

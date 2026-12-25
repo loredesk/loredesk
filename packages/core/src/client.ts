@@ -30,6 +30,7 @@ import type {
   RestTaskUpdateBody,
   RestWriteBody,
   TaskHandoffOutput,
+  TaskListItem,
 } from "./contracts/rest.js";
 import type { ConceptStatus } from "./frontmatter.js";
 import type { ImportExistingStrategy, ImportResult } from "./okf/types.js";
@@ -183,6 +184,7 @@ export interface LoredeskClient {
   };
   tasks: {
     list(query?: ListTasksQuery): Promise<ListTasksOutput>;
+    get(id: string): Promise<TaskListItem>;
     create(body: TaskCreateInput): Promise<TaskCreateResult>;
     claim(body?: TaskClaimInput): Promise<TaskClaimResult>;
     update(
@@ -566,15 +568,20 @@ export function createLoredeskClient(options: LoredeskClientOptions): LoredeskCl
           q: query.q,
           overdue: query.overdue,
           has_due_date: query.has_due_date,
+          has_proposal: query.has_proposal,
           due_before: query.due_before,
           due_after: query.due_after,
           kind: query.kind,
           parent: query.parent,
           blocks: query.blocks,
           limit: query.limit,
+          offset: query.offset,
+          cursor: query.cursor,
         });
         return requestJson<ListTasksOutput>("GET", `/api/v1/tasks${qs}`);
       },
+
+      get: (id) => requestJson<TaskListItem>("GET", `/api/v1/tasks/${encodeConceptPath(id)}`),
 
       create: (body) => requestJson<TaskCreateResult>("POST", "/api/v1/tasks", { body }),
 

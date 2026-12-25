@@ -38,6 +38,7 @@ import {
   TaskCompleteHumanOutputSchema,
   TaskCreateOutputSchema,
   TaskDismissClosureOutputSchema,
+  TaskListItemSchema,
   TaskProposalResponseSchema,
   TaskProposeDoneOutputSchema,
   TaskUpdateOutputSchema,
@@ -3122,5 +3123,91 @@ describe("REST API contract tests", () => {
       JSON.parse(mcpOrientRpc.result?.content?.[0]?.text ?? "{}"),
     );
     expect(orientPayload.actor).toBe("agent:local");
+  });
+
+  it("supports paginated GET /api/v1/tasks (limit, offset, cursor, total, has_more, next_cursor) and GET /api/v1/tasks/{id} (Issue #215)", async () => {
+    const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+    const desk = createDesk({ storage: await openDatabase({ path: ":memory:", clock }), clock });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:local", {
+      slug: "paginate-rest",
+      title: "Paginate REST",
+      goal: "Verify task pagination",
+    });
+    const createdIds: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      const created = await desk.tasks.taskCreate("agent:bot", {
+        title: `Task ${i}`,
+        body: `Body ${i}`,
+        project: "projects/paginate-rest",
+        sort_order: i,
+      });
+      createdIds.push(created.id);
+    }
+
+    const app = createApp({ desk });
+
+    // Page 1 via limit=3
+    const p1Res = await req(app, "GET", "/api/v1/tasks?project=projects/paginate-rest&limit=3");
+    expect(p1Res.status).toBe(200);
+    const p1 = ListTasksOutputSchema.parse(await p1Res.json());
+    expect(p1.total).toBe(7);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBeDefined();
+    expect(p1.tasks.map((t) => t.id)).toEqual(createdIds.slice(0, 3));
+
+    // Page 2 via cursor
+    const p1Cursor = p1.next_cursor;
+    expect(p1Cursor).toBeDefined();
+    if (!p1Cursor) throw new Error("expected next_cursor on page 1");
+    const p2Res = await req(
+      app,
+      "GET",
+      `/api/v1/tasks?project=projects/paginate-rest&limit=3&cursor=${encodeURIComponent(p1Cursor)}`,
+    );
+    expect(p2Res.status).toBe(200);
+    const p2 = ListTasksOutputSchema.parse(await p2Res.json());
+    expect(p2.total).toBe(7);
+    expect(p2.has_more).toBe(true);
+    expect(p2.tasks.map((t) => t.id)).toEqual(createdIds.slice(3, 6));
+
+    // Page 3 via offset
+    const p3Res = await req(
+      app,
+      "GET",
+      "/api/v1/tasks?project=projects/paginate-rest&limit=3&offset=6",
+    );
+    expect(p3Res.status).toBe(200);
+    const p3 = ListTasksOutputSchema.parse(await p3Res.json());
+    expect(p3.total).toBe(7);
+    expect(p3.has_more).toBe(false);
+    expect(p3.next_cursor).toBeUndefined();
+    expect(p3.tasks.map((t) => t.id)).toEqual(createdIds.slice(6, 7));
+
+    // Malformed cursor -> 400 INVALID_INPUT
+    const badCursorRes = await req(app, "GET", "/api/v1/tasks?cursor=bogus");
+    expect(badCursorRes.status).toBe(400);
+    expect(ErrorEnvelopeSchema.parse(await badCursorRes.json()).error.code).toBe("INVALID_INPUT");
+
+    // GET /api/v1/tasks/{id} (full id and bare short id)
+    const targetId = createdIds[5];
+    expect(targetId).toBeDefined();
+    if (!targetId) throw new Error("expected 6th task id");
+    const singleRes = await req(app, "GET", `/api/v1/tasks/${targetId}`);
+    expect(singleRes.status).toBe(200);
+    const single = TaskListItemSchema.parse(await singleRes.json());
+    expect(single.id).toBe(targetId);
+    expect(single.title).toBe("Task 5");
+
+    const bareId = targetId.slice("tasks/".length);
+    const bareRes = await req(app, "GET", `/api/v1/tasks/${bareId}`);
+    expect(bareRes.status).toBe(200);
+    expect(TaskListItemSchema.parse(await bareRes.json()).id).toBe(targetId);
+
+    // Missing task -> 404 NOT_FOUND
+    const missingRes = await req(app, "GET", "/api/v1/tasks/tasks/t-aaaaaa");
+    expect(missingRes.status).toBe(404);
+    expect(ErrorEnvelopeSchema.parse(await missingRes.json()).error.code).toBe("NOT_FOUND");
   });
 });

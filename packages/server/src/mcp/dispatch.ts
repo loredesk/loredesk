@@ -70,8 +70,7 @@ export async function callPublicReadTool(
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
-      const tasks = await desk.publicRead.listTasks(stripUndefined(input));
-      return { tasks };
+      return desk.publicRead.listTasksPage(stripUndefined(input));
     }
     case "agent_coordination": {
       const input = TOOL_CONTRACTS.agent_coordination.input.parse(args);
@@ -244,8 +243,7 @@ export async function callTool(
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
-      const tasks = await desk.tasks.listTasks(stripUndefined(input), { acl });
-      return { tasks };
+      return desk.tasks.listTasksPage(stripUndefined(input), { acl });
     }
     case "task_create": {
       const input = TOOL_CONTRACTS.task_create.input.parse(args);

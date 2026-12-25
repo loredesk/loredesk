@@ -21,7 +21,12 @@ import {
   type TaskRow,
 } from "../concepts/structured.js";
 import type { Concept, ConceptState } from "../concepts/types.js";
-import type { ListTasksQuery, ProjectRoadmapInput, TaskListItem } from "../contracts/rest.js";
+import type {
+  ListTasksOutput,
+  ListTasksQuery,
+  ProjectRoadmapInput,
+  TaskListItem,
+} from "../contracts/rest.js";
 import { assertNoDueInTaskUpdate } from "../contracts/tools.js";
 import { LoredeskError } from "../errors.js";
 import {
@@ -108,6 +113,47 @@ export const DEFAULT_LEASE_SECONDS = 900;
 export const MAX_LEASE_SECONDS = 7200;
 /** task_claim returns at most this many linked concepts as context. */
 export const MAX_CLAIM_CONTEXT = 10;
+
+const TASK_LIST_CURSOR_RE = /^o:(?:0|[1-9]\d*)$/;
+
+/** Encodes a zero-based offset into an opaque pagination cursor for `task_list`. */
+export function encodeTaskListCursor(offset: number): string {
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new LoredeskError("INVALID_INPUT", "Invalid task_list pagination offset", { offset });
+  }
+  return `o:${offset}`;
+}
+
+/** Decodes an opaque `task_list` pagination cursor back to a non-negative integer offset. */
+export function decodeTaskListCursor(cursor: string): number {
+  if (!TASK_LIST_CURSOR_RE.test(cursor)) {
+    throw new LoredeskError("INVALID_INPUT", "Invalid task_list cursor", { cursor });
+  }
+  const offset = Number.parseInt(cursor.slice(2), 10);
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new LoredeskError("INVALID_INPUT", "Invalid task_list cursor", { cursor });
+  }
+  return offset;
+}
+
+/** Resolves the starting zero-based offset from `cursor` (precedence) or `offset`. */
+export function resolveTaskListOffset(query: {
+  cursor?: string | undefined;
+  offset?: number | undefined;
+}): number {
+  if (query.cursor !== undefined) {
+    return decodeTaskListCursor(query.cursor);
+  }
+  if (query.offset !== undefined) {
+    if (!Number.isSafeInteger(query.offset) || query.offset < 0) {
+      throw new LoredeskError("INVALID_INPUT", "Invalid task_list offset", {
+        offset: query.offset,
+      });
+    }
+    return query.offset;
+  }
+  return 0;
+}
 
 export interface TaskClaimResult {
   task: Concept & { task: TaskFields };
@@ -1974,7 +2020,20 @@ export class TaskService {
     query: ListTasksQuery = {},
     options: { acl?: AclView | null } = {},
   ): Promise<TaskListItem[]> {
+    return (await this.listTasksPage(query, options)).tasks;
+  }
+
+  /**
+   * Lists a single paginated page of tasks with accurate filtered `total`, `has_more`,
+   * and opaque `next_cursor`, finalising any expired leases first.
+   */
+  async listTasksPage(
+    query: ListTasksQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
+    const startOffset = resolveTaskListOffset(query);
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
     await expireExpiredLeases(this.#changes);
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
     return this.#changes.readOnly(async (db, now) => {
@@ -1985,7 +2044,7 @@ export class TaskService {
           (query.parent !== undefined && !visibility.canReadId(query.parent)) ||
           (query.blocks !== undefined && !visibility.canReadId(query.blocks)))
       ) {
-        return [];
+        return { tasks: [], total: 0, has_more: false };
       }
 
       const [timeZone, bodyRedactor, allRows] = await Promise.all([
@@ -2090,7 +2149,6 @@ export class TaskService {
         }
       }
 
-      const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
       const matched: Array<{
         entry: (typeof visibleEntries)[number];
         schedule: ReturnType<typeof computeDerivedSchedule>;
@@ -2142,12 +2200,18 @@ export class TaskService {
         );
         if (!matches) continue;
         matched.push({ entry, schedule });
-        if (matched.length >= limit) break;
       }
 
-      if (matched.length === 0) return [];
+      const total = matched.length;
+      const page = matched.slice(startOffset, startOffset + limit);
+      const has_more = startOffset + page.length < total;
+      const next_cursor = has_more ? encodeTaskListCursor(startOffset + page.length) : undefined;
 
-      const ids = matched.map((m) => m.entry.id);
+      if (page.length === 0) {
+        return { tasks: [], total, has_more: false };
+      }
+
+      const ids = page.map((m) => m.entry.id);
       const placeholders = ids.map(() => "?").join(", ");
       const [depRows, commentRows] = await Promise.all([
         db.all<{ task_id: string; depends_on: string }>(
@@ -2191,7 +2255,7 @@ export class TaskService {
       }
       const commentByTask = new Map(commentRows.map((c) => [c.concept_id, c]));
 
-      return matched.map(({ entry, schedule }) => {
+      const tasks = page.map(({ entry, schedule }) => {
         const { row, live, effectiveState } = entry;
         const item: TaskListItem = {
           id: entry.id,
@@ -2253,6 +2317,216 @@ export class TaskService {
         }
         return item;
       });
+
+      return {
+        tasks,
+        total,
+        has_more,
+        ...(next_cursor !== undefined ? { next_cursor } : {}),
+      };
+    });
+  }
+
+  /**
+   * Reads a single hydrated `TaskListItem` by concept id (or bare `t-xxxxxx`),
+   * applying ACL read checks, redaction, derived schedule, children rollup,
+   * dependencies, latest comment, and pending closure proposal.
+   */
+  async getTaskItem(rawId: string, options: { acl?: AclView | null } = {}): Promise<TaskListItem> {
+    const id = normalizeTaskId(rawId);
+    await expireExpiredLeases(this.#changes);
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    return this.#changes.readOnly(async (db, now) => {
+      if (acl && !acl.canRead(id)) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+      const row = await db.get<
+        TaskRow & {
+          title: string | null;
+          body: string;
+          tags: string;
+          updated_at: string;
+          snapshot: string | null;
+        }
+      >(
+        `SELECT t.*, c.title, c.body, c.tags, c.updated_at, r.snapshot
+         FROM tasks t
+         JOIN concepts c ON c.id = t.concept_id
+         LEFT JOIN concept_revisions r ON r.concept_id = t.concept_id AND r.version = c.version
+         WHERE t.concept_id = ?`,
+        [id],
+      );
+      if (!row || (acl && !canReadTask(acl, row.concept_id, row.project_id))) {
+        throw new LoredeskError("NOT_FOUND", `Task ${id} does not exist`, { id });
+      }
+
+      const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
+      const [timeZone, bodyRedactor, depRows, commentRow, hierarchyRows] = await Promise.all([
+        loadDeskTimezone(db),
+        acl ? loadCurrentAclBodyRedactor(db, acl, visibility) : Promise.resolve(undefined),
+        db.all<{ depends_on: string }>(
+          "SELECT depends_on FROM task_deps WHERE task_id = ? ORDER BY depends_on",
+          [id],
+        ),
+        db.get<{
+          seq: number | string;
+          actor: string | null;
+          at: string;
+          payload: string | Record<string, unknown>;
+          comment_count: number | string;
+        }>(
+          `SELECT seq, actor, at, payload, comment_count
+           FROM (
+             SELECT
+               seq,
+               actor,
+               at,
+               payload,
+               COUNT(*) OVER () AS comment_count,
+               ROW_NUMBER() OVER (ORDER BY seq DESC) AS rn
+             FROM events
+             WHERE kind = 'task.commented' AND concept_id = ?
+           ) ranked
+           WHERE rn = 1`,
+          [id],
+        ),
+        db.all<{
+          concept_id: string;
+          parent_id: string | null;
+          project_id: string | null;
+          state: TaskStateName;
+          lease_until: string | null;
+          start_date: string | null;
+          due_at: string | null;
+        }>(
+          "SELECT concept_id, parent_id, project_id, state, lease_until, start_date, due_at FROM tasks WHERE parent_id IS NOT NULL",
+        ),
+      ]);
+
+      const today = todayCalendarDate(now, timeZone);
+      const live = leaseLive(row, now);
+      const effectiveState: TaskStateName = row.state === "claimed" && !live ? "open" : row.state;
+      const isReadOnlyTask =
+        bodyRedactor !== undefined &&
+        effectiveTaskAccess(acl, row.concept_id, row.project_id) === "read";
+      const rawTags = JSON.parse(row.tags) as string[];
+      const tags = isReadOnlyTask ? rawTags.map((tag) => bodyRedactor.redactText(tag)) : rawTags;
+      const title =
+        row.title !== null
+          ? isReadOnlyTask
+            ? bodyRedactor.redactText(row.title)
+            : row.title
+          : undefined;
+      const body = isReadOnlyTask ? bodyRedactor.redactBody(row.body, row.concept_id) : row.body;
+      const rawProposal = extractProposedClosureFromSnapshot(row.snapshot);
+      const proposedClosure: ProposedClosure | undefined =
+        rawProposal !== undefined && isReadOnlyTask
+          ? {
+              result: bodyRedactor.redactText(rawProposal.result),
+              ...(rawProposal.comment !== undefined
+                ? { comment: bodyRedactor.redactText(rawProposal.comment) }
+                : {}),
+              proposed_by: rawProposal.proposed_by,
+              proposed_at: rawProposal.proposed_at,
+            }
+          : rawProposal;
+      const startDate = row.start_date ?? undefined;
+      const dueDate = row.due_at !== null ? extractCalendarDate(row.due_at) : undefined;
+
+      const childrenByParent = new Map<
+        string,
+        Array<{ id: string; start_date?: string; due_date?: string }>
+      >();
+      const directChildStates: TaskStateName[] = [];
+      for (const h of hierarchyRows) {
+        if (h.parent_id === null) continue;
+        if (acl && !canReadTask(acl, h.concept_id, h.project_id)) continue;
+        const childLive = h.state === "claimed" && h.lease_until !== null && h.lease_until > now;
+        const childState: TaskStateName = h.state === "claimed" && !childLive ? "open" : h.state;
+        if (h.parent_id === id) {
+          directChildStates.push(childState);
+        }
+        let kids = childrenByParent.get(h.parent_id);
+        if (!kids) {
+          kids = [];
+          childrenByParent.set(h.parent_id, kids);
+        }
+        const childStart = h.start_date ?? undefined;
+        const childDue = h.due_at !== null ? extractCalendarDate(h.due_at) : undefined;
+        kids.push({
+          id: h.concept_id,
+          ...(childStart !== undefined ? { start_date: childStart } : {}),
+          ...(childDue !== undefined ? { due_date: childDue } : {}),
+        });
+      }
+
+      const descendantDates = collectDescendantScheduleDates(id, childrenByParent);
+      const schedule = computeDerivedSchedule({
+        ...(startDate !== undefined ? { start_date: startDate } : {}),
+        ...(dueDate !== undefined ? { due_date: dueDate } : {}),
+        state: effectiveState,
+        today,
+        descendantDates,
+      });
+
+      const dependsOn = depRows
+        .map((d) => d.depends_on)
+        .filter((depId) => !visibility || visibility.canReadId(depId));
+
+      const item: TaskListItem = {
+        id: row.concept_id,
+        body,
+        state: effectiveState,
+        kind: row.kind,
+        created_by: row.created_by,
+        depends_on: dependsOn,
+        priority: row.priority,
+        sort_order: row.sort_order ?? null,
+        tags,
+        schedule,
+        ready: row.ready === 1,
+        updated_at: row.updated_at,
+      };
+      if (title !== undefined) item.title = title;
+      if (row.assignee !== null) item.assignee = row.assignee;
+      if (row.project_id !== null && (!visibility || visibility.canReadId(row.project_id))) {
+        item.project = row.project_id;
+      }
+      if (row.parent_id !== null && (!visibility || visibility.canReadId(row.parent_id))) {
+        item.parent = row.parent_id;
+      }
+      if (row.blocks !== null && (!visibility || visibility.canReadId(row.blocks))) {
+        item.blocks = row.blocks;
+      }
+      if (startDate !== undefined) item.start_date = startDate;
+      if (row.due_at !== null) item.due = row.due_at;
+      if (dueDate !== undefined) item.due_date = dueDate;
+      if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
+      if (live && row.lease_until !== null) item.lease_until = row.lease_until;
+      if (row.result !== null) item.result = row.result;
+      if (proposedClosure !== undefined) item.proposed_closure = proposedClosure;
+      if (directChildStates.length > 0) {
+        const rollup = computeTaskRollup(directChildStates);
+        if (rollup) item.children = rollup;
+      }
+      if (commentRow !== undefined) {
+        const count = Number(commentRow.comment_count);
+        if (Number.isFinite(count) && count > 0) {
+          item.comment_count = count;
+        }
+        const payload = parseEventPayload(commentRow.payload);
+        const rawComment = payload.comment;
+        if (typeof rawComment === "string") {
+          const comment = isReadOnlyTask ? bodyRedactor.redactText(rawComment) : rawComment;
+          item.latest_comment = {
+            seq: Number(commentRow.seq),
+            actor: commentRow.actor ?? "system",
+            comment,
+            at: commentRow.at,
+          };
+        }
+      }
+      return item;
     });
   }
 

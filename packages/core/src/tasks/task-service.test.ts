@@ -2,13 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createAclView } from "../acl/index.js";
 import { createDesk } from "../desk.js";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
+import { importFiles } from "../okf/import.js";
 import { parseTaskNamespace } from "../okf/namespaces.js";
 import type { ImportWarning } from "../okf/types.js";
 import { jsonExtractText } from "../storage/dialect.js";
 import { createTestDesk, errorCode, type TestDesk } from "../testing.js";
 import { InboxService } from "./inbox-service.js";
 import { ProjectService } from "./project-service.js";
-import { TaskService } from "./task-service.js";
+import { decodeTaskListCursor, encodeTaskListCursor, TaskService } from "./task-service.js";
 import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "./types.js";
 
 const AGENT = "agent:sales";
@@ -3329,6 +3330,210 @@ describe("task closure proposals & human completion (Issue #184)", () => {
           ),
         ),
       ).toBe("FORBIDDEN");
+    });
+  });
+
+  describe("pagination (listTasksPage) and single-task hydration (getTaskItem) (Issue #215)", () => {
+    it("paginates >500 tasks deterministically with accurate total, cursor, offset, filters, and ACL", async () => {
+      await projects.projectCreate(HUMAN, { slug: "alpha", title: "Alpha", goal: "Alpha goal" });
+      await projects.projectCreate(HUMAN, { slug: "beta", title: "Beta", goal: "Beta goal" });
+
+      // Seed 520 tasks atomically across two projects, assignees, and states
+      const TOTAL = 520;
+      const files = Array.from({ length: TOTAL }, (_, idx) => {
+        const num = String(idx).padStart(4, "0");
+        const project = idx % 2 === 0 ? "projects/alpha" : "projects/beta";
+        const assignee = idx % 3 === 0 ? HUMAN : AGENT;
+        const state = idx % 5 === 0 ? "done" : "open";
+        const priority = idx % 4;
+        const resultLine = state === "done" ? "\n  result: Completed" : "";
+        return {
+          path: `tasks/pg-${num}.md`,
+          content: `---\ntype: Task\ntitle: "Task ${num}"\ntask:\n  kind: task\n  state: ${state}\n  created_by: ${AGENT}\n  assignee: ${assignee}\n  project: ${project}\n  priority: ${priority}\n  sort_order: ${idx}${resultLine}\n---\n\nBody for task ${num}.\n`,
+        };
+      });
+      const imp = await importFiles(desk.changes, AGENT, files);
+      expect(imp.created).toBe(TOTAL);
+
+      // Default page size (100) returns first 100 of 520 with has_more and next_cursor
+      const p1 = await tasks.listTasksPage({});
+      expect(p1.tasks).toHaveLength(100);
+      expect(p1.total).toBe(TOTAL);
+      expect(p1.has_more).toBe(true);
+      expect(p1.next_cursor).toBe(encodeTaskListCursor(100));
+      expect(p1.tasks[0]?.id).toBe("tasks/pg-0000");
+      expect(p1.tasks[99]?.id).toBe("tasks/pg-0099");
+
+      // Traverse all pages via cursor with zero duplicates and zero missing items
+      const seenIds: string[] = [];
+      let cursor: string | undefined;
+      let pageCount = 0;
+      while (true) {
+        const page = await tasks.listTasksPage({ limit: 100, ...(cursor ? { cursor } : {}) });
+        pageCount += 1;
+        expect(page.total).toBe(TOTAL);
+        for (const item of page.tasks) {
+          seenIds.push(item.id);
+        }
+        if (!page.has_more) {
+          expect(page.next_cursor).toBeUndefined();
+          break;
+        }
+        expect(page.next_cursor).toBeDefined();
+        cursor = page.next_cursor;
+      }
+      expect(pageCount).toBe(6);
+      expect(seenIds).toHaveLength(TOTAL);
+      expect(new Set(seenIds).size).toBe(TOTAL);
+      expect(seenIds[0]).toBe("tasks/pg-0000");
+      expect(seenIds[TOTAL - 1]).toBe("tasks/pg-0519");
+
+      // Offset pagination + cursor precedence over offset
+      const byOffset = await tasks.listTasksPage({ offset: 500, limit: 50 });
+      expect(byOffset.total).toBe(TOTAL);
+      expect(byOffset.tasks).toHaveLength(20);
+      expect(byOffset.has_more).toBe(false);
+      expect(byOffset.next_cursor).toBeUndefined();
+      expect(byOffset.tasks[0]?.id).toBe("tasks/pg-0500");
+
+      const cursorWins = await tasks.listTasksPage({
+        offset: 500,
+        cursor: encodeTaskListCursor(10),
+        limit: 5,
+      });
+      expect(cursorWins.tasks.map((t) => t.id)).toEqual([
+        "tasks/pg-0010",
+        "tasks/pg-0011",
+        "tasks/pg-0012",
+        "tasks/pg-0013",
+        "tasks/pg-0014",
+      ]);
+
+      // Offset past end returns empty page with exact total and has_more: false
+      const pastEnd = await tasks.listTasksPage({ offset: 999, limit: 50 });
+      expect(pastEnd).toEqual({ tasks: [], total: TOTAL, has_more: false });
+
+      // Combined filters compute exact filtered total and paginate accurately
+      // idx % 2 === 0 (alpha) && idx % 3 === 0 (HUMAN) && idx % 5 !== 0 (open)
+      const expectedFiltered = Array.from({ length: TOTAL }, (_, idx) => idx).filter(
+        (idx) => idx % 2 === 0 && idx % 3 === 0 && idx % 5 !== 0,
+      );
+      const filt1 = await tasks.listTasksPage({
+        project: "projects/alpha",
+        assignee: HUMAN,
+        state: "open",
+        limit: 25,
+      });
+      expect(filt1.total).toBe(expectedFiltered.length);
+      expect(filt1.tasks).toHaveLength(25);
+      expect(filt1.has_more).toBe(true);
+      const filt2 = await tasks.listTasksPage({
+        project: "projects/alpha",
+        assignee: HUMAN,
+        state: "open",
+        limit: 100,
+        cursor: filt1.next_cursor,
+      });
+      expect(filt2.total).toBe(expectedFiltered.length);
+      expect(filt2.tasks).toHaveLength(expectedFiltered.length - 25);
+      expect(filt2.has_more).toBe(false);
+      expect([...filt1.tasks, ...filt2.tasks].map((t) => t.id)).toEqual(
+        expectedFiltered.map((idx) => `tasks/pg-${String(idx).padStart(4, "0")}`),
+      );
+
+      // Invalid cursors are rejected with INVALID_INPUT
+      for (const badCursor of [
+        "",
+        "bad",
+        "o:",
+        "o:-1",
+        "o:1.5",
+        "o:01",
+        "o:999999999999999999999",
+      ]) {
+        expect(() => decodeTaskListCursor(badCursor)).toThrow();
+        expect(await errorCode(() => tasks.listTasksPage({ cursor: badCursor }))).toBe(
+          "INVALID_INPUT",
+        );
+      }
+
+      // ACL-filtered total only counts readable tasks (hide projects/beta -> 260 visible)
+      const alphaOnlyAcl = createAclView(OTHER, [
+        { actor: OTHER, prefix: "", access: "read" },
+        { actor: OTHER, prefix: "projects/beta", access: "none" },
+      ]);
+      const aclPage = await tasks.listTasksPage({ limit: 50 }, { acl: alphaOnlyAcl });
+      expect(aclPage.total).toBe(260);
+      expect(aclPage.tasks).toHaveLength(50);
+      expect(aclPage.has_more).toBe(true);
+      expect(aclPage.tasks.every((t) => t.project === "projects/alpha")).toBe(true);
+    });
+
+    it("getTaskItem returns hydrated task item with deps/children/comments/proposal and enforces ACL and NOT_FOUND", async () => {
+      await projects.projectCreate(HUMAN, {
+        slug: "secret-proj",
+        title: "Secret Project",
+        goal: "Hidden",
+        kinds: ["epic", "task"],
+      });
+      const dep = await tasks.taskCreate(AGENT, {
+        title: "Dep task",
+        body: "Must finish first",
+        project: "projects/secret-proj",
+      });
+      const epic = await tasks.taskCreate(AGENT, {
+        title: "Parent epic",
+        body: "Epic body",
+        project: "projects/secret-proj",
+        kind: "epic",
+      });
+      const child = await tasks.taskCreate(AGENT, {
+        title: "Child task",
+        body: "Child body",
+        project: "projects/secret-proj",
+        kind: "task",
+        parent: epic.id,
+        depends_on: [dep.id],
+        assignee: HUMAN,
+      });
+      await tasks.taskUpdate(AGENT, { id: child.id, comment: "First note" });
+      await tasks.taskUpdate(AGENT, { id: child.id, comment: "Latest note" });
+      await tasks.taskProposeDone(AGENT, { id: child.id, result: "Ready to close" });
+
+      // Full id lookup
+      const item = await tasks.getTaskItem(child.id);
+      expect(item.id).toBe(child.id);
+      expect(item.title).toBe("Child task");
+      expect(item.depends_on).toEqual([dep.id]);
+      expect(item.parent).toBe(epic.id);
+      expect(item.comment_count).toBe(2);
+      expect(item.latest_comment?.comment).toBe("Latest note");
+      expect(item.proposed_closure?.result).toBe("Ready to close");
+
+      // Bare t-xxxxxx lookup
+      const shortId = child.id.slice("tasks/".length);
+      const byShort = await tasks.getTaskItem(shortId);
+      expect(byShort.id).toBe(child.id);
+
+      // Parent rollup populated on getTaskItem
+      const epicItem = await tasks.getTaskItem(epic.id);
+      expect(epicItem.children).toEqual({
+        total: 1,
+        by_state: { open: 1, claimed: 0, blocked: 0, done: 0, cancelled: 0 },
+        percent_done: 0,
+      });
+
+      // Missing task -> NOT_FOUND
+      expect(await errorCode(() => tasks.getTaskItem("tasks/t-aaaaaa"))).toBe("NOT_FOUND");
+
+      // ACL-denied project -> NOT_FOUND
+      const denySecretAcl = createAclView(OTHER, [
+        { actor: OTHER, prefix: "", access: "read" },
+        { actor: OTHER, prefix: "projects/secret-proj", access: "none" },
+      ]);
+      expect(await errorCode(() => tasks.getTaskItem(child.id, { acl: denySecretAcl }))).toBe(
+        "NOT_FOUND",
+      );
     });
   });
 });

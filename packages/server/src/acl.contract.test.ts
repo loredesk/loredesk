@@ -1488,7 +1488,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       await req(app, "GET", "/api/v1/tasks?parent=tasks%2Ft-aaaaaa", { token: tok })
     ).json();
     expect(byHiddenParent).toEqual(byGhostParent);
-    expect(byHiddenParent).toEqual({ tasks: [] });
+    expect(byHiddenParent).toEqual({ tasks: [], total: 0, has_more: false });
 
     const byHiddenBlocks = await (
       await req(app, "GET", `/api/v1/tasks?blocks=${encodeURIComponent(hiddenBlocker.id)}`, {
@@ -1499,7 +1499,7 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
       await req(app, "GET", "/api/v1/tasks?blocks=tasks%2Ft-aaaaaa", { token: tok })
     ).json();
     expect(byHiddenBlocks).toEqual(byGhostBlocks);
-    expect(byHiddenBlocks).toEqual({ tasks: [] });
+    expect(byHiddenBlocks).toEqual({ tasks: [], total: 0, has_more: false });
 
     // Deleted hidden-project task still behaves identically to nonexistent in history, diff, events, changes
     const delHist = await req(app, "GET", `/api/v1/concepts/${deletedSecretTask.id}/history`, {

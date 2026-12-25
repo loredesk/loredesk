@@ -567,9 +567,30 @@ describe("public-read auth mode contract tests", () => {
     expect(actorsBody.actors).toContainEqual({ id: "agent:writer", name: "Writer Bot" });
     expect(JSON.stringify(actorsBody)).not.toContain(writerToken);
 
-    // projects & tasks readable
+    // projects & tasks readable (including paginated GET /api/v1/tasks and single GET /api/v1/tasks/{id})
     expect((await app.request("/api/v1/projects")).status).toBe(200);
-    expect((await app.request("/api/v1/tasks")).status).toBe(200);
+    const anonTasksRes = await app.request("/api/v1/tasks?limit=1");
+    expect(anonTasksRes.status).toBe(200);
+    const anonTasksBody = (await anonTasksRes.json()) as {
+      tasks: Record<string, unknown>[];
+      total: number;
+      has_more: boolean;
+      next_cursor?: string;
+    };
+    expect(anonTasksBody.total).toBe(1);
+    expect(anonTasksBody.has_more).toBe(false);
+    expect(anonTasksBody.next_cursor).toBeUndefined();
+    expect(anonTasksBody.tasks).toHaveLength(1);
+    expect((await app.request("/api/v1/tasks?cursor=invalid")).status).toBe(400);
+
+    const anonTaskSingleRes = await app.request(`/api/v1/tasks/${taskId}`);
+    expect(anonTaskSingleRes.status).toBe(200);
+    const anonTaskSingle = (await anonTaskSingleRes.json()) as Record<string, unknown>;
+    expect(anonTaskSingle.id).toBe(taskId);
+    expect("proposed_closure" in anonTaskSingle).toBe(false);
+    expect("latest_comment" in anonTaskSingle).toBe(false);
+    expect("comment_count" in anonTaskSingle).toBe(false);
+    expect((await app.request("/api/v1/tasks/tasks/t-aaaaaa")).status).toBe(404);
     expect((await app.request("/api/v1/agents/coordination")).status).toBe(200);
 
     // 6. Authenticated Bearer token keeps full access (writes + drafts + full actors + inbox + scratch)
@@ -1608,7 +1629,9 @@ describe("public-read auth mode contract tests", () => {
       },
       { route: "tasks", path: "/api/v1/tasks", expectedStatus: 200 },
       { route: "tasks", path: "/api/v1/tasks?assignee=human:owner", expectedStatus: 200 },
-      { route: "tasks/{id}", path: `/api/v1/tasks/${draftRefTaskId}`, expectedStatus: 404 },
+      { route: "tasks", path: "/api/v1/tasks?limit=1&offset=0", expectedStatus: 200 },
+      { route: "tasks/{id}", path: `/api/v1/tasks/${draftRefTaskId}`, expectedStatus: 200 },
+      { route: "tasks/{id}", path: "/api/v1/tasks/tasks/t-aaaaaa", expectedStatus: 404 },
       { route: "agents/coordination", path: "/api/v1/agents/coordination", expectedStatus: 200 },
       {
         route: "agents/coordination",

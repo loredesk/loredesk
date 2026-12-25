@@ -99,6 +99,8 @@ import {
   TaskDismissClosureOutputSchema,
   type TaskHandoffOutput,
   TaskHandoffOutputSchema,
+  type TaskListItem,
+  TaskListItemSchema,
   type TaskProposalResponse,
   TaskProposalResponseSchema,
   type TaskProposeDoneOutput,
@@ -170,6 +172,7 @@ export type {
   TaskDerivedSchedule,
   TaskDismissClosureOutput,
   TaskHandoffOutput,
+  TaskListItem,
   TaskProposalResponse,
   TaskProposeDoneOutput,
   TaskReorderInput,
@@ -674,8 +677,14 @@ export class LoredeskClient {
     if (query.parent !== undefined) params.set("parent", query.parent);
     if (query.blocks !== undefined) params.set("blocks", query.blocks);
     if (query.limit !== undefined) params.set("limit", String(query.limit));
+    if (query.offset !== undefined) params.set("offset", String(query.offset));
+    if (query.cursor !== undefined) params.set("cursor", query.cursor);
     const qs = params.toString();
     return this.#json("GET", `/api/v1/tasks${qs ? `?${qs}` : ""}`, ListTasksOutputSchema);
+  }
+
+  getTask(id: string): Promise<TaskListItem> {
+    return this.#json("GET", `/api/v1/tasks/${encodeConceptPath(id)}`, TaskListItemSchema);
   }
 
   listEvents(query: ListEventsQuery = {}): Promise<ListEventsOutput> {

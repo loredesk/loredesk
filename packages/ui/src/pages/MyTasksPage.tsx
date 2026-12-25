@@ -14,7 +14,7 @@ import { useIsMobile } from "../components/MobileNavContext.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
 import { deriveUnifiedAgentStatuses, type UnifiedAgentStatus } from "../lib/agent-status.js";
-import { type ApiClient, formatApiError } from "../lib/api.js";
+import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import {
   formatClockTime,
   formatDueDate,
@@ -105,6 +105,69 @@ interface ConfirmToastState {
 const UNDO_COMMIT_DELAY_MS = 4000;
 const CONFIRM_TOAST_MS = 4000;
 const PREFETCH_INBOX_LIMIT = 6;
+const DEFAULT_TASKS_PAGE_SIZE = 100;
+
+type DirectTaskStatus = "idle" | "loading" | "found" | "not_found" | "error";
+
+function mergeTasksById(
+  existing: readonly TaskListItem[],
+  incoming: readonly TaskListItem[],
+): TaskListItem[] {
+  const seen = new Set<string>();
+  const out: TaskListItem[] = [];
+  for (const task of existing) {
+    if (!seen.has(task.id)) {
+      seen.add(task.id);
+      out.push(task);
+    }
+  }
+  for (const task of incoming) {
+    if (!seen.has(task.id)) {
+      seen.add(task.id);
+      out.push(task);
+    }
+  }
+  return out;
+}
+
+async function fetchTasksUpTo(
+  api: ApiClient,
+  targetCount: number,
+): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }> {
+  const merged: TaskListItem[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let total = 0;
+  let hasMore = false;
+  let nextCursor: string | undefined;
+
+  while (merged.length < targetCount) {
+    const remaining = targetCount - merged.length;
+    const pageLimit = Math.min(500, Math.max(DEFAULT_TASKS_PAGE_SIZE, remaining));
+    const res = await api.listTasks({
+      limit: pageLimit,
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    total = res.total;
+    hasMore = res.has_more;
+    nextCursor = res.next_cursor;
+    for (const task of res.tasks) {
+      if (!seen.has(task.id)) {
+        seen.add(task.id);
+        merged.push(task);
+      }
+    }
+    if (!res.has_more || !res.next_cursor || res.tasks.length === 0) break;
+    cursor = res.next_cursor;
+  }
+
+  return {
+    tasks: merged,
+    total,
+    has_more: hasMore,
+    ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
+  };
+}
 
 function isActiveTask(t: TaskListItem): boolean {
   return t.state === "open" || t.state === "claimed" || t.state === "blocked";
@@ -218,6 +281,20 @@ export function MyTasksPage({
   const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
   const [unfilteredTasks, setAllTasks] = useState<TaskListItem[]>([]);
+  const unfilteredTasksCountRef = useRef(0);
+  unfilteredTasksCountRef.current = unfilteredTasks.length;
+  const [tasksTotal, setTasksTotal] = useState<number | null>(null);
+  const [tasksHasMore, setTasksHasMore] = useState(false);
+  const [tasksNextCursor, setTasksNextCursor] = useState<string | undefined>(undefined);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const loadingMoreRef = useRef(false);
+
+  const [directTask, setDirectTask] = useState<TaskListItem | null>(null);
+  const [directTaskStatus, setDirectTaskStatus] = useState<DirectTaskStatus>("idle");
+  const [directTaskError, setDirectTaskError] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | undefined>(selectedId);
+  selectedIdRef.current = selectedId;
+
   const [projectFilter, setProjectFilter] = useState<ProjectFilter>(() =>
     typeof window !== "undefined" ? parseProjectFilter(window.location.search) : null,
   );
@@ -342,8 +419,8 @@ export function MyTasksPage({
   }, [baseProjectFilterOptions, projectFilter, projects]);
 
   const totalUnfilteredTasks = useMemo(
-    () => countProjectFilterTotal(unfilteredTasks),
-    [unfilteredTasks],
+    () => tasksTotal ?? countProjectFilterTotal(unfilteredTasks),
+    [tasksTotal, unfilteredTasks],
   );
 
   const showProjectFilter =
@@ -362,14 +439,49 @@ export function MyTasksPage({
       setError(null);
       setLoadError(null);
       try {
+        const targetCount = opts?.silent
+          ? Math.max(DEFAULT_TASKS_PAGE_SIZE, unfilteredTasksCountRef.current)
+          : DEFAULT_TASKS_PAGE_SIZE;
         const [tasksRes, actorsRes, projectsRes] = await Promise.all([
-          api.listTasks({ limit: 500 }),
+          targetCount === DEFAULT_TASKS_PAGE_SIZE
+            ? api.listTasks({ limit: DEFAULT_TASKS_PAGE_SIZE })
+            : fetchTasksUpTo(api, targetCount),
           api.listActors(),
           api.listProjects(),
         ]);
         setAllTasks(tasksRes.tasks);
+        setTasksTotal(tasksRes.total);
+        setTasksHasMore(tasksRes.has_more);
+        setTasksNextCursor(tasksRes.next_cursor);
         setActors(actorsRes.actors);
         setProjects(projectsRes.projects);
+
+        // If a directly-fetched ?selected= task is still outside the loaded pages on a silent refresh,
+        // re-fetch it so detail panel mutations stay up to date.
+        const currentSelectedId = selectedIdRef.current;
+        if (opts?.silent && currentSelectedId && !findTaskById(tasksRes.tasks, currentSelectedId)) {
+          try {
+            const refreshed = await api.getTask(currentSelectedId);
+            if (selectedIdRef.current === currentSelectedId) {
+              setDirectTask(refreshed);
+              setDirectTaskStatus("found");
+              setDirectTaskError(null);
+            }
+          } catch (directErr: unknown) {
+            if (selectedIdRef.current === currentSelectedId) {
+              if (
+                directErr instanceof ApiError &&
+                (directErr.status === 404 || directErr.code === "NOT_FOUND")
+              ) {
+                setDirectTask(null);
+                setDirectTaskStatus("not_found");
+                setDirectTaskError(null);
+              } else {
+                setDirectTaskError(formatApiError(directErr, { includeCode: true }));
+              }
+            }
+          }
+        }
       } catch (err: unknown) {
         setLoadError(formatApiError(err, { includeCode: true }));
       } finally {
@@ -378,6 +490,30 @@ export function MyTasksPage({
     },
     [api],
   );
+
+  const loadMoreTasks = useCallback(async () => {
+    if (loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const res = await api.listTasks({
+        limit: DEFAULT_TASKS_PAGE_SIZE,
+        ...(tasksNextCursor !== undefined
+          ? { cursor: tasksNextCursor }
+          : { offset: unfilteredTasksCountRef.current }),
+      });
+      setAllTasks((prev) => mergeTasksById(prev, res.tasks));
+      setTasksTotal(res.total);
+      setTasksHasMore(res.has_more);
+      setTasksNextCursor(res.next_cursor);
+    } catch (err: unknown) {
+      setError(formatApiError(err, { includeCode: true }));
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [api, tasksNextCursor]);
 
   useEffect(() => {
     void loadTasks();
@@ -564,64 +700,141 @@ export function MyTasksPage({
     }
   }, [selectedId]);
 
-  // Keep active selection & tab coherent with URL selectedId (matching full or short ID)
+  // Keep active selection & tab coherent with URL selectedId (matching full or short ID),
+  // and directly fetch via GET /api/v1/tasks/{id} when outside loaded pages (zero silent fallback).
   useEffect(() => {
     if (!selectedId) {
       handledExternalDeepLinkRef.current = undefined;
+      setDirectTask(null);
+      setDirectTaskStatus("idle");
+      setDirectTaskError(null);
       return;
     }
-    if (allTasks.length === 0) return;
-    const found = findTaskById(allTasks, selectedId);
-    if (!found) return;
-    setActiveId(found.id);
 
-    const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
-    if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
-      handledExternalDeepLinkRef.current = selectedId;
-      if (!readOnly && found.assignee === api.actor && isActiveTask(found)) {
-        if (found.proposed_closure) {
+    const foundInLoaded = findTaskById(unfilteredTasks, selectedId);
+    if (foundInLoaded) {
+      setDirectTask(null);
+      setDirectTaskStatus("idle");
+      setDirectTaskError(null);
+      setActiveId(foundInLoaded.id);
+
+      const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
+      if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
+        handledExternalDeepLinkRef.current = selectedId;
+        const outsideProjectFilter =
+          projectFilter !== null && !matchesProjectFilter(foundInLoaded, projectFilter);
+        if (outsideProjectFilter) {
           setTab("all");
+        } else if (
+          !readOnly &&
+          foundInLoaded.assignee === api.actor &&
+          isActiveTask(foundInLoaded)
+        ) {
+          if (foundInLoaded.proposed_closure) {
+            setTab("all");
+          } else {
+            setTab("needs_you");
+            setInboxFilter("all");
+          }
+        } else if (isFinishedTask(foundInLoaded)) {
+          setTab(readOnly ? "all" : "done");
+        } else if (
+          !readOnly &&
+          foundInLoaded.created_by === api.actor &&
+          (foundInLoaded.assignee?.startsWith("agent:") ?? false) &&
+          isActiveTask(foundInLoaded)
+        ) {
+          setTab("waiting_on_agents");
+        } else if (!readOnly && foundInLoaded.created_by === api.actor) {
+          setTab("created_by_me");
         } else {
-          setTab("needs_you");
-          setInboxFilter("all");
+          setTab("all");
         }
-      } else if (isFinishedTask(found)) {
-        setTab(readOnly ? "all" : "done");
-      } else if (
-        !readOnly &&
-        found.created_by === api.actor &&
-        (found.assignee?.startsWith("agent:") ?? false) &&
-        isActiveTask(found)
-      ) {
-        setTab("waiting_on_agents");
-      } else if (!readOnly && found.created_by === api.actor) {
-        setTab("created_by_me");
-      } else {
-        setTab("all");
-      }
 
-      if (lastScrolledDeepLinkRef.current !== selectedId) {
-        lastScrolledDeepLinkRef.current = selectedId;
-        if (typeof window.scrollTo === "function") {
-          window.scrollTo({ top: 0, behavior: "auto" });
+        if (lastScrolledDeepLinkRef.current !== selectedId) {
+          lastScrolledDeepLinkRef.current = selectedId;
+          if (typeof window.scrollTo === "function") {
+            window.scrollTo({ top: 0, behavior: "auto" });
+          }
         }
       }
+      return;
     }
-  }, [selectedId, allTasks, api.actor, readOnly]);
 
-  // Default active selection to first visible item when current activeId is no longer in tab
+    // Wait for initial task page load to settle before deciding whether a direct fetch is needed.
+    if (loading) return;
+
+    let alive = true;
+    setDirectTask(null);
+    setDirectTaskStatus("loading");
+    setDirectTaskError(null);
+
+    api
+      .getTask(selectedId)
+      .then((fetched) => {
+        if (!alive) return;
+        setDirectTask(fetched);
+        setDirectTaskStatus("found");
+        setDirectTaskError(null);
+        setActiveId(fetched.id);
+
+        const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
+        if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
+          handledExternalDeepLinkRef.current = selectedId;
+          // Always pick a split-view tab so the detail panel is visible on desktop
+          // (never hidden behind the needs_you inbox stream).
+          if (isFinishedTask(fetched)) {
+            setTab(readOnly ? "all" : "done");
+          } else if (
+            !readOnly &&
+            fetched.created_by === api.actor &&
+            (fetched.assignee?.startsWith("agent:") ?? false) &&
+            isActiveTask(fetched)
+          ) {
+            setTab("waiting_on_agents");
+          } else if (!readOnly && fetched.created_by === api.actor) {
+            setTab("created_by_me");
+          } else {
+            setTab("all");
+          }
+
+          if (lastScrolledDeepLinkRef.current !== selectedId) {
+            lastScrolledDeepLinkRef.current = selectedId;
+            if (typeof window.scrollTo === "function") {
+              window.scrollTo({ top: 0, behavior: "auto" });
+            }
+          }
+        } else if (!readOnly) {
+          setTab((prev) => (prev === "needs_you" ? "all" : prev));
+        }
+      })
+      .catch((err: unknown) => {
+        if (!alive) return;
+        setDirectTask(null);
+        if (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND")) {
+          setDirectTaskStatus("not_found");
+          setDirectTaskError(null);
+        } else {
+          setDirectTaskStatus("error");
+          setDirectTaskError(formatApiError(err, { includeCode: true }));
+        }
+        if (!readOnly) {
+          setTab((prev) => (prev === "needs_you" ? "all" : prev));
+        }
+      });
+
+    return () => {
+      alive = false;
+    };
+  }, [selectedId, unfilteredTasks, loading, api, readOnly, projectFilter]);
+
+  // Default active selection to first visible item when current activeId is no longer in tab.
+  // NEVER overwrite activeId with tabTasks[0] while a URL selectedId is active.
   useEffect(() => {
+    if (selectedId) return;
     if (allTasks.length === 0) return;
     setActiveId((prev) => {
       if (prev && tabTasks.some((t) => t.id === prev)) return prev;
-      if (
-        prev &&
-        selectedId &&
-        matchesTaskId(prev, selectedId) &&
-        allTasks.some((t) => t.id === prev)
-      ) {
-        return prev;
-      }
       return tabTasks[0]?.id;
     });
   }, [tabTasks, allTasks, selectedId]);
@@ -650,9 +863,17 @@ export function MyTasksPage({
   }, [api, sortedNeedsYou]);
 
   const selectedTask = useMemo(() => {
+    if (selectedId) {
+      const targetId = activeId && matchesTaskId(activeId, selectedId) ? activeId : selectedId;
+      return (
+        findTaskById(allTasks, targetId) ??
+        findTaskById(unfilteredTasks, targetId) ??
+        (directTask && matchesTaskId(directTask.id, targetId) ? directTask : undefined)
+      );
+    }
     if (!activeId) return tabTasks[0];
     return findTaskById(allTasks, activeId) ?? tabTasks[0];
-  }, [allTasks, activeId, tabTasks]);
+  }, [selectedId, activeId, allTasks, unfilteredTasks, directTask, tabTasks]);
 
   const selectedConcept = selectedTask ? (conceptCache[selectedTask.id] ?? null) : null;
 
@@ -804,6 +1025,9 @@ export function MyTasksPage({
       if (selectedId) {
         handledExternalDeepLinkRef.current = selectedId;
         lastInternalSelectRef.current = undefined;
+        setDirectTask(null);
+        setDirectTaskStatus("idle");
+        setDirectTaskError(null);
         navigateTo(tasksHref(undefined, { project: projectFilter }), true);
       }
       setTab(nextTab);
@@ -1412,11 +1636,73 @@ export function MyTasksPage({
   const isInboxRoute = currentAppPathname === "/inbox" || currentAppPathname.startsWith("/inbox/");
   const showMobileDetail =
     isMobile &&
-    Boolean(selectedId && selectedTask) &&
+    Boolean(selectedId) &&
+    (Boolean(selectedTask) ||
+      directTaskStatus === "loading" ||
+      directTaskStatus === "not_found" ||
+      directTaskStatus === "error") &&
     !(isInboxRoute && tab === "needs_you" && !readOnly);
+
+  const showLoadMoreFooter =
+    !loading &&
+    !loadError &&
+    (tasksHasMore || (tasksTotal !== null && tasksTotal > unfilteredTasks.length));
+
+  const renderLoadMoreFooter = () => {
+    if (!showLoadMoreFooter) return null;
+    const shownCount = unfilteredTasks.length;
+    const totalCount = tasksTotal ?? shownCount;
+    return (
+      <div class="tasks-load-more-bar" data-testid="tasks-load-more-bar">
+        <span class="tasks-load-more-count">
+          Showing {shownCount} of {totalCount} tasks
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm tasks-load-more-btn"
+          data-testid="tasks-load-more"
+          disabled={loadingMore}
+          onClick={() => void loadMoreTasks()}
+        >
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
+      </div>
+    );
+  };
 
   const renderTaskDetailContent = () => {
     if (!selectedTask) {
+      if (selectedId) {
+        if (directTaskStatus === "loading" || loading) {
+          return (
+            <div class="task-not-found-state" data-testid="selected-task-loading" role="status">
+              <TurningPages mode="loop" size={24} />
+              <p class="task-not-found-text">
+                Loading task <span class="mono">{selectedId}</span>…
+              </p>
+            </div>
+          );
+        }
+        if (directTaskStatus === "not_found") {
+          return (
+            <div class="task-not-found-state" data-testid="task-not-found-state" role="status">
+              <h2 class="task-not-found-title">Task not found</h2>
+              <p class="task-not-found-text">
+                No task matching <span class="mono">{selectedId}</span> could be found or you do not
+                have access to it.
+              </p>
+            </div>
+          );
+        }
+        if (directTaskStatus === "error") {
+          return (
+            <div class="banner banner-error" role="alert" data-testid="selected-task-error">
+              Could not load task <span class="mono">{selectedId}</span>.{" "}
+              {directTaskError ?? "Unexpected error."}
+            </div>
+          );
+        }
+      }
       return (
         <div class="muted" style={{ paddingTop: "12px", fontSize: "13.5px" }}>
           {readOnly
@@ -1426,8 +1712,38 @@ export function MyTasksPage({
       );
     }
 
+    const isSelectedOutsideTab = !tabTasks.some((t) => t.id === selectedTask.id);
+    const isSelectedOutsideProject =
+      projectFilter !== null && !matchesProjectFilter(selectedTask, projectFilter);
+    const isSelectedOutsidePage = !unfilteredTasks.some((t) => t.id === selectedTask.id);
+
     return (
       <div class="task-detail-inner">
+        {isSelectedOutsideTab && (
+          <div
+            class="tasks-outside-view-notice"
+            role="status"
+            data-testid="selected-outside-view-notice"
+          >
+            <span>
+              {isSelectedOutsideProject
+                ? "Task is outside the current project filter."
+                : isSelectedOutsidePage
+                  ? "Task is outside the currently loaded page."
+                  : "Task is outside the current view."}
+            </span>
+            {isSelectedOutsideProject && (
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => handleProjectFilterChange(null)}
+              >
+                Show all projects
+              </button>
+            )}
+          </div>
+        )}
+
         {showDeepLinkResolvedBanner && (
           <div class="inbox-resolved-banner" role="status" data-testid="deep-link-resolved-banner">
             <IconCheck size={15} />
@@ -1936,7 +2252,7 @@ export function MyTasksPage({
         breadcrumbs={[{ label: deskName, href: "/" }, { label: readOnly ? "Tasks" : "My tasks" }]}
       />
 
-      {showMobileDetail && selectedTask ? (
+      {showMobileDetail ? (
         <>
           <div class="mobile-detail-backbar" data-testid="task-mobile-backbar">
             <button
@@ -1945,12 +2261,15 @@ export function MyTasksPage({
               onClick={() => {
                 lastInternalSelectRef.current = undefined;
                 setActiveId(undefined);
+                setDirectTask(null);
+                setDirectTaskStatus("idle");
+                setDirectTaskError(null);
                 navigateTo(tasksHref(undefined, { project: projectFilter }));
               }}
             >
               ← Back to tasks
             </button>
-            <span class="mono muted">{shortTaskId(selectedTask.id)}</span>
+            <span class="mono muted">{shortTaskId(selectedTask?.id ?? selectedId ?? "")}</span>
           </div>
 
           {(error || notice) && (
@@ -2018,7 +2337,7 @@ export function MyTasksPage({
                 {loadError ? (
                   "Tasks unavailable"
                 ) : readOnly ? (
-                  `${allTasks.length} ${allTasks.length === 1 ? "task" : "tasks"}`
+                  `${projectFilter === null ? (tasksTotal ?? allTasks.length) : allTasks.length} ${(projectFilter === null ? (tasksTotal ?? allTasks.length) : allTasks.length) === 1 ? "task" : "tasks"}`
                 ) : sortedNeedsYou.length > 0 ? (
                   <>
                     <strong>{sortedNeedsYou.length} waiting</strong>
@@ -2097,7 +2416,13 @@ export function MyTasksPage({
                 onClick={() => handleTabChange("all")}
               >
                 All{" "}
-                <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTasks.length}</span>
+                <span class="underline-tab-count">
+                  {tabCountsUnknown
+                    ? "–"
+                    : projectFilter === null
+                      ? (tasksTotal ?? allTasks.length)
+                      : allTasks.length}
+                </span>
               </button>
             </div>
           </div>
@@ -2121,7 +2446,11 @@ export function MyTasksPage({
             </div>
           )}
 
-          {!loading && !loadError && projectFilter !== null && allTasks.length === 0 ? (
+          {!selectedId &&
+          !loading &&
+          !loadError &&
+          projectFilter !== null &&
+          allTasks.length === 0 ? (
             renderProjectFilterEmpty()
           ) : tab === "needs_you" && !readOnly ? (
             <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
@@ -2604,6 +2933,7 @@ export function MyTasksPage({
                       })}
                     </div>
                   )}
+                  {renderLoadMoreFooter()}
                 </div>
               </div>
 
@@ -2824,6 +3154,7 @@ export function MyTasksPage({
                     );
                   })
                 )}
+                {renderLoadMoreFooter()}
               </div>
 
               {/* Right column: selected task detail (hidden on mobile master view) */}
