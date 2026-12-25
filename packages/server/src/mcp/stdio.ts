@@ -163,6 +163,8 @@ export interface StartStdioMcpOptions {
   transport?: Transport;
   /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
   stderr?: (text: string) => void;
+  /** Optional explicit Web UI base URL for clickable task links in embedded stdio mode. */
+  uiBaseUrl?: string;
 }
 
 export interface StdioMcpHandle {
@@ -273,11 +275,17 @@ export async function startStdioMcp(options: StartStdioMcpOptions): Promise<Stdi
       effectiveActor = actor;
     }
 
+    const resolvedUiBaseUrl =
+      options.uiBaseUrl?.trim() ||
+      process.env.LOREDESK_PUBLIC_URL?.trim() ||
+      process.env.LOREDESK_URL?.trim() ||
+      undefined;
+
     server = createMcpServer({
       desk: embedded.desk,
       actor: effectiveActor,
       authenticated: token !== undefined,
-      uiBaseUrl: process.env.LOREDESK_URL?.trim() || "http://127.0.0.1:4747",
+      ...(resolvedUiBaseUrl !== undefined ? { uiBaseUrl: resolvedUiBaseUrl } : {}),
     });
     await server.connect(transport);
   } catch (error) {

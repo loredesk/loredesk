@@ -24,6 +24,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ACTOR_HEADER, LOCAL_BROWSER_SESSION_COOKIE } from "../actor.js";
 import { discoveryFilePath } from "../discovery.js";
 import { startNodeServer } from "../node-server.js";
+import { resolveMcpUiBaseUrl } from "./http.js";
 import { createMcpServer, MCP_SERVER_INSTRUCTIONS } from "./server.js";
 import { createMcpProxyServer, startStdioMcp } from "./stdio.js";
 
@@ -2878,5 +2879,205 @@ describe("MCP contract tests", () => {
 
     const badErr = await callErr(conn.client, "task_list", { cursor: "bad-cursor" });
     expect(badErr.error.code).toBe("INVALID_INPUT");
+  });
+
+  it("attaches clickable Web UI url across MCP task tools and read(tasks/*) across HTTP, publicUrl base-path, public-read, trustProxy, and stdio (Issue #216)", async () => {
+    // 1. resolveMcpUiBaseUrl precedence: uiBaseUrl > publicUrl > request origin (with trustProxy)
+    const proxiedReq = new Request("http://127.0.0.1:4747/mcp", {
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "desk.example.com:8443",
+      },
+    });
+    expect(resolveMcpUiBaseUrl(proxiedReq, {})).toBe("http://127.0.0.1:4747");
+    expect(resolveMcpUiBaseUrl(proxiedReq, { trustProxy: true })).toBe(
+      "https://desk.example.com:8443",
+    );
+    expect(
+      resolveMcpUiBaseUrl(proxiedReq, {
+        publicUrl: "https://example.com/desks/acme/",
+        trustProxy: true,
+      }),
+    ).toBe("https://example.com/desks/acme");
+    expect(
+      resolveMcpUiBaseUrl(proxiedReq, {
+        uiBaseUrl: "https://ui.example.com/custom/",
+        publicUrl: "https://example.com/desks/acme",
+      }),
+    ).toBe("https://ui.example.com/custom");
+
+    // 2. HTTP MCP local: resolves from incoming request origin across all task tools + read
+    const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+    const localDesk = createDesk({
+      storage: await openDatabase({ path: ":memory:", clock }),
+      clock,
+    });
+    const localServer = await startNodeServer({ desk: localDesk, host: "127.0.0.1", port: 0 });
+    cleanups.push(() => localServer.close());
+
+    const localClient = new Client({ name: "http-local-url-test", version: "0.1.0" });
+    await localClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${localServer.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:coder" } },
+      }),
+    );
+    cleanups.push(() => localClient.close());
+
+    await localDesk.changes.write("agent:coder", {
+      id: "company/readme",
+      type: "Note",
+      title: "Readme",
+      body: "Non-task concept",
+    });
+
+    const created = await callOk(localClient, "task_create", {
+      id: "E02-S04",
+      title: "Clickable task",
+      body: "Task details",
+    });
+    const expectedLocalUrl = `${localServer.url}/tasks?selected=${encodeURIComponent(created.id)}`;
+    expect(created.url).toBe(expectedLocalUrl);
+
+    const listed = await callOk(localClient, "task_list", { q: "E02-S04" });
+    expect(listed.tasks[0]?.url).toBe(expectedLocalUrl);
+
+    const readRes = await callOk(localClient, "read", {
+      ids: [created.id, "company/readme"],
+    });
+    const readTask = readRes.concepts.find((c) => c.id === created.id);
+    const readNote = readRes.concepts.find((c) => c.id === "company/readme");
+    expect(readTask?.url).toBe(expectedLocalUrl);
+    expect(readNote?.url).toBeUndefined();
+
+    const claimed = await callOk(localClient, "task_claim", { id: created.id });
+    expect(claimed.url).toBe(expectedLocalUrl);
+
+    const handedOff = await callOk(localClient, "task_handoff", {
+      id: created.id,
+      action: "reassign",
+      to_actor: "agent:reviewer",
+    });
+    expect(handedOff.url).toBe(expectedLocalUrl);
+
+    const released = await callOk(localClient, "task_handoff", {
+      id: created.id,
+      action: "release",
+      to_actor: null,
+    });
+    expect(released.url).toBe(expectedLocalUrl);
+
+    const updated = await callOk(localClient, "task_update", {
+      id: created.id,
+      comment: "Checking URL",
+    });
+    expect(updated.url).toBe(expectedLocalUrl);
+
+    const humanTask = await callOk(localClient, "task_create", {
+      title: "Human approval task",
+      body: "Approve me",
+      assignee: "human:patryk",
+    });
+    const proposed = await callOk(localClient, "task_propose_done", {
+      id: humanTask.id,
+      result: "Ready for approval",
+    });
+    expect(proposed.ui_url).toBe(`${localServer.url}/tasks?selected=${humanTask.id}`);
+    expect(proposed.url).toBe(
+      `${localServer.url}/tasks?selected=${encodeURIComponent(humanTask.id)}`,
+    );
+
+    // 3. HTTP MCP with configured publicUrl including base-path prefix + anonymous public-read
+    const pubDesk = createDesk({ storage: await openDatabase({ path: ":memory:", clock }), clock });
+    const pubTask = await pubDesk.tasks.taskCreate("human:owner", {
+      id: "tasks/t-eheyks",
+      title: "Public base-path task",
+      body: "Visible publicly",
+    });
+    const pubBase = "https://example.com/desks/acme";
+    const pubServer = await startNodeServer({
+      desk: pubDesk,
+      host: "127.0.0.1",
+      port: 0,
+      publicRead: true,
+      publicUrl: pubBase,
+    });
+    cleanups.push(() => pubServer.close());
+
+    const anonClient = new Client({ name: "http-anon-url-test", version: "0.1.0" });
+    await anonClient.connect(new StreamableHTTPClientTransport(new URL(`${pubServer.url}/mcp`)));
+    cleanups.push(() => anonClient.close());
+
+    const expectedPubUrl = `${pubBase}/tasks?selected=${encodeURIComponent(pubTask.id)}`;
+    const anonList = await callOk(anonClient, "task_list", { q: "eheyks" });
+    expect(anonList.tasks[0]?.url).toBe(expectedPubUrl);
+
+    const anonRead = await callOk(anonClient, "read", { ids: [pubTask.id] });
+    expect(anonRead.concepts[0]?.url).toBe(expectedPubUrl);
+
+    // 4. Embedded stdio MCP without LOREDESK_PUBLIC_URL / LOREDESK_URL: url is cleanly omitted (never fabricated)
+    const savedPublicUrl = process.env.LOREDESK_PUBLIC_URL;
+    const savedUrl = process.env.LOREDESK_URL;
+    delete process.env.LOREDESK_PUBLIC_URL;
+    delete process.env.LOREDESK_URL;
+    try {
+      const dir1 = await mkdtemp(join(tmpdir(), "loredesk-stdio-nourl-"));
+      cleanups.push(() => rm(dir1, { recursive: true, force: true }));
+      const db1 = join(dir1, "lore.db");
+      const [cT1, sT1] = InMemoryTransport.createLinkedPair();
+      const stdio1 = await startStdioMcp({
+        dbPath: db1,
+        actor: "agent:stdio-bot",
+        port: 1, // avoid discovering any unrelated server
+        transport: sT1,
+      });
+      cleanups.push(() => stdio1.close());
+      const stdioClient1 = new Client({ name: "stdio-nourl", version: "0.1.0" });
+      await stdioClient1.connect(cT1);
+      cleanups.push(() => stdioClient1.close());
+
+      const sCreated = await callOk(stdioClient1, "task_create", {
+        title: "Stdio no URL",
+        body: "No fabricated URL",
+      });
+      expect(sCreated.url).toBeUndefined();
+
+      const sList = await callOk(stdioClient1, "task_list", {});
+      expect(sList.tasks[0]?.url).toBeUndefined();
+
+      // 5. Embedded stdio MCP with LOREDESK_PUBLIC_URL set: url is populated with base path
+      process.env.LOREDESK_PUBLIC_URL = "https://kb.example.com/team";
+      const dir2 = await mkdtemp(join(tmpdir(), "loredesk-stdio-puburl-"));
+      cleanups.push(() => rm(dir2, { recursive: true, force: true }));
+      const db2 = join(dir2, "lore.db");
+      const [cT2, sT2] = InMemoryTransport.createLinkedPair();
+      const stdio2 = await startStdioMcp({
+        dbPath: db2,
+        actor: "agent:stdio-bot",
+        port: 1,
+        transport: sT2,
+      });
+      cleanups.push(() => stdio2.close());
+      const stdioClient2 = new Client({ name: "stdio-puburl", version: "0.1.0" });
+      await stdioClient2.connect(cT2);
+      cleanups.push(() => stdioClient2.close());
+
+      const sCreated2 = await callOk(stdioClient2, "task_create", {
+        id: "tasks/t-std123",
+        title: "Stdio with public URL",
+        body: "Populated URL",
+      });
+      expect(sCreated2.url).toBe("https://kb.example.com/team/tasks?selected=tasks%2Ft-std123");
+    } finally {
+      if (savedPublicUrl !== undefined) {
+        process.env.LOREDESK_PUBLIC_URL = savedPublicUrl;
+      } else {
+        delete process.env.LOREDESK_PUBLIC_URL;
+      }
+      if (savedUrl !== undefined) {
+        process.env.LOREDESK_URL = savedUrl;
+      } else {
+        delete process.env.LOREDESK_URL;
+      }
+    }
   });
 });

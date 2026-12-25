@@ -364,11 +364,11 @@
       "type": "object",
       "properties": {
         "project": {
-          "description": "Filter by project concept id (projects/<slug>)",
+          "description": "Filter by project concept id (projects/<slug>) or '__none__' for tasks without a project",
           "type": "string"
         },
         "assignee": {
-          "description": "Filter by exact assignee actor id ('agent:*' or 'human:*') or prefix ('human:' or 'agent:')",
+          "description": "Filter by exact assignee actor id ('agent:*' or 'human:*'), prefix ('human:' or 'agent:'), or '__none__' for unassigned tasks",
           "type": "string"
         },
         "state": {
@@ -402,7 +402,8 @@
           "type": "string"
         },
         "q": {
-          "description": "Case-insensitive text match across id, title, assignee, tags",
+          "description": "Case-insensitive ID-first text match across id, title, body, assignee, tags (max 200 chars)",
+          "maxLength": 200,
           "type": "string"
         },
         "overdue": {

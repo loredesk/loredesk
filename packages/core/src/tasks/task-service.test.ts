@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createAclView } from "../acl/index.js";
+import { AclService, createAclView } from "../acl/index.js";
 import { createDesk } from "../desk.js";
 import { conceptToDocument, parseConceptFile, serializeConceptFile } from "../frontmatter.js";
 import { importFiles } from "../okf/import.js";
@@ -3534,6 +3534,189 @@ describe("task closure proposals & human completion (Issue #184)", () => {
       expect(await errorCode(() => tasks.getTaskItem(child.id, { acl: denySecretAcl }))).toBe(
         "NOT_FOUND",
       );
+    });
+
+    it("supports ID-first q search (with body, literal %/_, max 200 chars), __none__ filters, >500 pagination, and ACL body redaction (Issue #216)", async () => {
+      const changes = desk.changes;
+
+      await projects.projectCreate(HUMAN, {
+        slug: "alpha",
+        title: "Alpha",
+        goal: "Alpha goal",
+      });
+      await projects.projectCreate(HUMAN, {
+        slug: "secret-proj",
+        title: "Secret",
+        goal: "Hidden project",
+      });
+      // Secret concept referenced inside a read-only task body to verify ACL redaction before q matching
+      await changes.write(HUMAN, {
+        id: "secret/pricing-plan",
+        type: "Note",
+        title: "Secret Pricing",
+        body: "Confidential pricing details",
+      });
+
+      // Create tasks spanning every ranking tier (0..5) for query "e02-s04"
+      // Give body/title higher sort_order priority (0, 1) to prove ID-first rank overrides sort_order when q is set
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/t-body01",
+        title: "Unrelated title",
+        body: "See details in E02-S04 and literal 100% done_now",
+        sort_order: 0,
+        priority: 0,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/t-tag001",
+        title: "Tagged task",
+        body: "Normal body",
+        tags: ["ref-e02-s04"],
+        sort_order: 1,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/t-title1",
+        title: "Implement E02-S04 spec",
+        body: "Normal body",
+        sort_order: 2,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/x-e02-s04-mid",
+        title: "Substring ID task",
+        body: "Normal body",
+        sort_order: 3,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/e02-s04-sub",
+        title: "Prefix ID task",
+        body: "Normal body",
+        sort_order: 4,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "E02-S04",
+        title: "Exact ID task",
+        body: "Normal body",
+        project: "projects/alpha",
+        assignee: AGENT,
+        sort_order: 5,
+      });
+      await tasks.taskCreate(AGENT, {
+        id: "tasks/t-eheyks",
+        title: "Generated style ID",
+        body: "Mentions [secret](../secret/pricing-plan.md) and 1000 doneXnow",
+        sort_order: 6,
+      });
+
+      // Exact, prefix, substring, title, tag, body ranking order (case-insensitive)
+      for (const queryStr of ["E02-S04", "e02-s04"]) {
+        const res = await tasks.listTasksPage({ q: queryStr });
+        expect(res.total).toBe(6);
+        expect(res.tasks.map((t) => t.id)).toEqual([
+          "tasks/e02-s04",
+          "tasks/e02-s04-sub",
+          "tasks/x-e02-s04-mid",
+          "tasks/t-title1",
+          "tasks/t-tag001",
+          "tasks/t-body01",
+        ]);
+      }
+
+      // tasks/ prefix normalization matches IDs in exact > prefix > substring rank order
+      for (const queryStr of ["tasks/e02-s04", "tasks/E02-S04"]) {
+        const res = await tasks.listTasksPage({ q: queryStr });
+        expect(res.total).toBe(3);
+        expect(res.tasks.map((t) => t.id)).toEqual([
+          "tasks/e02-s04",
+          "tasks/e02-s04-sub",
+          "tasks/x-e02-s04-mid",
+        ]);
+      }
+
+      // Generated ID exact, prefix-stripped, and substring lookup
+      for (const queryStr of ["t-eheyks", "tasks/t-eheyks", "eheyks"]) {
+        const res = await tasks.listTasksPage({ q: queryStr });
+        expect(res.tasks[0]?.id).toBe("tasks/t-eheyks");
+      }
+
+      // Literal % and _ in body (must NOT act as SQL wildcards)
+      const pctRes = await tasks.listTasksPage({ q: "100%" });
+      expect(pctRes.tasks.map((t) => t.id)).toEqual(["tasks/t-body01"]);
+      const underRes = await tasks.listTasksPage({ q: "done_now" });
+      expect(underRes.tasks.map((t) => t.id)).toEqual(["tasks/t-body01"]);
+
+      // q > 200 chars -> INVALID_INPUT
+      expect(await errorCode(() => tasks.listTasksPage({ q: "x".repeat(201) }))).toBe(
+        "INVALID_INPUT",
+      );
+
+      // project: "__none__" and assignee: "__none__"
+      const noProj = await tasks.listTasksPage({ project: "__none__" });
+      expect(noProj.tasks.every((t) => t.project === undefined)).toBe(true);
+      expect(noProj.tasks.some((t) => t.id === "tasks/t-eheyks")).toBe(true);
+      expect(noProj.tasks.some((t) => t.id === "tasks/e02-s04")).toBe(false);
+
+      const unassigned = await tasks.listTasksPage({ assignee: "__none__" });
+      expect(unassigned.tasks.every((t) => t.assignee === undefined)).toBe(true);
+      expect(unassigned.tasks.some((t) => t.id === "tasks/e02-s04")).toBe(false);
+
+      // ACL: project: "__none__" must NOT early-exit empty under restrictive ACL,
+      // and ACL-redacted secret concept id in a read-only task body must NOT match q!
+      await new AclService({ storage: desk.storage, clock: desk.clock }).setBodyRedaction(true);
+      const restrictedAcl = createAclView(OTHER, [
+        { actor: OTHER, prefix: "", access: "read" },
+        { actor: OTHER, prefix: "secret/", access: "none" },
+        { actor: OTHER, prefix: "projects/secret-proj", access: "none" },
+      ]);
+      const aclNoProj = await tasks.listTasksPage({ project: "__none__" }, { acl: restrictedAcl });
+      expect(aclNoProj.total).toBeGreaterThan(0);
+      expect(aclNoProj.tasks.every((t) => t.project === undefined)).toBe(true);
+
+      // Unrestricted reader sees the secret id in body; restricted reader has it redacted before q matching
+      const unrestrictedSecretSearch = await tasks.listTasksPage({ q: "secret/pricing-plan" });
+      expect(unrestrictedSecretSearch.tasks.map((t) => t.id)).toContain("tasks/t-eheyks");
+
+      const restrictedSecretSearch = await tasks.listTasksPage(
+        { q: "secret/pricing-plan" },
+        { acl: restrictedAcl },
+      );
+      expect(restrictedSecretSearch.tasks).toEqual([]);
+
+      // Combined filters + pagination across >500 tasks
+      const bulkFiles = Array.from({ length: 520 }, (_, i) => {
+        const num = String(i).padStart(4, "0");
+        const hasProject = i % 2 === 0;
+        const hasAssignee = i % 4 === 0;
+        return {
+          path: `tasks/t-bulk${num}.md`,
+          content: `---\ntype: Task\ntitle: "Bulk needle ${num}"\ntask:\n  kind: task\n  state: open\n  created_by: ${AGENT}\n${hasAssignee ? `  assignee: ${AGENT}\n` : ""}${hasProject ? "  project: projects/alpha\n" : ""}  priority: ${i % 2 === 0 ? 1 : 2}\n  sort_order: ${i}\n---\n\nBulk body ${num}.\n`,
+        };
+      });
+      await importFiles(changes, AGENT, bulkFiles);
+
+      // 260 odd tasks have no project and no assignee, matching q="bulk needle"
+      const page1 = await tasks.listTasksPage({
+        q: "bulk needle",
+        project: "__none__",
+        assignee: "__none__",
+        priority: 2,
+        limit: 100,
+      });
+      expect(page1.total).toBe(260);
+      expect(page1.tasks).toHaveLength(100);
+      expect(page1.has_more).toBe(true);
+      expect(page1.next_cursor).toBe(encodeTaskListCursor(100));
+
+      const page3 = await tasks.listTasksPage({
+        q: "bulk needle",
+        project: "__none__",
+        assignee: "__none__",
+        priority: 2,
+        offset: 200,
+        limit: 100,
+      });
+      expect(page3.total).toBe(260);
+      expect(page3.tasks).toHaveLength(60);
+      expect(page3.has_more).toBe(false);
+      expect(page3.next_cursor).toBeUndefined();
     });
   });
 });

@@ -797,13 +797,17 @@ export {
   buildProjectRoadmap,
   collectDescendantScheduleDates,
   computeDerivedSchedule,
+  computeTaskQueryRank,
   diffCalendarDays,
   extractCalendarDate,
   type FilterableTask,
   type IsoCalendarDate,
   isIsoCalendarDate,
   isTaskBlockedOnHuman,
+  MAX_TASK_QUERY_LENGTH,
   matchesTaskFilter,
+  type NormalizedTaskQuery,
+  normalizeTaskQuery,
   type ProjectRoadmapEpic,
   type ProjectRoadmapOutput,
   parseIsoCalendarDate,
@@ -811,6 +815,7 @@ export {
   type RoadmapTaskInput,
   type ScheduleDatePair,
   type ScheduleSource,
+  TASK_FILTER_NONE,
   TASK_STATUS_FILTERS,
   type TaskDerivedSchedule,
   type TaskFilterCriteria,
@@ -818,6 +823,7 @@ export {
   todayCalendarDate,
   validateScheduleRange,
   validateTaskFilterDates,
+  validateTaskQuery,
 } from "./tasks/schedule.js";
 export {
   canTransition,
@@ -908,6 +914,7 @@ export {
   type TaskUpdateInput,
   type TaskUpdateResult,
 } from "./tasks/types.js";
+export { buildTaskUiUrl } from "./tasks/urls.js";
 export * from "./vault/index.js";
 export {
   assertSafeWebhookUrl,

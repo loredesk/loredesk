@@ -718,8 +718,8 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             queryParam("tag", { type: "string" }, "Filter by exact tag"),
             queryParam(
               "q",
-              { type: "string" },
-              "Case-insensitive text match across id, title, assignee, tags",
+              { type: "string", maxLength: 200 },
+              "Case-insensitive ID-first text match across id, title, body, assignee, tags (max 200 chars)",
             ),
             queryParam("overdue", { type: "boolean" }, "Filter by overdue state"),
             queryParam("has_due_date", { type: "boolean" }, "Filter by presence of due_date"),
@@ -748,11 +748,15 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           summary: "List tasks",
           tags: ["Tasks"],
           parameters: [
-            queryParam("project", { type: "string" }, "Filter by project concept id"),
+            queryParam(
+              "project",
+              { type: "string" },
+              "Filter by project concept id (projects/<slug>) or '__none__' for tasks without a project",
+            ),
             queryParam(
               "assignee",
               { type: "string" },
-              "Filter by exact assignee actor id or prefix (`human:` / `agent:`)",
+              "Filter by exact assignee actor id ('agent:*' or 'human:*'), prefix ('human:' or 'agent:'), or '__none__' for unassigned tasks",
             ),
             queryParam(
               "state",
@@ -785,8 +789,8 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             queryParam("tag", { type: "string" }, "Filter by exact tag"),
             queryParam(
               "q",
-              { type: "string" },
-              "Case-insensitive text match across id, title, assignee, tags",
+              { type: "string", maxLength: 200 },
+              "Case-insensitive ID-first text match across id, title, body, assignee, tags (max 200 chars)",
             ),
             queryParam("overdue", { type: "boolean" }, "Filter by overdue state"),
             queryParam("has_due_date", { type: "boolean" }, "Filter by presence of due_date"),

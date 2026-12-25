@@ -276,13 +276,37 @@ export function projectHref(projectId: string): string {
   return `/projects/${encodeSegments(slug)}`;
 }
 
-export function tasksHref(selectedTaskId?: string, opts?: { project?: string | null }): string {
+export interface TasksHrefOptions {
+  q?: string | null | undefined;
+  project?: string | null | undefined;
+  state?: string | null | undefined;
+  assignee?: string | null | undefined;
+  priority?: number | string | null | undefined;
+  tab?: string | null | undefined;
+}
+
+export function tasksHref(selectedTaskId?: string, opts?: TasksHrefOptions): string {
   const qs = new URLSearchParams();
   if (selectedTaskId) qs.set("selected", selectedTaskId);
+  const q = opts?.q?.trim();
+  if (q) qs.set("q", q);
   const project = opts?.project?.trim();
   if (project) qs.set("project", project);
-  const q = qs.toString();
-  return q ? `/tasks?${q}` : "/tasks";
+  const state = opts?.state?.trim();
+  if (state) qs.set("state", state);
+  const assignee = opts?.assignee?.trim();
+  if (assignee) qs.set("assignee", assignee);
+  if (
+    opts?.priority !== undefined &&
+    opts?.priority !== null &&
+    String(opts.priority).trim() !== ""
+  ) {
+    qs.set("priority", String(opts.priority).trim());
+  }
+  const tab = opts?.tab?.trim();
+  if (tab) qs.set("tab", tab);
+  const query = qs.toString();
+  return query ? `/tasks?${query}` : "/tasks";
 }
 
 export function inboxHref(selectedTaskId?: string): string {

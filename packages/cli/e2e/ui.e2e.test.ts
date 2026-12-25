@@ -1424,7 +1424,8 @@ describeUi("loredesk Web UI browser e2e", () => {
     await hoistedCard.waitFor({ state: "visible" });
     expect(await hoistedCard.getAttribute("data-task-id")).toBe(questionTask.id);
     await hoistedCard.getByTestId("from-notification-badge").waitFor({ state: "visible" });
-    expect((await hoistedCard.boundingBox())?.y ?? 999).toBeLessThan(260);
+    // Accounts for TopBar + title + tabs + 2-row mobile search/filters bar (44px targets) + inbox filter pills
+    expect((await hoistedCard.boundingBox())?.y ?? 999).toBeLessThan(380);
     await assertVisualInvariants(page, true);
 
     // 5. Desktop 1440x900 view with 2-column right context rail and keyboard shortcuts
@@ -2196,6 +2197,217 @@ describeUi("loredesk Web UI browser e2e", () => {
       return g.document.documentElement.scrollWidth - g.innerWidth;
     });
     expect(desktopOverflow).toBeLessThanOrEqual(0);
+
+    expect(pageErrors).toEqual([]);
+  }, 90_000);
+
+  it("supports /tasks search by ID beyond page 1, combined filters + pagination, ?selected= outside filters, / shortcut, and mobile layout (Issue #216)", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-search-filters-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "search-filters.db");
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const seedClient = createClient({ baseUrl: server.url, actor: "agent:seeder" });
+    await seedClient.projectCreate({
+      slug: "alpha",
+      title: "Alpha Project",
+      goal: "Alpha project goal",
+    });
+    await seedClient.projectCreate({
+      slug: "beta",
+      title: "Beta Project",
+      goal: "Beta project goal",
+    });
+
+    // Seed 130 tasks:
+    // - 110 open priority-1 tasks in projects/alpha assigned to agent:worker (so >100 items on filtered Load more)
+    // - 15 open priority-2 unassigned tasks without a project (matching __none__)
+    // - 5 special tasks beyond index 120 including explicit E02-S04, tasks/t-eheyks, and a done priority-0 task in beta
+    const files: Array<{ path: string; content: string }> = [];
+    for (let i = 0; i < 110; i++) {
+      const num = String(i).padStart(3, "0");
+      files.push({
+        path: `tasks/t-alp${num}.md`,
+        content: `---\ntype: Task\ntitle: "Alpha Worker Task ${num}"\ntask:\n  kind: task\n  state: open\n  created_by: agent:worker\n  assignee: agent:worker\n  project: projects/alpha\n  priority: 1\n  sort_order: ${i}\n---\n\nAlpha body ${num}.\n`,
+      });
+    }
+    for (let i = 0; i < 15; i++) {
+      const num = String(i).padStart(2, "0");
+      files.push({
+        path: `tasks/t-free${num}.md`,
+        content: `---\ntype: Task\ntitle: "Unassigned No Project ${num}"\ntask:\n  kind: task\n  state: open\n  created_by: agent:worker\n  priority: 2\n  sort_order: ${200 + i}\n---\n\nUnassigned body ${num}.\n`,
+      });
+    }
+    files.push(
+      {
+        path: "tasks/e02-s04.md",
+        content: `---\ntype: Task\ntitle: "Story E02-S04 Deep Page Target"\ntask:\n  kind: task\n  state: open\n  created_by: agent:worker\n  assignee: agent:reviewer\n  project: projects/beta\n  priority: 0\n  sort_order: 500\n---\n\nStory body with literal 100% done_now marker.\n`,
+      },
+      {
+        path: "tasks/t-eheyks.md",
+        content: `---\ntype: Task\ntitle: "Generated ID Deep Target"\ntask:\n  kind: task\n  state: done\n  created_by: agent:worker\n  assignee: agent:reviewer\n  project: projects/beta\n  priority: 3\n  sort_order: 501\n---\n\nDone task body.\n`,
+      },
+    );
+    const imported = await seedClient.okfImport({ files });
+    expect(imported.created).toBe(127);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    const allTab = page.getByRole("tab", { name: /^All\b/ });
+    await allTab.waitFor({ state: "visible", timeout: 20_000 });
+    await allTab.click();
+
+    // No duplicate project select in title line
+    expect(await page.locator(".tasks-title-line select").count()).toBe(0);
+    expect(await page.getByTestId("tasks-project-filter").count()).toBe(1);
+
+    // 1. `/` keyboard shortcut focuses #tasks-search-input on /tasks
+    await page.keyboard.press("/");
+    const activeElId = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(activeElId).toBe("tasks-search-input");
+
+    // 2. Search by task ID outside page 1 (E02-S04, tasks/e02-s04, and substring eheyks)
+    const searchInput = page.getByTestId("tasks-search-input");
+    await searchInput.fill("E02-S04");
+    await expect
+      .poll(() => page.getByTestId("tasks-filter-count").textContent(), { timeout: 10_000 })
+      .toContain("1 matching task");
+    await page
+      .locator(".task-card", { hasText: "Story E02-S04 Deep Page Target" })
+      .first()
+      .waitFor({ state: "visible" });
+
+    // Clear with Escape (first Escape clears query, keeps focus)
+    await searchInput.press("Escape");
+    expect(await searchInput.inputValue()).toBe("");
+
+    // Substring search for tasks/t-eheyks (outside first 100)
+    await searchInput.fill("eheyks");
+    await expect
+      .poll(() => page.getByTestId("tasks-filter-count").textContent(), { timeout: 10_000 })
+      .toContain("1 matching task");
+    await page
+      .locator(".task-card", { hasText: "Generated ID Deep Target" })
+      .first()
+      .waitFor({ state: "visible" });
+
+    // Clear via Clear filters button
+    await page.getByTestId("tasks-filter-clear").click();
+    expect(await searchInput.inputValue()).toBe("");
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 10_000 }).toBe(100);
+
+    // 3. Combined filters (project + status + assignee + priority) + pagination
+    await page.getByTestId("tasks-project-filter").selectOption("projects/alpha");
+    await page.getByTestId("tasks-status-filter").selectOption("open");
+    await page.getByTestId("tasks-assignee-filter").selectOption("agent:");
+    await page.getByTestId("tasks-priority-filter").selectOption("1");
+
+    await expect
+      .poll(() => page.getByTestId("tasks-filter-count").textContent(), { timeout: 10_000 })
+      .toContain("110 matching tasks");
+    expect(await page.getByTestId("tasks-load-more-bar").textContent()).toContain(
+      "Showing 100 of 110 matching tasks",
+    );
+
+    // Load more preserves active filters -> loads remaining 10 (total 110)
+    await page.getByTestId("tasks-load-more").click();
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 15_000 }).toBe(110);
+
+    // Changing a filter resets offset back to page 1 (and __none__ works for project + assignee)
+    await page.getByTestId("tasks-project-filter").selectOption("__none__");
+    await page.getByTestId("tasks-assignee-filter").selectOption("__none__");
+    await page.getByTestId("tasks-priority-filter").selectOption("2");
+    await expect
+      .poll(() => page.getByTestId("tasks-filter-count").textContent(), { timeout: 10_000 })
+      .toContain("15 matching tasks");
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 10_000 }).toBe(15);
+
+    // 4. ?selected=<id> outside active filters shows exact notice + Clear filters restores list while keeping selection
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent("tasks/e02-s04")}&q=no-such-match-xyz&tab=all`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: "Story E02-S04 Deep Page Target" })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const outsideNotice = page.getByTestId("selected-outside-view-notice");
+    await outsideNotice.waitFor({ state: "visible" });
+    expect(await outsideNotice.textContent()).toContain(
+      "This task doesn't match your active filters.",
+    );
+    await page.getByTestId("outside-notice-clear-filters").click();
+    // List is restored AND selection stays on E02-S04
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 15_000 }).toBe(100);
+    expect(await page.locator(".task-detail-title").textContent()).toBe(
+      "Story E02-S04 Deep Page Target",
+    );
+
+    // 5. Mobile 390x844 audit: 0 overflow, Filters toggle opens panel, touch targets >= 44px, font-size >= 16px
+    const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    testCleanups.push(() => mobileContext.close());
+    const mobilePage = await mobileContext.newPage();
+    mobilePage.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await mobilePage.goto(`${server.url}/tasks?tab=all`, { waitUntil: "domcontentloaded" });
+    await mobilePage
+      .getByTestId("tasks-search-input")
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const toggleBtn = mobilePage.getByTestId("tasks-filter-toggle");
+    await toggleBtn.waitFor({ state: "visible" });
+    await toggleBtn.click();
+    await mobilePage.getByTestId("tasks-filter-panel").waitFor({ state: "visible" });
+
+    const mobileAudit = await mobilePage.evaluate(() => {
+      const g = globalThis as unknown as {
+        innerWidth: number;
+        getComputedStyle: (el: unknown) => { fontSize: string };
+        document: {
+          documentElement: { scrollWidth: number };
+          querySelector: (sel: string) => {
+            getBoundingClientRect: () => { height: number; width: number };
+          } | null;
+        };
+      };
+      const searchEl = g.document.querySelector("#tasks-search-input");
+      const toggleEl = g.document.querySelector('[data-testid="tasks-filter-toggle"]');
+      const projectEl = g.document.querySelector("#tasks-project-filter-select");
+      return {
+        overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+        searchHeight: searchEl?.getBoundingClientRect().height ?? 0,
+        searchFontSize: searchEl ? Number.parseFloat(g.getComputedStyle(searchEl).fontSize) : 0,
+        toggleHeight: toggleEl?.getBoundingClientRect().height ?? 0,
+        selectHeight: projectEl?.getBoundingClientRect().height ?? 0,
+        selectFontSize: projectEl ? Number.parseFloat(g.getComputedStyle(projectEl).fontSize) : 0,
+      };
+    });
+    expect(mobileAudit.overflowX).toBeLessThanOrEqual(0);
+    expect(mobileAudit.searchHeight).toBeGreaterThanOrEqual(44);
+    expect(mobileAudit.searchFontSize).toBeGreaterThanOrEqual(16);
+    expect(mobileAudit.toggleHeight).toBeGreaterThanOrEqual(44);
+    expect(mobileAudit.selectHeight).toBeGreaterThanOrEqual(44);
+    expect(mobileAudit.selectFontSize).toBeGreaterThanOrEqual(16);
 
     expect(pageErrors).toEqual([]);
   }, 90_000);
