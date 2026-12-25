@@ -828,8 +828,11 @@ export {
 } from "./tasks/state.js";
 export {
   DEFAULT_LEASE_SECONDS,
+  decodeTaskListCursor,
+  encodeTaskListCursor,
   MAX_CLAIM_CONTEXT,
   MAX_LEASE_SECONDS,
+  resolveTaskListOffset,
   type TaskClaimResult,
   TaskService,
 } from "./tasks/task-service.js";

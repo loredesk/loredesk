@@ -2828,4 +2828,55 @@ describe("MCP contract tests", () => {
     expect(httpSleeperListed.tools).toEqual([...generateMcpTools(), ...generateSleeperMcpTools()]);
     assertAnnotatedTools(httpSleeperListed.tools, 31);
   });
+
+  it("paginates task_list via MCP with limit, cursor, offset, total, has_more, and next_cursor (Issue #215)", async () => {
+    const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+    const desk = createDesk({ storage: await openDatabase({ path: ":memory:", clock }), clock });
+    cleanups.push(() => desk.close());
+
+    const createdIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const created = await desk.tasks.taskCreate("agent:mcp-pager", {
+        title: `MCP Task ${i}`,
+        body: `Body ${i}`,
+        sort_order: i,
+      });
+      createdIds.push(created.id);
+    }
+
+    const conn = await connectInMemory(desk, "agent:mcp-pager");
+    cleanups.push(() => conn.close());
+
+    // tools/list preserves task_list title and annotations
+    const listedTools = await conn.client.listTools();
+    const taskListTool = listedTools.tools.find((t) => t.name === "task_list");
+    expect(taskListTool?.title).toBe("List Tasks");
+    expect(taskListTool?.annotations).toEqual({
+      title: "List Tasks",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+
+    const p1 = await callOk(conn.client, "task_list", { limit: 2 });
+    expect(p1.total).toBe(6);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBeDefined();
+    expect(p1.tasks.map((t) => t.id)).toEqual(createdIds.slice(0, 2));
+
+    const p2 = await callOk(conn.client, "task_list", { limit: 2, cursor: p1.next_cursor });
+    expect(p2.total).toBe(6);
+    expect(p2.has_more).toBe(true);
+    expect(p2.tasks.map((t) => t.id)).toEqual(createdIds.slice(2, 4));
+
+    const p3 = await callOk(conn.client, "task_list", { limit: 2, offset: 4 });
+    expect(p3.total).toBe(6);
+    expect(p3.has_more).toBe(false);
+    expect(p3.next_cursor).toBeUndefined();
+    expect(p3.tasks.map((t) => t.id)).toEqual(createdIds.slice(4, 6));
+
+    const badErr = await callErr(conn.client, "task_list", { cursor: "bad-cursor" });
+    expect(badErr.error.code).toBe("INVALID_INPUT");
+  });
 });

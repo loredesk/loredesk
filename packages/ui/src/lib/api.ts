@@ -226,7 +226,10 @@ export interface ApiClient {
     due_after?: string;
     kind?: string;
     limit?: number;
-  }): Promise<{ tasks: TaskListItem[] }>;
+    offset?: number;
+    cursor?: string;
+  }): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }>;
+  getTask(id: string): Promise<TaskListItem>;
   createTask(input: TaskCreateInput): Promise<{ id: string; state: "open"; ready: boolean }>;
   claimTask(input: { id?: string; project?: string; kind?: string }): Promise<TaskClaimOutput>;
   updateTask(id: string, input: TaskUpdateInput): Promise<TaskUpdateOutput>;
@@ -685,9 +688,18 @@ export function createApiClient(
       if (params.due_after) qs.set("due_after", params.due_after);
       if (params.kind) qs.set("kind", params.kind);
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.offset !== undefined) qs.set("offset", String(params.offset));
+      if (params.cursor) qs.set("cursor", params.cursor);
       const q = qs.toString();
-      return request<{ tasks: TaskListItem[] }>("GET", `/api/v1/tasks${q ? `?${q}` : ""}`);
+      return request<{
+        tasks: TaskListItem[];
+        total: number;
+        has_more: boolean;
+        next_cursor?: string;
+      }>("GET", `/api/v1/tasks${q ? `?${q}` : ""}`);
     },
+
+    getTask: (id) => request<TaskListItem>("GET", `/api/v1/tasks/${encodeConceptPath(id)}`),
 
     createTask: (input) =>
       request<{ id: string; state: "open"; ready: boolean }>("POST", "/api/v1/tasks", {

@@ -351,7 +351,19 @@ export const TaskListInputSchema = z.object({
     .min(1)
     .max(500)
     .optional()
-    .describe("Maximum tasks to return (default 100, max 500)"),
+    .describe("Maximum tasks to return per page (default 100, max 500)"),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe(
+      "Zero-based pagination offset into the filtered task list (default 0; ignored when cursor is provided)",
+    ),
+  cursor: z
+    .string()
+    .optional()
+    .describe("Opaque pagination cursor returned by a previous task_list call's next_cursor"),
 });
 
 export const TaskLatestCommentSchema = z.object({
@@ -394,6 +406,9 @@ export const TaskListItemSchema = z.object({
 
 export const TaskListOutputSchema = z.object({
   tasks: z.array(TaskListItemSchema),
+  total: z.number().int().nonnegative(),
+  has_more: z.boolean(),
+  next_cursor: z.string().optional(),
 });
 
 // --- 9. task_create ---
@@ -1673,7 +1688,7 @@ export const TOOL_CONTRACTS = {
     name: "task_list",
     title: "List Tasks",
     description:
-      "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
+      "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters, plus pagination (limit/offset/cursor returning total, has_more, and next_cursor; finalises expired leases).",
     input: TaskListInputSchema,
     output: TaskListOutputSchema,
     annotations: readOnlyAnnotations("List Tasks"),

@@ -180,7 +180,7 @@ REST (`/api/v1/*`) and MCP Streamable HTTP (`/mcp`) share one actor resolver wit
 - **`public-read` (public read-only + token writes):** enabled explicitly via `--public-read` / `LOREDESK_PUBLIC_READ=1` on either loopback or non-loopback hosts. It is a superset of `token` mode and wins over `--require-token` and non-loopback `token` auto-detection.
   - **Actor resolution:** a valid `Authorization: Bearer <token>` resolves the actor and keeps full read/write behaviour identical to `token` mode. Malformed or invalid/revoked tokens always fail with HTTP `401 UNAUTHORIZED` (never silently downgraded to anonymous). Requests with no `Authorization` header are treated as anonymous visitors (`X-Loredesk-Actor` is ignored and requests never fall back to `human:local`).
   - **HTTP hardening:** local-mode browser/proxy hardening (loopback `Host`, proxy header rejection, CSRF checks) does not apply (same as `token` mode); the JSON `Content-Type` (`415 INVALID_INPUT`) check on REST writes with a body still applies.
-  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/agents/coordination`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
+  - **Anonymous REST access:** anonymous visitors may send `GET` (and `HEAD`) requests to read endpoints (`/api/v1/openapi.json`, `/api/v1/orient`, `/api/v1/search`, `/api/v1/concepts`, `/api/v1/concepts/{id}`, `/api/v1/concepts/{id}/history`, `/api/v1/concepts/{id}/diff`, `/api/v1/projects`, `/api/v1/projects/{id}/roadmap`, `/api/v1/tasks`, `/api/v1/tasks/{id}`, `/api/v1/agents/coordination`, `/api/v1/changes`, `/api/v1/events`, `/api/v1/events/stream`, `/api/v1/actors`, `/api/v1/graph`, `/api/v1/graph/last-night`, `/api/v1/graph/health`, `/api/v1/graph/heat`). Every non-`GET` request on `/api/v1/*` without a token — as well as actor-specific `GET /api/v1/inbox`, `GET /api/v1/webhooks`, `GET /api/v1/acl`, `GET /api/v1/graph/agent-view`, and bulk archive `GET /api/v1/export` (denied to keep public redaction airtight) — fails with HTTP `403` and `{ "error": { "code": "PUBLIC_READ_ONLY", "message": "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'." } }`.
   - **Anonymous MCP access (`/mcp`):** anonymous callers may initialize, list tools, and call **only** the allow-listed read tools: `orient`, `search`, `read`, `history`, `diff`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `agent_coordination`, `changes`, `events`, `actors`. Calls to any other tool (`write`, `project_create`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done`, `task_reorder`, `inbox`, `scratch`, `revert`, `tag`, `export`, `okf_import`, `sleep_*`, and any future tool by default) return a tool error with code `PUBLIC_READ_ONLY`.
   - **Redaction and draft visibility:** anonymous reads never expose:
     - unapproved agent closure proposals (`proposed_closure` is stripped from `concept.task` and `task_list`, `GET /api/v1/tasks/{id}/proposal` returns `403 PUBLIC_READ_ONLY`, and `task_list(has_proposal: true)` returns `[]`);
@@ -1070,7 +1070,9 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   due_before?: string;                        // YYYY-MM-DD (inclusive)
   due_after?: string;                         // YYYY-MM-DD (inclusive)
   kind?: string; parent?: string; blocks?: string;
-  limit?: number /* default 100, max 500 */ }
+  limit?: number /* default 100, max 500 */;
+  offset?: number /* zero-based offset, default 0; ignored when cursor is provided */;
+  cursor?: string /* opaque cursor from previous next_cursor */ }
 // output
 { tasks: { id: string; title?: string; body: string; state: TaskStateName;
            kind: string; assignee?: string; created_by: string;
@@ -1085,8 +1087,14 @@ List tasks with optional filters (finalising expired leases first) so a human's 
            result?: string; proposed_closure?: ProposedClosure;
            updated_at: string; children?: TaskRollup;
            latest_comment?: { seq: number; actor: string; comment: string; at: string };
-           comment_count?: number }[] }
+           comment_count?: number }[];
+  total: number;
+  has_more: boolean;
+  next_cursor?: string }
 ```
+
+- **Pagination:** ACL checks and all query filters run before slicing, so `total` always reflects the exact count of matching ACL-visible tasks (never capped at 500). Pass `offset` or the opaque `cursor` returned in `next_cursor` (when `has_more` is `true`; `cursor` takes precedence over `offset`). Malformed cursors fail with `INVALID_INPUT` (`400`).
+- **Single-task read (REST):** `GET /api/v1/tasks/{id}` (accepting `tasks/t-xxxxxx` or `t-xxxxxx`) returns a single hydrated `TaskListItem` with the same ACL/redaction, derived schedule, children rollup, dependencies, comment metadata, and `proposed_closure` (stripped for anonymous `public-read`), or `404 NOT_FOUND` if missing/hidden.
 
 **Task schedules (`start_date` / `due_date`) & rollup:**
 - Both `start_date` and `due_date` are strict ISO calendar dates (`YYYY-MM-DD`, validated against real calendar dates). When both are set, `start_date <= due_date` is enforced (`400 INVALID_SCHEDULE` otherwise).
@@ -1726,7 +1734,8 @@ The same operations over HTTP for your own runtime or scripts.
 | `GET` | `/api/v1/projects` | `project_list` (with task counts by state) |
 | `POST` | `/api/v1/projects` | `project_create` |
 | `GET` | `/api/v1/projects/{id}/roadmap?status=&assignee=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=` | `project_roadmap` (`{id}` accepts `projects/<slug>`, URL-encoded `projects%2F<slug>`, or `<slug>`) |
-| `GET` | `/api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&has_proposal=&due_before=&due_after=&kind=&parent=&blocks=&limit=` | `task_list` (with live lease expiry, `sort_order`, schedules, `proposed_closure`, and planning filters) |
+| `GET` | `/api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&has_proposal=&due_before=&due_after=&kind=&parent=&blocks=&limit=&offset=&cursor=` | `task_list` (paginated `{ tasks, total, has_more, next_cursor? }` with live lease expiry, `sort_order`, schedules, `proposed_closure`, and planning filters) |
+| `GET` | `/api/v1/tasks/{id}` | single hydrated `TaskListItem` (`404 NOT_FOUND` if missing or hidden by ACL/draft redaction) |
 | `GET` | `/api/v1/tasks/{id}/proposal` | inspect pending closure proposal (`{ id, state, assignee?, proposed_closure }`; denied to anonymous `public-read` with `403 PUBLIC_READ_ONLY`) |
 | `POST` | `/api/v1/tasks` | `task_create` (supports `sort_order`, `start_date`, `due_date`, `due`) |
 | `POST` | `/api/v1/tasks/claim` | `task_claim` |

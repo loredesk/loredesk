@@ -56,6 +56,7 @@ import {
   TaskApproveClosureOutputSchema,
   TaskCompleteHumanOutputSchema,
   TaskDismissClosureOutputSchema,
+  TaskListItemSchema,
   TaskProposalResponseSchema,
   TaskProposeDoneOutputSchema,
 } from "./rest.js";
@@ -326,6 +327,7 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   ProjectCreateOutput: ProjectCreateOutputSchema,
   ProjectRoadmapOutput: ProjectRoadmapOutputSchema,
   ListTasksOutput: ListTasksOutputSchema,
+  TaskListItem: TaskListItemSchema,
   TaskCreateInput: TaskCreateInputSchema,
   TaskCreateOutput: TaskCreateOutputSchema,
   TaskClaimInput: TaskClaimInputSchema,
@@ -806,7 +808,21 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             queryParam("kind", { type: "string" }, "Filter by task kind"),
             queryParam("parent", { type: "string" }, "Filter by parent task id"),
             queryParam("blocks", { type: "string" }, "Filter by blocked actor or task id"),
-            queryParam("limit", { type: "integer", minimum: 1, maximum: 500 }, "Max tasks"),
+            queryParam(
+              "limit",
+              { type: "integer", minimum: 1, maximum: 500 },
+              "Max tasks per page (default 100, max 500)",
+            ),
+            queryParam(
+              "offset",
+              { type: "integer", minimum: 0 },
+              "Zero-based pagination offset into the filtered task list (default 0; ignored when cursor is provided)",
+            ),
+            queryParam(
+              "cursor",
+              { type: "string" },
+              "Opaque pagination cursor returned by a previous task_list call's next_cursor",
+            ),
           ],
           responses: {
             "200": jsonResponse("Task list", "ListTasksOutput"),
@@ -868,6 +884,17 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
         },
       },
       "/api/v1/tasks/{id}": {
+        get: {
+          operationId: "getTask",
+          summary: "Get a single hydrated task item by id",
+          tags: ["Tasks"],
+          parameters: [pathParam("id", "Task concept id (`tasks/t-xxxxxx` or `t-xxxxxx`)")],
+          responses: {
+            "200": jsonResponse("Hydrated task item", "TaskListItem"),
+            "401": errorResponseDoc("Unauthorized"),
+            "404": errorResponseDoc("Task not found"),
+          },
+        },
         patch: {
           operationId: "updateTask",
           summary: "Update task state, assignment, schedule, comment, or metadata",

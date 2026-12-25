@@ -867,7 +867,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&limit=
+  // GET /api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&limit=&offset=&cursor=
   app.get("/api/v1/tasks", async (c) => {
     try {
       const principal = await principalOf(c);
@@ -889,31 +889,41 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         parent: nonEmptyParam(url.searchParams.get("parent")),
         blocks: nonEmptyParam(url.searchParams.get("blocks")),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+        offset: parseIntParam("offset", url.searchParams.get("offset") ?? undefined),
+        cursor: nonEmptyParam(url.searchParams.get("cursor")),
       });
       if (principal.kind === "anonymous") {
         assertPublicReadAllowed("task_list");
-        const tasks = await desk.publicRead.listTasks(stripUndefined(query));
-        return c.json({ tasks });
+        return c.json(await desk.publicRead.listTasksPage(stripUndefined(query)));
       }
       const acl = await resolvePrincipalAcl(principal, desk);
-      const tasks = await desk.tasks.listTasks(stripUndefined(query), { acl });
-      return c.json({ tasks });
+      return c.json(await desk.tasks.listTasksPage(stripUndefined(query), { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }
   });
 
-  // GET /api/v1/tasks/{id}/proposal
+  // GET /api/v1/tasks/{id}/proposal and GET /api/v1/tasks/{id}
   app.get("/api/v1/tasks/*", async (c) => {
     try {
       const rawTail = extractRawTail(c.req.url, "/api/v1/tasks/");
-      if (!rawTail.endsWith("/proposal") || rawTail.length <= "/proposal".length) {
-        throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
+      if (rawTail.endsWith("/proposal") && rawTail.length > "/proposal".length) {
+        const principal = await actorPrincipalOf(c);
+        const acl = await resolvePrincipalAcl(principal, desk);
+        const id = normalizeTaskIdParam(rawTail.slice(0, -"/proposal".length));
+        return c.json(await desk.tasks.getTaskProposal(id, { acl }));
       }
-      const principal = await actorPrincipalOf(c);
-      const acl = await resolvePrincipalAcl(principal, desk);
-      const id = normalizeTaskIdParam(rawTail.slice(0, -"/proposal".length));
-      return c.json(await desk.tasks.getTaskProposal(id, { acl }));
+      if (rawTail.length > 0) {
+        const principal = await principalOf(c);
+        const id = normalizeTaskIdParam(rawTail);
+        if (principal.kind === "anonymous") {
+          assertPublicReadAllowed("task_list");
+          return c.json(await desk.publicRead.getTaskItem(id));
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        return c.json(await desk.tasks.getTaskItem(id, { acl }));
+      }
+      throw new LoredeskError("NOT_FOUND", `Route not found: ${c.req.method} ${c.req.path}`);
     } catch (error) {
       return errorResponse(c, error);
     }

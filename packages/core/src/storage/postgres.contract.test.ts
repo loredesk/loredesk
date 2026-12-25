@@ -15,7 +15,7 @@ import {
   upsertConceptEmbedding,
 } from "../search/embeddings.js";
 import { computeEmbeddingContentHash } from "../search/vector.js";
-import { TaskService } from "../tasks/task-service.js";
+import { encodeTaskListCursor, TaskService } from "../tasks/task-service.js";
 import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import { defineStorageContractTests } from "./contract.js";
 import { DESK_ID_PATTERN, readDeskId } from "./desk-id.js";
@@ -850,6 +850,96 @@ if (!POSTGRES_URL) {
         expect(impUpdate.updated).toBe(1);
         const [guide] = (await desk.changes.read({ ids: ["docs/pg-guide"] })).concepts;
         expect(guide?.title).toBe("PG Guide v2");
+      });
+
+      it("paginates >500 tasks via listTasksPage and hydrates single tasks via getTaskItem with ACL on PostgreSQL (Issue #215)", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+        const desk = createDesk({ storage, clock });
+
+        await desk.projects.projectCreate("human:patryk", {
+          slug: "pg-open",
+          title: "PG Open",
+          goal: "Open project",
+        });
+        await desk.projects.projectCreate("human:patryk", {
+          slug: "pg-secret",
+          title: "PG Secret",
+          goal: "Hidden project",
+        });
+
+        const TOTAL = 520;
+        const files = Array.from({ length: TOTAL }, (_, idx) => {
+          const num = String(idx).padStart(4, "0");
+          const project = idx % 2 === 0 ? "projects/pg-open" : "projects/pg-secret";
+          const state = idx % 4 === 0 ? "done" : "open";
+          const resultLine = state === "done" ? "\n  result: Done" : "";
+          return {
+            path: `tasks/pg520-${num}.md`,
+            content: `---\ntype: Task\ntitle: "PG Task ${num}"\ntask:\n  kind: task\n  state: ${state}\n  created_by: agent:planner\n  assignee: human:patryk\n  project: ${project}\n  priority: 2\n  sort_order: ${idx}${resultLine}\n---\n\nPG body ${num}.\n`,
+          };
+        });
+        const imp = await importFiles(desk.changes, "agent:planner", files);
+        expect(imp.created).toBe(TOTAL);
+
+        // Full cursor traversal across all 520 tasks
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        while (true) {
+          const page = await desk.tasks.listTasksPage({
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+          });
+          expect(page.total).toBe(TOTAL);
+          seen.push(...page.tasks.map((t) => t.id));
+          if (!page.has_more) {
+            expect(page.next_cursor).toBeUndefined();
+            break;
+          }
+          cursor = page.next_cursor;
+        }
+        expect(seen).toHaveLength(TOTAL);
+        expect(new Set(seen).size).toBe(TOTAL);
+        expect(seen[0]).toBe("tasks/pg520-0000");
+        expect(seen[TOTAL - 1]).toBe("tasks/pg520-0519");
+
+        // Offset + combined filter
+        const filtered = await desk.tasks.listTasksPage({
+          project: "projects/pg-open",
+          state: "open",
+          offset: 10,
+          limit: 25,
+        });
+        expect(filtered.total).toBe(130);
+        expect(filtered.tasks).toHaveLength(25);
+        expect(filtered.has_more).toBe(true);
+        expect(filtered.next_cursor).toBe(encodeTaskListCursor(35));
+
+        // Invalid cursor -> INVALID_INPUT
+        await expect(desk.tasks.listTasksPage({ cursor: "not-a-cursor" })).rejects.toSatisfy(
+          (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
+        );
+
+        // ACL-filtered total and getTaskItem
+        const openOnlyAcl = createAclView("agent:reader", [
+          { actor: "agent:reader", prefix: "", access: "read" },
+          { actor: "agent:reader", prefix: "projects/pg-secret", access: "none" },
+        ]);
+        const aclPage = await desk.tasks.listTasksPage({ limit: 50 }, { acl: openOnlyAcl });
+        expect(aclPage.total).toBe(260);
+        expect(aclPage.has_more).toBe(true);
+
+        const single = await desk.tasks.getTaskItem("tasks/pg520-0518", { acl: openOnlyAcl });
+        expect(single.id).toBe("tasks/pg520-0518");
+        expect(single.title).toBe("PG Task 0518");
+
+        await expect(
+          desk.tasks.getTaskItem("tasks/pg520-0519", { acl: openOnlyAcl }),
+        ).rejects.toSatisfy((err: unknown) => isLoredeskError(err) && err.code === "NOT_FOUND");
+        await expect(desk.tasks.getTaskItem("tasks/t-aaaaaa")).rejects.toSatisfy(
+          (err: unknown) => isLoredeskError(err) && err.code === "NOT_FOUND",
+        );
       });
     });
   });

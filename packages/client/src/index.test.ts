@@ -639,4 +639,56 @@ describe("@loredesk/client", () => {
       code: "INVALID_INPUT",
     } satisfies Partial<LoredeskClientError>);
   });
+
+  it("supports paginated listTasks (cursor/offset/total/has_more/next_cursor) and getTask via LoredeskClient (Issue #215)", async () => {
+    const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const client = createClient({ baseUrl: server.url, actor: "agent:pager" });
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const created = await client.taskCreate({
+        title: `Client Page Task ${i}`,
+        body: `Body ${i}`,
+        sort_order: i,
+      });
+      ids.push(created.id);
+    }
+
+    const p1 = await client.listTasks({ limit: 2 });
+    expect(p1.total).toBe(5);
+    expect(p1.has_more).toBe(true);
+    expect(p1.next_cursor).toBeDefined();
+    expect(p1.tasks.map((t) => t.id)).toEqual(ids.slice(0, 2));
+
+    const p2 = await client.listTasks({ limit: 2, cursor: p1.next_cursor });
+    expect(p2.total).toBe(5);
+    expect(p2.has_more).toBe(true);
+    expect(p2.tasks.map((t) => t.id)).toEqual(ids.slice(2, 4));
+
+    const p3 = await client.listTasks({ limit: 2, offset: 4 });
+    expect(p3.total).toBe(5);
+    expect(p3.has_more).toBe(false);
+    expect(p3.next_cursor).toBeUndefined();
+    expect(p3.tasks.map((t) => t.id)).toEqual(ids.slice(4, 5));
+
+    const targetId = ids[4];
+    expect(targetId).toBeDefined();
+    if (!targetId) throw new Error("expected 5th task id");
+    const fetched = await client.getTask(targetId);
+    expect(fetched.id).toBe(targetId);
+    expect(fetched.title).toBe("Client Page Task 4");
+
+    await expect(client.getTask("tasks/t-aaaaaa")).rejects.toMatchObject({
+      name: "LoredeskClientError",
+      status: 404,
+      code: "NOT_FOUND",
+    } satisfies Partial<LoredeskClientError>);
+  });
 });

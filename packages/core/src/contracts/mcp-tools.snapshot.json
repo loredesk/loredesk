@@ -359,7 +359,7 @@
   {
     "name": "task_list",
     "title": "List Tasks",
-    "description": "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
+    "description": "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters, plus pagination (limit/offset/cursor returning total, has_more, and next_cursor; finalises expired leases).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -438,10 +438,20 @@
           "type": "string"
         },
         "limit": {
-          "description": "Maximum tasks to return (default 100, max 500)",
+          "description": "Maximum tasks to return per page (default 100, max 500)",
           "type": "integer",
           "minimum": 1,
           "maximum": 500
+        },
+        "offset": {
+          "description": "Zero-based pagination offset into the filtered task list (default 0; ignored when cursor is provided)",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cursor": {
+          "description": "Opaque pagination cursor returned by a previous task_list call's next_cursor",
+          "type": "string"
         }
       },
       "additionalProperties": false
