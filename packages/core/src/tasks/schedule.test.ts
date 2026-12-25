@@ -2,14 +2,22 @@ import { describe, expect, it } from "vitest";
 import { LoredeskError } from "../errors.js";
 import {
   computeDerivedSchedule,
+  computeTaskQueryRank,
   diffCalendarDays,
   extractCalendarDate,
+  type FilterableTask,
   isIsoCalendarDate,
   isTaskBlockedOnHuman,
+  MAX_TASK_QUERY_LENGTH,
+  matchesTaskFilter,
+  normalizeTaskQuery,
   parseIsoCalendarDate,
+  TASK_FILTER_NONE,
   todayCalendarDate,
   validateScheduleRange,
+  validateTaskQuery,
 } from "./schedule.js";
+import { buildTaskUiUrl } from "./urls.js";
 
 describe("schedule calendar date helpers", () => {
   it("validates strict YYYY-MM-DD calendar dates including leap years", () => {
@@ -222,5 +230,97 @@ describe("isTaskBlockedOnHuman", () => {
     // Blocked with no visible active blocker recorded counts as blocked on human
     expect(isTaskBlockedOnHuman({ state: "blocked", assignee: "agent:dev" }, [])).toBe(true);
     expect(isTaskBlockedOnHuman({ state: "open", assignee: "agent:dev" }, [])).toBe(false);
+  });
+});
+
+describe("task search query ranking, filters, and UI URL helper (Issue #216)", () => {
+  const baseSchedule = computeDerivedSchedule({ state: "open", today: "2026-12-25" });
+  const makeTask = (overrides: Partial<FilterableTask> = {}): FilterableTask => ({
+    id: "tasks/t-abcdef",
+    title: "Default title",
+    body: "Default body",
+    state: "open",
+    ready: true,
+    priority: 2,
+    tags: [],
+    schedule: baseSchedule,
+    blocked_on_human: false,
+    ...overrides,
+  });
+
+  it("normalizes optional tasks/ prefix and rejects queries > 200 chars with INVALID_INPUT", () => {
+    expect(normalizeTaskQuery(undefined)).toBeUndefined();
+    expect(normalizeTaskQuery("   ")).toBeUndefined();
+    expect(normalizeTaskQuery("  E02-S04  ")).toEqual({ needle: "e02-s04", idNeedle: "e02-s04" });
+    expect(normalizeTaskQuery("tasks/E02-S04")).toEqual({
+      needle: "tasks/e02-s04",
+      idNeedle: "e02-s04",
+    });
+
+    expect(() => validateTaskQuery("a".repeat(MAX_TASK_QUERY_LENGTH))).not.toThrow();
+    let caught: unknown;
+    try {
+      validateTaskQuery("a".repeat(MAX_TASK_QUERY_LENGTH + 1));
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LoredeskError);
+    expect((caught as LoredeskError).code).toBe("INVALID_INPUT");
+  });
+
+  it("computes deterministic ID-first ranks 0..6 and treats %, _, \\ literally", () => {
+    expect(computeTaskQueryRank(makeTask({ id: "tasks/e02-s04" }), "E02-S04")).toBe(0);
+    expect(computeTaskQueryRank(makeTask({ id: "tasks/e02-s04" }), "tasks/E02-S04")).toBe(0);
+    expect(computeTaskQueryRank(makeTask({ id: "tasks/e02-s04-extra" }), "e02-s04")).toBe(1);
+    expect(computeTaskQueryRank(makeTask({ id: "tasks/t-eheyks" }), "eheyks")).toBe(2);
+    expect(
+      computeTaskQueryRank(makeTask({ id: "tasks/t-111111", title: "Fix e02-s04 bug" }), "e02-s04"),
+    ).toBe(3);
+    expect(
+      computeTaskQueryRank(
+        makeTask({ id: "tasks/t-222222", title: "Other", assignee: "agent:e02-s04-bot" }),
+        "e02-s04",
+      ),
+    ).toBe(4);
+    expect(
+      computeTaskQueryRank(
+        makeTask({ id: "tasks/t-333333", title: "Other", tags: ["epic-e02-s04"] }),
+        "e02-s04",
+      ),
+    ).toBe(4);
+    expect(
+      computeTaskQueryRank(
+        makeTask({ id: "tasks/t-444444", title: "Other", body: "References E02-S04 in prose" }),
+        "e02-s04",
+      ),
+    ).toBe(5);
+    expect(computeTaskQueryRank(makeTask({ id: "tasks/t-555555" }), "e02-s04")).toBe(6);
+
+    // Wildcard characters are literal
+    const wildcardTask = makeTask({ title: "100% done_now \\path" });
+    const plainTask = makeTask({ title: "1000 doneXnow path" });
+    expect(matchesTaskFilter(wildcardTask, { q: "100%" })).toBe(true);
+    expect(matchesTaskFilter(plainTask, { q: "100%" })).toBe(false);
+    expect(matchesTaskFilter(wildcardTask, { q: "done_now" })).toBe(true);
+    expect(matchesTaskFilter(plainTask, { q: "done_now" })).toBe(false);
+    expect(matchesTaskFilter(wildcardTask, { q: "\\path" })).toBe(true);
+    expect(matchesTaskFilter(plainTask, { q: "\\path" })).toBe(false);
+
+    // Unassigned filter (__none__)
+    expect(matchesTaskFilter(makeTask({}), { assignee: TASK_FILTER_NONE })).toBe(true);
+    expect(
+      matchesTaskFilter(makeTask({ assignee: "agent:bot" }), { assignee: TASK_FILTER_NONE }),
+    ).toBe(false);
+  });
+
+  it("buildTaskUiUrl formats encoded task URLs and omits unreachable URLs when base is absent", () => {
+    expect(buildTaskUiUrl(undefined, "tasks/t-eheyks")).toBeUndefined();
+    expect(buildTaskUiUrl("   ", "tasks/t-eheyks")).toBeUndefined();
+    expect(buildTaskUiUrl("http://127.0.0.1:4747", "tasks/t-eheyks")).toBe(
+      "http://127.0.0.1:4747/tasks?selected=tasks%2Ft-eheyks",
+    );
+    expect(buildTaskUiUrl("https://example.com/desks/acme/", "tasks/e02-s04")).toBe(
+      "https://example.com/desks/acme/tasks?selected=tasks%2Fe02-s04",
+    );
   });
 });

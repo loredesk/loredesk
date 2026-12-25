@@ -138,13 +138,17 @@ import {
   buildProjectRoadmap,
   collectDescendantScheduleDates,
   computeDerivedSchedule,
+  computeTaskQueryRank,
   extractCalendarDate,
   isTaskBlockedOnHuman,
   matchesTaskFilter,
+  normalizeTaskQuery,
   type ProjectRoadmapOutput,
   type RoadmapTaskInput,
+  TASK_FILTER_NONE,
   todayCalendarDate,
   validateTaskFilterDates,
+  validateTaskQuery,
 } from "./tasks/schedule.js";
 import { isFinished } from "./tasks/state.js";
 import { encodeTaskListCursor, resolveTaskListOffset } from "./tasks/task-service.js";
@@ -2306,6 +2310,8 @@ export class PublicReadService {
 
   async listTasksPage(query: ListTasksQuery = {}): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
+    validateTaskQuery(query.q);
+    const normalizedQuery = normalizeTaskQuery(query.q);
     const startOffset = resolveTaskListOffset(query);
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
     if (query.has_proposal === true) {
@@ -2319,7 +2325,9 @@ export class PublicReadService {
       ]);
       const taskIndex = await loadPublicTaskIndex(db, now, ctx);
       if (
-        (query.project !== undefined && taskIndex.isHiddenDraft(query.project)) ||
+        (query.project !== undefined &&
+          query.project !== TASK_FILTER_NONE &&
+          taskIndex.isHiddenDraft(query.project)) ||
         (query.parent !== undefined && taskIndex.isHiddenDraft(query.parent)) ||
         (query.blocks !== undefined && taskIndex.isHiddenDraft(query.blocks))
       ) {
@@ -2350,8 +2358,15 @@ export class PublicReadService {
       }
 
       const scheduleById = new Map<string, ReturnType<typeof computeDerivedSchedule>>();
+      const rankById = new Map<string, number>();
       const filtered = taskIndex.tasks.filter((task) => {
-        if (query.project !== undefined && task.project !== query.project) return false;
+        if (query.project !== undefined) {
+          if (query.project === TASK_FILTER_NONE) {
+            if (task.project !== undefined) return false;
+          } else if (task.project !== query.project) {
+            return false;
+          }
+        }
         if (query.kind !== undefined && task.kind !== query.kind) return false;
         if (query.parent !== undefined && task.parent !== query.parent) return false;
         if (query.blocks !== undefined && task.blocks !== query.blocks) return false;
@@ -2374,24 +2389,34 @@ export class PublicReadService {
           },
           activeBlockersByTarget.get(task.id),
         );
-        return matchesTaskFilter(
-          {
-            id: task.id,
-            ...(task.title !== undefined ? { title: task.title } : {}),
-            state: task.effectiveState,
-            ready: task.ready,
-            ...(task.assignee !== undefined ? { assignee: task.assignee } : {}),
-            priority: task.priority,
-            tags: task.tags,
-            ...(task.due_date !== undefined ? { due_date: task.due_date } : {}),
-            schedule,
-            blocked_on_human: blockedOnHuman,
-          },
-          query,
-        );
+        const filterable = {
+          id: task.id,
+          ...(task.title !== undefined ? { title: task.title } : {}),
+          body: task.body,
+          state: task.effectiveState,
+          ready: task.ready,
+          ...(task.assignee !== undefined ? { assignee: task.assignee } : {}),
+          priority: task.priority,
+          tags: task.tags,
+          ...(task.due_date !== undefined ? { due_date: task.due_date } : {}),
+          schedule,
+          blocked_on_human: blockedOnHuman,
+        };
+        if (!matchesTaskFilter(filterable, query)) {
+          return false;
+        }
+        if (normalizedQuery !== undefined && query.q !== undefined) {
+          rankById.set(task.id, computeTaskQueryRank(filterable, query.q));
+        }
+        return true;
       });
 
       filtered.sort((a, b) => {
+        if (normalizedQuery !== undefined) {
+          const rankA = rankById.get(a.id) ?? 6;
+          const rankB = rankById.get(b.id) ?? 6;
+          if (rankA !== rankB) return rankA - rankB;
+        }
         const aNoSort = a.sort_order === null ? 1 : 0;
         const bNoSort = b.sort_order === null ? 1 : 0;
         if (aNoSort !== bNoSort) return aNoSort - bNoSort;

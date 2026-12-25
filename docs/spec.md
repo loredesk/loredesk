@@ -939,7 +939,7 @@ The way into knowledge (while `orient` is the way into work). Lexical search ove
 // input
 { ids: string[] /* max 20 */; with_backlinks?: boolean }
 // output
-{ concepts: Concept[]; missing: string[] }
+{ concepts: (Concept & { url?: string })[]; missing: string[] }
 
 type Concept = {
   id: string; type: string; title?: string; description?: string;
@@ -952,7 +952,7 @@ type Concept = {
 }
 ```
 
-Tasks with children include a `task.children` roll-up: `{ total, by_state, percent_done }`. For current-state reads with `with_backlinks: true`, `backlinks` are ordered by link weight descending (default `0.5`), then source `id` ascending; `as_of` backlinks are ordered by source `id` ascending.
+Tasks with children include a `task.children` roll-up: `{ total, by_state, percent_done }`. For current-state reads with `with_backlinks: true`, `backlinks` are ordered by link weight descending (default `0.5`), then source `id` ascending; `as_of` backlinks are ordered by source `id` ascending. Over MCP, when a base URL is known, task concepts (`id.startsWith("tasks/")`) also include a clickable Web UI `url` (`<base>/tasks?selected=<encoded-id>`).
 
 ### `write`
 
@@ -1057,14 +1057,14 @@ List tasks with optional filters (finalising expired leases first) so a human's 
 
 ```ts
 // input
-{ project?: string;
-  assignee?: string;                          // exact actor id or prefix 'human:' | 'agent:'
+{ project?: string;                           // projects/<slug> or '__none__' for tasks without a project
+  assignee?: string;                          // exact actor id, prefix 'human:' | 'agent:', or '__none__' for unassigned
   state?: "open" | "claimed" | "blocked" | "done" | "cancelled";
   status?: "ready" | "in_progress" | "blocked_human" | "waiting" | "done"
          | "open" | "claimed" | "blocked" | "cancelled";
   priority?: 0 | 1 | 2 | 3;
   tag?: string;
-  q?: string;                                 // case-insensitive match on id, title, assignee, tags
+  q?: string;                                 // case-insensitive ID-first match across id, title, body, assignee, tags (max 200 chars)
   overdue?: boolean;
   has_due_date?: boolean;
   due_before?: string;                        // YYYY-MM-DD (inclusive)
@@ -1087,12 +1087,15 @@ List tasks with optional filters (finalising expired leases first) so a human's 
            result?: string; proposed_closure?: ProposedClosure;
            updated_at: string; children?: TaskRollup;
            latest_comment?: { seq: number; actor: string; comment: string; at: string };
-           comment_count?: number }[];
+           comment_count?: number;
+           url?: string }[];
   total: number;
   has_more: boolean;
   next_cursor?: string }
 ```
 
+- **Search (`q`) & `__none__` filters:** `q` (max 200 chars; longer values return `400 INVALID_INPUT`) performs case-insensitive literal substring matching across task ID (normalizing an optional `tasks/` prefix), `title`, ACL-redacted `body`, `assignee`, and `tags`. When `q` is non-empty, results are ranked deterministically ID-first (`exact ID` → `ID prefix` → `ID substring` → `title` → `assignee/tag` → `body`) before existing tie-breakers and pagination slicing. `project: "__none__"` matches tasks without a project (`project_id IS NULL`) and `assignee: "__none__"` matches unassigned tasks.
+- **Clickable MCP task `url`:** Over MCP, when a Web UI base URL is known (HTTP `/mcp` resolves from configured `uiBaseUrl` → `publicUrl` → request origin honoring `X-Forwarded-Proto`/`X-Forwarded-Host` when `trustProxy` is enabled; embedded stdio resolves from `uiBaseUrl` → `LOREDESK_PUBLIC_URL` → `LOREDESK_URL` and omits `url` when unset so unreachable URLs are never fabricated), `task_list` items, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done` (alongside legacy `ui_url`), and `read` (for `tasks/*`) include `url: "<base>/tasks?selected=<encodeURIComponent(id)>"`.
 - **Pagination:** ACL checks and all query filters run before slicing, so `total` always reflects the exact count of matching ACL-visible tasks (never capped at 500). Pass `offset` or the opaque `cursor` returned in `next_cursor` (when `has_more` is `true`; `cursor` takes precedence over `offset`). Malformed cursors fail with `INVALID_INPUT` (`400`).
 - **Single-task read (REST):** `GET /api/v1/tasks/{id}` (accepting `tasks/t-xxxxxx` or `t-xxxxxx`) returns a single hydrated `TaskListItem` with the same ACL/redaction, derived schedule, children rollup, dependencies, comment metadata, and `proposed_closure` (stripped for anonymous `public-read`), or `404 NOT_FOUND` if missing/hidden.
 
@@ -1125,7 +1128,7 @@ List tasks with optional filters (finalising expired leases first) so a human's 
   remind_at?: string;                     // ISO 8601 date (00:00 UTC) or timestamp
   recur?: string }                        // RRULE subset; requires valid due or remind_at
 // output
-{ id: string; state: TaskStateName; ready: boolean; blocked_parent?: string; created?: boolean; skipped?: boolean }
+{ id: string; state: TaskStateName; ready: boolean; blocked_parent?: string; created?: boolean; skipped?: boolean; url?: string }
 ```
 
 Errors: `ALREADY_EXISTS`, `INVALID_ID`, `RESERVED_ID`, `INVALID_INPUT`, `INVALID_KIND`, `INVALID_SCHEDULE`, `CYCLE_DETECTED`, `NOT_FOUND`, `FORBIDDEN`.
@@ -1149,7 +1152,8 @@ Errors: `ALREADY_EXISTS`, `INVALID_ID`, `RESERVED_ID`, `INVALID_INPUT`, `INVALID
 // output
 { task: Concept & { task: TaskFields };
   context: Concept[];          // up to 10 concepts linked from the task body, ordered by link weight desc then link order
-  scratch: Record<string, unknown> }  // task-scoped notes, e.g. state saved before blocking
+  scratch: Record<string, unknown>;  // task-scoped notes, e.g. state saved before blocking
+  url?: string }
 ```
 
 Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (explicit id with unfinished dependencies).
@@ -1176,7 +1180,7 @@ Errors: `LEASE_HELD`, `NOT_ASSIGNED_TO_YOU`, `NOTHING_TO_CLAIM`, `NOT_READY` (ex
   recur?: string | null;                   // RRULE subset (requires valid due or remind_at), or null to turn off
   on_behalf_of?: string }                  // human actor id ('human:<slug>') when acting on behalf of the assigned human
 // output
-{ id: string; state: string; unblocked_parent?: string }
+{ id: string; state: string; unblocked_parent?: string; url?: string }
 ```
 
 Transitioning to `done` normally requires the task to be `claimed` (`open` parents still auto-complete when all their children finish; a `claimed` parent with a live lease stays `claimed` until the lease holder finishes it, explicitly releases or reassigns it back to `open`, or its lease expires and triggers auto-completion). When `on_behalf_of` is provided, it must be a valid `human:<slug>` actor id (`INVALID_INPUT` otherwise), ACL enforcement and the recorded change author still use the calling actor (never bypassing ACL or forging the audit author), the task must be assigned to `on_behalf_of` (`NOT_ASSIGNED_TO_YOU` for unassigned tasks or tasks assigned to another actor), any live lease must belong to the caller or `on_behalf_of` (`LEASE_HELD` otherwise), direct `open -> done` completion is allowed with a required non-empty `result` (`INVALID_TRANSITION` if missing/blank or if the task is `blocked`, `done`, or `cancelled`), and `on_behalf_of` is recorded on emitted task event payloads (`task.done`, `task.cancelled`, `task.released`, `task.assigned`, `task.commented`). Cancellation is allowed from `open`, `claimed`, or `blocked`, but a task assigned to another actor cannot be marked `done`, `cancelled`, reassigned, or have `remind_at`/`recur` edited (`NOT_ASSIGNED_TO_YOU`). Reassignment and `remind_at`/`recur` edits are allowed by the current assignee or by any actor on an unassigned task, are rejected on `done`/`cancelled` tasks (`INVALID_TRANSITION`) and while another actor holds a live lease (`LEASE_HELD`), and reassignment releases the caller's own live lease back to `open` when reassigning a claimed task to another actor. Schedule dates (`start_date` and `due_date`), `priority`, `tags_add`, and `tags_remove` can be updated via `task_update`; setting `due_date` updates `due` and resets `task_time:due:<id>`, passing `null` clears the date (clearing `due_date` on a recurring task without `remind_at` fails with `INVALID_INPUT`), and `start_date > due_date` fails with `INVALID_SCHEDULE`. Raw `due` cannot be changed via `task_update` (passing `due` to MCP `task_update` or `PATCH /api/v1/tasks/{id}` fails with `INVALID_INPUT`). Changing `remind_at` clears `task_time:remind:<id>` in the same transaction so the reminder fires again when the new time is reached (or on the next scheduler tick if already in the past).
@@ -1227,7 +1231,7 @@ Atomically reassign a task lease to another actor or release it back to the open
 { id: string; action: "reassign" | "release"; state: TaskStateName;
   previous_lease_owner: string | null; lease_owner: string | null;
   lease_until: string | null; assignee: string | null;
-  version: number; updated_at: string }
+  version: number; updated_at: string; url?: string }
 ```
 
 - `action: "reassign"` atomically sets `lease_owner = to_actor`, `assignee = to_actor`, `lease_until = now + lease_seconds`, `state = "claimed"`, increments concept version, appends optional `note` as `task.commented`, and emits `task.handed_off` (`{ title, from_actor, to_actor, by, note? }`).
@@ -1255,7 +1259,8 @@ Propose closing a task assigned to a `human:*` actor without changing its state 
   };
   version: number;
   cli_hint: string;                     // e.g. "loredesk task approve tasks/t-xxxxxx"
-  ui_url: string }                      // e.g. "http://127.0.0.1:4747/tasks?selected=tasks/t-xxxxxx"
+  ui_url: string;                       // e.g. "http://127.0.0.1:4747/tasks?selected=tasks/t-xxxxxx"
+  url?: string }                        // e.g. "http://127.0.0.1:4747/tasks?selected=tasks%2Ft-xxxxxx" (omitted when base URL is unknown)
 ```
 
 - Stores `task.proposed_closure` on a new concept revision without changing `state` or any live lease, and emits `task.done_proposed` (`{ title, proposed_by, assignee, result, comment? }`).

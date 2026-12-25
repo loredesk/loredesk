@@ -38,6 +38,8 @@ export type CreateMcpServerOptions =
       actor?: undefined;
       authenticated?: undefined;
       scopes?: undefined;
+      /** Optional base URL used to build clickable Web UI links for tasks. */
+      uiBaseUrl?: string;
       version?: string;
     };
 
@@ -50,7 +52,7 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
   const authenticated = options.anonymous ? false : (options.authenticated ?? false);
   const scopes = options.anonymous ? undefined : options.scopes;
   const sleeperConfigured = options.anonymous ? undefined : options.sleeperConfigured;
-  const uiBaseUrl = options.anonymous ? undefined : options.uiBaseUrl;
+  const uiBaseUrl = options.uiBaseUrl;
   const server = new Server(
     { name: MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION },
     { capabilities: { tools: {} }, instructions: MCP_SERVER_INSTRUCTIONS },
@@ -70,7 +72,9 @@ export function createMcpServer(options: CreateMcpServerOptions): Server {
     try {
       const result =
         actor === null
-          ? await callPublicReadTool(options.desk, request.params.name, request.params.arguments)
+          ? await callPublicReadTool(options.desk, request.params.name, request.params.arguments, {
+              ...(uiBaseUrl !== undefined ? { uiBaseUrl } : {}),
+            })
           : await callTool(options.desk, actor, request.params.name, request.params.arguments, {
               authenticated,
               ...(scopes !== undefined ? { scopes } : {}),

@@ -941,6 +941,85 @@ if (!POSTGRES_URL) {
           (err: unknown) => isLoredeskError(err) && err.code === "NOT_FOUND",
         );
       });
+
+      it("supports ID-first q search (with body and literal %/_), __none__ filters, and >500 pagination on PostgreSQL (Issue #216)", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+        const desk = createDesk({ storage, clock });
+        await desk.projects.projectCreate("human:owner", {
+          slug: "pg-search",
+          title: "PG Search",
+          goal: "PG search test",
+        });
+
+        // Seed 510 tasks: 255 without project & unassigned (matching q="pg-needle"), 255 with project & assignee
+        const files = Array.from({ length: 510 }, (_, idx) => {
+          const num = String(idx).padStart(4, "0");
+          const noProject = idx % 2 === 1;
+          return {
+            path: `tasks/pgs-${num}.md`,
+            content: `---\ntype: Task\ntitle: "PG-Needle Item ${num}"\ntask:\n  kind: task\n  state: open\n  created_by: agent:worker\n${noProject ? "" : "  assignee: agent:worker\n  project: projects/pg-search\n"}  priority: ${noProject ? 2 : 1}\n  sort_order: ${idx}\n---\n\nPG body ${num}${idx === 505 ? " mentions E02-S04 and 100% done_now" : ""}.\n`,
+          };
+        });
+        await importFiles(desk.changes, "agent:worker", files);
+
+        // Add explicit exact ID and title match for E02-S04
+        await desk.tasks.taskCreate("agent:worker", {
+          id: "tasks/t-pgtitle",
+          title: "PG Title E02-S04",
+          body: "Plain",
+          sort_order: 1,
+        });
+        await desk.tasks.taskCreate("agent:worker", {
+          id: "E02-S04",
+          title: "PG Exact",
+          body: "Plain",
+          sort_order: 999,
+        });
+
+        // ID-first ranking: exact ID > title > body (even though body/title have lower sort_order)
+        const ranked = await desk.tasks.listTasksPage({ q: "E02-S04" });
+        expect(ranked.total).toBe(3);
+        expect(ranked.tasks.map((t) => t.id)).toEqual([
+          "tasks/e02-s04",
+          "tasks/t-pgtitle",
+          "tasks/pgs-0505",
+        ]);
+
+        // Literal % and _ in body
+        const literal = await desk.tasks.listTasksPage({ q: "100% done_now" });
+        expect(literal.tasks.map((t) => t.id)).toEqual(["tasks/pgs-0505"]);
+
+        // Combined __none__ filters + pagination (>500 total tasks in DB)
+        const page1 = await desk.tasks.listTasksPage({
+          q: "pg-needle",
+          project: "__none__",
+          assignee: "__none__",
+          priority: 2,
+          limit: 100,
+        });
+        expect(page1.total).toBe(255);
+        expect(page1.tasks).toHaveLength(100);
+        expect(page1.has_more).toBe(true);
+
+        const page3 = await desk.tasks.listTasksPage({
+          q: "pg-needle",
+          project: "__none__",
+          assignee: "__none__",
+          priority: 2,
+          offset: 200,
+          limit: 100,
+        });
+        expect(page3.total).toBe(255);
+        expect(page3.tasks).toHaveLength(55);
+        expect(page3.has_more).toBe(false);
+
+        // q > 200 chars -> INVALID_INPUT
+        await expect(desk.tasks.listTasksPage({ q: "z".repeat(201) })).rejects.toSatisfy(
+          (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
+        );
+      });
     });
   });
 }

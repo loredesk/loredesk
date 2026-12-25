@@ -1,13 +1,7 @@
 import type { TargetedEvent } from "preact";
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { PendingClosuresCard, ProposedClosureBanner } from "../components/ClosureProposalViews.js";
-import {
-  IconCheck,
-  IconClockAlert,
-  IconClose,
-  IconMoon,
-  IconProjects,
-} from "../components/Icons.js";
+import { IconCheck, IconClockAlert, IconClose, IconMoon, IconSearch } from "../components/Icons.js";
 import { Link } from "../components/Link.js";
 import { Markdown } from "../components/Markdown.js";
 import { useIsMobile } from "../components/MobileNavContext.js";
@@ -39,17 +33,11 @@ import {
   sortInboxTasks,
 } from "../lib/mobile-inbox.js";
 import {
-  buildProjectFilterOptions,
-  countProjectFilterTotal,
-  matchesProjectFilter,
   NO_PROJECT_FILTER,
   type ProjectFilter,
-  type ProjectFilterOption,
-  parseProjectFilter,
   projectFilterEmptyMessage,
   projectFilterSubline,
   resolveProjectFilterLabel,
-  serializeProjectFilter,
 } from "../lib/my-tasks-project-filter.js";
 import { copyTextToClipboard } from "../lib/onboarding.js";
 import {
@@ -58,9 +46,26 @@ import {
   projectHref,
   sleepHref,
   stripBasePath,
+  type TasksHrefOptions,
   tasksHref,
   withBasePath,
 } from "../lib/router.js";
+import {
+  buildSortedProjectOptions,
+  countActiveFacetFilters,
+  doesTaskMatchActiveFilters,
+  findExactTaskIdMatch,
+  getStatusOptionsForTab,
+  hasAnyActiveTaskFilter,
+  isProjectOnlyFilter,
+  isStatusValidForTab,
+  MAX_TASK_SEARCH_LENGTH,
+  parseTasksFilterState,
+  serializeTasksFilterSearch,
+  type TasksFilterState,
+  type TaskTab,
+  UNASSIGNED_FILTER,
+} from "../lib/tasks-filters.js";
 import type {
   ActorSummary,
   Concept,
@@ -68,6 +73,7 @@ import type {
   ProjectSummary,
   TaskLatestComment,
   TaskListItem,
+  TaskStateName,
 } from "../lib/types.js";
 
 export interface MyTasksPageProps {
@@ -81,8 +87,6 @@ export interface MyTasksPageProps {
   unifiedAgentStatuses?: UnifiedAgentStatus[];
   onTasksChanged?: () => void;
 }
-
-type TaskTab = "needs_you" | "waiting_on_agents" | "created_by_me" | "done" | "all";
 
 interface LinkedConceptMeta {
   id: string;
@@ -106,8 +110,27 @@ const UNDO_COMMIT_DELAY_MS = 4000;
 const CONFIRM_TOAST_MS = 4000;
 const PREFETCH_INBOX_LIMIT = 6;
 const DEFAULT_TASKS_PAGE_SIZE = 100;
+const SEARCH_DEBOUNCE_MS = 280;
+const SEARCHING_INDICATOR_DELAY_MS = 150;
 
 type DirectTaskStatus = "idle" | "loading" | "found" | "not_found" | "error";
+
+interface TaskListApiFilters {
+  q?: string;
+  project?: string;
+  state?: TaskStateName;
+  assignee?: string;
+  priority?: number;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException
+    ? err.name === "AbortError"
+    : typeof err === "object" &&
+        err !== null &&
+        "name" in err &&
+        (err as { name?: unknown }).name === "AbortError";
+}
 
 function mergeTasksById(
   existing: readonly TaskListItem[],
@@ -133,6 +156,8 @@ function mergeTasksById(
 async function fetchTasksUpTo(
   api: ApiClient,
   targetCount: number,
+  filters: TaskListApiFilters = {},
+  signal?: AbortSignal,
 ): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }> {
   const merged: TaskListItem[] = [];
   const seen = new Set<string>();
@@ -144,10 +169,14 @@ async function fetchTasksUpTo(
   while (merged.length < targetCount) {
     const remaining = targetCount - merged.length;
     const pageLimit = Math.min(500, Math.max(DEFAULT_TASKS_PAGE_SIZE, remaining));
-    const res = await api.listTasks({
-      limit: pageLimit,
-      ...(cursor !== undefined ? { cursor } : {}),
-    });
+    const res = await api.listTasks(
+      {
+        ...filters,
+        limit: pageLimit,
+        ...(cursor !== undefined ? { cursor } : {}),
+      },
+      signal !== undefined ? { signal } : undefined,
+    );
     total = res.total;
     hasMore = res.has_more;
     nextCursor = res.next_cursor;
@@ -278,7 +307,37 @@ export function MyTasksPage({
   onTasksChanged,
 }: MyTasksPageProps) {
   const isMobile = useIsMobile();
-  const [tab, setTab] = useState<TaskTab>(readOnly ? "all" : "needs_you");
+  const initialFilters = useMemo(
+    () =>
+      typeof window !== "undefined"
+        ? parseTasksFilterState(window.location.search, { readOnly })
+        : { q: "", project: null, state: null, assignee: null, priority: null, tab: null },
+    [],
+  );
+
+  const [tab, setTab] = useState<TaskTab>(initialFilters.tab ?? (readOnly ? "all" : "needs_you"));
+  const [urlTab, setUrlTab] = useState<TaskTab | null>(initialFilters.tab);
+  const [searchInput, setSearchInput] = useState<string>(initialFilters.q);
+  const [committedQuery, setCommittedQuery] = useState<string>(initialFilters.q);
+  const [projectFilter, setProjectFilter] = useState<ProjectFilter>(initialFilters.project);
+  const [statusFilter, setStatusFilter] = useState<TaskStateName | null>(() => {
+    const startTab = initialFilters.tab ?? (readOnly ? "all" : "needs_you");
+    return isStatusValidForTab(startTab, initialFilters.state) ? initialFilters.state : null;
+  });
+  const [assigneeFilter, setAssigneeFilter] = useState<string | null>(initialFilters.assignee);
+  const [priorityFilter, setPriorityFilter] = useState<number | null>(initialFilters.priority);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [showSearching, setShowSearching] = useState(false);
+
+  const searchInputElRef = useRef<HTMLInputElement>(null);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchingIndicatorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fetchSeqRef = useRef(0);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const hasLoadedOnceRef = useRef(false);
+  const pendingExactOpenQueryRef = useRef<string | null>(null);
+
   const [inboxFilter, setInboxFilter] = useState<InboxFilter>("all");
   const [unfilteredTasks, setAllTasks] = useState<TaskListItem[]>([]);
   const unfilteredTasksCountRef = useRef(0);
@@ -295,9 +354,6 @@ export function MyTasksPage({
   const selectedIdRef = useRef<string | undefined>(selectedId);
   selectedIdRef.current = selectedId;
 
-  const [projectFilter, setProjectFilter] = useState<ProjectFilter>(() =>
-    typeof window !== "undefined" ? parseProjectFilter(window.location.search) : null,
-  );
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -364,68 +420,225 @@ export function MyTasksPage({
     return () => clearInterval(id);
   }, []);
 
-  // Re-read ?project= filter on browser history navigation
+  const activeFilterState: TasksFilterState = useMemo(
+    () => ({
+      q: committedQuery,
+      project: projectFilter,
+      state: statusFilter,
+      assignee: assigneeFilter,
+      priority: priorityFilter,
+      tab: urlTab,
+    }),
+    [committedQuery, projectFilter, statusFilter, assigneeFilter, priorityFilter, urlTab],
+  );
+  const activeFilterStateRef = useRef<TasksFilterState>(activeFilterState);
+  activeFilterStateRef.current = activeFilterState;
+
+  const tabRef = useRef<TaskTab>(tab);
+  tabRef.current = tab;
+
+  const currentTasksHrefOpts = useMemo<TasksHrefOptions>(
+    () => ({
+      q: committedQuery || undefined,
+      project: projectFilter,
+      state: statusFilter,
+      assignee: assigneeFilter,
+      priority: priorityFilter,
+      tab: urlTab,
+    }),
+    [committedQuery, projectFilter, statusFilter, assigneeFilter, priorityFilter, urlTab],
+  );
+
+  const replaceUrlWithFilters = useCallback(
+    (next: TasksFilterState, options: { selected?: string | null } = {}) => {
+      if (typeof window === "undefined") return;
+      const nextSearch = serializeTasksFilterSearch(window.location.search, next, options);
+      const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+      window.history.replaceState(window.history.state, "", withBasePath(nextUrl));
+    },
+    [],
+  );
+
+  // Sanitize any unknown/invalid URL query params on mount
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const syncProjectFilter = () => {
-      setProjectFilter(parseProjectFilter(window.location.search));
-    };
-    window.addEventListener("popstate", syncProjectFilter);
-    return () => window.removeEventListener("popstate", syncProjectFilter);
-  }, []);
-
-  const handleProjectFilterChange = useCallback((next: ProjectFilter) => {
-    const normalized = next && next.trim() !== "" ? next.trim() : null;
-    setProjectFilter(normalized);
-    if (typeof window !== "undefined") {
-      const nextSearch = serializeProjectFilter(window.location.search, normalized);
-      const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+    const sanitized = serializeTasksFilterSearch(window.location.search, {
+      q: committedQuery,
+      project: projectFilter,
+      state: statusFilter,
+      assignee: assigneeFilter,
+      priority: priorityFilter,
+      tab: urlTab,
+    });
+    if (sanitized !== window.location.search) {
+      const nextUrl = `${window.location.pathname}${sanitized}${window.location.hash}`;
       window.history.replaceState(window.history.state, "", withBasePath(nextUrl));
     }
   }, []);
 
-  const allTasks = useMemo(
-    () => unfilteredTasks.filter((t) => matchesProjectFilter(t, projectFilter)),
-    [unfilteredTasks, projectFilter],
-  );
-
-  const baseProjectFilterOptions = useMemo(
-    () => buildProjectFilterOptions(unfilteredTasks, projects),
-    [unfilteredTasks, projects],
-  );
-
-  const projectFilterOptions = useMemo<ProjectFilterOption[]>(() => {
-    if (
-      projectFilter !== null &&
-      !baseProjectFilterOptions.some((opt) => opt.value === projectFilter)
-    ) {
-      const extra: ProjectFilterOption = {
-        value: projectFilter,
-        label: resolveProjectFilterLabel(projectFilter, projects),
-        count: 0,
-      };
-      if (projectFilter === NO_PROJECT_FILTER) {
-        return [...baseProjectFilterOptions, extra];
+  // Re-read all task filters on browser history navigation (popstate)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncFiltersFromUrl = () => {
+      const parsed = parseTasksFilterState(window.location.search, { readOnly });
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
       }
-      const projectOpts = baseProjectFilterOptions.filter((opt) => opt.value !== NO_PROJECT_FILTER);
-      const noneOpt = baseProjectFilterOptions.find((opt) => opt.value === NO_PROJECT_FILTER);
-      const merged = [...projectOpts, extra].sort((a, b) => {
-        const byLabel = a.label.localeCompare(b.label);
-        return byLabel !== 0 ? byLabel : a.value.localeCompare(b.value);
-      });
-      return noneOpt ? [...merged, noneOpt] : merged;
-    }
-    return baseProjectFilterOptions;
-  }, [baseProjectFilterOptions, projectFilter, projects]);
+      setSearchInput(parsed.q);
+      setCommittedQuery(parsed.q);
+      setProjectFilter(parsed.project);
+      setAssigneeFilter(parsed.assignee);
+      setPriorityFilter(parsed.priority);
+      setUrlTab(parsed.tab);
+      const nextTab = parsed.tab ?? tabRef.current;
+      if (parsed.tab !== null) {
+        setTab(parsed.tab);
+      }
+      setStatusFilter(isStatusValidForTab(nextTab, parsed.state) ? parsed.state : null);
+    };
+    window.addEventListener("popstate", syncFiltersFromUrl);
+    return () => window.removeEventListener("popstate", syncFiltersFromUrl);
+  }, [readOnly]);
 
-  const totalUnfilteredTasks = useMemo(
-    () => tasksTotal ?? countProjectFilterTotal(unfilteredTasks),
-    [tasksTotal, unfilteredTasks],
+  // Cleanup debounce & searching indicator timers on unmount
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+      if (searchingIndicatorTimerRef.current) clearTimeout(searchingIndicatorTimerRef.current);
+      fetchAbortRef.current?.abort();
+    };
+  }, []);
+
+  const commitQueryNow = useCallback(
+    (rawValue: string) => {
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
+      }
+      const nextQ = rawValue.trim().slice(0, MAX_TASK_SEARCH_LENGTH);
+      setCommittedQuery(nextQ);
+      replaceUrlWithFilters({ ...activeFilterStateRef.current, q: nextQ });
+      return nextQ;
+    },
+    [replaceUrlWithFilters],
   );
 
-  const showProjectFilter =
-    projectFilter !== null ||
-    baseProjectFilterOptions.some((opt) => opt.value !== NO_PROJECT_FILTER);
+  const handleSearchInputChange = useCallback(
+    (rawValue: string) => {
+      setSearchInput(rawValue);
+      if (searchDebounceRef.current) {
+        clearTimeout(searchDebounceRef.current);
+      }
+      searchDebounceRef.current = setTimeout(() => {
+        searchDebounceRef.current = null;
+        const nextQ = rawValue.trim().slice(0, MAX_TASK_SEARCH_LENGTH);
+        setCommittedQuery(nextQ);
+        replaceUrlWithFilters({ ...activeFilterStateRef.current, q: nextQ });
+      }, SEARCH_DEBOUNCE_MS);
+    },
+    [replaceUrlWithFilters],
+  );
+
+  const handleClearSearch = useCallback(() => {
+    pendingExactOpenQueryRef.current = null;
+    setSearchInput("");
+    commitQueryNow("");
+    searchInputElRef.current?.focus();
+  }, [commitQueryNow]);
+
+  const handleProjectFilterChange = useCallback(
+    (next: ProjectFilter) => {
+      const normalized = next && next.trim() !== "" ? next.trim() : null;
+      setProjectFilter(normalized);
+      replaceUrlWithFilters({ ...activeFilterStateRef.current, project: normalized });
+    },
+    [replaceUrlWithFilters],
+  );
+
+  const handleStatusFilterChange = useCallback(
+    (next: TaskStateName | null) => {
+      setStatusFilter(next);
+      replaceUrlWithFilters({ ...activeFilterStateRef.current, state: next });
+    },
+    [replaceUrlWithFilters],
+  );
+
+  const handleAssigneeFilterChange = useCallback(
+    (next: string | null) => {
+      const normalized = next && next.trim() !== "" ? next.trim() : null;
+      setAssigneeFilter(normalized);
+      replaceUrlWithFilters({ ...activeFilterStateRef.current, assignee: normalized });
+    },
+    [replaceUrlWithFilters],
+  );
+
+  const handlePriorityFilterChange = useCallback(
+    (next: number | null) => {
+      setPriorityFilter(next);
+      replaceUrlWithFilters({ ...activeFilterStateRef.current, priority: next });
+    },
+    [replaceUrlWithFilters],
+  );
+
+  const handleClearAllFilters = useCallback(() => {
+    if (searchDebounceRef.current) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    pendingExactOpenQueryRef.current = null;
+    setSearchInput("");
+    setCommittedQuery("");
+    setProjectFilter(null);
+    setStatusFilter(null);
+    setAssigneeFilter(null);
+    setPriorityFilter(null);
+    replaceUrlWithFilters({
+      q: "",
+      project: null,
+      state: null,
+      assignee: null,
+      priority: null,
+      tab: activeFilterStateRef.current.tab,
+    });
+  }, [replaceUrlWithFilters]);
+
+  const apiFilterParams = useMemo<TaskListApiFilters>(() => {
+    const out: TaskListApiFilters = {};
+    if (committedQuery !== "") out.q = committedQuery;
+    if (projectFilter !== null) out.project = projectFilter;
+    if (statusFilter !== null) out.state = statusFilter;
+    // Per spec §2.5: in Needs you, Assignee is hidden & ignored (kept in URL for other tabs).
+    if (tab !== "needs_you" && assigneeFilter !== null) out.assignee = assigneeFilter;
+    if (priorityFilter !== null) out.priority = priorityFilter;
+    return out;
+  }, [committedQuery, projectFilter, statusFilter, assigneeFilter, priorityFilter, tab]);
+
+  const apiFilterParamsRef = useRef<TaskListApiFilters>(apiFilterParams);
+  apiFilterParamsRef.current = apiFilterParams;
+
+  const activeFacetCount = useMemo(
+    () => countActiveFacetFilters(activeFilterState, tab),
+    [activeFilterState, tab],
+  );
+  const hasActiveSearchOrFilter = useMemo(
+    () => hasAnyActiveTaskFilter(activeFilterState, tab),
+    [activeFilterState, tab],
+  );
+  const isOnlyProjectFilter = useMemo(
+    () => isProjectOnlyFilter(activeFilterState, tab),
+    [activeFilterState, tab],
+  );
+  const isOnlyQueryFilter = committedQuery !== "" && activeFacetCount === 0;
+
+  const allTasks = unfilteredTasks;
+
+  const projectFilterOptions = useMemo(
+    () => buildSortedProjectOptions(projects, projectFilter),
+    [projects, projectFilter],
+  );
+
+  const statusFilterOptions = useMemo(() => getStatusOptionsForTab(tab), [tab]);
 
   const activeProjectFilterLabel = useMemo(
     () => (projectFilter !== null ? resolveProjectFilterLabel(projectFilter, projects) : ""),
@@ -433,28 +646,136 @@ export function MyTasksPage({
   );
   const isNoProjectFilter = projectFilter === NO_PROJECT_FILTER;
 
-  const loadTasks = useCallback(
-    async (opts?: { silent?: boolean }) => {
-      if (!opts?.silent) setLoading(true);
+  // Load projects & actors metadata once per api client
+  useEffect(() => {
+    let alive = true;
+    void Promise.all([api.listActors(), api.listProjects()])
+      .then(([actorsRes, projectsRes]) => {
+        if (!alive) return;
+        setActors(actorsRes.actors);
+        setProjects(projectsRes.projects);
+      })
+      .catch(() => {
+        // Metadata load failures are surfaced alongside task list errors if server is unreachable
+      });
+    return () => {
+      alive = false;
+    };
+  }, [api]);
+
+  const openTaskFromExactQuery = useCallback(
+    (match: TaskListItem, currentTabTasks: readonly TaskListItem[]) => {
+      lastInternalSelectRef.current = match.id;
+      setActiveId(match.id);
+      setNotice(null);
+      setAnswerSent(false);
       setError(null);
-      setLoadError(null);
+      setNoteText("");
+      setShowReassign(false);
+
+      const hiddenByCurrentTab =
+        tabRef.current !== "all" && !currentTabTasks.some((t) => t.id === match.id);
+      const nextUrlTab = hiddenByCurrentTab ? "all" : activeFilterStateRef.current.tab;
+      if (hiddenByCurrentTab) {
+        setTab("all");
+        setUrlTab("all");
+      }
+      navigateTo(
+        tasksHref(match.id, {
+          q: activeFilterStateRef.current.q || undefined,
+          project: activeFilterStateRef.current.project,
+          state: activeFilterStateRef.current.state,
+          assignee: activeFilterStateRef.current.assignee,
+          priority: activeFilterStateRef.current.priority,
+          tab: nextUrlTab,
+        }),
+        true,
+      );
+    },
+    [],
+  );
+
+  const loadTasks = useCallback(
+    async (opts?: { silent?: boolean; resetOffset?: boolean }) => {
+      fetchSeqRef.current += 1;
+      const seq = fetchSeqRef.current;
+      fetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+
+      const isInitialLoad = !hasLoadedOnceRef.current && !opts?.silent;
+      if (isInitialLoad) {
+        setLoading(true);
+      } else if (!opts?.silent) {
+        if (searchingIndicatorTimerRef.current) clearTimeout(searchingIndicatorTimerRef.current);
+        searchingIndicatorTimerRef.current = setTimeout(() => {
+          if (fetchSeqRef.current === seq) {
+            setShowSearching(true);
+          }
+        }, SEARCHING_INDICATOR_DELAY_MS);
+      }
+      setError(null);
+      if (isInitialLoad) setLoadError(null);
+
+      const filters = apiFilterParamsRef.current;
+
       try {
-        const targetCount = opts?.silent
-          ? Math.max(DEFAULT_TASKS_PAGE_SIZE, unfilteredTasksCountRef.current)
-          : DEFAULT_TASKS_PAGE_SIZE;
-        const [tasksRes, actorsRes, projectsRes] = await Promise.all([
+        const targetCount =
+          opts?.silent && !opts?.resetOffset
+            ? Math.max(DEFAULT_TASKS_PAGE_SIZE, unfilteredTasksCountRef.current)
+            : DEFAULT_TASKS_PAGE_SIZE;
+        const tasksRes =
           targetCount === DEFAULT_TASKS_PAGE_SIZE
-            ? api.listTasks({ limit: DEFAULT_TASKS_PAGE_SIZE })
-            : fetchTasksUpTo(api, targetCount),
-          api.listActors(),
-          api.listProjects(),
-        ]);
+            ? await api.listTasks(
+                { ...filters, limit: DEFAULT_TASKS_PAGE_SIZE },
+                { signal: controller.signal },
+              )
+            : await fetchTasksUpTo(api, targetCount, filters, controller.signal);
+
+        if (seq !== fetchSeqRef.current) return;
+
+        hasLoadedOnceRef.current = true;
         setAllTasks(tasksRes.tasks);
         setTasksTotal(tasksRes.total);
         setTasksHasMore(tasksRes.has_more);
         setTasksNextCursor(tasksRes.next_cursor);
-        setActors(actorsRes.actors);
-        setProjects(projectsRes.projects);
+        setLoadError(null);
+
+        // If Enter was pressed for an exact ID query, open that task once results arrive
+        const pendingQ = pendingExactOpenQueryRef.current;
+        if (pendingQ !== null && pendingQ === (filters.q ?? "")) {
+          pendingExactOpenQueryRef.current = null;
+          const exact = findExactTaskIdMatch(tasksRes.tasks, pendingQ);
+          if (exact) {
+            // Check whether current tab would show `exact`
+            const currentTab = tabRef.current;
+            const visibleInTab =
+              currentTab === "all"
+                ? true
+                : currentTab === "done"
+                  ? isFinishedTask(exact)
+                  : currentTab === "created_by_me"
+                    ? exact.created_by === api.actor
+                    : currentTab === "waiting_on_agents"
+                      ? exact.created_by === api.actor &&
+                        (exact.assignee?.startsWith("agent:") ?? false) &&
+                        isActiveTask(exact)
+                      : exact.assignee === api.actor &&
+                        isActiveTask(exact) &&
+                        !exact.proposed_closure;
+            openTaskFromExactQuery(exact, visibleInTab ? [exact] : []);
+          }
+        }
+
+        if (opts?.silent) {
+          void Promise.all([api.listActors(), api.listProjects()])
+            .then(([actorsRes, projectsRes]) => {
+              if (seq !== fetchSeqRef.current) return;
+              setActors(actorsRes.actors);
+              setProjects(projectsRes.projects);
+            })
+            .catch(() => {});
+        }
 
         // If a directly-fetched ?selected= task is still outside the loaded pages on a silent refresh,
         // re-fetch it so detail panel mutations stay up to date.
@@ -483,31 +804,48 @@ export function MyTasksPage({
           }
         }
       } catch (err: unknown) {
-        setLoadError(formatApiError(err, { includeCode: true }));
+        if (isAbortError(err) || seq !== fetchSeqRef.current) return;
+        const msg = formatApiError(err, { includeCode: true });
+        if (!hasLoadedOnceRef.current) {
+          setLoadError(msg);
+        } else {
+          setError(msg);
+        }
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (seq === fetchSeqRef.current) {
+          if (searchingIndicatorTimerRef.current) {
+            clearTimeout(searchingIndicatorTimerRef.current);
+            searchingIndicatorTimerRef.current = null;
+          }
+          setShowSearching(false);
+          if (isInitialLoad) setLoading(false);
+        }
       }
     },
-    [api],
+    [api, openTaskFromExactQuery],
   );
 
   const loadMoreTasks = useCallback(async () => {
     if (loadingMoreRef.current) return;
+    const seq = fetchSeqRef.current;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     setError(null);
     try {
       const res = await api.listTasks({
+        ...apiFilterParamsRef.current,
         limit: DEFAULT_TASKS_PAGE_SIZE,
         ...(tasksNextCursor !== undefined
           ? { cursor: tasksNextCursor }
           : { offset: unfilteredTasksCountRef.current }),
       });
+      if (seq !== fetchSeqRef.current) return;
       setAllTasks((prev) => mergeTasksById(prev, res.tasks));
       setTasksTotal(res.total);
       setTasksHasMore(res.has_more);
       setTasksNextCursor(res.next_cursor);
     } catch (err: unknown) {
+      if (seq !== fetchSeqRef.current || isAbortError(err)) return;
       setError(formatApiError(err, { includeCode: true }));
     } finally {
       loadingMoreRef.current = false;
@@ -515,9 +853,10 @@ export function MyTasksPage({
     }
   }, [api, tasksNextCursor]);
 
+  // Refetch from offset 0 whenever server-side filters change
   useEffect(() => {
-    void loadTasks();
-  }, [loadTasks]);
+    void loadTasks({ resetOffset: true });
+  }, [loadTasks, apiFilterParams]);
 
   const showConfirmToast = useCallback((message: string) => {
     if (confirmTimerRef.current) clearTimeout(confirmTimerRef.current);
@@ -721,9 +1060,17 @@ export function MyTasksPage({
       const isExternalDeepLink = selectedId !== lastInternalSelectRef.current;
       if (isExternalDeepLink && handledExternalDeepLinkRef.current !== selectedId) {
         handledExternalDeepLinkRef.current = selectedId;
-        const outsideProjectFilter =
-          projectFilter !== null && !matchesProjectFilter(foundInLoaded, projectFilter);
-        if (outsideProjectFilter) {
+        const outsideActiveFilters = !doesTaskMatchActiveFilters(
+          foundInLoaded,
+          activeFilterStateRef.current,
+          tabRef.current,
+        );
+        if (urlTab !== null) {
+          // Respect explicit ?tab= in URL
+          if (urlTab === "needs_you" && (outsideActiveFilters || foundInLoaded.proposed_closure)) {
+            setTab("all");
+          }
+        } else if (outsideActiveFilters) {
           setTab("all");
         } else if (
           !readOnly &&
@@ -783,7 +1130,13 @@ export function MyTasksPage({
           handledExternalDeepLinkRef.current = selectedId;
           // Always pick a split-view tab so the detail panel is visible on desktop
           // (never hidden behind the needs_you inbox stream).
-          if (isFinishedTask(fetched)) {
+          if (urlTab !== null && urlTab !== "needs_you") {
+            setTab(urlTab);
+          } else if (
+            !doesTaskMatchActiveFilters(fetched, activeFilterStateRef.current, tabRef.current)
+          ) {
+            setTab("all");
+          } else if (isFinishedTask(fetched)) {
             setTab(readOnly ? "all" : "done");
           } else if (
             !readOnly &&
@@ -826,7 +1179,7 @@ export function MyTasksPage({
     return () => {
       alive = false;
     };
-  }, [selectedId, unfilteredTasks, loading, api, readOnly, projectFilter]);
+  }, [selectedId, unfilteredTasks, loading, api, readOnly, urlTab]);
 
   // Default active selection to first visible item when current activeId is no longer in tab.
   // NEVER overwrite activeId with tabTasks[0] while a URL selectedId is active.
@@ -999,17 +1352,25 @@ export function MyTasksPage({
       setError(null);
       setNoteText("");
       setShowReassign(false);
-      navigateTo(tasksHref(id, { project: projectFilter }), true);
+      navigateTo(tasksHref(id, currentTasksHrefOpts), true);
     },
-    [projectFilter],
+    [currentTasksHrefOpts],
   );
 
   const openTaskDetail = useCallback(
     (id: string) => {
-      selectTask(id);
+      lastInternalSelectRef.current = id;
+      setActiveId(id);
       setTab("all");
+      setUrlTab("all");
+      setNotice(null);
+      setAnswerSent(false);
+      setError(null);
+      setNoteText("");
+      setShowReassign(false);
+      navigateTo(tasksHref(id, { ...currentTasksHrefOpts, tab: "all" }), true);
     },
-    [selectTask],
+    [currentTasksHrefOpts],
   );
 
   const handleClosureChanged = useCallback(async () => {
@@ -1020,6 +1381,17 @@ export function MyTasksPage({
   const handleTabChange = useCallback(
     (nextTab: TaskTab) => {
       if (pendingUndoRef.current) void commitPendingUndo();
+      const nextState = isStatusValidForTab(nextTab, statusFilter) ? statusFilter : null;
+      if (nextState !== statusFilter) {
+        setStatusFilter(nextState);
+      }
+      setTab(nextTab);
+      setUrlTab(nextTab);
+      const nextHrefOpts: TasksHrefOptions = {
+        ...currentTasksHrefOpts,
+        state: nextState,
+        tab: nextTab,
+      };
       // The user explicitly picked a tab: the deep link is handled, and the stale
       // ?selected= from the previous tab must not pin (or re-switch) the view.
       if (selectedId) {
@@ -1028,14 +1400,56 @@ export function MyTasksPage({
         setDirectTask(null);
         setDirectTaskStatus("idle");
         setDirectTaskError(null);
-        navigateTo(tasksHref(undefined, { project: projectFilter }), true);
+        navigateTo(tasksHref(undefined, nextHrefOpts), true);
+      } else {
+        replaceUrlWithFilters({
+          ...activeFilterStateRef.current,
+          state: nextState,
+          tab: nextTab,
+        });
       }
-      setTab(nextTab);
       setReplyOpenId(null);
       setNotice(null);
       setError(null);
     },
-    [commitPendingUndo, selectedId, projectFilter],
+    [commitPendingUndo, selectedId, statusFilter, currentTasksHrefOpts, replaceUrlWithFilters],
+  );
+
+  const handleSearchKeyDown = useCallback(
+    (e: KeyboardEvent & { currentTarget: HTMLInputElement }) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        if (searchInput !== "" || committedQuery !== "") {
+          e.preventDefault();
+          pendingExactOpenQueryRef.current = null;
+          setSearchInput("");
+          commitQueryNow("");
+        } else {
+          e.currentTarget.blur();
+        }
+        return;
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const nextQ = commitQueryNow(e.currentTarget.value);
+        if (nextQ === "") {
+          pendingExactOpenQueryRef.current = null;
+          return;
+        }
+        if (nextQ === committedQuery) {
+          const exact = findExactTaskIdMatch(allTasks, nextQ);
+          if (exact) {
+            pendingExactOpenQueryRef.current = null;
+            openTaskFromExactQuery(exact, tabTasks);
+          } else {
+            pendingExactOpenQueryRef.current = nextQ;
+          }
+        } else {
+          pendingExactOpenQueryRef.current = nextQ;
+        }
+      }
+    },
+    [searchInput, committedQuery, commitQueryNow, allTasks, tabTasks, openTaskFromExactQuery],
   );
 
   // Queue a 1-tap Approve / Reject / Dismiss with optimistic removal + 4s Undo toast
@@ -1655,7 +2069,8 @@ export function MyTasksPage({
     return (
       <div class="tasks-load-more-bar" data-testid="tasks-load-more-bar">
         <span class="tasks-load-more-count">
-          Showing {shownCount} of {totalCount} tasks
+          Showing {shownCount} of {totalCount}{" "}
+          {hasActiveSearchOrFilter ? "matching tasks" : "tasks"}
         </span>
         <button
           type="button"
@@ -1712,27 +2127,42 @@ export function MyTasksPage({
       );
     }
 
+    const matchesActiveFilters = doesTaskMatchActiveFilters(selectedTask, activeFilterState, tab);
+    const isSelectedOutsideFilters = !matchesActiveFilters;
     const isSelectedOutsideTab = !tabTasks.some((t) => t.id === selectedTask.id);
-    const isSelectedOutsideProject =
-      projectFilter !== null && !matchesProjectFilter(selectedTask, projectFilter);
     const isSelectedOutsidePage = !unfilteredTasks.some((t) => t.id === selectedTask.id);
+    const showOutsideNotice = isSelectedOutsideFilters || isSelectedOutsideTab;
+    const outsideIsProjectOnly = isSelectedOutsideFilters && isOnlyProjectFilter;
+    const outsideIsActiveFilters = isSelectedOutsideFilters && !isOnlyProjectFilter;
 
     return (
       <div class="task-detail-inner">
-        {isSelectedOutsideTab && (
+        {showOutsideNotice && (
           <div
             class="tasks-outside-view-notice"
             role="status"
             data-testid="selected-outside-view-notice"
           >
             <span>
-              {isSelectedOutsideProject
-                ? "Task is outside the current project filter."
-                : isSelectedOutsidePage
-                  ? "Task is outside the currently loaded page."
-                  : "Task is outside the current view."}
+              {outsideIsActiveFilters
+                ? "This task doesn't match your active filters."
+                : outsideIsProjectOnly
+                  ? "Task is outside the current project filter."
+                  : isSelectedOutsidePage
+                    ? "Task is outside the currently loaded page."
+                    : "Task is outside the current view."}
             </span>
-            {isSelectedOutsideProject && (
+            {outsideIsActiveFilters && (
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-testid="outside-notice-clear-filters"
+                onClick={handleClearAllFilters}
+              >
+                Clear filters
+              </button>
+            )}
+            {outsideIsProjectOnly && (
               <button
                 type="button"
                 class="btn btn-ghost btn-sm"
@@ -2230,6 +2660,35 @@ export function MyTasksPage({
     );
   };
 
+  const exactMatchOutsideTab = useMemo(() => {
+    if (committedQuery === "" || tab === "all") return undefined;
+    const match = findExactTaskIdMatch(allTasks, committedQuery);
+    if (!match) return undefined;
+    return tabTasks.some((t) => t.id === match.id) ? undefined : match;
+  }, [committedQuery, tab, allTasks, tabTasks]);
+
+  const renderExactOutsideTabNotice = () => {
+    if (!exactMatchOutsideTab) return null;
+    return (
+      <div
+        class="tasks-outside-view-notice"
+        role="status"
+        data-testid="tasks-exact-outside-tab"
+        style={{ marginBottom: "8px" }}
+      >
+        <span>This task is outside the current tab.</span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-testid="tasks-exact-show-in-all"
+          onClick={() => openTaskDetail(exactMatchOutsideTab.id)}
+        >
+          Show in All
+        </button>
+      </div>
+    );
+  };
+
   const renderProjectFilterEmpty = () => (
     <div class="tasks-project-filter-empty" data-testid="tasks-project-filter-empty" role="status">
       <p class="tasks-project-filter-empty-text">
@@ -2245,6 +2704,91 @@ export function MyTasksPage({
       </button>
     </div>
   );
+
+  const renderActiveFilterEmpty = () => {
+    const serverTotal = tasksTotal ?? allTasks.length;
+    if (serverTotal === 0) {
+      if (isOnlyProjectFilter) {
+        return renderProjectFilterEmpty();
+      }
+      return (
+        <div class="tasks-filter-empty" data-testid="tasks-filter-empty" role="status">
+          <p class="tasks-filter-empty-title">
+            {isOnlyQueryFilter
+              ? `No tasks match “${committedQuery}”.`
+              : "No tasks match your search or filters."}
+          </p>
+          <p class="tasks-filter-empty-sub">
+            Try a different task ID, title, or clear the filters.
+          </p>
+          <button
+            type="button"
+            class="btn"
+            data-testid="tasks-filter-empty-clear"
+            onClick={handleClearAllFilters}
+          >
+            Clear filters
+          </button>
+        </div>
+      );
+    }
+    if (committedQuery !== "" && tab !== "all") {
+      return (
+        <div class="tasks-filter-empty" data-testid="tasks-tab-filter-empty" role="status">
+          <p class="tasks-filter-empty-title">No matches in this view.</p>
+          <button
+            type="button"
+            class="btn"
+            data-testid="tasks-show-all-matching"
+            onClick={() => handleTabChange("all")}
+          >
+            Show all matching tasks
+          </button>
+        </div>
+      );
+    }
+    if (isOnlyProjectFilter) {
+      return renderProjectFilterEmpty();
+    }
+    return (
+      <div class="tasks-filter-empty" data-testid="tasks-filter-empty" role="status">
+        <p class="tasks-filter-empty-title">No matches in this view.</p>
+        <button type="button" class="btn" onClick={handleClearAllFilters}>
+          Clear filters
+        </button>
+      </div>
+    );
+  };
+
+  const agentActors = useMemo(
+    () => actors.filter((a) => a.kind === "agent" || a.id.startsWith("agent:")),
+    [actors],
+  );
+
+  const assigneeSelectActors = useMemo(() => {
+    if (tab === "waiting_on_agents") return agentActors;
+    if (!readOnly && api.actor) {
+      return actors.filter((a) => a.id !== api.actor);
+    }
+    return actors;
+  }, [tab, agentActors, actors, readOnly, api.actor]);
+
+  const assigneeHasExplicitFallback = useMemo(() => {
+    if (assigneeFilter === null) return false;
+    if (tab === "waiting_on_agents") {
+      if (assigneeFilter === "agent:") return false;
+      return !agentActors.some((a) => a.id === assigneeFilter);
+    }
+    if (
+      assigneeFilter === UNASSIGNED_FILTER ||
+      assigneeFilter === "human:" ||
+      assigneeFilter === "agent:" ||
+      (!readOnly && api.actor && assigneeFilter === api.actor)
+    ) {
+      return false;
+    }
+    return !assigneeSelectActors.some((a) => a.id === assigneeFilter);
+  }, [assigneeFilter, tab, agentActors, readOnly, api.actor, assigneeSelectActors]);
 
   return (
     <div class="tasks-page">
@@ -2264,7 +2808,7 @@ export function MyTasksPage({
                 setDirectTask(null);
                 setDirectTaskStatus("idle");
                 setDirectTaskError(null);
-                navigateTo(tasksHref(undefined, { project: projectFilter }));
+                navigateTo(tasksHref(undefined, currentTasksHrefOpts));
               }}
             >
               ← Back to tasks
@@ -2298,46 +2842,11 @@ export function MyTasksPage({
           <div class="tasks-header-band">
             <div class="tasks-title-line">
               <h1 class="page-title">{readOnly ? "Tasks" : "My tasks"}</h1>
-              {showProjectFilter && (
-                <div class="tasks-project-filter-control">
-                  <IconProjects size={14} strokeWidth={1.5} class="tasks-project-filter-icon" />
-                  <select
-                    id="tasks-project-filter-select"
-                    aria-label="Filter by project"
-                    data-testid="tasks-project-filter"
-                    class="tasks-project-filter-select"
-                    value={projectFilter ?? ""}
-                    onChange={(e) => {
-                      const val = e.currentTarget.value;
-                      handleProjectFilterChange(val === "" ? null : val);
-                    }}
-                  >
-                    <option value="">All projects ({totalUnfilteredTasks})</option>
-                    {projectFilterOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label} ({opt.count})
-                      </option>
-                    ))}
-                  </select>
-                  {projectFilter !== null && (
-                    <button
-                      type="button"
-                      class="tasks-project-filter-reset"
-                      aria-label="Clear project filter"
-                      title="Clear project filter"
-                      data-testid="tasks-project-filter-reset"
-                      onClick={() => handleProjectFilterChange(null)}
-                    >
-                      <IconClose size={12} />
-                    </button>
-                  )}
-                </div>
-              )}
               <span class="tasks-subline">
                 {loadError ? (
                   "Tasks unavailable"
                 ) : readOnly ? (
-                  `${projectFilter === null ? (tasksTotal ?? allTasks.length) : allTasks.length} ${(projectFilter === null ? (tasksTotal ?? allTasks.length) : allTasks.length) === 1 ? "task" : "tasks"}`
+                  `${tasksTotal ?? allTasks.length} ${(tasksTotal ?? allTasks.length) === 1 ? "task" : "tasks"}`
                 ) : sortedNeedsYou.length > 0 ? (
                   <>
                     <strong>{sortedNeedsYou.length} waiting</strong>
@@ -2417,13 +2926,193 @@ export function MyTasksPage({
               >
                 All{" "}
                 <span class="underline-tab-count">
-                  {tabCountsUnknown
-                    ? "–"
-                    : projectFilter === null
-                      ? (tasksTotal ?? allTasks.length)
-                      : allTasks.length}
+                  {tabCountsUnknown ? "–" : (tasksTotal ?? allTasks.length)}
                 </span>
               </button>
+            </div>
+
+            <div class="tasks-filter-bar" data-testid="tasks-filter-bar">
+              <div class="tasks-search">
+                <span class="tasks-search-icon" aria-hidden="true">
+                  <IconSearch size={14} />
+                </span>
+                <input
+                  ref={searchInputElRef}
+                  type="search"
+                  id="tasks-search-input"
+                  data-testid="tasks-search-input"
+                  // biome-ignore lint/a11y/noRedundantRoles: explicit searchbox role per tasks-search-filter spec
+                  role="searchbox"
+                  aria-label="Search tasks by ID or title"
+                  autocomplete="off"
+                  spellcheck={false}
+                  maxLength={MAX_TASK_SEARCH_LENGTH}
+                  placeholder="Search by task ID or title…"
+                  class="tasks-search-input"
+                  value={searchInput}
+                  onFocus={() => setSearchFocused(true)}
+                  onBlur={() => setSearchFocused(false)}
+                  onInput={(e) => handleSearchInputChange(e.currentTarget.value)}
+                  onKeyDown={handleSearchKeyDown}
+                />
+                {searchInput === "" && !searchFocused && (
+                  <span class="kbd-hint tasks-search-kbd" aria-hidden="true">
+                    /
+                  </span>
+                )}
+                {searchInput !== "" && (
+                  <button
+                    type="button"
+                    class="tasks-search-clear"
+                    data-testid="tasks-search-clear"
+                    aria-label="Clear search"
+                    onClick={handleClearSearch}
+                  >
+                    <IconClose size={13} />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                class={`tasks-filter-toggle${activeFacetCount > 0 ? " is-active" : ""}`}
+                data-testid="tasks-filter-toggle"
+                aria-expanded={mobileFiltersOpen}
+                aria-controls="tasks-filter-panel"
+                onClick={() => setMobileFiltersOpen((v) => !v)}
+              >
+                {activeFacetCount > 0 ? `Filters (${activeFacetCount})` : "Filters"}
+              </button>
+
+              <div
+                id="tasks-filter-panel"
+                class={`tasks-filter-panel${mobileFiltersOpen ? " is-open" : ""}`}
+                data-testid="tasks-filter-panel"
+              >
+                <select
+                  id="tasks-project-filter-select"
+                  aria-label="Filter by project"
+                  data-testid="tasks-project-filter"
+                  class={`tasks-filter-select${projectFilter !== null ? " is-active" : ""}`}
+                  value={projectFilter ?? ""}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value;
+                    handleProjectFilterChange(val === "" ? null : val);
+                  }}
+                >
+                  <option value="">All projects</option>
+                  {projectFilterOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  id="tasks-status-filter-select"
+                  aria-label="Filter by status"
+                  data-testid="tasks-status-filter"
+                  class={`tasks-filter-select${statusFilter !== null ? " is-active" : ""}`}
+                  value={statusFilter ?? ""}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value;
+                    handleStatusFilterChange(val === "" ? null : (val as TaskStateName));
+                  }}
+                >
+                  {statusFilterOptions.map((opt) => (
+                    <option key={opt.value || "default"} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                {tab !== "needs_you" && (
+                  <select
+                    id="tasks-assignee-filter-select"
+                    aria-label="Filter by assignee"
+                    data-testid="tasks-assignee-filter"
+                    class={`tasks-filter-select${assigneeFilter !== null ? " is-active" : ""}`}
+                    value={assigneeFilter ?? ""}
+                    onChange={(e) => {
+                      const val = e.currentTarget.value;
+                      handleAssigneeFilterChange(val === "" ? null : val);
+                    }}
+                  >
+                    {tab === "waiting_on_agents" ? (
+                      <>
+                        <option value="">Any agent</option>
+                        <option value="agent:">Agents</option>
+                        {assigneeSelectActors.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name || a.id}
+                          </option>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        <option value="">Anyone</option>
+                        {!readOnly && api.actor && (
+                          <option value={api.actor}>Assigned to me</option>
+                        )}
+                        <option value={UNASSIGNED_FILTER}>Unassigned</option>
+                        <option value="human:">Humans</option>
+                        <option value="agent:">Agents</option>
+                        {assigneeSelectActors.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name || a.id}
+                          </option>
+                        ))}
+                      </>
+                    )}
+                    {assigneeHasExplicitFallback && assigneeFilter !== null && (
+                      <option value={assigneeFilter}>{assigneeFilter}</option>
+                    )}
+                  </select>
+                )}
+
+                <select
+                  id="tasks-priority-filter-select"
+                  aria-label="Filter by priority"
+                  data-testid="tasks-priority-filter"
+                  class={`tasks-filter-select${priorityFilter !== null ? " is-active" : ""}`}
+                  value={priorityFilter === null ? "" : String(priorityFilter)}
+                  onChange={(e) => {
+                    const val = e.currentTarget.value;
+                    handlePriorityFilterChange(val === "" ? null : Number.parseInt(val, 10));
+                  }}
+                >
+                  <option value="">Any priority</option>
+                  <option value="0">Urgent</option>
+                  <option value="1">High</option>
+                  <option value="2">Normal</option>
+                  <option value="3">Low</option>
+                </select>
+              </div>
+
+              {(hasActiveSearchOrFilter || showSearching) && (
+                <span
+                  class="tasks-filter-count"
+                  aria-live="polite"
+                  data-testid="tasks-filter-count"
+                >
+                  {showSearching
+                    ? "Searching…"
+                    : tasksTotal !== null
+                      ? `${tasksTotal} ${tasksTotal === 1 ? "matching task" : "matching tasks"}`
+                      : ""}
+                </span>
+              )}
+
+              {(hasActiveSearchOrFilter || searchInput.trim() !== "") && (
+                <button
+                  type="button"
+                  class="tasks-filter-clear btn btn-ghost"
+                  data-testid="tasks-filter-clear"
+                  onClick={handleClearAllFilters}
+                >
+                  Clear filters
+                </button>
+              )}
             </div>
           </div>
 
@@ -2449,13 +3138,14 @@ export function MyTasksPage({
           {!selectedId &&
           !loading &&
           !loadError &&
-          projectFilter !== null &&
-          allTasks.length === 0 ? (
-            renderProjectFilterEmpty()
+          hasActiveSearchOrFilter &&
+          (tasksTotal ?? allTasks.length) === 0 ? (
+            renderActiveFilterEmpty()
           ) : tab === "needs_you" && !readOnly ? (
             <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
               <div class="inbox-stream-pane">
                 <div class="inbox-stream-inner">
+                  {!loading && !loadError && renderExactOutsideTabNotice()}
                   {!loading && !loadError && (
                     <PendingClosuresCard
                       proposals={pendingClosures}
@@ -2537,8 +3227,8 @@ export function MyTasksPage({
                       </p>
                     </div>
                   ) : sortedNeedsYou.length === 0 ? (
-                    projectFilter !== null ? (
-                      renderProjectFilterEmpty()
+                    hasActiveSearchOrFilter ? (
+                      renderActiveFilterEmpty()
                     ) : (
                       <div class="inbox-empty-card" data-testid="inbox-zero">
                         <div class="inbox-empty-icon-tile" aria-hidden="true">
@@ -3074,6 +3764,7 @@ export function MyTasksPage({
             <div class="tasks-split">
               {/* Left column: task cards */}
               <div class="tasks-list-col">
+                {!loading && !loadError && renderExactOutsideTabNotice()}
                 {loading ? (
                   <div
                     class="muted ld-loading-state"
@@ -3092,8 +3783,8 @@ export function MyTasksPage({
                     Could not load tasks. {loadError}
                   </div>
                 ) : tabTasks.length === 0 ? (
-                  projectFilter !== null ? (
-                    renderProjectFilterEmpty()
+                  hasActiveSearchOrFilter ? (
+                    renderActiveFilterEmpty()
                   ) : (
                     <div class="muted" style={{ padding: "12px 4px", fontSize: "13px" }}>
                       <div>No tasks in this view.</div>

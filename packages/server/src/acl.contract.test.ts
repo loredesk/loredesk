@@ -2902,7 +2902,13 @@ describe("ACL read enforcement contract tests (REST & MCP)", () => {
         await desk.acl.set("agent:unrelated", "company/", "read");
       }
 
-      const srv = await startNodeServer({ desk, authMode: "token", host: "127.0.0.1", port: 0 });
+      const srv = await startNodeServer({
+        desk,
+        authMode: "token",
+        host: "127.0.0.1",
+        port: 0,
+        uiBaseUrl: "http://127.0.0.1:4747",
+      });
       const app = createApp({ desk, authMode: "token" });
       const token = requireToken(caller);
       const mcp = new Client({ name: "compat-client", version: "0.1.0" });

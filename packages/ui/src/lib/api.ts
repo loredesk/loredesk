@@ -211,25 +211,28 @@ export interface ApiClient {
     projectId: string,
     params?: ProjectRoadmapParams,
   ): Promise<ProjectRoadmapOutput>;
-  listTasks(params?: {
-    project?: string;
-    assignee?: string;
-    state?: TaskStateName;
-    status?: TaskStatusFilter;
-    priority?: number;
-    tag?: string;
-    q?: string;
-    overdue?: boolean;
-    has_due_date?: boolean;
-    has_proposal?: boolean;
-    due_before?: string;
-    due_after?: string;
-    kind?: string;
-    limit?: number;
-    offset?: number;
-    cursor?: string;
-  }): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }>;
-  getTask(id: string): Promise<TaskListItem>;
+  listTasks(
+    params?: {
+      project?: string;
+      assignee?: string;
+      state?: TaskStateName;
+      status?: TaskStatusFilter;
+      priority?: number;
+      tag?: string;
+      q?: string;
+      overdue?: boolean;
+      has_due_date?: boolean;
+      has_proposal?: boolean;
+      due_before?: string;
+      due_after?: string;
+      kind?: string;
+      limit?: number;
+      offset?: number;
+      cursor?: string;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }>;
+  getTask(id: string, options?: { signal?: AbortSignal }): Promise<TaskListItem>;
   createTask(input: TaskCreateInput): Promise<{ id: string; state: "open"; ready: boolean }>;
   claimTask(input: { id?: string; project?: string; kind?: string }): Promise<TaskClaimOutput>;
   updateTask(id: string, input: TaskUpdateInput): Promise<TaskUpdateOutput>;
@@ -404,10 +407,13 @@ export function createApiClient(
   async function request<T>(
     method: string,
     path: string,
-    options: { body?: unknown; headers?: Record<string, string> } = {},
+    options: { body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
   ): Promise<T> {
     const headers = buildAuthHeaders(options.headers);
     const init: RequestInit = { method, headers };
+    if (options.signal !== undefined) {
+      init.signal = options.signal;
+    }
     if (options.body !== undefined) {
       headers["content-type"] = "application/json";
       init.body = JSON.stringify(options.body);
@@ -672,7 +678,7 @@ export function createApiClient(
       );
     },
 
-    listTasks: (params = {}) => {
+    listTasks: (params = {}, options) => {
       const qs = new URLSearchParams();
       if (params.project) qs.set("project", params.project);
       if (params.assignee) qs.set("assignee", params.assignee);
@@ -696,10 +702,19 @@ export function createApiClient(
         total: number;
         has_more: boolean;
         next_cursor?: string;
-      }>("GET", `/api/v1/tasks${q ? `?${q}` : ""}`);
+      }>(
+        "GET",
+        `/api/v1/tasks${q ? `?${q}` : ""}`,
+        options?.signal !== undefined ? { signal: options.signal } : {},
+      );
     },
 
-    getTask: (id) => request<TaskListItem>("GET", `/api/v1/tasks/${encodeConceptPath(id)}`),
+    getTask: (id, options) =>
+      request<TaskListItem>(
+        "GET",
+        `/api/v1/tasks/${encodeConceptPath(id)}`,
+        options?.signal !== undefined ? { signal: options.signal } : {},
+      ),
 
     createTask: (input) =>
       request<{ id: string; state: "open"; ready: boolean }>("POST", "/api/v1/tasks", {

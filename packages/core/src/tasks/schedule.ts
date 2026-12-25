@@ -37,6 +37,12 @@ export const TASK_STATUS_FILTERS = [
 
 export type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
 
+/** Maximum character length accepted for `task_list` query string `q`. */
+export const MAX_TASK_QUERY_LENGTH = 200;
+
+/** Sentinel filter value matching tasks without a project (`project`) or without an assignee (`assignee`). */
+export const TASK_FILTER_NONE = "__none__";
+
 const ISO_CALENDAR_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_TIMESTAMP_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})T/;
 const DAY_MS = 86_400_000;
@@ -223,6 +229,7 @@ export interface TaskFilterCriteria {
 export interface FilterableTask {
   id: string;
   title?: string;
+  body?: string;
   state: TaskStateName;
   ready: boolean;
   assignee?: string;
@@ -231,6 +238,66 @@ export interface FilterableTask {
   due_date?: IsoCalendarDate;
   schedule: TaskDerivedSchedule;
   blocked_on_human: boolean;
+}
+
+export interface NormalizedTaskQuery {
+  needle: string;
+  idNeedle: string;
+}
+
+/** Validates optional `q` length (max 200 chars), throwing `INVALID_INPUT` if exceeded. */
+export function validateTaskQuery(q: string | undefined): void {
+  if (q !== undefined && q.length > MAX_TASK_QUERY_LENGTH) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Query 'q' must be at most ${MAX_TASK_QUERY_LENGTH} characters`,
+      { field: "q", max_length: MAX_TASK_QUERY_LENGTH, length: q.length },
+    );
+  }
+}
+
+/** Normalizes a task search query `q` for case-insensitive ID-first matching. */
+export function normalizeTaskQuery(q: string | undefined): NormalizedTaskQuery | undefined {
+  if (q === undefined) return undefined;
+  const needle = q.trim().toLowerCase();
+  if (needle === "") return undefined;
+  const idNeedle = needle.startsWith("tasks/") ? needle.slice(6) : needle;
+  return { needle, idNeedle };
+}
+
+/**
+ * Deterministic ID-first relevance rank for `task_list` query `q`:
+ * - 0: exact ID (`shortId === idNeedle`)
+ * - 1: ID prefix (`shortId.startsWith(idNeedle)`)
+ * - 2: ID substring (`shortId.includes(idNeedle)`)
+ * - 3: title contains `needle`
+ * - 4: assignee or tag contains `needle`
+ * - 5: body contains `needle`
+ * - 6: no match
+ */
+export function computeTaskQueryRank(
+  task: Pick<FilterableTask, "id" | "title" | "body" | "assignee" | "tags">,
+  q: string,
+): number {
+  const normalized = normalizeTaskQuery(q);
+  if (normalized === undefined) return 6;
+  const { needle, idNeedle } = normalized;
+  const shortId = (task.id.startsWith("tasks/") ? task.id.slice(6) : task.id).toLowerCase();
+
+  if (idNeedle !== "") {
+    if (shortId === idNeedle) return 0;
+    if (shortId.startsWith(idNeedle)) return 1;
+    if (shortId.includes(idNeedle)) return 2;
+  }
+  if ((task.title ?? "").toLowerCase().includes(needle)) return 3;
+  if (
+    (task.assignee ?? "").toLowerCase().includes(needle) ||
+    task.tags.some((tag) => tag.toLowerCase().includes(needle))
+  ) {
+    return 4;
+  }
+  if ((task.body ?? "").toLowerCase().includes(needle)) return 5;
+  return 6;
 }
 
 /** Validates optional date filter fields (`due_before`, `due_after`) up front. */
@@ -273,7 +340,9 @@ export function matchesTaskFilter(task: FilterableTask, filters: TaskFilterCrite
   }
 
   if (filters.assignee !== undefined) {
-    if (filters.assignee === "human:" || filters.assignee === "agent:") {
+    if (filters.assignee === TASK_FILTER_NONE) {
+      if (task.assignee !== undefined && task.assignee.trim() !== "") return false;
+    } else if (filters.assignee === "human:" || filters.assignee === "agent:") {
       if (!task.assignee?.startsWith(filters.assignee)) return false;
     } else if (task.assignee !== filters.assignee) {
       return false;
@@ -289,12 +358,9 @@ export function matchesTaskFilter(task: FilterableTask, filters: TaskFilterCrite
   }
 
   if (filters.q !== undefined) {
-    const needle = filters.q.trim().toLowerCase();
-    if (needle !== "") {
-      const haystacks = [task.id, task.title ?? "", task.assignee ?? "", ...task.tags];
-      if (!haystacks.some((h) => h.toLowerCase().includes(needle))) {
-        return false;
-      }
+    const normalized = normalizeTaskQuery(filters.q);
+    if (normalized !== undefined && computeTaskQueryRank(task, filters.q) >= 6) {
+      return false;
     }
   }
 

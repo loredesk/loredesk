@@ -1,5 +1,6 @@
 import {
   assertNoDueInTaskUpdate,
+  buildTaskUiUrl,
   type Desk,
   importFiles,
   isPublicReadTool,
@@ -18,12 +19,49 @@ import {
 } from "@loredesk/core";
 import { createTarGz } from "../rest/tar.js";
 
+function attachTaskUrl<T extends { id: string }>(
+  result: T,
+  uiBaseUrl: string | undefined,
+): T & { url?: string } {
+  const url = buildTaskUiUrl(uiBaseUrl, result.id);
+  return url !== undefined ? { ...result, url } : result;
+}
+
+function attachTaskListUrls<T extends { tasks: Array<{ id: string }> }>(
+  result: T,
+  uiBaseUrl: string | undefined,
+): T {
+  if (!uiBaseUrl?.trim()) return result;
+  return {
+    ...result,
+    tasks: result.tasks.map((task) => attachTaskUrl(task, uiBaseUrl)),
+  };
+}
+
+function attachReadTaskUrls<T extends { concepts: Array<{ id: string }> }>(
+  result: T,
+  uiBaseUrl: string | undefined,
+): T {
+  if (!uiBaseUrl?.trim()) return result;
+  return {
+    ...result,
+    concepts: result.concepts.map((concept) =>
+      concept.id.startsWith("tasks/") ? attachTaskUrl(concept, uiBaseUrl) : concept,
+    ),
+  };
+}
+
 function isToolName(name: string): name is ToolName {
   return Object.hasOwn(TOOL_CONTRACTS, name);
 }
 
 function isSleeperToolName(name: string): name is SleeperToolName {
   return Object.hasOwn(SLEEPER_TOOL_CONTRACTS, name);
+}
+
+export interface CallPublicReadToolOptions {
+  /** Optional base URL used to build clickable Web UI links for tasks. */
+  uiBaseUrl?: string;
 }
 
 /**
@@ -35,6 +73,7 @@ export async function callPublicReadTool(
   desk: Desk,
   name: string,
   rawArgs: unknown,
+  options: CallPublicReadToolOptions = {},
 ): Promise<unknown> {
   if (!isPublicReadTool(name)) {
     throw new LoredeskError("PUBLIC_READ_ONLY", PUBLIC_READ_ONLY_MESSAGE);
@@ -52,7 +91,10 @@ export async function callPublicReadTool(
     }
     case "read": {
       const input = TOOL_CONTRACTS.read.input.parse(args);
-      return desk.publicRead.read(stripUndefined(input));
+      return attachReadTaskUrls(
+        await desk.publicRead.read(stripUndefined(input)),
+        options.uiBaseUrl,
+      );
     }
     case "concept_list": {
       const input = TOOL_CONTRACTS.concept_list.input.parse(args);
@@ -70,7 +112,10 @@ export async function callPublicReadTool(
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
-      return desk.publicRead.listTasksPage(stripUndefined(input));
+      return attachTaskListUrls(
+        await desk.publicRead.listTasksPage(stripUndefined(input)),
+        options.uiBaseUrl,
+      );
     }
     case "agent_coordination": {
       const input = TOOL_CONTRACTS.agent_coordination.input.parse(args);
@@ -211,7 +256,10 @@ export async function callTool(
     }
     case "read": {
       const input = TOOL_CONTRACTS.read.input.parse(args);
-      return desk.changes.read(stripUndefined(input), { acl });
+      return attachReadTaskUrls(
+        await desk.changes.read(stripUndefined(input), { acl }),
+        options.uiBaseUrl,
+      );
     }
     case "write": {
       const input = TOOL_CONTRACTS.write.input.parse(args);
@@ -243,12 +291,15 @@ export async function callTool(
     }
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
-      return desk.tasks.listTasksPage(stripUndefined(input), { acl });
+      return attachTaskListUrls(
+        await desk.tasks.listTasksPage(stripUndefined(input), { acl }),
+        options.uiBaseUrl,
+      );
     }
     case "task_create": {
       const input = TOOL_CONTRACTS.task_create.input.parse(args);
       const { refs, ...rest } = input;
-      return desk.tasks.taskCreate(
+      const created = await desk.tasks.taskCreate(
         actor,
         {
           ...stripUndefined(rest),
@@ -256,16 +307,19 @@ export async function callTool(
         },
         { acl },
       );
+      return attachTaskUrl(created, options.uiBaseUrl);
     }
     case "task_claim": {
       const input = TOOL_CONTRACTS.task_claim.input.parse(args);
-      return desk.tasks.taskClaim(actor, stripUndefined(input), { acl });
+      const claimed = await desk.tasks.taskClaim(actor, stripUndefined(input), { acl });
+      const url = buildTaskUiUrl(options.uiBaseUrl, claimed.task.id);
+      return url !== undefined ? { ...claimed, url } : claimed;
     }
     case "task_update": {
       assertNoDueInTaskUpdate(args);
       const input = TOOL_CONTRACTS.task_update.input.parse(args);
       const { refs_add, ...rest } = input;
-      return desk.tasks.taskUpdate(
+      const updated = await desk.tasks.taskUpdate(
         actor,
         {
           ...stripUndefined(rest),
@@ -273,6 +327,7 @@ export async function callTool(
         },
         { acl },
       );
+      return attachTaskUrl(updated, options.uiBaseUrl);
     }
     case "agent_coordination": {
       const input = TOOL_CONTRACTS.agent_coordination.input.parse(args);
@@ -280,14 +335,16 @@ export async function callTool(
     }
     case "task_handoff": {
       const input = TOOL_CONTRACTS.task_handoff.input.parse(args);
-      return desk.tasks.taskHandoff(actor, stripUndefined(input), { acl });
+      const handedOff = await desk.tasks.taskHandoff(actor, stripUndefined(input), { acl });
+      return attachTaskUrl(handedOff, options.uiBaseUrl);
     }
     case "task_propose_done": {
       const input = TOOL_CONTRACTS.task_propose_done.input.parse(args);
-      return desk.tasks.taskProposeDone(actor, stripUndefined(input), {
+      const proposed = await desk.tasks.taskProposeDone(actor, stripUndefined(input), {
         acl,
         ...(options.uiBaseUrl !== undefined ? { uiBaseUrl: options.uiBaseUrl } : {}),
       });
+      return attachTaskUrl(proposed, options.uiBaseUrl);
     }
     case "task_reorder": {
       const input = TOOL_CONTRACTS.task_reorder.input.parse(args);

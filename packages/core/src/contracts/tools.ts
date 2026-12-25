@@ -11,6 +11,7 @@ import {
 import { MAX_SLEEP_LEASE_SECONDS, MIN_SLEEP_LEASE_SECONDS } from "../sleep/sleep-service.js";
 import { MAX_STALE_AFTER_HOURS, MIN_STALE_AFTER_HOURS } from "../tasks/coordination-service.js";
 import { MAX_INBOX_LIMIT } from "../tasks/inbox-service.js";
+import { MAX_TASK_QUERY_LENGTH } from "../tasks/schedule.js";
 import { MAX_LEASE_SECONDS } from "../tasks/task-service.js";
 import { MAX_SORT_ORDER, MIN_SORT_ORDER } from "../tasks/types.js";
 import { AclRuleSchema } from "./acl.js";
@@ -92,8 +93,14 @@ export const ReadInputSchema = z.object({
     .describe("Read history as of a change id (c-193), tag name, or ISO date"),
 });
 
+const TASK_UI_URL_DESCRIPTION = "Clickable Web UI URL for this task when a base URL is known";
+
 export const ReadOutputSchema = z.object({
-  concepts: z.array(ConceptSchema),
+  concepts: z.array(
+    ConceptSchema.extend({
+      url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
+    }),
+  ),
   missing: z.array(z.string()),
 });
 
@@ -309,12 +316,17 @@ export const ProjectRoadmapOutputSchema = z.object({
 // --- 8. task_list ---
 
 export const TaskListInputSchema = z.object({
-  project: z.string().optional().describe("Filter by project concept id (projects/<slug>)"),
+  project: z
+    .string()
+    .optional()
+    .describe(
+      "Filter by project concept id (projects/<slug>) or '__none__' for tasks without a project",
+    ),
   assignee: z
     .string()
     .optional()
     .describe(
-      "Filter by exact assignee actor id ('agent:*' or 'human:*') or prefix ('human:' or 'agent:')",
+      "Filter by exact assignee actor id ('agent:*' or 'human:*'), prefix ('human:' or 'agent:'), or '__none__' for unassigned tasks",
     ),
   state: TaskStateNameSchema.optional().describe(
     "Filter by task state: open, claimed, blocked, done, or cancelled",
@@ -330,7 +342,13 @@ export const TaskListInputSchema = z.object({
     .optional()
     .describe("Filter by priority: 0 urgent, 1 high, 2 normal, 3 low"),
   tag: z.string().optional().describe("Filter by exact concept tag"),
-  q: z.string().optional().describe("Case-insensitive text match across id, title, assignee, tags"),
+  q: z
+    .string()
+    .max(MAX_TASK_QUERY_LENGTH)
+    .optional()
+    .describe(
+      "Case-insensitive ID-first text match across id, title, body, assignee, tags (max 200 chars)",
+    ),
   overdue: z
     .boolean()
     .optional()
@@ -402,6 +420,7 @@ export const TaskListItemSchema = z.object({
   children: TaskRollupSchema.optional(),
   latest_comment: TaskLatestCommentSchema.optional(),
   comment_count: z.number().int().min(0).optional(),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 export const TaskListOutputSchema = z.object({
@@ -490,6 +509,7 @@ export const TaskCreateOutputSchema = z.object({
   blocked_parent: z.string().optional(),
   created: z.boolean().optional(),
   skipped: z.boolean().optional(),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 // --- 10. task_claim ---
@@ -511,6 +531,7 @@ export const TaskClaimOutputSchema = z.object({
   task: ConceptSchema.extend({ task: TaskFieldsSchema }),
   context: z.array(ConceptSchema),
   scratch: z.record(z.string(), z.unknown()),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 // --- 11. task_update ---
@@ -594,6 +615,7 @@ export const TaskUpdateOutputSchema = z.object({
   id: z.string(),
   state: TaskStateNameSchema,
   unblocked_parent: z.string().optional(),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 // --- 11b. agent_coordination ---
@@ -729,6 +751,7 @@ export const TaskHandoffOutputSchema = z.object({
   assignee: z.string().nullable(),
   version: z.number().int().min(1),
   updated_at: z.string(),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 // --- 11d. task_propose_done ---
@@ -746,6 +769,7 @@ export const TaskProposeDoneOutputSchema = z.object({
   version: z.number().int().min(1),
   cli_hint: z.string(),
   ui_url: z.string(),
+  url: z.string().optional().describe(TASK_UI_URL_DESCRIPTION),
 });
 
 // --- 11e. task_reorder ---

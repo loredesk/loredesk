@@ -52,16 +52,20 @@ import {
   buildProjectRoadmap,
   collectDescendantScheduleDates,
   computeDerivedSchedule,
+  computeTaskQueryRank,
   diffCalendarDays,
   extractCalendarDate,
   isTaskBlockedOnHuman,
   matchesTaskFilter,
+  normalizeTaskQuery,
   type ProjectRoadmapOutput,
   parseIsoCalendarDate,
   type RoadmapTaskInput,
+  TASK_FILTER_NONE,
   todayCalendarDate,
   validateScheduleRange,
   validateTaskFilterDates,
+  validateTaskQuery,
 } from "./schedule.js";
 import { isFinished, type TaskAction, transition } from "./state.js";
 import {
@@ -2032,6 +2036,8 @@ export class TaskService {
     options: { acl?: AclView | null } = {},
   ): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
+    validateTaskQuery(query.q);
+    const normalizedQuery = normalizeTaskQuery(query.q);
     const startOffset = resolveTaskListOffset(query);
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
     await expireExpiredLeases(this.#changes);
@@ -2040,7 +2046,9 @@ export class TaskService {
       const visibility = acl ? await loadCurrentAclVisibility(db, acl) : undefined;
       if (
         visibility &&
-        ((query.project !== undefined && !visibility.canReadId(query.project)) ||
+        ((query.project !== undefined &&
+          query.project !== TASK_FILTER_NONE &&
+          !visibility.canReadId(query.project)) ||
           (query.parent !== undefined && !visibility.canReadId(query.parent)) ||
           (query.blocks !== undefined && !visibility.canReadId(query.blocks)))
       ) {
@@ -2152,11 +2160,18 @@ export class TaskService {
       const matched: Array<{
         entry: (typeof visibleEntries)[number];
         schedule: ReturnType<typeof computeDerivedSchedule>;
+        rank: number;
       }> = [];
 
       for (const entry of visibleEntries) {
         const { row, effectiveState } = entry;
-        if (query.project !== undefined && row.project_id !== query.project) continue;
+        if (query.project !== undefined) {
+          if (query.project === TASK_FILTER_NONE) {
+            if (row.project_id !== null) continue;
+          } else if (row.project_id !== query.project) {
+            continue;
+          }
+        }
         if (query.kind !== undefined && row.kind !== query.kind) continue;
         if (query.parent !== undefined && row.parent_id !== query.parent) continue;
         if (query.blocks !== undefined && row.blocks !== query.blocks) continue;
@@ -2183,23 +2198,31 @@ export class TaskService {
           },
           activeBlockersByTarget.get(entry.id),
         );
-        const matches = matchesTaskFilter(
-          {
-            id: entry.id,
-            ...(entry.title !== undefined ? { title: entry.title } : {}),
-            state: effectiveState,
-            ready: row.ready === 1,
-            ...(row.assignee !== null ? { assignee: row.assignee } : {}),
-            priority: row.priority,
-            tags: entry.tags,
-            ...(entry.due_date !== undefined ? { due_date: entry.due_date } : {}),
-            schedule,
-            blocked_on_human: blockedOnHuman,
-          },
-          query,
-        );
+        const filterable = {
+          id: entry.id,
+          ...(entry.title !== undefined ? { title: entry.title } : {}),
+          body: entry.body,
+          state: effectiveState,
+          ready: row.ready === 1,
+          ...(row.assignee !== null ? { assignee: row.assignee } : {}),
+          priority: row.priority,
+          tags: entry.tags,
+          ...(entry.due_date !== undefined ? { due_date: entry.due_date } : {}),
+          schedule,
+          blocked_on_human: blockedOnHuman,
+        };
+        const matches = matchesTaskFilter(filterable, query);
         if (!matches) continue;
-        matched.push({ entry, schedule });
+        const rank =
+          normalizedQuery !== undefined && query.q !== undefined
+            ? computeTaskQueryRank(filterable, query.q)
+            : 0;
+        matched.push({ entry, schedule, rank });
+      }
+
+      if (normalizedQuery !== undefined) {
+        // Stable sort preserves the deterministic SQL tie-break order within each rank.
+        matched.sort((a, b) => a.rank - b.rank);
       }
 
       const total = matched.length;

@@ -56,9 +56,11 @@ export interface CreateAppOptions {
   publicRateLimit?: number;
   /**
    * Public base URL (e.g. `https://docs.example.com`) used for canonical, Open Graph,
-   * sitemap, and robots.txt absolute URLs in `public-read` mode.
+   * sitemap, robots.txt, and clickable MCP task URLs.
    */
   publicUrl?: string;
+  /** Optional explicit Web UI base URL override for clickable MCP task URLs (takes precedence over `publicUrl`). */
+  uiBaseUrl?: string;
   /**
    * Trust `CF-Connecting-IP` / `X-Forwarded-For` for anonymous rate-limit bucketing in
    * `public-read` mode (default `false`). Enable only behind a trusted reverse proxy/tunnel.
@@ -473,6 +475,9 @@ export function createApp(options: CreateAppOptions): Hono {
         defaultActor: DEFAULT_MCP_ACTOR,
         authMode,
         sleeperConfigured: await mcpSleeperConfigured(),
+        trustProxy,
+        ...(publicUrl !== undefined ? { publicUrl } : {}),
+        ...(options.uiBaseUrl !== undefined ? { uiBaseUrl: options.uiBaseUrl } : {}),
         ...(options.version !== undefined ? { version: options.version } : {}),
         ...(effectiveResolveBearerToken !== undefined
           ? { resolveBearerToken: effectiveResolveBearerToken }

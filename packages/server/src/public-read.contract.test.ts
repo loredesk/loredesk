@@ -5049,4 +5049,86 @@ describe("public-read auth mode contract tests", () => {
     const conceptBody = (await conceptRes.json()) as { task?: { sort_order?: number } };
     expect(conceptBody.task?.sort_order).toBe(1);
   });
+
+  it("supports ID-first q search, body search with draft redaction, __none__ filters, and 200-char validation in public-read (Issue #216)", async () => {
+    const clock = createFakeClock("2026-12-25T10:00:00.000Z");
+    const desk = createDesk({ storage: await openDatabase({ path: ":memory:", clock }), clock });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "pub-search",
+      title: "Public Search",
+      goal: "Public search test",
+    });
+    // Draft-only concept that must be redacted before q matching in public-read
+    await desk.changes.write("human:owner", {
+      id: "private/secret-roadmap",
+      type: "Note",
+      title: "Secret Draft",
+      body: "Top secret",
+      status: "draft",
+    });
+
+    await desk.tasks.taskCreate("human:owner", {
+      id: "tasks/t-pubbody",
+      title: "Public body match",
+      body: "References E02-S04, literal 100% done_now, and [secret](../private/secret-roadmap.md)",
+      sort_order: 0,
+    });
+    await desk.tasks.taskCreate("human:owner", {
+      id: "tasks/t-pubtitle",
+      title: "Title mentions E02-S04",
+      body: "Plain body",
+      project: "projects/pub-search",
+      assignee: "agent:pub-bot",
+      sort_order: 1,
+    });
+    await desk.tasks.taskCreate("human:owner", {
+      id: "E02-S04",
+      title: "Exact ID public task",
+      body: "Plain body",
+      sort_order: 2,
+    });
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    // ID-first ranking on REST GET /api/v1/tasks
+    const qRes = await app.request("/api/v1/tasks?q=E02-S04");
+    expect(qRes.status).toBe(200);
+    const qBody = (await qRes.json()) as { tasks: { id: string }[]; total: number };
+    expect(qBody.total).toBe(3);
+    expect(qBody.tasks.map((t) => t.id)).toEqual([
+      "tasks/e02-s04",
+      "tasks/t-pubtitle",
+      "tasks/t-pubbody",
+    ]);
+
+    // Literal % and _ in body
+    const literalRes = await app.request(`/api/v1/tasks?q=${encodeURIComponent("100% done_now")}`);
+    expect(literalRes.status).toBe(200);
+    const literalBody = (await literalRes.json()) as { tasks: { id: string }[] };
+    expect(literalBody.tasks.map((t) => t.id)).toEqual(["tasks/t-pubbody"]);
+
+    // Draft concept id redacted in public body must NOT match q (zero leak)
+    const secretRes = await app.request(
+      `/api/v1/tasks?q=${encodeURIComponent("private/secret-roadmap")}`,
+    );
+    expect(secretRes.status).toBe(200);
+    const secretBody = (await secretRes.json()) as { tasks: { id: string }[]; total: number };
+    expect(secretBody.total).toBe(0);
+    expect(secretBody.tasks).toEqual([]);
+
+    // project=__none__ & assignee=__none__
+    const noneRes = await app.request("/api/v1/tasks?project=__none__&assignee=__none__");
+    expect(noneRes.status).toBe(200);
+    const noneBody = (await noneRes.json()) as { tasks: { id: string }[]; total: number };
+    expect(noneBody.total).toBe(2);
+    expect(noneBody.tasks.map((t) => t.id)).toEqual(["tasks/t-pubbody", "tasks/e02-s04"]);
+
+    // q > 200 chars -> 400 INVALID_INPUT
+    const tooLongRes = await app.request(`/api/v1/tasks?q=${"a".repeat(201)}`);
+    expect(tooLongRes.status).toBe(400);
+    const tooLongBody = (await tooLongRes.json()) as { error: { code: string } };
+    expect(tooLongBody.error.code).toBe("INVALID_INPUT");
+  });
 });

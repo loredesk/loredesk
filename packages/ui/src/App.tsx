@@ -485,6 +485,13 @@ function DeskShell({
       if (inInput) return;
 
       if (e.key === "/") {
+        const taskSearch = document.getElementById("tasks-search-input");
+        if (taskSearch instanceof HTMLInputElement && taskSearch.offsetParent !== null) {
+          e.preventDefault();
+          taskSearch.focus();
+          taskSearch.select();
+          return;
+        }
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -1167,7 +1174,7 @@ function DeskShell({
               </div>
               <dl class="frontmatter-dl" style={{ fontSize: "13px" }}>
                 <dt class="mono">/</dt>
-                <dd>Focus search</dd>
+                <dd>{route.page === "tasks" ? "Search tasks" : "Search knowledge"}</dd>
                 <dt class="mono">g h</dt>
                 <dd>Go to Knowledge</dd>
                 <dt class="mono">g t</dt>
