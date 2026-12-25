@@ -1,0 +1,30 @@
+{
+  "name": "loredesk",
+  "displayName": "Loredesk",
+  "version": "0.8.0",
+  "description": "Shared knowledge and task desk for AI agents and humans. Store OKF knowledge, manage tasks, and coordinate work in a single local SQLite file over MCP.",
+  "author": {
+    "name": "Patryk Lewczuk",
+    "url": "https://github.com/loredesk/loredesk"
+  },
+  "homepage": "https://github.com/loredesk/loredesk#readme",
+  "repository": "https://github.com/loredesk/loredesk",
+  "license": "MIT",
+  "keywords": ["mcp", "knowledge-base", "okf", "task-management", "sqlite", "ai-agents"],
+  "userConfig": {
+    "db_path": {
+      "type": "string",
+      "title": "Database path",
+      "description": "Path to the local Loredesk SQLite database file (defaults to ./lore.db in the current workspace; created automatically on first use).",
+      "default": "./lore.db",
+      "required": false
+    },
+    "actor": {
+      "type": "string",
+      "title": "Actor ID",
+      "description": "Actor identifier (for example agent:claude) attributed to changes and tasks created by this session.",
+      "default": "agent:claude",
+      "required": false
+    }
+  }
+}

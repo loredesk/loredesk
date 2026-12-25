@@ -106,6 +106,38 @@ function main() {
     );
   }
 
+  const claudePlugin = readJsonFile("plugins/loredesk/.claude-plugin/plugin.json", errors);
+  if (claudePlugin && claudePlugin.version !== cliVersion) {
+    errors.push(
+      `plugins/loredesk/.claude-plugin/plugin.json: version ${JSON.stringify(claudePlugin.version)} !== ${JSON.stringify(cliVersion)}`,
+    );
+  }
+
+  const claudePluginMcp = readJsonFile("plugins/loredesk/.mcp.json", errors);
+  if (claudePluginMcp) {
+    const servers =
+      claudePluginMcp.mcpServers &&
+      typeof claudePluginMcp.mcpServers === "object" &&
+      !Array.isArray(claudePluginMcp.mcpServers)
+        ? /** @type {Record<string, unknown>} */ (claudePluginMcp.mcpServers)
+        : null;
+    const loredeskServer =
+      servers?.loredesk && typeof servers.loredesk === "object" && !Array.isArray(servers.loredesk)
+        ? /** @type {Record<string, unknown>} */ (servers.loredesk)
+        : null;
+    const args = Array.isArray(loredeskServer?.args) ? loredeskServer.args : null;
+    const expectedPinned = `loredesk@${cliVersion}`;
+    if (loredeskServer?.command !== "npx" || !args || args[0] !== "-y") {
+      errors.push(
+        `plugins/loredesk/.mcp.json: expected mcpServers.loredesk to run npx -y ${expectedPinned} mcp`,
+      );
+    } else if (args[1] !== expectedPinned) {
+      errors.push(
+        `plugins/loredesk/.mcp.json: pinned package ${JSON.stringify(args[1])} !== ${JSON.stringify(expectedPinned)}`,
+      );
+    }
+  }
+
   const glamaJson = readJsonFile("glama.json", errors);
   if (glamaJson) {
     if (typeof glamaJson.$schema !== "string" || glamaJson.$schema.trim().length === 0) {
@@ -150,7 +182,7 @@ function main() {
   }
 
   console.log(
-    `check-versions: ok (v${cliVersion}) — package.json, packages/cli/package.json, server.json, mcpb/manifest.json, gemini-extension.json, glama.json, packages/cli/src/cli.ts`,
+    `check-versions: ok (v${cliVersion}) — package.json, packages/cli/package.json, server.json, mcpb/manifest.json, gemini-extension.json, plugins/loredesk/.claude-plugin/plugin.json, plugins/loredesk/.mcp.json, glama.json, packages/cli/src/cli.ts`,
   );
 }
 

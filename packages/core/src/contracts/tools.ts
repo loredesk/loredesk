@@ -1547,209 +1547,305 @@ export function isPublicReadTool(name: string): name is PublicReadToolName {
 export const PUBLIC_READ_ONLY_MESSAGE =
   "This is a read-only public desk. Writes need 'Authorization: Bearer <token>'.";
 
+export interface McpToolAnnotations {
+  readonly title: string;
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly idempotentHint: boolean;
+  readonly openWorldHint: boolean;
+}
+
+function readOnlyAnnotations(title: string): McpToolAnnotations {
+  return {
+    title,
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+}
+
+function writeAnnotations(title: string, idempotentHint = false): McpToolAnnotations {
+  return {
+    title,
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint,
+    openWorldHint: false,
+  };
+}
+
+function destructiveAnnotations(title: string): McpToolAnnotations {
+  return {
+    title,
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  };
+}
+
 export interface ToolContract<
   TInput extends z.ZodType = z.ZodType,
   TOutput extends z.ZodType = z.ZodType,
 > {
   readonly name: ToolName;
+  readonly title: string;
   readonly description: string;
   readonly input: TInput;
   readonly output: TOutput;
+  readonly annotations: McpToolAnnotations;
 }
 
 export const TOOL_CONTRACTS = {
   orient: {
     name: "orient",
+    title: "Orient on Desk",
     description:
       "Start here. Returns knowledge sections (top-level and nested) with concept counts and descriptions, your open/claimed tasks, inbox cursor, and recent changes.",
     input: OrientInputSchema,
     output: OrientOutputSchema,
+    annotations: readOnlyAnnotations("Orient on Desk"),
   },
   search: {
     name: "search",
+    title: "Search Concepts",
     description:
       "Search knowledge concepts (word + trigram lexical fusion). Supports type, tags, folder prefix, drafts, and as_of time travel.",
     input: SearchInputSchema,
     output: SearchOutputSchema,
+    annotations: readOnlyAnnotations("Search Concepts"),
   },
   read: {
     name: "read",
+    title: "Read Concepts",
     description:
       "Read up to 20 concepts by id with optional backlinks and as_of time travel. Missing ids are reported separately.",
     input: ReadInputSchema,
     output: ReadOutputSchema,
+    annotations: readOnlyAnnotations("Read Concepts"),
   },
   write: {
     name: "write",
+    title: "Write Concept",
     description:
       "Create or update a knowledge concept. Omit expected_version to create; pass current version to update. Use project_create/task_create for projects and tasks.",
     input: WriteInputSchema,
     output: WriteOutputSchema,
+    annotations: writeAnnotations("Write Concept"),
   },
   concept_list: {
     name: "concept_list",
+    title: "List Concepts",
     description:
       "List concepts with optional folder, type, and status filters (e.g. list drafts awaiting review or browse a folder).",
     input: ConceptListInputSchema,
     output: ConceptListOutputSchema,
+    annotations: readOnlyAnnotations("List Concepts"),
   },
   project_list: {
     name: "project_list",
+    title: "List Projects",
     description: "List all projects with live task counts by state.",
     input: ProjectListInputSchema,
     output: ProjectListOutputSchema,
+    annotations: readOnlyAnnotations("List Projects"),
   },
   project_create: {
     name: "project_create",
+    title: "Create Project",
     description:
       "Create a project concept under projects/<slug> with an optional ordered task kind hierarchy.",
     input: ProjectCreateInputSchema,
     output: ProjectCreateOutputSchema,
+    annotations: writeAnnotations("Create Project"),
   },
   project_roadmap: {
     name: "project_roadmap",
+    title: "Get Project Roadmap",
     description:
       "Return a project planning roadmap with epic schedules (explicit or derived), progress, blockers, overdue summary, and unscheduled tasks.",
     input: ProjectRoadmapInputSchema,
     output: ProjectRoadmapOutputSchema,
+    annotations: readOnlyAnnotations("Get Project Roadmap"),
   },
   task_list: {
     name: "task_list",
+    title: "List Tasks",
     description:
       "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
     input: TaskListInputSchema,
     output: TaskListOutputSchema,
+    annotations: readOnlyAnnotations("List Tasks"),
   },
   task_create: {
     name: "task_create",
+    title: "Create Task",
     description:
       "Create a task assigned to an agent, human, or anyone. Supports optional explicit id (normalized under tasks/) with on_conflict ('error' or idempotent 'skip'), project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     input: TaskCreateInputSchema,
     output: TaskCreateOutputSchema,
+    annotations: writeAnnotations("Create Task"),
   },
   task_claim: {
     name: "task_claim",
+    title: "Claim Task",
     description:
       "Atomically claim a specific ready task or the next best ready task in your queue, returning the task, linked context concepts, and your task-scoped scratchpad.",
     input: TaskClaimInputSchema,
     output: TaskClaimOutputSchema,
+    annotations: writeAnnotations("Claim Task"),
   },
   task_update: {
     name: "task_update",
+    title: "Update Task",
     description:
       "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
+    annotations: writeAnnotations("Update Task"),
   },
   agent_coordination: {
     name: "agent_coordination",
+    title: "Get Agent Coordination Snapshot",
     description:
       "Return the multi-agent coordination snapshot: active/blocked/stale/idle agents, claimed tasks with inactivity and lease status, stale claims, and cycle-safe waiting_on dependency chains.",
     input: AgentCoordinationInputSchema,
     output: AgentCoordinationOutputSchema,
+    annotations: readOnlyAnnotations("Get Agent Coordination Snapshot"),
   },
   task_handoff: {
     name: "task_handoff",
+    title: "Hand Off Task",
     description:
       "Atomically reassign a task lease to another actor or release it back to the open queue in a single transaction with optimistic concurrency guards (expected_lease_owner, expected_version) and zero double-claim window.",
     input: TaskHandoffInputSchema,
     output: TaskHandoffOutputSchema,
+    annotations: writeAnnotations("Hand Off Task"),
   },
   task_propose_done: {
     name: "task_propose_done",
+    title: "Propose Task Completion",
     description:
       "Propose completing a task assigned to a human:* actor without changing its state. Stores a pending completion proposal for the human to approve or dismiss via CLI or Web UI, and returns a CLI command hint and Web UI URL.",
     input: TaskProposeDoneInputSchema,
     output: TaskProposeDoneOutputSchema,
+    annotations: writeAnnotations("Propose Task Completion"),
   },
   task_reorder: {
     name: "task_reorder",
+    title: "Reorder Tasks",
     description:
       "Atomically assign sequential sort_order values (start, start+1, ...) to an ordered list of tasks or epics in one transaction. Use this to control the explicit display order of epics and tasks.",
     input: TaskReorderInputSchema,
     output: TaskReorderOutputSchema,
+    annotations: writeAnnotations("Reorder Tasks", true),
   },
   inbox: {
     name: "inbox",
+    title: "Read Inbox",
     description:
       "Read new events relevant to you (assigned tasks, created tasks, unblocked tasks, comments, expired leases) since a cursor.",
     input: InboxInputSchema,
     output: InboxOutputSchema,
+    annotations: readOnlyAnnotations("Read Inbox"),
   },
   scratch: {
     name: "scratch",
+    title: "Manage Scratchpad",
     description:
       "Private, unversioned short-term memory per actor (agent scope with TTL or task scope returned on task_claim).",
     input: ScratchInputSchema,
     output: ScratchOutputSchema,
+    annotations: destructiveAnnotations("Manage Scratchpad"),
   },
   history: {
     name: "history",
+    title: "Get Concept History",
     description: "List revision history of a single concept, newest first.",
     input: HistoryInputSchema,
     output: ConceptHistoryOutputSchema,
+    annotations: readOnlyAnnotations("Get Concept History"),
   },
   diff: {
     name: "diff",
+    title: "Diff Concept Versions",
     description:
       "Show frontmatter changes and a unified Markdown body diff between two versions of a concept.",
     input: DiffInputSchema,
     output: DiffOutputSchema,
+    annotations: readOnlyAnnotations("Diff Concept Versions"),
   },
   changes: {
     name: "changes",
+    title: "List Desk Changes",
     description:
       "List recorded desk changes newest-first with optional actor, kind, and cursor pagination filters.",
     input: ChangesInputSchema,
     output: ChangesOutputSchema,
+    annotations: readOnlyAnnotations("List Desk Changes"),
   },
   revert: {
     name: "revert",
+    title: "Revert Change or Concept",
     description:
       "Undo a whole change ('c-<n>') or restore a concept version ('<concept-id>@<version>') as a new revert change.",
     input: RevertToolInputSchema,
     output: RevertOutputSchema,
+    annotations: destructiveAnnotations("Revert Change or Concept"),
   },
   tag: {
     name: "tag",
+    title: "Create Snapshot Tag",
     description: "Create an immutable named tag pointing at the latest change for time travel.",
     input: TagInputSchema,
     output: TagOutputSchema,
+    annotations: writeAnnotations("Create Snapshot Tag"),
   },
   events: {
     name: "events",
+    title: "List Desk Events",
     description:
       "List recorded desk events newest-first (e.g. task comments and activity) with optional concept_id and kind filters.",
     input: EventsInputSchema,
     output: EventsOutputSchema,
+    annotations: readOnlyAnnotations("List Desk Events"),
   },
   actors: {
     name: "actors",
+    title: "List Actors",
     description:
       "List registered actors (id, kind, name, whether a token is configured, and creation time; never exposes tokens or hashes).",
     input: ActorsInputSchema,
     output: ActorsOutputSchema,
+    annotations: readOnlyAnnotations("List Actors"),
   },
   export: {
     name: "export",
+    title: "Export OKF Bundle",
     description:
       "Export the desk as an OKF bundle (.tar.gz archive, base64-encoded), matching GET /api/v1/export. Supports optional as_of time travel and include_drafts.",
     input: ExportInputSchema,
     output: ExportOutputSchema,
+    annotations: readOnlyAnnotations("Export OKF Bundle"),
   },
   sleep_review: {
     name: "sleep_review",
+    title: "Review Sleep Proposals",
     description:
       "Review and decide Morning Brief sleep consolidation proposals: list pending/all proposals with diffs and evidence, approve (with optional edited body/title), reject without touching concepts, bulk approve_safe (never approving human-protected or conflict proposals), or atomically revert an approved proposal.",
     input: SleepReviewInputSchema,
     output: SleepReviewOutputSchema,
+    annotations: destructiveAnnotations("Review Sleep Proposals"),
   },
   okf_import: {
     name: "okf_import",
+    title: "Import OKF Bundle",
     description:
       "Atomically import an OKF bundle (projects, tasks with explicit ids/hierarchy/deps/refs, and knowledge concepts) in a single transaction. Defaults to conflict_policy='skip_existing' to protect closed tasks and results; supports dry_run preview.",
     input: OkfImportInputSchema,
     output: OkfImportOutputSchema,
+    annotations: destructiveAnnotations("Import OKF Bundle"),
   },
 } as const satisfies Record<ToolName, ToolContract>;
 
@@ -1764,8 +1860,10 @@ export interface McpJsonSchema extends Record<string, unknown> {
 
 export interface McpToolDefinition {
   name: ToolName;
+  title: string;
   description: string;
   inputSchema: McpJsonSchema;
+  annotations: McpToolAnnotations;
 }
 
 /** Converts a zod object schema into an MCP-compatible JSON Schema (draft 2020-12). */
@@ -1775,19 +1873,21 @@ export function toMcpJsonSchema(schema: z.ZodType): McpJsonSchema {
   return rest as McpJsonSchema;
 }
 
-/** Generates the ordered list of all 22 MCP tool definitions and their JSON Schemas. */
+/** Generates the ordered list of all 28 standard MCP tool definitions and their JSON Schemas. */
 export function generateMcpTools(): McpToolDefinition[] {
   return TOOL_NAMES.map((name) => {
     const contract = TOOL_CONTRACTS[name];
     return {
       name: contract.name,
+      title: contract.title,
       description: contract.description,
       inputSchema: toMcpJsonSchema(contract.input),
+      annotations: { ...contract.annotations },
     };
   });
 }
 
-// --- Sleeper tool registry (separate from the 21 standard tools) ---
+// --- Sleeper tool registry (separate from the 28 standard tools) ---
 
 export const SLEEPER_TOOL_NAMES = ["sleep_begin", "sleep_apply", "sleep_end"] as const;
 
@@ -1798,32 +1898,40 @@ export interface SleeperToolContract<
   TOutput extends z.ZodType = z.ZodType,
 > {
   readonly name: SleeperToolName;
+  readonly title: string;
   readonly description: string;
   readonly input: TInput;
   readonly output: TOutput;
+  readonly annotations: McpToolAnnotations;
 }
 
 export const SLEEPER_TOOL_CONTRACTS = {
   sleep_begin: {
     name: "sleep_begin",
+    title: "Begin Sleep Cycle",
     description:
       "Start a sleep cycle and compute the deterministic dream packet of consolidation candidates since the last committed sleep. Requires the sleeper role.",
     input: SleepBeginInputSchema,
     output: SleepBeginOutputSchema,
+    annotations: writeAnnotations("Begin Sleep Cycle"),
   },
   sleep_apply: {
     name: "sleep_apply",
+    title: "Stage Sleep Operations",
     description:
       "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote, propose) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     input: SleepApplyInputSchema,
     output: SleepApplyOutputSchema,
+    annotations: writeAnnotations("Stage Sleep Operations"),
   },
   sleep_end: {
     name: "sleep_end",
+    title: "Commit or Abort Sleep Cycle",
     description:
       "Commit all non-conflicting staged sleep operations and a draft dream journal in one atomic change (commit=true), or abort the sleep cycle without modifying the desk (commit=false). Requires the sleeper role.",
     input: SleepEndInputSchema,
     output: SleepEndOutputSchema,
+    annotations: destructiveAnnotations("Commit or Abort Sleep Cycle"),
   },
 } as const satisfies Record<SleeperToolName, SleeperToolContract>;
 
@@ -1836,8 +1944,10 @@ export type SleeperToolOutput<T extends SleeperToolName> = z.infer<
 
 export interface McpSleeperToolDefinition {
   name: SleeperToolName;
+  title: string;
   description: string;
   inputSchema: McpJsonSchema;
+  annotations: McpToolAnnotations;
 }
 
 /** Generates the ordered list of sleeper-only MCP tool definitions and their JSON Schemas. */
@@ -1846,8 +1956,10 @@ export function generateSleeperMcpTools(): McpSleeperToolDefinition[] {
     const contract = SLEEPER_TOOL_CONTRACTS[name];
     return {
       name: contract.name,
+      title: contract.title,
       description: contract.description,
       inputSchema: toMcpJsonSchema(contract.input),
+      annotations: { ...contract.annotations },
     };
   });
 }

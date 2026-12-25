@@ -1,6 +1,7 @@
 [
   {
     "name": "sleep_begin",
+    "title": "Begin Sleep Cycle",
     "description": "Start a sleep cycle and compute the deterministic dream packet of consolidation candidates since the last committed sleep. Requires the sleeper role.",
     "inputSchema": {
       "type": "object",
@@ -19,10 +20,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Begin Sleep Cycle",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "sleep_apply",
+    "title": "Stage Sleep Operations",
     "description": "Validate and stage consolidation operations (rewrite, merge, link, salience, archive, retag, describe_section, promote, propose) for a running sleep cycle. Nothing becomes visible until sleep_end commits. Requires the sleeper role.",
     "inputSchema": {
       "type": "object",
@@ -298,8 +307,8 @@
                     "description": "Kind of consolidation proposal"
                   },
                   "targets": {
-                    "type": "array",
                     "minItems": 1,
+                    "type": "array",
                     "items": {
                       "type": "string"
                     },
@@ -347,10 +356,18 @@
       },
       "required": ["sleep_id", "ops"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Stage Sleep Operations",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "sleep_end",
+    "title": "Commit or Abort Sleep Cycle",
     "description": "Commit all non-conflicting staged sleep operations and a draft dream journal in one atomic change (commit=true), or abort the sleep cycle without modifying the desk (commit=false). Requires the sleeper role.",
     "inputSchema": {
       "type": "object",
@@ -372,6 +389,13 @@
       },
       "required": ["sleep_id", "commit", "summary"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Commit or Abort Sleep Cycle",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   }
 ]

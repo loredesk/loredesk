@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+### Highlights
+
+- **MCP tool annotations & titles** (#213): Human-readable `title` and MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 31 MCP tools (28 standard + 3 sleeper) exposed on both HTTP and stdio `tools/list`.
+- **Official Claude Plugin bundle (`plugins/loredesk/`)** (#213): Claude Plugin Directory bundle with `.claude-plugin/plugin.json`, version-pinned `.mcp.json` (`loredesk@0.8.0`), `skills/loredesk/SKILL.md`, `README.md`, and `LICENSE`, plus automated plugin manifest validation.
+- **Automated `.mcpb` GitHub Release asset** (#213): GitHub Releases automatically attach `loredesk-<version>.mcpb` for one-click manual installation in Claude Desktop.
+- **Explicit task IDs with `on_conflict`, transactional MCP `okf_import`, and archive root stripping** (#211, #212): Optional `id` + `on_conflict: "error" | "skip"` (with `ALREADY_EXISTS` and sequence-counter protection) in `task_create`, transactional `okf_import` MCP tool (SQLite + PostgreSQL, ACL, DoS limits, `dry_run`, default `skip_existing`), automatic single root folder stripping for `.zip`/`.tar.gz` imports, and CLI `loredesk import --on-conflict skip|overwrite`.
+- **OKF v0.2 specification support** (#207): Full OKF v0.2 export/import support with automatic OKF v0.1 import fallback.
+- **Security hardening: default MCP agent actor & verified human approvals** (#209): Unidentified MCP callers now default to `agent:local` instead of `human:local`, spoofing `human:*` without a verified Bearer token returns `401`, and human task approvals require a verified token or local browser session cookie.
+- **Web UI polish** (#206, #210): Equal-height 3-card empty-state grid on Knowledge, clean pill focus styling on `My tasks` project filter, and opt-in base-path / external host-chrome UI embedding hooks.
+- **Docs, security policy & npm provenance** (#208): Added `SECURITY.md`, npm `--provenance` publish workflow, and README/ROADMAP sync checks with `CHANGELOG.md`.
+
 ## [0.7.4] - 2026-12-23
 
 ### Highlights

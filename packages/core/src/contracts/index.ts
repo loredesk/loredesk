@@ -287,6 +287,7 @@ export {
   isPublicReadTool,
   type McpJsonSchema,
   type McpSleeperToolDefinition,
+  type McpToolAnnotations,
   type McpToolDefinition,
   NearDuplicateCandidateSchema,
   OkfImportFileSchema,
