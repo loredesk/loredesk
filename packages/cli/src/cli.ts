@@ -136,7 +136,7 @@ import {
 
 export { normalizeCloneBundleUrl };
 
-export const CLI_VERSION = "0.7.4";
+export const CLI_VERSION = "0.8.0";
 
 export interface CliIo {
   stdout: (text: string) => void;

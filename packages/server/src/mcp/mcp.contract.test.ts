@@ -2685,4 +2685,147 @@ describe("MCP contract tests", () => {
     const sizeErr = await callErr(importer.client, "okf_import", { files: [oversizedFile] });
     expect(sizeErr.error.code).toBe("PAYLOAD_TOO_LARGE");
   });
+
+  it("exposes valid titles and MCP tool annotations on tools/list across HTTP /mcp, stdio embedded, and stdio proxy (Issue #213)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "loredesk-annotations-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "lore.db");
+
+    const expectedReadOnly = new Set([
+      "orient",
+      "search",
+      "read",
+      "concept_list",
+      "project_list",
+      "project_roadmap",
+      "task_list",
+      "agent_coordination",
+      "inbox",
+      "history",
+      "diff",
+      "changes",
+      "events",
+      "actors",
+      "export",
+    ]);
+    const expectedDestructive = new Set([
+      "okf_import",
+      "revert",
+      "scratch",
+      "sleep_review",
+      "sleep_end",
+    ]);
+    const expectedNonDestructiveWrite = new Set([
+      "write",
+      "project_create",
+      "task_create",
+      "task_claim",
+      "task_update",
+      "task_handoff",
+      "task_propose_done",
+      "task_reorder",
+      "tag",
+      "sleep_begin",
+      "sleep_apply",
+    ]);
+
+    function assertAnnotatedTools(
+      tools: Awaited<ReturnType<Client["listTools"]>>["tools"],
+      expectedCount: number,
+    ) {
+      expect(tools).toHaveLength(expectedCount);
+      for (const tool of tools) {
+        expect(tool.name.length).toBeLessThanOrEqual(64);
+        expect(typeof tool.title).toBe("string");
+        expect(tool.title?.trim().length).toBeGreaterThan(0);
+        expect(tool.annotations).toBeDefined();
+        expect(tool.annotations?.title).toBe(tool.title);
+        expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
+        expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
+        expect(typeof tool.annotations?.idempotentHint).toBe("boolean");
+        expect(typeof tool.annotations?.openWorldHint).toBe("boolean");
+        expect(tool.annotations?.openWorldHint).toBe(false);
+
+        if (expectedReadOnly.has(tool.name)) {
+          expect(tool.annotations?.readOnlyHint).toBe(true);
+          expect(tool.annotations?.destructiveHint).toBe(false);
+          expect(tool.annotations?.idempotentHint).toBe(true);
+        } else if (expectedDestructive.has(tool.name)) {
+          expect(tool.annotations?.readOnlyHint).toBe(false);
+          expect(tool.annotations?.destructiveHint).toBe(true);
+          expect(tool.annotations?.idempotentHint).toBe(false);
+        } else {
+          expect(expectedNonDestructiveWrite.has(tool.name)).toBe(true);
+          expect(tool.annotations?.readOnlyHint).toBe(false);
+          expect(tool.annotations?.destructiveHint).toBe(false);
+          expect(tool.annotations?.idempotentHint).toBe(tool.name === "task_reorder");
+        }
+      }
+    }
+
+    // 1. Stdio embedded (starts embedded HTTP server on 127.0.0.1:0)
+    const [cEmbeddedTransport, sEmbeddedTransport] = InMemoryTransport.createLinkedPair();
+    const embeddedHandle = await startStdioMcp({
+      actor: "agent:annot-embedded",
+      dbPath,
+      transport: sEmbeddedTransport,
+    });
+    cleanups.push(() => embeddedHandle.close());
+    expect(embeddedHandle.mode).toBe("embedded");
+
+    const embeddedClient = new Client({ name: "annot-embedded", version: "0.8.0" });
+    await embeddedClient.connect(cEmbeddedTransport);
+    cleanups.push(() => embeddedClient.close());
+    const embeddedListed = await embeddedClient.listTools();
+    expect(embeddedListed.tools).toEqual(generateMcpTools());
+    assertAnnotatedTools(embeddedListed.tools, 28);
+
+    // 2. Stdio proxy (discovers and proxies to the embedded HTTP server)
+    const [cProxyTransport, sProxyTransport] = InMemoryTransport.createLinkedPair();
+    const proxyHandle = await startStdioMcp({
+      actor: "agent:annot-proxy",
+      dbPath,
+      transport: sProxyTransport,
+    });
+    cleanups.push(() => proxyHandle.close());
+    expect(proxyHandle.mode).toBe("proxy");
+
+    const proxyClient = new Client({ name: "annot-proxy", version: "0.8.0" });
+    await proxyClient.connect(cProxyTransport);
+    cleanups.push(() => proxyClient.close());
+    const proxyListed = await proxyClient.listTools();
+    expect(proxyListed.tools).toEqual(generateMcpTools());
+    assertAnnotatedTools(proxyListed.tools, 28);
+
+    // 3. Streamable HTTP /mcp (standard + sleeper actor)
+    const httpServer = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => httpServer.close());
+    await httpServer.desk.actors.grantRole("agent:sleeper-bot", "sleeper");
+
+    const httpStandardClient = new Client({ name: "annot-http-std", version: "0.8.0" });
+    await httpStandardClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${httpServer.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:annot-http" } },
+      }),
+    );
+    cleanups.push(() => httpStandardClient.close());
+    const httpStdListed = await httpStandardClient.listTools();
+    expect(httpStdListed.tools).toEqual(generateMcpTools());
+    assertAnnotatedTools(httpStdListed.tools, 28);
+
+    const httpSleeperClient = new Client({ name: "annot-http-sleeper", version: "0.8.0" });
+    await httpSleeperClient.connect(
+      new StreamableHTTPClientTransport(new URL(`${httpServer.url}/mcp`), {
+        requestInit: { headers: { [ACTOR_HEADER]: "agent:sleeper-bot" } },
+      }),
+    );
+    cleanups.push(() => httpSleeperClient.close());
+    const httpSleeperListed = await httpSleeperClient.listTools();
+    expect(httpSleeperListed.tools).toEqual([...generateMcpTools(), ...generateSleeperMcpTools()]);
+    assertAnnotatedTools(httpSleeperListed.tools, 31);
+  });
 });

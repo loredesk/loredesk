@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const PLANNED_MARKER_RE =
   /\b(?:planned|upcoming|coming\s+soon|not\s+(?:yet\s+)?shipped|not\s+in\s+v0\.\d+)\b/i;
 
-/** Curated list of milestones already shipped in CHANGELOG.md (through v0.7.4). */
+/** Curated list of milestones already shipped in CHANGELOG.md (through v0.8.0). */
 export const SHIPPED_MILESTONE_KEYWORDS = [
   { label: "hybrid search", pattern: /\bhybrid\s+(?:vector\s+)?search\b/i },
   { label: "PostgreSQL", pattern: /\bpostgres(?:ql)?\b/i },

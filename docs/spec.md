@@ -814,7 +814,12 @@ Our [discount policy](../company/pricing.md) caps discounts at 10% without appro
 
 ## MCP tools
 
-Twenty-three tools for every agent, three more for the sleeper. Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+Twenty-eight standard tools for every agent, plus three sleeper tools for actors with the `sleeper` role (31 tools total). Every desk decision and its inputs are exposed over MCP so the web UI is always optional.
+
+Every tool definition returned by `tools/list` (over Streamable HTTP `/mcp` and stdio embedded/proxy) includes a human-readable `title` and explicit MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`):
+- **Read-only (`readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`):** `orient`, `search`, `read`, `concept_list`, `project_list`, `project_roadmap`, `task_list`, `agent_coordination`, `inbox`, `history`, `diff`, `changes`, `events`, `actors`, `export`.
+- **Non-destructive write (`readOnlyHint: false, destructiveHint: false, openWorldHint: false`):** `write`, `project_create`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done`, `task_reorder` (`idempotentHint: true`; others `idempotentHint: false`), `tag`, `sleep_begin`, `sleep_apply`.
+- **Destructive / overwrite / rollback / delete-capable (`readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false`):** `scratch`, `revert`, `sleep_review`, `okf_import`, `sleep_end`.
 
 During MCP initialization, the server returns `instructions` in the `initialize` result for both Streamable HTTP (`/mcp`) and stdio (including embedded and proxy modes), telling agents to start every session with `orient` (workspace context, open tasks, inbox cursor), call `task_claim` before working on a task and keep it updated with `task_update`, and ask a human a question by creating a blocking task with `task_create` assigned to the human and picking up the answer from `inbox`.
 
@@ -1489,7 +1494,7 @@ Review and decide Morning Brief sleep consolidation proposals (`SleepProposal` d
 
 Exposed only to actors with the `sleeper` role persisted in `actor_roles` on the desk host via the desk-host CLI (`loredesk actor role grant <actor> sleeper`, `loredesk actor role revoke <actor> sleeper`, `loredesk actor role list [<actor>]`, or `--role sleeper` on `loredesk actor add` / `loredesk connect`). Role management is never exposed over REST or MCP.
 
-In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio proxy mode), the three sleeper tools (`sleep_begin`, `sleep_apply`, `sleep_end`) appear only when the calling actor holds the `sleeper` role. Non-sleeper actors see only the 22 standard tools and receive `NOT_SLEEPER` (`403`) if they invoke a sleeper tool directly; anonymous `public-read` callers never see sleeper tools and receive `PUBLIC_READ_ONLY` (`403`).
+In MCP (`tools/list` over Streamable HTTP `/mcp` and stdio, including stdio proxy mode), the three sleeper tools (`sleep_begin`, `sleep_apply`, `sleep_end`) appear only when the calling actor holds the `sleeper` role. Non-sleeper actors see only the 28 standard tools and receive `NOT_SLEEPER` (`403`) if they invoke a sleeper tool directly; anonymous `public-read` callers never see sleeper tools and receive `PUBLIC_READ_ONLY` (`403`).
 
 #### `sleep_begin`
 
@@ -2237,6 +2242,7 @@ Free while in beta. Paid plans later for teams, multiple desks and higher limits
 - [x] v0.5 (released) – Zero-friction `loredesk connect` / `loredesk import` / `loredesk doctor` / `loredesk status`, reference Sleep Mode runner (`loredesk-sleeper` & `loredesk sleep run`) with Morning Brief (`/sleep`) and safe `sleep_review`, and Slack/Discord/generic webhook notifications with signed inbound replies
 - [x] v0.6 (released) – Projects & Roadmap timeline (`Epic → Story → Task`), `/agents` live coordination & atomic `task_handoff`, 390px mobile inbox, cool-slate dark theme, and Web UI / CLI self-upgrade
 - [x] v0.7 (released, through v0.7.4) – Sleep Mode Web UI setup & encrypted local key vault (`AES-256-GCM` in `~/.loredesk/vault.enc`), curated starter desk packs, human task closure approvals (`task_propose_done`, `loredesk task done|approve|dismiss`), `loredesk push`, OKF page diff & 1-click append-only rollback, My tasks R2 split-pane & project filter, GFM Markdown tables, explicit `sort_order` / `task_reorder`, hierarchical Graph `Filter tree` & project clustering, Settings one-click `.tar.gz` desk export, and opt-in base-path / external host-chrome UI embedding hooks
+- [x] v0.8 (released, v0.8.0) – MCP tool titles & annotations across all 31 MCP tools, official Claude Plugin bundle (`plugins/loredesk/`), automated `.mcpb` GitHub Release assets, OKF v0.2 spec support with v0.1 fallback, explicit task IDs with `on_conflict` & transactional MCP `okf_import`, archive root stripping, default `agent:local` MCP actor & verified human approvals, `SECURITY.md`, and npm `--provenance` publishing
 - [ ] OKF frontmatter export of salience and link weights/kinds
 - [ ] Additional notifications out of the box: Telegram, ntfy, email, with reply-to-answer for human tasks
 - [ ] Git sync: mirror an exported OKF bundle to a repo on publish

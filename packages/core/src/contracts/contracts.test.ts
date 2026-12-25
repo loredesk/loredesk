@@ -174,6 +174,88 @@ describe("MCP tool contracts", () => {
     ).toBeNull();
   });
 
+  it("defines valid MCP tool titles and annotations across all 31 standard + sleeper tools (Issue #213)", () => {
+    const expectedReadOnly = new Set([
+      "orient",
+      "search",
+      "read",
+      "concept_list",
+      "project_list",
+      "project_roadmap",
+      "task_list",
+      "agent_coordination",
+      "inbox",
+      "history",
+      "diff",
+      "changes",
+      "events",
+      "actors",
+      "export",
+    ]);
+    const expectedDestructive = new Set([
+      "okf_import",
+      "revert",
+      "scratch",
+      "sleep_review",
+      "sleep_end",
+    ]);
+    const expectedNonDestructiveWrite = new Set([
+      "write",
+      "project_create",
+      "task_create",
+      "task_claim",
+      "task_update",
+      "task_handoff",
+      "task_propose_done",
+      "task_reorder",
+      "tag",
+      "sleep_begin",
+      "sleep_apply",
+    ]);
+
+    const allContracts = [
+      ...Object.values(TOOL_CONTRACTS),
+      ...Object.values(SLEEPER_TOOL_CONTRACTS),
+    ];
+    const allGenerated = [...generateMcpTools(), ...generateSleeperMcpTools()];
+    expect(allContracts).toHaveLength(31);
+    expect(allGenerated).toHaveLength(31);
+
+    for (const [idx, contract] of allContracts.entries()) {
+      const generated = allGenerated[idx];
+      expect(generated?.name).toBe(contract.name);
+      expect(contract.name.length).toBeLessThanOrEqual(64);
+      expect(typeof contract.title).toBe("string");
+      expect(contract.title.trim().length).toBeGreaterThan(0);
+      expect(generated?.title).toBe(contract.title);
+
+      for (const ann of [contract.annotations, generated?.annotations]) {
+        expect(ann).toBeDefined();
+        expect(ann?.title).toBe(contract.title);
+        expect(typeof ann?.readOnlyHint).toBe("boolean");
+        expect(typeof ann?.destructiveHint).toBe("boolean");
+        expect(typeof ann?.idempotentHint).toBe("boolean");
+        expect(typeof ann?.openWorldHint).toBe("boolean");
+        expect(ann?.openWorldHint).toBe(false);
+
+        if (expectedReadOnly.has(contract.name)) {
+          expect(ann?.readOnlyHint).toBe(true);
+          expect(ann?.destructiveHint).toBe(false);
+          expect(ann?.idempotentHint).toBe(true);
+        } else if (expectedDestructive.has(contract.name)) {
+          expect(ann?.readOnlyHint).toBe(false);
+          expect(ann?.destructiveHint).toBe(true);
+          expect(ann?.idempotentHint).toBe(false);
+        } else {
+          expect(expectedNonDestructiveWrite.has(contract.name)).toBe(true);
+          expect(ann?.readOnlyHint).toBe(false);
+          expect(ann?.destructiveHint).toBe(false);
+          expect(ann?.idempotentHint).toBe(contract.name === "task_reorder");
+        }
+      }
+    }
+  });
+
   it("matches the checked-in MCP tool list and JSON Schema snapshot", () => {
     const generated = generateMcpTools();
     const snapshot = JSON.parse(

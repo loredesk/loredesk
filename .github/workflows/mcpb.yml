@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,8 @@ jobs:
   build:
     name: build .mcpb
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -28,3 +32,35 @@ jobs:
           name: loredesk-mcpb
           path: mcpb/dist/*.mcpb
           if-no-files-found: error
+
+  attach-release:
+    name: attach .mcpb to release
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: loredesk-mcpb
+          path: mcpb/dist
+      - name: Verify release tag and upload .mcpb asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${RELEASE_TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?)$ ]]; then
+            echo "Unexpected release tag format: ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          asset="mcpb/dist/loredesk-${version}.mcpb"
+          if [[ ! -f "${asset}" ]]; then
+            echo "Expected release asset ${asset} not found in mcpb/dist:" >&2
+            ls -la mcpb/dist >&2
+            exit 1
+          fi
+          gh release upload "${RELEASE_TAG}" "${asset}" --repo "${GITHUB_REPO}" --clobber

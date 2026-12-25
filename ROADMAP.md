@@ -1,8 +1,8 @@
 # Roadmap
 
-This page summarizes what has shipped in Loredesk through **v0.7.4** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
+This page summarizes what has shipped in Loredesk through **v0.8.0** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
 
-## Shipped (v0.1 – v0.7.4)
+## Shipped (v0.1 – v0.8.0)
 
 All of the capabilities below are shipped and available in [`loredesk`](https://www.npmjs.com/package/loredesk) (`npx loredesk`):
 
@@ -56,6 +56,14 @@ All of the capabilities below are shipped and available in [`loredesk`](https://
 - **OKF page diff & 1-click append-only rollback** (agent vs human revisions) and **`loredesk push`** for remote OKF desk push.
 - **My tasks R2 overhaul:** collapsible per-card comments, full-width split-pane with Activity rail, compact **My tasks project filter**, and updated sidebar navigation.
 - **GFM Markdown tables** in the Web UI, **explicit task & epic ordering (`sort_order` / `task_reorder`)**, **hierarchical Graph `Filter tree` & project clustering** (`Color by: Project | Folder`), **one-click `Export .tar.gz` desk backup** in Settings (`GET /api/v1/export`, fail-closed in `--public-read`), and **opt-in base-path & external host-chrome UI meta hooks** for embedding the Web UI under a subpath or external shell.
+
+### v0.8.0 (released)
+
+- **MCP tool titles & annotations:** human-readable `title` and MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 31 MCP tools (28 standard + 3 sleeper) on HTTP `/mcp` and stdio `tools/list`.
+- **Official Claude Plugin bundle (`plugins/loredesk/`) & automated `.mcpb` GitHub Release assets:** Claude Plugin Directory bundle with `.claude-plugin/plugin.json`, version-pinned `.mcp.json`, `skills/loredesk/SKILL.md`, `README.md`, and `LICENSE`, plus automated `loredesk-<version>.mcpb` release attachments for Claude Desktop.
+- **OKF v0.2 specification support:** full OKF v0.2 export/import with automatic OKF v0.1 import fallback.
+- **Explicit task IDs, transactional MCP `okf_import`, and archive root stripping:** optional `id` + `on_conflict: "error" | "skip"` in `task_create`, transactional `okf_import` MCP tool (`dry_run`, default `skip_existing`, SQLite + PostgreSQL), automatic single root folder stripping for `.zip`/`.tar.gz` imports, and `loredesk import --on-conflict skip|overwrite`.
+- **Security & release hardening:** default `agent:local` MCP actor (blocking unverified `human:*` spoofing with `401`), verified human task approvals, `SECURITY.md`, and npm `--provenance` publishing.
 
 ## Planned (not shipped yet)
 

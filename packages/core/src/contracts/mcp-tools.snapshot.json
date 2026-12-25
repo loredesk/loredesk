@@ -1,15 +1,24 @@
 [
   {
     "name": "orient",
+    "title": "Orient on Desk",
     "description": "Start here. Returns knowledge sections (top-level and nested) with concept counts and descriptions, your open/claimed tasks, inbox cursor, and recent changes.",
     "inputSchema": {
       "type": "object",
       "properties": {},
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Orient on Desk",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "search",
+    "title": "Search Concepts",
     "description": "Search knowledge concepts (word + trigram lexical fusion). Supports type, tags, folder prefix, drafts, and as_of time travel.",
     "inputSchema": {
       "type": "object",
@@ -50,10 +59,18 @@
       },
       "required": ["query"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Search Concepts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "read",
+    "title": "Read Concepts",
     "description": "Read up to 20 concepts by id with optional backlinks and as_of time travel. Missing ids are reported separately.",
     "inputSchema": {
       "type": "object",
@@ -77,10 +94,18 @@
       },
       "required": ["ids"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read Concepts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "write",
+    "title": "Write Concept",
     "description": "Create or update a knowledge concept. Omit expected_version to create; pass current version to update. Use project_create/task_create for projects and tasks.",
     "inputSchema": {
       "type": "object",
@@ -143,10 +168,18 @@
       },
       "required": ["id", "type", "body"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Write Concept",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "concept_list",
+    "title": "List Concepts",
     "description": "List concepts with optional folder, type, and status filters (e.g. list drafts awaiting review or browse a folder).",
     "inputSchema": {
       "type": "object",
@@ -176,19 +209,35 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Concepts",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "project_list",
+    "title": "List Projects",
     "description": "List all projects with live task counts by state.",
     "inputSchema": {
       "type": "object",
       "properties": {},
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Projects",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "project_create",
+    "title": "Create Project",
     "description": "Create a project concept under projects/<slug> with an optional ordered task kind hierarchy.",
     "inputSchema": {
       "type": "object",
@@ -226,10 +275,18 @@
       },
       "required": ["slug", "title", "goal"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create Project",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "project_roadmap",
+    "title": "Get Project Roadmap",
     "description": "Return a project planning roadmap with epic schedules (explicit or derived), progress, blockers, overdue summary, and unscheduled tasks.",
     "inputSchema": {
       "type": "object",
@@ -290,10 +347,18 @@
       },
       "required": ["project"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get Project Roadmap",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_list",
+    "title": "List Tasks",
     "description": "List tasks with optional project, assignee, state, status, priority, tag, q, overdue, due date range, kind, parent, and blocks filters (finalises expired leases).",
     "inputSchema": {
       "type": "object",
@@ -380,10 +445,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Tasks",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_create",
+    "title": "Create Task",
     "description": "Create a task assigned to an agent, human, or anyone. Supports optional explicit id (normalized under tasks/) with on_conflict ('error' or idempotent 'skip'), project hierarchy (parent/kind), explicit ordering (sort_order), schedules (start_date/due_date), dependencies (depends_on), and blocking (blocks).",
     "inputSchema": {
       "type": "object",
@@ -505,10 +578,18 @@
       },
       "required": ["title", "body"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create Task",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_claim",
+    "title": "Claim Task",
     "description": "Atomically claim a specific ready task or the next best ready task in your queue, returning the task, linked context concepts, and your task-scoped scratchpad.",
     "inputSchema": {
       "type": "object",
@@ -533,10 +614,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Claim Task",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_update",
+    "title": "Update Task",
     "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     "inputSchema": {
       "type": "object",
@@ -666,10 +755,18 @@
       },
       "required": ["id"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Update Task",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "agent_coordination",
+    "title": "Get Agent Coordination Snapshot",
     "description": "Return the multi-agent coordination snapshot: active/blocked/stale/idle agents, claimed tasks with inactivity and lease status, stale claims, and cycle-safe waiting_on dependency chains.",
     "inputSchema": {
       "type": "object",
@@ -684,10 +781,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get Agent Coordination Snapshot",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_handoff",
+    "title": "Hand Off Task",
     "description": "Atomically reassign a task lease to another actor or release it back to the open queue in a single transaction with optimistic concurrency guards (expected_lease_owner, expected_version) and zero double-claim window.",
     "inputSchema": {
       "type": "object",
@@ -728,10 +833,18 @@
       },
       "required": ["id", "action"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Hand Off Task",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_propose_done",
+    "title": "Propose Task Completion",
     "description": "Propose completing a task assigned to a human:* actor without changing its state. Stores a pending completion proposal for the human to approve or dismiss via CLI or Web UI, and returns a CLI command hint and Web UI URL.",
     "inputSchema": {
       "type": "object",
@@ -752,10 +865,18 @@
       },
       "required": ["id", "result"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Propose Task Completion",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "task_reorder",
+    "title": "Reorder Tasks",
     "description": "Atomically assign sequential sort_order values (start, start+1, ...) to an ordered list of tasks or epics in one transaction. Use this to control the explicit display order of epics and tasks.",
     "inputSchema": {
       "type": "object",
@@ -778,10 +899,18 @@
       },
       "required": ["task_ids"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Reorder Tasks",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "inbox",
+    "title": "Read Inbox",
     "description": "Read new events relevant to you (assigned tasks, created tasks, unblocked tasks, comments, expired leases) since a cursor.",
     "inputSchema": {
       "type": "object",
@@ -800,10 +929,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Read Inbox",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "scratch",
+    "title": "Manage Scratchpad",
     "description": "Private, unversioned short-term memory per actor (agent scope with TTL or task scope returned on task_claim).",
     "inputSchema": {
       "type": "object",
@@ -831,10 +968,18 @@
       },
       "required": ["op"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Manage Scratchpad",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "history",
+    "title": "Get Concept History",
     "description": "List revision history of a single concept, newest first.",
     "inputSchema": {
       "type": "object",
@@ -846,10 +991,18 @@
       },
       "required": ["id"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get Concept History",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "diff",
+    "title": "Diff Concept Versions",
     "description": "Show frontmatter changes and a unified Markdown body diff between two versions of a concept.",
     "inputSchema": {
       "type": "object",
@@ -873,10 +1026,18 @@
       },
       "required": ["id", "from", "to"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Diff Concept Versions",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "changes",
+    "title": "List Desk Changes",
     "description": "List recorded desk changes newest-first with optional actor, kind, and cursor pagination filters.",
     "inputSchema": {
       "type": "object",
@@ -902,10 +1063,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Desk Changes",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "revert",
+    "title": "Revert Change or Concept",
     "description": "Undo a whole change ('c-<n>') or restore a concept version ('<concept-id>@<version>') as a new revert change.",
     "inputSchema": {
       "type": "object",
@@ -927,10 +1096,18 @@
       },
       "required": ["target"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Revert Change or Concept",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "tag",
+    "title": "Create Snapshot Tag",
     "description": "Create an immutable named tag pointing at the latest change for time travel.",
     "inputSchema": {
       "type": "object",
@@ -942,10 +1119,18 @@
       },
       "required": ["name"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Create Snapshot Tag",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "events",
+    "title": "List Desk Events",
     "description": "List recorded desk events newest-first (e.g. task comments and activity) with optional concept_id and kind filters.",
     "inputSchema": {
       "type": "object",
@@ -966,19 +1151,35 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Desk Events",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "actors",
+    "title": "List Actors",
     "description": "List registered actors (id, kind, name, whether a token is configured, and creation time; never exposes tokens or hashes).",
     "inputSchema": {
       "type": "object",
       "properties": {},
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List Actors",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "export",
+    "title": "Export OKF Bundle",
     "description": "Export the desk as an OKF bundle (.tar.gz archive, base64-encoded), matching GET /api/v1/export. Supports optional as_of time travel and include_drafts.",
     "inputSchema": {
       "type": "object",
@@ -993,10 +1194,18 @@
         }
       },
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Export OKF Bundle",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
     }
   },
   {
     "name": "sleep_review",
+    "title": "Review Sleep Proposals",
     "description": "Review and decide Morning Brief sleep consolidation proposals: list pending/all proposals with diffs and evidence, approve (with optional edited body/title), reject without touching concepts, bulk approve_safe (never approving human-protected or conflict proposals), or atomically revert an approved proposal.",
     "inputSchema": {
       "type": "object",
@@ -1066,10 +1275,18 @@
       },
       "required": ["action"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Review Sleep Proposals",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   },
   {
     "name": "okf_import",
+    "title": "Import OKF Bundle",
     "description": "Atomically import an OKF bundle (projects, tasks with explicit ids/hierarchy/deps/refs, and knowledge concepts) in a single transaction. Defaults to conflict_policy='skip_existing' to protect closed tasks and results; supports dry_run preview.",
     "inputSchema": {
       "type": "object",
@@ -1115,6 +1332,13 @@
       },
       "required": ["files"],
       "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Import OKF Bundle",
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false
     }
   }
 ]
