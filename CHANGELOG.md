@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-25
+
+### Highlights
+
+- **Task list pagination, total count & direct `?selected=` loading** (#215, #217): `task_list` accepts backwards-compatible `offset` / `cursor` pagination alongside `limit` and returns `total`, `has_more`, and `next_cursor` across SQLite, PostgreSQL, REST, MCP, and the client, so desks with more than 500 tasks are no longer silently truncated. Added `GET /api/v1/tasks/{id}` for direct single-task lookup. The `/tasks` Web UI shows the real server `total` on the **All** tab with a `Showing X of Y tasks` + **Load more** control, and `/tasks?selected=<id>` loads a task outside the currently loaded page directly by ID instead of silently falling back to the first task, with a muted notice when the selected task is outside the current view and a `Task not found` state for missing or inaccessible IDs.
+- **Tasks search, server-side filters & clickable MCP task URLs** (#216, #218): `task_list` adds server-side ID-first search (`q`, matching task ID, title, body, assignee, and tags, with exact/prefix/substring ID matches ranked first) and filters `project`, `status`, `assignee`, and `priority`, including the `__none__` sentinel for tasks without a project or assignee, all combined with pagination and an exact `total`. The `/tasks` Web UI adds a search and filter bar with URL sync, server-side counts, a `This task doesn't match your active filters.` banner with `Clear filters` for `?selected=` tasks outside the active filters, and a collapsible mobile filter panel. MCP task tools (`task_list`, `task_create`, `task_claim`, `task_update`, `task_handoff`, `task_propose_done`, and `read` for `tasks/*`) return a clickable task `url` (`/tasks?selected=<id>`) when a base URL is known.
+
 ## [0.8.0] - 2026-12-25
 
 ### Highlights
