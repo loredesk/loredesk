@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-26
+
+### Highlights
+
+- **Reopening `done` tasks & attaching children to a `done` parent** (#220, #221): Added a `reopen` transition (`done` → `open`). `task_update(state: "open")` on a `done` task reopens it, clears its stored `result` (and any `proposed_closure`) while keeping its `assignee`, and emits a `task.reopened` event; any chain of `done` ancestor parents is cascade-reopened in the same transaction. `task_create(parent)` and `task_update(parent)` may now attach a child to a `done` parent: when the child is unfinished (`open`, `claimed`, or `blocked`), the `done` parent and its `done` ancestors are automatically reopened in the same transaction (`task.reopened` with `auto: true`) and auto-complete again once all children finish, while attaching an already finished (`done` / `cancelled`) child leaves the parent `done`. `cancelled` remains strictly terminal, and attaching to a `cancelled` parent is still rejected with `INVALID_TRANSITION`. Available across SQLite, PostgreSQL, REST, MCP, and the Web UI.
+
 ## [0.8.1] - 2026-12-25
 
 ### Highlights

@@ -40,7 +40,7 @@ describe("loredesk packed CLI e2e", () => {
 
     // 2. Verify CLI version via npx in isolated temp dir
     const versionOut = runNpx(tarball, ["--version"], { cwd: workDir, env: npxEnv });
-    expect(versionOut.trim()).toBe("0.8.1");
+    expect(versionOut.trim()).toBe("0.8.2");
 
     // 2b. Verify bundled templates ship in the npm tarball via `loredesk init --template dev`
     const initDbPath = join(workDir, "dev-template.db");
