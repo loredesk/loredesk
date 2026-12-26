@@ -110,6 +110,8 @@ import {
   TaskReorderOutputSchema,
   type TaskReorderResult,
   type TaskStatusFilter,
+  type TaskTab,
+  type TaskTabCounts,
   TaskUpdateOutputSchema,
   type ToolInput,
   type ToolOutput,
@@ -179,6 +181,8 @@ export type {
   TaskReorderItem,
   TaskReorderResult,
   TaskStatusFilter,
+  TaskTab,
+  TaskTabCounts,
   UpdateStatus,
 };
 
@@ -676,6 +680,11 @@ export class LoredeskClient {
     if (query.kind !== undefined) params.set("kind", query.kind);
     if (query.parent !== undefined) params.set("parent", query.parent);
     if (query.blocks !== undefined) params.set("blocks", query.blocks);
+    if (query.tab !== undefined) params.set("tab", query.tab);
+    if (query.tab_actor !== undefined) params.set("tab_actor", query.tab_actor);
+    if (query.include_tab_counts !== undefined) {
+      params.set("include_tab_counts", String(query.include_tab_counts));
+    }
     if (query.limit !== undefined) params.set("limit", String(query.limit));
     if (query.offset !== undefined) params.set("offset", String(query.offset));
     if (query.cursor !== undefined) params.set("cursor", query.cursor);

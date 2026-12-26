@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { CONCEPT_STATUSES } from "../frontmatter.js";
 import { SCRATCH_OPS } from "../scratch/scratch-service.js";
-import { TASK_STATUS_FILTERS } from "../tasks/schedule.js";
+import { TASK_STATUS_FILTERS, TASK_TABS } from "../tasks/schedule.js";
 import { MAX_SORT_ORDER, MIN_SORT_ORDER, PROJECT_STATES, TASK_STATES } from "../tasks/types.js";
 
 export const ConceptStatusSchema = z.enum(CONCEPT_STATUSES);
@@ -10,6 +10,15 @@ export const ProjectStateNameSchema = z.enum(PROJECT_STATES);
 export const ScratchOpSchema = z.enum(SCRATCH_OPS);
 export const ScheduleSourceSchema = z.enum(["explicit", "derived", "none"]);
 export const TaskStatusFilterSchema = z.enum(TASK_STATUS_FILTERS);
+export const TaskTabSchema = z.enum(TASK_TABS);
+
+export const TaskTabCountsSchema = z.object({
+  needs_you: z.number().int().nonnegative(),
+  waiting_on_agents: z.number().int().nonnegative(),
+  created_by_me: z.number().int().nonnegative(),
+  done: z.number().int().nonnegative(),
+  all: z.number().int().nonnegative(),
+});
 
 export const TaskDerivedScheduleSchema = z.object({
   effective_start_date: z.string().optional(),

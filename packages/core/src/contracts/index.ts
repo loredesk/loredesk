@@ -47,6 +47,8 @@ export {
   TaskStateNameSchema,
   TaskStatusFilterSchema,
   TaskSummarySchema,
+  TaskTabCountsSchema,
+  TaskTabSchema,
   WaitingOnTaskSchema,
 } from "./common.js";
 export {

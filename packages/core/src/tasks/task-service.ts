@@ -55,14 +55,18 @@ import {
   computeDerivedSchedule,
   computeTaskQueryRank,
   diffCalendarDays,
+  emptyTaskTabCounts,
   extractCalendarDate,
   isTaskBlockedOnHuman,
   matchesTaskFilter,
+  matchesTaskTab,
   normalizeTaskQuery,
   type ProjectRoadmapOutput,
   parseIsoCalendarDate,
   type RoadmapTaskInput,
+  resolveTaskTabOptions,
   TASK_FILTER_NONE,
+  type TaskTabCounts,
   todayCalendarDate,
   validateScheduleRange,
   validateTaskFilterDates,
@@ -2039,7 +2043,7 @@ export class TaskService {
   /** Lists tasks with optional filters, finalising any expired leases first. */
   async listTasks(
     query: ListTasksQuery = {},
-    options: { acl?: AclView | null } = {},
+    options: { acl?: AclView | null; actor?: string } = {},
   ): Promise<TaskListItem[]> {
     return (await this.listTasksPage(query, options)).tasks;
   }
@@ -2050,10 +2054,11 @@ export class TaskService {
    */
   async listTasksPage(
     query: ListTasksQuery = {},
-    options: { acl?: AclView | null } = {},
+    options: { acl?: AclView | null; actor?: string } = {},
   ): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
     validateTaskQuery(query.q);
+    const { tab, tabActor, includeTabCounts } = resolveTaskTabOptions(query, options.actor);
     const normalizedQuery = normalizeTaskQuery(query.q);
     const startOffset = resolveTaskListOffset(query);
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
@@ -2069,7 +2074,12 @@ export class TaskService {
           (query.parent !== undefined && !visibility.canReadId(query.parent)) ||
           (query.blocks !== undefined && !visibility.canReadId(query.blocks)))
       ) {
-        return { tasks: [], total: 0, has_more: false };
+        return {
+          tasks: [],
+          total: 0,
+          has_more: false,
+          ...(includeTabCounts ? { tab_counts: emptyTaskTabCounts() } : {}),
+        };
       }
 
       const [timeZone, bodyRedactor, allRows] = await Promise.all([
@@ -2179,6 +2189,11 @@ export class TaskService {
         schedule: ReturnType<typeof computeDerivedSchedule>;
         rank: number;
       }> = [];
+      const tabCounts: TaskTabCounts | undefined = includeTabCounts
+        ? emptyTaskTabCounts()
+        : undefined;
+      const queryWithoutAssignee =
+        query.assignee !== undefined ? { ...query, assignee: undefined } : query;
 
       for (const entry of visibleEntries) {
         const { row, effectiveState } = entry;
@@ -2228,8 +2243,39 @@ export class TaskService {
           schedule,
           blocked_on_human: blockedOnHuman,
         };
-        const matches = matchesTaskFilter(filterable, query);
-        if (!matches) continue;
+        if (!matchesTaskFilter(filterable, queryWithoutAssignee)) continue;
+        const matchesAssignee =
+          query.assignee === undefined ||
+          matchesTaskFilter(filterable, { assignee: query.assignee });
+        const tabSubject = {
+          state: effectiveState,
+          ...(row.assignee !== null ? { assignee: row.assignee } : {}),
+          created_by: row.created_by,
+        };
+        if (tabCounts !== undefined) {
+          // Per spec §2.5: assignee filter is ignored for needs_you, applied to all other tabs.
+          if (matchesTaskTab(tabSubject, "needs_you", tabActor)) {
+            tabCounts.needs_you += 1;
+          }
+          if (matchesAssignee) {
+            tabCounts.all += 1;
+            if (matchesTaskTab(tabSubject, "waiting_on_agents", tabActor)) {
+              tabCounts.waiting_on_agents += 1;
+            }
+            if (matchesTaskTab(tabSubject, "created_by_me", tabActor)) {
+              tabCounts.created_by_me += 1;
+            }
+            if (matchesTaskTab(tabSubject, "done", tabActor)) {
+              tabCounts.done += 1;
+            }
+          }
+        }
+        if (tab === "needs_you") {
+          if (!matchesTaskTab(tabSubject, "needs_you", tabActor)) continue;
+        } else {
+          if (!matchesAssignee) continue;
+          if (tab !== undefined && !matchesTaskTab(tabSubject, tab, tabActor)) continue;
+        }
         const rank =
           normalizedQuery !== undefined && query.q !== undefined
             ? computeTaskQueryRank(filterable, query.q)
@@ -2248,7 +2294,12 @@ export class TaskService {
       const next_cursor = has_more ? encodeTaskListCursor(startOffset + page.length) : undefined;
 
       if (page.length === 0) {
-        return { tasks: [], total, has_more: false };
+        return {
+          tasks: [],
+          total,
+          has_more: false,
+          ...(tabCounts !== undefined ? { tab_counts: tabCounts } : {}),
+        };
       }
 
       const ids = page.map((m) => m.entry.id);
@@ -2363,6 +2414,7 @@ export class TaskService {
         total,
         has_more,
         ...(next_cursor !== undefined ? { next_cursor } : {}),
+        ...(tabCounts !== undefined ? { tab_counts: tabCounts } : {}),
       };
     });
   }

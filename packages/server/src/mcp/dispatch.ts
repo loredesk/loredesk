@@ -292,7 +292,7 @@ export async function callTool(
     case "task_list": {
       const input = TOOL_CONTRACTS.task_list.input.parse(args);
       return attachTaskListUrls(
-        await desk.tasks.listTasksPage(stripUndefined(input), { acl }),
+        await desk.tasks.listTasksPage(stripUndefined(input), { acl, actor }),
         options.uiBaseUrl,
       );
     }

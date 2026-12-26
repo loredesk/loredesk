@@ -813,6 +813,24 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             queryParam("parent", { type: "string" }, "Filter by parent task id"),
             queryParam("blocks", { type: "string" }, "Filter by blocked actor or task id"),
             queryParam(
+              "tab",
+              {
+                type: "string",
+                enum: ["needs_you", "waiting_on_agents", "created_by_me", "done", "all"],
+              },
+              "Filter by server-side My tasks tab before pagination",
+            ),
+            queryParam(
+              "tab_actor",
+              { type: "string" },
+              "Actor id ('human:*' or 'agent:*') for actor-relative tab filters and tab_counts; defaults to the authenticated caller when available",
+            ),
+            queryParam(
+              "include_tab_counts",
+              { type: "boolean" },
+              "When true, include tab_counts across all tabs computed over the active filters (ignoring assignee for needs_you)",
+            ),
+            queryParam(
               "limit",
               { type: "integer", minimum: 1, maximum: 500 },
               "Max tasks per page (default 100, max 500)",

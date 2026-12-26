@@ -5131,4 +5131,103 @@ describe("public-read auth mode contract tests", () => {
     const tooLongBody = (await tooLongRes.json()) as { error: { code: string } };
     expect(tooLongBody.error.code).toBe("INVALID_INPUT");
   });
+
+  it("supports anonymous public-read tab filtering and redacted tab_counts while rejecting missing tab_actor", async () => {
+    const clock = createFakeClock("2026-12-21T10:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    cleanups.push(() => desk.close());
+
+    await desk.projects.projectCreate("human:owner", {
+      slug: "public-proj",
+      title: "Public Project",
+      goal: "Public goal",
+    });
+    await desk.projects.projectCreate("human:owner", {
+      slug: "secret-proj",
+      title: "Secret Project",
+      goal: "Hidden from anonymous",
+    });
+    await desk.acl.set(ANONYMOUS_ACL_ACTOR, "projects/secret-proj", "none");
+
+    // Public tasks: 1 open assigned to human:owner, 1 done
+    await desk.tasks.taskCreate("agent:bot", {
+      id: "tasks/t-pubopen",
+      title: "Public open human task",
+      body: "Visible task",
+      project: "projects/public-proj",
+      assignee: "human:owner",
+    });
+    const pubDone = await desk.tasks.taskCreate("human:owner", {
+      id: "tasks/t-pubdone",
+      title: "Public done task",
+      body: "Completed task",
+      project: "projects/public-proj",
+      assignee: "agent:bot",
+    });
+    await desk.tasks.taskClaim("agent:bot", { id: pubDone.id });
+    await desk.tasks.taskUpdate("agent:bot", { id: pubDone.id, state: "done", result: "Done" });
+
+    // Hidden task in ACL-restricted project (must NEVER appear in anonymous tab_counts or tab lists)
+    await desk.tasks.taskCreate("agent:bot", {
+      id: "tasks/t-secretopen",
+      title: "Hidden secret task",
+      body: "Must not leak",
+      project: "projects/secret-proj",
+      assignee: "human:owner",
+    });
+
+    const app = createApp({ desk, authMode: "public-read" });
+
+    // Anonymous tab=done works without tab_actor and excludes hidden tasks
+    const doneRes = await app.request("/api/v1/tasks?tab=done");
+    expect(doneRes.status).toBe(200);
+    const doneBody = (await doneRes.json()) as {
+      tasks: { id: string }[];
+      total: number;
+      tab_counts?: unknown;
+    };
+    expect(doneBody.total).toBe(1);
+    expect(doneBody.tasks.map((t) => t.id)).toEqual(["tasks/t-pubdone"]);
+    expect("tab_counts" in doneBody).toBe(false);
+
+    // Anonymous actor-relative tab without tab_actor -> 400 INVALID_INPUT
+    const missingActorTab = await app.request("/api/v1/tasks?tab=needs_you");
+    expect(missingActorTab.status).toBe(400);
+    expect(((await missingActorTab.json()) as { error: { code: string } }).error.code).toBe(
+      "INVALID_INPUT",
+    );
+
+    // Anonymous include_tab_counts without tab_actor -> 400 INVALID_INPUT
+    const missingActorCounts = await app.request("/api/v1/tasks?tab=all&include_tab_counts=true");
+    expect(missingActorCounts.status).toBe(400);
+    expect(((await missingActorCounts.json()) as { error: { code: string } }).error.code).toBe(
+      "INVALID_INPUT",
+    );
+
+    // Anonymous with explicit tab_actor returns strictly redacted public-only tab_counts (no secret-proj leak)
+    const redactedCountsRes = await app.request(
+      "/api/v1/tasks?tab=all&tab_actor=human%3Aowner&include_tab_counts=true",
+    );
+    expect(redactedCountsRes.status).toBe(200);
+    const redactedBody = (await redactedCountsRes.json()) as {
+      tasks: { id: string }[];
+      total: number;
+      tab_counts: {
+        needs_you: number;
+        waiting_on_agents: number;
+        created_by_me: number;
+        done: number;
+        all: number;
+      };
+    };
+    expect(redactedBody.total).toBe(2);
+    expect(redactedBody.tab_counts).toEqual({
+      needs_you: 1,
+      waiting_on_agents: 0,
+      created_by_me: 1,
+      done: 1,
+      all: 2,
+    });
+  });
 });
