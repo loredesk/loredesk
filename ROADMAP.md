@@ -1,8 +1,8 @@
 # Roadmap
 
-This page summarizes what has shipped in Loredesk through **v0.8.2** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
+This page summarizes what has shipped in Loredesk through **v0.8.3** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
 
-## Shipped (v0.1 – v0.8.2)
+## Shipped (v0.1 – v0.8.3)
 
 All of the capabilities below are shipped and available in [`loredesk`](https://www.npmjs.com/package/loredesk) (`npx loredesk`):
 
@@ -57,7 +57,7 @@ All of the capabilities below are shipped and available in [`loredesk`](https://
 - **My tasks R2 overhaul:** collapsible per-card comments, full-width split-pane with Activity rail, compact **My tasks project filter**, and updated sidebar navigation.
 - **GFM Markdown tables** in the Web UI, **explicit task & epic ordering (`sort_order` / `task_reorder`)**, **hierarchical Graph `Filter tree` & project clustering** (`Color by: Project | Folder`), **one-click `Export .tar.gz` desk backup** in Settings (`GET /api/v1/export`, fail-closed in `--public-read`), and **opt-in base-path & external host-chrome UI meta hooks** for embedding the Web UI under a subpath or external shell.
 
-### v0.8.0 – v0.8.2 (released)
+### v0.8.0 – v0.8.3 (released)
 
 - **MCP tool titles & annotations:** human-readable `title` and MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all 31 MCP tools (28 standard + 3 sleeper) on HTTP `/mcp` and stdio `tools/list`.
 - **Official Claude Plugin bundle (`plugins/loredesk/`) & automated `.mcpb` GitHub Release assets:** Claude Plugin Directory bundle with `.claude-plugin/plugin.json`, version-pinned `.mcp.json`, `skills/loredesk/SKILL.md`, `README.md`, and `LICENSE`, plus automated `loredesk-<version>.mcpb` release attachments for Claude Desktop.
@@ -66,6 +66,7 @@ All of the capabilities below are shipped and available in [`loredesk`](https://
 - **Security & release hardening:** default `agent:local` MCP actor (blocking unverified `human:*` spoofing with `401`), verified human task approvals, `SECURITY.md`, and npm `--provenance` publishing.
 - **Task pagination, search & filters (v0.8.1):** `task_list` pagination (`offset` / `cursor`) with `total`, `has_more`, and `next_cursor` for desks with more than 500 tasks, `GET /api/v1/tasks/{id}`, direct `/tasks?selected=<id>` loading without falling back to another task, server-side ID-first search and Project / Status / Assignee / Priority filters on `/tasks`, and clickable task `url` values in MCP task tools.
 - **Reopening done tasks (v0.8.2):** reopening `done` tasks with `task_update(state: "open")` (`done` → `open`, `task.reopened`) with cascading reopen of `done` ancestors in the same transaction, and attaching children to a `done` parent via `task_create` / `task_update`, which auto-reopens the parent and its `done` ancestors when the child is unfinished, while `cancelled` stays terminal and is still rejected as a parent.
+- **Server-side My tasks tabs & counts (v0.8.3):** optional `tab`, `tab_actor`, and `include_tab_counts` (`tab_counts`) on `task_list` / `GET /api/v1/tasks`, applied before pagination, so the **My tasks** tabs, their counts, and per-tab **Load more** stay correct beyond 100 tasks; the sidebar **My tasks** badge matches the `Needs you` tab 1:1 (including `blocked` tasks assigned to you); the app shell and project views paginate through all tasks instead of stopping at 200 / 500. Also updated npm `homepage` / description and MCP Registry `websiteUrl` to `https://loredesk.ai`.
 
 ## Planned (not shipped yet)
 
