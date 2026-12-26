@@ -806,7 +806,7 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
     expect((await task(epic.id)).children?.percent_done).toBe(50);
   });
 
-  it("rejects wrong-order kinds, cross-project parents, missing or finished parents", async () => {
+  it("rejects wrong-order kinds, cross-project parents, missing or cancelled parents and reopens done parents", async () => {
     const { id: dev } = await projects.projectCreate(HUMAN, {
       slug: "dev",
       title: "Dev",
@@ -879,13 +879,36 @@ describe("task hierarchy (configurable kinds, roll-up, auto-complete)", () => {
       ),
     ).toBe("NOT_FOUND");
 
-    // Finished parent -> INVALID_TRANSITION.
+    // Done parent -> allowed and auto-reopens the done parent.
     await tasks.taskClaim(HUMAN, { id: leaf.id });
     await tasks.taskUpdate(HUMAN, { id: leaf.id, state: "done", result: "ok" });
     expect((await task(story.id)).state).toBe("done");
+    const late = await tasks.taskCreate(HUMAN, {
+      title: "Late",
+      body: "",
+      kind: "task",
+      parent: story.id,
+    });
+    expect((await task(late.id)).parent).toBe(story.id);
+    expect((await task(story.id)).state).toBe("open");
+
+    // Cancelled parent -> still INVALID_TRANSITION.
+    const cancelledStory = await tasks.taskCreate(HUMAN, {
+      title: "Cancelled S",
+      body: "",
+      project: dev,
+      kind: "story",
+      parent: epic.id,
+    });
+    await tasks.taskUpdate(HUMAN, { id: cancelledStory.id, state: "cancelled" });
     expect(
       await errorCode(() =>
-        tasks.taskCreate(HUMAN, { title: "Late", body: "", kind: "task", parent: story.id }),
+        tasks.taskCreate(HUMAN, {
+          title: "Under cancelled",
+          body: "",
+          kind: "task",
+          parent: cancelledStory.id,
+        }),
       ),
     ).toBe("INVALID_TRANSITION");
   });

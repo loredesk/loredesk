@@ -45,6 +45,7 @@ import {
   maybeAutoComplete,
   onTaskFinished,
   putTask,
+  reopenDoneAncestors,
 } from "./lifecycle.js";
 import { taskRemindMarkerKey, upsertTaskTimeMarker } from "./reminder-markers.js";
 import { nextLocalOccurrence, nextOccurrence, parseRrule, tryParseRrule } from "./rrule.js";
@@ -476,7 +477,7 @@ export class TaskService {
       }
       if (parent !== undefined) {
         assertValidParentKind(kinds, parent.task.kind, kind);
-        if (isFinished(parent.effective)) {
+        if (parent.effective === "cancelled") {
           throw new LoredeskError(
             "INVALID_TRANSITION",
             `Cannot attach a child to a parent that is ${parent.effective}`,
@@ -542,6 +543,9 @@ export class TaskService {
       });
       if (input.assignee !== undefined) {
         await scope.event("task.assigned", id, { title: input.title, assignee: input.assignee });
+      }
+      if (parent !== undefined && parent.effective === "done") {
+        await reopenDoneAncestors(scope, parent.current.row.id, id);
       }
 
       const result: TaskCreateResult = {
@@ -808,7 +812,9 @@ export class TaskService {
           loaded.task.assignee === onBehalfOf;
         const action: TaskAction =
           input.state === "open"
-            ? "release"
+            ? effective === "done"
+              ? "reopen"
+              : "release"
             : input.state === "done"
               ? directOnBehalfDone
                 ? "done_on_behalf"
@@ -837,6 +843,10 @@ export class TaskService {
         } else if (action === "cancel") {
           delete next.proposed_closure;
           events.push(["task.cancelled", withOnBehalfOf({ title })]);
+        } else if (action === "reopen") {
+          delete next.result;
+          delete next.proposed_closure;
+          events.push(["task.reopened", withOnBehalfOf({ title })]);
         } else {
           events.push(["task.released", withOnBehalfOf({ title })]);
         }
@@ -906,7 +916,7 @@ export class TaskService {
           }
           const kinds = await loadProjectKinds(scope, loaded.task.project);
           assertValidParentKind(kinds, newParent.task.kind, loaded.task.kind);
-          if (isFinished(newParent.effective)) {
+          if (newParent.effective === "cancelled") {
             throw new LoredeskError(
               "INVALID_TRANSITION",
               `Cannot attach a child to a parent that is ${newParent.effective}`,
@@ -1103,6 +1113,7 @@ export class TaskService {
 
       result.state = next.state;
       const newlyFinished = isFinished(next.state) && !isFinished(effective);
+      const newlyReopened = !isFinished(next.state) && isFinished(effective);
       if (newlyFinished) {
         const unblocked = await this.#handlePostCompletion(
           scope,
@@ -1114,6 +1125,12 @@ export class TaskService {
         if (unblocked !== undefined) {
           result.unblocked_parent = unblocked;
         }
+      } else if (
+        (newlyReopened || parentChanged) &&
+        !isFinished(next.state) &&
+        next.parent !== undefined
+      ) {
+        await reopenDoneAncestors(scope, next.parent, id);
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
         await maybeAutoComplete(scope, next.parent);
       }

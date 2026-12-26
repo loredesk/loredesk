@@ -11,6 +11,7 @@ export type TaskAction =
   | "done_human"
   | "done_on_behalf"
   | "auto_complete"
+  | "reopen"
   | "cancel"
   | "handoff_reassign"
   | "handoff_release";
@@ -51,7 +52,9 @@ export const TASK_TRANSITIONS: Readonly<
     handoff_reassign: "claimed",
     handoff_release: "open",
   },
-  done: {},
+  done: {
+    reopen: "open",
+  },
   cancelled: {},
 };
 

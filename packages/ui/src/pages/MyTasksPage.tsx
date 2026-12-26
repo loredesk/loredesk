@@ -234,6 +234,8 @@ function describeEvent(ev: EventItem): string {
       return "claimed this task";
     case "task.released":
       return "released claim back to open";
+    case "task.reopened":
+      return "reopened this task";
     case "task.blocked":
       return "marked this task blocked";
     case "task.unblocked":

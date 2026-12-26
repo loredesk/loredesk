@@ -637,7 +637,7 @@
   {
     "name": "task_update",
     "title": "Update Task",
-    "description": "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
+    "description": "Update a task: release or reopen (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -646,7 +646,7 @@
           "description": "Task concept id"
         },
         "state": {
-          "description": "Target state ('open' releases a claimed task)",
+          "description": "Target state ('open' releases a claimed task or reopens a done task)",
           "type": "string",
           "enum": ["open", "done", "cancelled"]
         },
