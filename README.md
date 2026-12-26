@@ -142,7 +142,7 @@ The full product specification, including the data model, MCP tools, REST API, a
 
 ## Roadmap & shipped releases
 
-Loredesk is currently at **v0.8.2** — see [CHANGELOG.md](CHANGELOG.md) for the full release history:
+Loredesk is currently at **v0.8.3** — see [CHANGELOG.md](CHANGELOG.md) for the full release history:
 
 - **v0.1 – v0.2 (released):** SQLite desk with automatic versioning (`history`, `diff`, `revert`, `as_of`), multilingual FTS5 search, tasks & dependency DAG, agent–human loop, 21+ MCP tools & REST API, `--public-read` (with `/p` HTML pages & `/sitemap.xml`), Sleep Mode protocol & dream journal, reminders/RRULE recurrence & desk timezones, path-prefix ACL, outbound webhooks, offline Obsidian/Notion/Confluence importers, graph modes (`last-night`, `health`, `agent-view`, `heat`), and opt-in history retention.
 - **v0.3 – v0.5 (released):** Optional pure-TypeScript hybrid FTS + vector search, PostgreSQL 17 storage backend with full FTS ranking parity, headless API & OpenAPI 3.1.0 + live SSE, single-tenant OAuth 2.1 for self-hosted remote MCP, ACL body redaction, `loredesk clone`, reference Sleep Mode runner (`loredesk-sleeper` & `loredesk sleep run`) with Morning Brief (`/sleep`), `loredesk connect` / `loredesk import` / `loredesk doctor`, and Slack/Discord webhook replies.

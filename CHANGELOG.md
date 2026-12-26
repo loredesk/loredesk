@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-26
+
+### Highlights
+
+- **Server-side `My tasks` tabs, counts & pagination beyond 100 tasks** (#225): `task_list` / `GET /api/v1/tasks` accept optional, backwards-compatible `tab` (`needs_you`, `waiting_on_agents`, `created_by_me`, `done`, `all`), `tab_actor`, and `include_tab_counts` (returning `tab_counts`), applied before pagination across SQLite, PostgreSQL, REST, MCP, and `@loredesk/client`. The **My tasks** Web UI now loads each tab's own slice from the server, paginates the active tab with **Load more**, and shows server `tab_counts`, so tasks and counts are no longer lost or distorted when a desk has more than 100 tasks (including the paradox of higher tab counts after narrowing the project filter). The sidebar **My tasks** badge now uses the server `needs_you` total for the acting actor, so it matches the `Needs you` tab 1:1, including `blocked` tasks assigned to you. The app shell and project detail views follow `next_cursor` to load all tasks instead of truncating at 200 / 500.
+- **Package, README & MCP Registry metadata** (#224): the npm package `homepage` now points to `https://loredesk.ai` with an updated description and keywords, `server.json` adds `websiteUrl: https://loredesk.ai` for the MCP Registry, and the README metadata is aligned.
+
 ## [0.8.2] - 2026-12-26
 
 ### Highlights
