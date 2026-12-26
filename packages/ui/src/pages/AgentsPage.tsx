@@ -18,6 +18,7 @@ import type {
 const COORDINATION_SSE_TYPES = [
   "task.claimed",
   "task.released",
+  "task.reopened",
   "task.handed_off",
   "task.blocked",
   "task.unblocked",

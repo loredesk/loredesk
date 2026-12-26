@@ -256,6 +256,12 @@ export function summarizeEvent(
       return `${who} claimed "${title}"`;
     case "task.released":
       return `${who} released "${title}"`;
+    case "task.reopened":
+      return payload.auto === true
+        ? typeof payload.by === "string"
+          ? `"${title}" was reopened: ${payload.by} is active`
+          : `"${title}" was reopened`
+        : `${who} reopened "${title}"`;
     case "task.handed_off":
       return `${who} handed off "${title}" from ${String(payload.from_actor ?? "unassigned")} to ${String(payload.to_actor ?? "unknown")}`;
     case "task.blocked":

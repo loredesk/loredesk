@@ -541,7 +541,7 @@ export const TaskUpdateInputSchema = z.object({
   state: z
     .enum(["open", "done", "cancelled"])
     .optional()
-    .describe("Target state ('open' releases a claimed task)"),
+    .describe("Target state ('open' releases a claimed task or reopens a done task)"),
   result: z
     .string()
     .optional()
@@ -1739,7 +1739,7 @@ export const TOOL_CONTRACTS = {
     name: "task_update",
     title: "Update Task",
     description:
-      "Update a task: release (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
+      "Update a task: release or reopen (open), complete (done with required result), cancel, comment, reassign, reparent, edit dependencies, add refs, extend lease, set/clear sort_order, start_date, due_date, priority, tags, remind_at, and recur (raw due cannot be changed via task_update).",
     input: TaskUpdateInputSchema,
     output: TaskUpdateOutputSchema,
     annotations: writeAnnotations("Update Task"),

@@ -194,6 +194,7 @@ const PUBLIC_EVENT_KINDS = [
   "task.assigned",
   "task.claimed",
   "task.released",
+  "task.reopened",
   "task.handed_off",
   "task.blocked",
   "task.unblocked",
@@ -3903,6 +3904,20 @@ async function sanitizePublicEventPayload(options: {
         clean.previous_owner = payload.previous_owner;
       }
       if (typeof payload.by === "string") clean.by = payload.by;
+      return clean;
+    }
+
+    case "task.reopened": {
+      const clean: Record<string, unknown> = {};
+      if (typeof payload.title === "string") clean.title = ctx.redactText(payload.title);
+      if (typeof payload.auto === "boolean") clean.auto = payload.auto;
+      if (
+        typeof payload.by === "string" &&
+        !ctx.draftOnlyIds.has(payload.by) &&
+        (await aclVisible(payload.by))
+      ) {
+        clean.by = payload.by;
+      }
       return clean;
     }
 

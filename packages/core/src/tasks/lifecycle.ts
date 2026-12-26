@@ -84,6 +84,41 @@ export async function maybeAutoComplete(
   return unblocked !== undefined ? { completed: true, unblocked } : { completed: true };
 }
 
+/**
+ * Reopens a `done` parent and its chain of `done` ancestors back to `open` inside
+ * the current transaction. Stops at the first ancestor that is not `done` (including
+ * `cancelled`, which is strictly terminal) and guards against cycles.
+ */
+export async function reopenDoneAncestors(
+  scope: ChangeScope,
+  startParentId: string,
+  byId: string,
+): Promise<string[]> {
+  const reopened: string[] = [];
+  const visited = new Set<string>([byId]);
+  let currentId: string | undefined = startParentId;
+  while (currentId !== undefined && !visited.has(currentId)) {
+    visited.add(currentId);
+    const parent = await loadTask(scope, currentId);
+    if (!canTransition(parent.effective, "reopen")) break;
+    const next: TaskState = {
+      ...parent.task,
+      state: transition(parent.effective, "reopen"),
+    };
+    delete next.result;
+    delete next.proposed_closure;
+    await putTask(scope, parent.current, next, null);
+    await scope.event("task.reopened", currentId, {
+      title: parent.current.row.title,
+      auto: true,
+      by: byId,
+    });
+    reopened.push(currentId);
+    currentId = next.parent;
+  }
+  return reopened;
+}
+
 /** Returns a blocked task to open once every task blocking it is finished. */
 export async function unblockWaiting(
   scope: ChangeScope,

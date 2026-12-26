@@ -30,6 +30,7 @@ export const EVENT_KINDS = [
   "task.assigned",
   "task.claimed",
   "task.released",
+  "task.reopened",
   "task.handed_off",
   "task.blocked",
   "task.unblocked",
