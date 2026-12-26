@@ -49,6 +49,8 @@ import type {
   TaskProposeClosureOutput,
   TaskStateName,
   TaskStatusFilter,
+  TaskTab,
+  TaskTabCounts,
   TaskUpdateInput,
   TaskUpdateOutput,
   VaultCredentialMutationKind,
@@ -167,6 +169,82 @@ export interface ExportBundleOutput {
   filename: string;
 }
 
+export interface ListTasksParams {
+  project?: string;
+  assignee?: string;
+  state?: TaskStateName;
+  status?: TaskStatusFilter;
+  priority?: number;
+  tag?: string;
+  q?: string;
+  overdue?: boolean;
+  has_due_date?: boolean;
+  has_proposal?: boolean;
+  due_before?: string;
+  due_after?: string;
+  kind?: string;
+  tab?: TaskTab;
+  tab_actor?: string;
+  include_tab_counts?: boolean;
+  limit?: number;
+  offset?: number;
+  cursor?: string;
+}
+
+export interface ListTasksResponse {
+  tasks: TaskListItem[];
+  total: number;
+  has_more: boolean;
+  next_cursor?: string;
+  tab_counts?: TaskTabCounts;
+}
+
+export async function listAllTasks(
+  api: ApiClient,
+  params: Omit<ListTasksParams, "limit" | "offset" | "cursor"> = {},
+  options?: { signal?: AbortSignal; pageSize?: number },
+): Promise<{ tasks: TaskListItem[]; total: number; tab_counts?: TaskTabCounts }> {
+  const pageSize = Math.min(500, Math.max(1, options?.pageSize ?? 500));
+  const merged: TaskListItem[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let total: number | undefined;
+  let tabCounts: TaskTabCounts | undefined;
+
+  while (true) {
+    const res = await api.listTasks(
+      {
+        ...params,
+        limit: pageSize,
+        ...(cursor !== undefined ? { cursor } : {}),
+      },
+      options?.signal !== undefined ? { signal: options.signal } : undefined,
+    );
+    if (typeof res.total === "number") {
+      total = res.total;
+    }
+    if (res.tab_counts !== undefined) {
+      tabCounts = res.tab_counts;
+    }
+    for (const task of res.tasks) {
+      if (!seen.has(task.id)) {
+        seen.add(task.id);
+        merged.push(task);
+      }
+    }
+    if (!res.has_more || !res.next_cursor || res.tasks.length === 0) {
+      break;
+    }
+    cursor = res.next_cursor;
+  }
+
+  return {
+    tasks: merged,
+    total: total ?? merged.length,
+    ...(tabCounts !== undefined ? { tab_counts: tabCounts } : {}),
+  };
+}
+
 export interface ApiClient {
   readonly actor: string;
   health(): Promise<HealthOutput>;
@@ -212,26 +290,9 @@ export interface ApiClient {
     params?: ProjectRoadmapParams,
   ): Promise<ProjectRoadmapOutput>;
   listTasks(
-    params?: {
-      project?: string;
-      assignee?: string;
-      state?: TaskStateName;
-      status?: TaskStatusFilter;
-      priority?: number;
-      tag?: string;
-      q?: string;
-      overdue?: boolean;
-      has_due_date?: boolean;
-      has_proposal?: boolean;
-      due_before?: string;
-      due_after?: string;
-      kind?: string;
-      limit?: number;
-      offset?: number;
-      cursor?: string;
-    },
+    params?: ListTasksParams,
     options?: { signal?: AbortSignal },
-  ): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }>;
+  ): Promise<ListTasksResponse>;
   getTask(id: string, options?: { signal?: AbortSignal }): Promise<TaskListItem>;
   createTask(input: TaskCreateInput): Promise<{ id: string; state: "open"; ready: boolean }>;
   claimTask(input: { id?: string; project?: string; kind?: string }): Promise<TaskClaimOutput>;
@@ -693,16 +754,16 @@ export function createApiClient(
       if (params.due_before) qs.set("due_before", params.due_before);
       if (params.due_after) qs.set("due_after", params.due_after);
       if (params.kind) qs.set("kind", params.kind);
+      if (params.tab) qs.set("tab", params.tab);
+      if (params.tab_actor) qs.set("tab_actor", params.tab_actor);
+      if (params.include_tab_counts !== undefined) {
+        qs.set("include_tab_counts", String(params.include_tab_counts));
+      }
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
       if (params.offset !== undefined) qs.set("offset", String(params.offset));
       if (params.cursor) qs.set("cursor", params.cursor);
       const q = qs.toString();
-      return request<{
-        tasks: TaskListItem[];
-        total: number;
-        has_more: boolean;
-        next_cursor?: string;
-      }>(
+      return request<ListTasksResponse>(
         "GET",
         `/api/v1/tasks${q ? `?${q}` : ""}`,
         options?.signal !== undefined ? { signal: options.signal } : {},

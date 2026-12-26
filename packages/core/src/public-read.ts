@@ -139,13 +139,17 @@ import {
   collectDescendantScheduleDates,
   computeDerivedSchedule,
   computeTaskQueryRank,
+  emptyTaskTabCounts,
   extractCalendarDate,
   isTaskBlockedOnHuman,
   matchesTaskFilter,
+  matchesTaskTab,
   normalizeTaskQuery,
   type ProjectRoadmapOutput,
   type RoadmapTaskInput,
+  resolveTaskTabOptions,
   TASK_FILTER_NONE,
+  type TaskTabCounts,
   todayCalendarDate,
   validateTaskFilterDates,
   validateTaskQuery,
@@ -2312,11 +2316,17 @@ export class PublicReadService {
   async listTasksPage(query: ListTasksQuery = {}): Promise<ListTasksOutput> {
     validateTaskFilterDates(query);
     validateTaskQuery(query.q);
+    const { tab, tabActor, includeTabCounts } = resolveTaskTabOptions(query);
     const normalizedQuery = normalizeTaskQuery(query.q);
     const startOffset = resolveTaskListOffset(query);
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
     if (query.has_proposal === true) {
-      return { tasks: [], total: 0, has_more: false };
+      return {
+        tasks: [],
+        total: 0,
+        has_more: false,
+        ...(includeTabCounts ? { tab_counts: emptyTaskTabCounts() } : {}),
+      };
     }
     return this.#changes.readOnly(async (db, now) => {
       const acl = await loadAnonymousAcl(db);
@@ -2332,7 +2342,12 @@ export class PublicReadService {
         (query.parent !== undefined && taskIndex.isHiddenDraft(query.parent)) ||
         (query.blocks !== undefined && taskIndex.isHiddenDraft(query.blocks))
       ) {
-        return { tasks: [], total: 0, has_more: false };
+        return {
+          tasks: [],
+          total: 0,
+          has_more: false,
+          ...(includeTabCounts ? { tab_counts: emptyTaskTabCounts() } : {}),
+        };
       }
 
       const today = todayCalendarDate(now, timeZone);
@@ -2360,6 +2375,12 @@ export class PublicReadService {
 
       const scheduleById = new Map<string, ReturnType<typeof computeDerivedSchedule>>();
       const rankById = new Map<string, number>();
+      const tabCounts: TaskTabCounts | undefined = includeTabCounts
+        ? emptyTaskTabCounts()
+        : undefined;
+      const queryWithoutAssignee =
+        query.assignee !== undefined ? { ...query, assignee: undefined } : query;
+
       const filtered = taskIndex.tasks.filter((task) => {
         if (query.project !== undefined) {
           if (query.project === TASK_FILTER_NONE) {
@@ -2403,8 +2424,39 @@ export class PublicReadService {
           schedule,
           blocked_on_human: blockedOnHuman,
         };
-        if (!matchesTaskFilter(filterable, query)) {
+        if (!matchesTaskFilter(filterable, queryWithoutAssignee)) {
           return false;
+        }
+        const matchesAssignee =
+          query.assignee === undefined ||
+          matchesTaskFilter(filterable, { assignee: query.assignee });
+        const tabSubject = {
+          state: task.effectiveState,
+          ...(task.assignee !== undefined ? { assignee: task.assignee } : {}),
+          created_by: task.created_by,
+        };
+        if (tabCounts !== undefined) {
+          if (matchesTaskTab(tabSubject, "needs_you", tabActor)) {
+            tabCounts.needs_you += 1;
+          }
+          if (matchesAssignee) {
+            tabCounts.all += 1;
+            if (matchesTaskTab(tabSubject, "waiting_on_agents", tabActor)) {
+              tabCounts.waiting_on_agents += 1;
+            }
+            if (matchesTaskTab(tabSubject, "created_by_me", tabActor)) {
+              tabCounts.created_by_me += 1;
+            }
+            if (matchesTaskTab(tabSubject, "done", tabActor)) {
+              tabCounts.done += 1;
+            }
+          }
+        }
+        if (tab === "needs_you") {
+          if (!matchesTaskTab(tabSubject, "needs_you", tabActor)) return false;
+        } else {
+          if (!matchesAssignee) return false;
+          if (tab !== undefined && !matchesTaskTab(tabSubject, tab, tabActor)) return false;
         }
         if (normalizedQuery !== undefined && query.q !== undefined) {
           rankById.set(task.id, computeTaskQueryRank(filterable, query.q));
@@ -2480,6 +2532,7 @@ export class PublicReadService {
         total,
         has_more,
         ...(next_cursor !== undefined ? { next_cursor } : {}),
+        ...(tabCounts !== undefined ? { tab_counts: tabCounts } : {}),
       };
     });
   }

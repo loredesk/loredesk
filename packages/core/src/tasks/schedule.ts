@@ -1,4 +1,5 @@
 import { LoredeskError } from "../errors.js";
+import { parseActorId } from "../ids.js";
 import { isFinished } from "./state.js";
 import { formatTaskTime, isValidCalendarDate, makeUtcMs, parseTaskTime } from "./time.js";
 import { utcMsToFloatingMs } from "./timezone.js";
@@ -36,6 +37,114 @@ export const TASK_STATUS_FILTERS = [
 ] as const;
 
 export type TaskStatusFilter = (typeof TASK_STATUS_FILTERS)[number];
+
+export const TASK_TABS = [
+  "needs_you",
+  "waiting_on_agents",
+  "created_by_me",
+  "done",
+  "all",
+] as const;
+
+export type TaskTab = (typeof TASK_TABS)[number];
+
+export interface TaskTabCounts {
+  needs_you: number;
+  waiting_on_agents: number;
+  created_by_me: number;
+  done: number;
+  all: number;
+}
+
+export function emptyTaskTabCounts(): TaskTabCounts {
+  return {
+    needs_you: 0,
+    waiting_on_agents: 0,
+    created_by_me: 0,
+    done: 0,
+    all: 0,
+  };
+}
+
+export function isTaskTab(value: unknown): value is TaskTab {
+  return typeof value === "string" && (TASK_TABS as readonly string[]).includes(value);
+}
+
+/**
+ * Validates `tab`, `tab_actor`, and `include_tab_counts` for `task_list`.
+ * Falls back to `fallbackActor` (authenticated REST/MCP caller) when `tab_actor` is omitted.
+ */
+export function resolveTaskTabOptions(
+  query: {
+    tab?: TaskTab | undefined;
+    tab_actor?: string | undefined;
+    include_tab_counts?: boolean | undefined;
+  },
+  fallbackActor?: string,
+): {
+  tab: TaskTab | undefined;
+  tabActor: string | undefined;
+  includeTabCounts: boolean;
+} {
+  if (query.tab !== undefined && !isTaskTab(query.tab)) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      `Invalid tab '${String(query.tab)}' (expected one of: ${TASK_TABS.join(", ")})`,
+      { field: "tab", tab: query.tab, allowed: [...TASK_TABS] },
+    );
+  }
+  const tab = query.tab;
+  const includeTabCounts = query.include_tab_counts === true;
+  const rawActor = query.tab_actor !== undefined ? query.tab_actor : fallbackActor;
+  if (query.tab_actor !== undefined) {
+    parseActorId(query.tab_actor);
+  } else if (rawActor !== undefined && (tab !== undefined || includeTabCounts)) {
+    parseActorId(rawActor);
+  }
+  const tabNeedsActor =
+    tab === "needs_you" || tab === "waiting_on_agents" || tab === "created_by_me";
+  if ((tabNeedsActor || includeTabCounts) && rawActor === undefined) {
+    throw new LoredeskError(
+      "INVALID_INPUT",
+      "tab_actor is required when using actor-relative tab filters or include_tab_counts without an authenticated caller",
+      { field: "tab_actor", ...(tab !== undefined ? { tab } : {}) },
+    );
+  }
+  return {
+    tab,
+    tabActor: rawActor,
+    includeTabCounts,
+  };
+}
+
+/** Evaluates server-side My tasks tab membership for a single task. */
+export function matchesTaskTab(
+  task: {
+    state: TaskStateName;
+    assignee?: string | undefined;
+    created_by: string;
+  },
+  tab: TaskTab,
+  tabActor?: string,
+): boolean {
+  switch (tab) {
+    case "needs_you":
+      return tabActor !== undefined && task.assignee === tabActor && !isFinished(task.state);
+    case "waiting_on_agents":
+      return (
+        tabActor !== undefined &&
+        task.created_by === tabActor &&
+        (task.assignee?.startsWith("agent:") ?? false) &&
+        !isFinished(task.state)
+      );
+    case "created_by_me":
+      return tabActor !== undefined && task.created_by === tabActor;
+    case "done":
+      return isFinished(task.state);
+    case "all":
+      return true;
+  }
+}
 
 /** Maximum character length accepted for `task_list` query string `q`. */
 export const MAX_TASK_QUERY_LENGTH = 200;

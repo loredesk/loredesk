@@ -13,6 +13,16 @@ export type TaskStatusFilter =
   | "blocked"
   | "cancelled";
 
+export type TaskTab = "needs_you" | "waiting_on_agents" | "created_by_me" | "done" | "all";
+
+export interface TaskTabCounts {
+  needs_you: number;
+  waiting_on_agents: number;
+  created_by_me: number;
+  done: number;
+  all: number;
+}
+
 export interface TaskDerivedSchedule {
   effective_start_date?: string;
   effective_due_date?: string;

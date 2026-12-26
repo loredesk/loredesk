@@ -2411,4 +2411,146 @@ describeUi("loredesk Web UI browser e2e", () => {
 
     expect(pageErrors).toEqual([]);
   }, 90_000);
+
+  it("My tasks server-side tabs: exact counts, sidebar badge 1:1 parity, project filter, and tab Load more with >250 tasks", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-server-tabs-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "server-tabs.db");
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const humanClient = createClient({ baseUrl: server.url, actor: "human:local" });
+    const seedClient = createClient({ baseUrl: server.url, actor: "agent:seeder" });
+
+    await humanClient.projectCreate({
+      slug: "om-data-plane",
+      title: "OM Data Plane",
+      goal: "Data plane work",
+    });
+    await humanClient.projectCreate({
+      slug: "other-proj",
+      title: "Other Project",
+      goal: "Other work",
+    });
+
+    // Seed older active tasks first:
+    // - 115 Needs you tasks for human:local (65 in om-data-plane incl. 2 blocked, 50 in other-proj)
+    // - 7 Waiting on agents tasks (4 in om-data-plane, 3 in other-proj)
+    // - 3 Created by me done tasks (2 in om-data-plane, 1 in other-proj)
+    const olderFiles: Array<{ path: string; content: string }> = [];
+    for (let i = 0; i < 115; i++) {
+      const n = String(i).padStart(3, "0");
+      const project = i < 65 ? "projects/om-data-plane" : "projects/other-proj";
+      const state = i < 2 ? "blocked" : "open";
+      olderFiles.push({
+        path: `tasks/t-ny${n}.md`,
+        content: `---\ntype: Task\ntitle: "Needs You Item ${n}"\ntask:\n  kind: task\n  state: ${state}\n  created_by: agent:worker\n  assignee: human:local\n  project: ${project}\n  priority: 2\n---\n\nNeeds your review ${n}.\n`,
+      });
+    }
+    for (let i = 0; i < 7; i++) {
+      const project = i < 4 ? "projects/om-data-plane" : "projects/other-proj";
+      olderFiles.push({
+        path: `tasks/t-wa00${i}.md`,
+        content: `---\ntype: Task\ntitle: "Waiting Agent Item ${i}"\ntask:\n  kind: task\n  state: open\n  created_by: human:local\n  assignee: agent:worker\n  project: ${project}\n  priority: 2\n---\n\nDelegated to agent ${i}.\n`,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      const project = i < 2 ? "projects/om-data-plane" : "projects/other-proj";
+      olderFiles.push({
+        path: `tasks/t-cd00${i}.md`,
+        content: `---\ntype: Task\ntitle: "Created Done Item ${i}"\ntask:\n  kind: task\n  state: done\n  created_by: human:local\n  assignee: agent:worker\n  project: ${project}\n  priority: 2\n  result: Done\n---\n\nAlready done ${i}.\n`,
+      });
+    }
+    const impOlder = await seedClient.okfImport({ files: olderFiles });
+    expect(impOlder.created).toBe(125);
+
+    // Wait briefly so the 150 done tasks get a strictly newer updated_at timestamp
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Seed 150 NEWER done tasks (90 in om-data-plane, 60 in other-proj)
+    const newerDoneFiles = Array.from({ length: 150 }, (_, i) => {
+      const n = String(i).padStart(3, "0");
+      const project = i < 90 ? "projects/om-data-plane" : "projects/other-proj";
+      return {
+        path: `tasks/t-dn${n}.md`,
+        content: `---\ntype: Task\ntitle: "Newer Done Task ${n}"\ntask:\n  kind: task\n  state: done\n  created_by: agent:worker\n  assignee: agent:worker\n  project: ${project}\n  priority: 2\n  result: Completed\n---\n\nCompleted ${n}.\n`,
+      };
+    });
+    const impNewer = await seedClient.okfImport({ files: newerDoneFiles });
+    expect(impNewer.created).toBe(150);
+
+    // Sanity check: orient().my_open_tasks excludes the 2 blocked tasks (113), while Needs you has 115
+    const orient = await humanClient.orient();
+    expect(orient.my_open_tasks).toHaveLength(113);
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "My tasks" }).waitFor({ state: "visible" });
+
+    const needsYouTab = page.getByRole("tab", { name: /^Needs you\b/ });
+    const waitingTab = page.getByRole("tab", { name: /^Waiting on agents\b/ });
+    const createdTab = page.getByRole("tab", { name: /^Created by me\b/ });
+    const allTab = page.getByRole("tab", { name: /^All\b/ });
+    const myTasksNavLink = page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("link", { name: /My tasks/ });
+
+    // 1. All projects: exact tab counts despite 150 newer done tasks, and sidebar badge === Needs you (115, not 113!)
+    await expect.poll(() => needsYouTab.textContent(), { timeout: 20_000 }).toContain("115");
+    await expect.poll(() => waitingTab.textContent(), { timeout: 20_000 }).toContain("7");
+    await expect.poll(() => createdTab.textContent(), { timeout: 20_000 }).toContain("10");
+    await expect.poll(() => allTab.textContent(), { timeout: 20_000 }).toContain("275");
+    await expect
+      .poll(() => myTasksNavLink.locator(".nav-badge").textContent(), { timeout: 20_000 })
+      .toBe("115");
+
+    // 2. Needs you page 1 has 100 inbox cards + Load more loads remaining 15 -> 115 cards total
+    await expect.poll(() => page.getByTestId("inbox-card").count(), { timeout: 20_000 }).toBe(100);
+    const loadMoreBar = page.getByTestId("tasks-load-more-bar");
+    await loadMoreBar.waitFor({ state: "visible" });
+    expect(await loadMoreBar.textContent()).toContain("Showing 100 of 115 tasks");
+
+    await page.getByTestId("tasks-load-more").click();
+    await expect.poll(() => page.getByTestId("inbox-card").count(), { timeout: 20_000 }).toBe(115);
+    expect(await page.getByTestId("tasks-load-more").count()).toBe(0);
+
+    // 3. Project filter updates all tab counts accurately (strictly <= All projects counts), while sidebar badge stays 115
+    await page.getByTestId("tasks-project-filter").selectOption("projects/om-data-plane");
+    await expect.poll(() => needsYouTab.textContent(), { timeout: 20_000 }).toContain("65");
+    await expect.poll(() => waitingTab.textContent(), { timeout: 20_000 }).toContain("4");
+    await expect.poll(() => createdTab.textContent(), { timeout: 20_000 }).toContain("6");
+    await expect.poll(() => allTab.textContent(), { timeout: 20_000 }).toContain("161");
+    await expect.poll(() => page.getByTestId("inbox-card").count(), { timeout: 20_000 }).toBe(65);
+    expect(await myTasksNavLink.locator(".nav-badge").textContent()).toBe("115");
+
+    // 4. Switching to Waiting on agents loads its 4 server-filtered tasks in OM Data Plane
+    await waitingTab.click();
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 20_000 }).toBe(4);
+    await page
+      .locator(".task-card", { hasText: "Waiting Agent Item 0" })
+      .first()
+      .waitFor({ state: "visible" });
+
+    // Switching to Created by me loads all 6 server-filtered tasks in OM Data Plane
+    await createdTab.click();
+    await expect.poll(() => page.locator(".task-card").count(), { timeout: 20_000 }).toBe(6);
+
+    expect(pageErrors).toEqual([]);
+  }, 90_000);
 });

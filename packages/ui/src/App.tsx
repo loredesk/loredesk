@@ -26,7 +26,13 @@ import {
 import { OssCloudBanner } from "./components/OssCloudBanner.js";
 import { TokenLoginScreen } from "./components/TokenLoginScreen.js";
 import { deriveUnifiedAgentStatuses } from "./lib/agent-status.js";
-import { ApiError, createApiClient, formatApiError, isRateLimitError } from "./lib/api.js";
+import {
+  ApiError,
+  createApiClient,
+  formatApiError,
+  isRateLimitError,
+  listAllTasks,
+} from "./lib/api.js";
 import { actorDisplayName, actorInitials, deriveDeskName, isValidActorId } from "./lib/format.js";
 import { isExternalHostChrome } from "./lib/host-chrome.js";
 import {
@@ -196,12 +202,14 @@ function DeskShell({
 
   const [actors, setActors] = useState<ActorSummary[]>([]);
   const [shellTasks, setShellTasks] = useState<TaskListItem[]>([]);
+  const [shellTasksTotal, setShellTasksTotal] = useState<number | undefined>(undefined);
   const [shellTasksLoaded, setShellTasksLoaded] = useState(false);
   const [coordinationSnapshot, setCoordinationSnapshot] =
     useState<AgentCoordinationResponse | null>(null);
   const [openTaskCount, setOpenTaskCount] = useState<number>(initialOpenTaskCount);
   const [pendingSleepCount, setPendingSleepCount] = useState<number>(0);
   const [readOnlyNotice, setReadOnlyNotice] = useState<string | null>(null);
+  const shellRefreshSeqRef = useRef(0);
 
   const [globalSearch, setGlobalSearch] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -372,29 +380,48 @@ function DeskShell({
   }, [showActorPopover]);
 
   const refreshShell = useCallback(() => {
+    const seq = ++shellRefreshSeqRef.current;
     api
       .orient()
       .then((res) => {
-        setOpenTaskCount(res.my_open_tasks.length);
+        if (seq !== shellRefreshSeqRef.current) return;
         setPendingSleepCount(res.sleep_brief?.pending_proposals ?? 0);
       })
       .catch(() => {});
+    if (!readOnly && actor) {
+      api
+        .listTasks({ tab: "needs_you", tab_actor: actor, limit: 1 })
+        .then((res) => {
+          if (seq !== shellRefreshSeqRef.current) return;
+          setOpenTaskCount(typeof res.total === "number" ? res.total : res.tasks.length);
+        })
+        .catch(() => {});
+    } else {
+      setOpenTaskCount(0);
+    }
     api
       .listActors()
-      .then((res) => setActors(res.actors))
-      .catch(() => {});
-    api
-      .listTasks({ limit: 200 })
       .then((res) => {
+        if (seq !== shellRefreshSeqRef.current) return;
+        setActors(res.actors);
+      })
+      .catch(() => {});
+    listAllTasks(api, {}, { pageSize: 500 })
+      .then((res) => {
+        if (seq !== shellRefreshSeqRef.current) return;
         setShellTasks(res.tasks);
+        setShellTasksTotal(res.total);
         setShellTasksLoaded(true);
       })
       .catch(() => {});
     api
       .getAgentCoordination()
-      .then((res) => setCoordinationSnapshot(res))
+      .then((res) => {
+        if (seq !== shellRefreshSeqRef.current) return;
+        setCoordinationSnapshot(res);
+      })
       .catch(() => {});
-  }, [api]);
+  }, [api, readOnly, actor]);
 
   const lastOnboardingAgentsRef = useRef<number | null | undefined>(undefined);
 
@@ -444,7 +471,6 @@ function DeskShell({
 
   const handleOrientLoaded = useCallback(
     (orient: OrientOutput) => {
-      setOpenTaskCount(orient.my_open_tasks.length);
       setPendingSleepCount(orient.sleep_brief?.pending_proposals ?? 0);
       const currentAgents = orient.getting_started ? orient.getting_started.connected_agents : null;
       const prevAgents = lastOnboardingAgentsRef.current;
@@ -599,13 +625,14 @@ function DeskShell({
     );
 
   const okfPagesCount = initialCounts?.okf_pages;
+  const resolvedShellTasksCount = shellTasksTotal ?? shellTasks.length;
   const tasksCount =
     initialCounts?.tasks !== undefined
       ? shellTasksLoaded
-        ? Math.max(initialCounts.tasks, shellTasks.length)
+        ? Math.max(initialCounts.tasks, resolvedShellTasksCount)
         : initialCounts.tasks
       : shellTasksLoaded
-        ? shellTasks.length
+        ? resolvedShellTasksCount
         : undefined;
 
   return (
@@ -1077,6 +1104,7 @@ function DeskShell({
               {...(route.selected !== undefined ? { selectedId: route.selected } : {})}
               readOnly={readOnly}
               pendingSleepCount={pendingSleepCount}
+              globalNeedsYouCount={openTaskCount}
               isDark={isDark}
               onToggleTheme={onToggleTheme}
               unifiedAgentStatuses={unifiedAgentStatuses}
@@ -1274,6 +1302,10 @@ export function App() {
       try {
         const authedApi = createApiClient({ token: savedToken });
         const orient = await authedApi.orient();
+        const needsYouCount = await authedApi
+          .listTasks({ tab: "needs_you", tab_actor: orient.actor, limit: 1 })
+          .then((res) => (typeof res.total === "number" ? res.total : res.tasks.length))
+          .catch(() => 0);
         if (initSeqRef.current !== seq) return;
         setAuthState({
           status: "token_ready",
@@ -1281,7 +1313,7 @@ export function App() {
           serverAuth,
           token: savedToken,
           actor: orient.actor,
-          openTaskCount: orient.my_open_tasks.length,
+          openTaskCount: needsYouCount,
         });
       } catch (err: unknown) {
         if (initSeqRef.current !== seq) return;
@@ -1332,6 +1364,10 @@ export function App() {
       try {
         const authedApi = createApiClient({ token });
         const orient = await authedApi.orient();
+        const needsYouCount = await authedApi
+          .listTasks({ tab: "needs_you", tab_actor: orient.actor, limit: 1 })
+          .then((res) => (typeof res.total === "number" ? res.total : res.tasks.length))
+          .catch(() => 0);
         writeSessionToken(token);
         setAuthState({
           status: "token_ready",
@@ -1339,7 +1375,7 @@ export function App() {
           serverAuth,
           token,
           actor: orient.actor,
-          openTaskCount: orient.my_open_tasks.length,
+          openTaskCount: needsYouCount,
         });
       } catch (err: unknown) {
         clearSessionToken();

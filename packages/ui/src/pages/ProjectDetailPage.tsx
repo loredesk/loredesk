@@ -18,7 +18,7 @@ import { ProjectRoadmapView } from "../components/ProjectRoadmapView.js";
 import { TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
 import { deriveUnifiedAgentStatuses, type UnifiedAgentStatus } from "../lib/agent-status.js";
-import { type ApiClient, formatApiError } from "../lib/api.js";
+import { type ApiClient, formatApiError, listAllTasks } from "../lib/api.js";
 import {
   formatLeaseRemaining,
   isValidActorId,
@@ -310,8 +310,8 @@ export function ProjectDetailPage({
     try {
       const [conceptRes, tasksRes, allTasksRes, roadmapRes] = await Promise.all([
         api.readConcept(projectId, { with_backlinks: true }),
-        api.listTasks({ project: projectId, limit: 500 }),
-        api.listTasks({ limit: 500 }),
+        listAllTasks(api, { project: projectId }),
+        listAllTasks(api),
         api.getProjectRoadmap(projectId, toRoadmapApiParams(filters)).catch(() => null),
       ]);
       setProject(conceptRes);
@@ -365,8 +365,8 @@ export function ProjectDetailPage({
         due_date: dates.due_date,
       });
       const [tasksRes, allTasksRes, roadmapRes] = await Promise.all([
-        api.listTasks({ project: projectId, limit: 500 }),
-        api.listTasks({ limit: 500 }),
+        listAllTasks(api, { project: projectId }),
+        listAllTasks(api),
         api.getProjectRoadmap(projectId, toRoadmapApiParams(filters)).catch(() => null),
       ]);
       setTasks(tasksRes.tasks);

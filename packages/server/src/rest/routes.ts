@@ -867,7 +867,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // GET /api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&limit=&offset=&cursor=
+  // GET /api/v1/tasks?project=&assignee=&state=&status=&priority=&tag=&q=&overdue=&has_due_date=&due_before=&due_after=&kind=&parent=&blocks=&tab=&tab_actor=&include_tab_counts=&limit=&offset=&cursor=
   app.get("/api/v1/tasks", async (c) => {
     try {
       const principal = await principalOf(c);
@@ -888,6 +888,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         kind: nonEmptyParam(url.searchParams.get("kind")),
         parent: nonEmptyParam(url.searchParams.get("parent")),
         blocks: nonEmptyParam(url.searchParams.get("blocks")),
+        tab: nonEmptyParam(url.searchParams.get("tab")),
+        tab_actor: nonEmptyParam(url.searchParams.get("tab_actor")),
+        include_tab_counts: parseBoolParam(url.searchParams.get("include_tab_counts") ?? undefined),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
         offset: parseIntParam("offset", url.searchParams.get("offset") ?? undefined),
         cursor: nonEmptyParam(url.searchParams.get("cursor")),
@@ -897,7 +900,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         return c.json(await desk.publicRead.listTasksPage(stripUndefined(query)));
       }
       const acl = await resolvePrincipalAcl(principal, desk);
-      return c.json(await desk.tasks.listTasksPage(stripUndefined(query), { acl }));
+      return c.json(
+        await desk.tasks.listTasksPage(stripUndefined(query), { acl, actor: principal.actor }),
+      );
     } catch (error) {
       return errorResponse(c, error);
     }

@@ -691,4 +691,45 @@ describe("@loredesk/client", () => {
       code: "NOT_FOUND",
     } satisfies Partial<LoredeskClientError>);
   });
+
+  it("forwards tab, tab_actor, and include_tab_counts on listTasks via LoredeskClient", async () => {
+    const clock = createFakeClock("2026-12-25T12:00:00.000Z");
+    const server = await startNodeServer({
+      dbPath: ":memory:",
+      port: 0,
+      clock,
+      writeDiscovery: false,
+    });
+    cleanups.push(() => server.close());
+
+    const human = createClient({ baseUrl: server.url, actor: "human:patryk" });
+    const agent = createClient({ baseUrl: server.url, actor: "agent:worker" });
+
+    await agent.taskCreate({
+      title: "Needs human review",
+      body: "Please approve",
+      assignee: "human:patryk",
+    });
+    await human.taskCreate({
+      title: "Delegated to worker",
+      body: "Run migration",
+      assignee: "agent:worker",
+    });
+
+    const res = await human.listTasks({
+      tab: "needs_you",
+      tab_actor: "human:patryk",
+      include_tab_counts: true,
+    });
+    expect(res.total).toBe(1);
+    expect(res.tasks).toHaveLength(1);
+    expect(res.tasks[0]?.title).toBe("Needs human review");
+    expect(res.tab_counts).toEqual({
+      needs_you: 1,
+      waiting_on_agents: 1,
+      created_by_me: 1,
+      done: 0,
+      all: 2,
+    });
+  });
 });

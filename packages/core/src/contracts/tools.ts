@@ -38,6 +38,8 @@ import {
   TaskStateNameSchema,
   TaskStatusFilterSchema,
   TaskSummarySchema,
+  TaskTabCountsSchema,
+  TaskTabSchema,
   WaitingOnTaskSchema,
 } from "./common.js";
 
@@ -363,6 +365,21 @@ export const TaskListInputSchema = z.object({
   kind: z.string().optional().describe("Filter by task kind"),
   parent: z.string().optional().describe("Filter by parent task id"),
   blocks: z.string().optional().describe("Filter by blocked task id"),
+  tab: TaskTabSchema.optional().describe(
+    "Filter by server-side My tasks tab before pagination: needs_you, waiting_on_agents, created_by_me, done, or all",
+  ),
+  tab_actor: z
+    .string()
+    .optional()
+    .describe(
+      "Actor id ('human:*' or 'agent:*') to evaluate actor-relative tabs and tab_counts for; defaults to the authenticated caller when available",
+    ),
+  include_tab_counts: z
+    .boolean()
+    .optional()
+    .describe(
+      "When true, include tab_counts across all tabs computed over the active filters (ignoring assignee for needs_you)",
+    ),
   limit: z
     .number()
     .int()
@@ -428,6 +445,7 @@ export const TaskListOutputSchema = z.object({
   total: z.number().int().nonnegative(),
   has_more: z.boolean(),
   next_cursor: z.string().optional(),
+  tab_counts: TaskTabCountsSchema.optional(),
 });
 
 // --- 9. task_create ---

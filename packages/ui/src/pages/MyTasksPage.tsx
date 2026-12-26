@@ -74,6 +74,7 @@ import type {
   TaskLatestComment,
   TaskListItem,
   TaskStateName,
+  TaskTabCounts,
 } from "../lib/types.js";
 
 export interface MyTasksPageProps {
@@ -82,6 +83,7 @@ export interface MyTasksPageProps {
   selectedId?: string;
   readOnly?: boolean;
   pendingSleepCount?: number;
+  globalNeedsYouCount?: number;
   isDark?: boolean;
   onToggleTheme?: () => void;
   unifiedAgentStatuses?: UnifiedAgentStatus[];
@@ -121,6 +123,9 @@ interface TaskListApiFilters {
   state?: TaskStateName;
   assignee?: string;
   priority?: number;
+  tab?: TaskTab;
+  tab_actor?: string;
+  include_tab_counts?: boolean;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -158,13 +163,20 @@ async function fetchTasksUpTo(
   targetCount: number,
   filters: TaskListApiFilters = {},
   signal?: AbortSignal,
-): Promise<{ tasks: TaskListItem[]; total: number; has_more: boolean; next_cursor?: string }> {
+): Promise<{
+  tasks: TaskListItem[];
+  total: number;
+  has_more: boolean;
+  next_cursor?: string;
+  tab_counts?: TaskTabCounts;
+}> {
   const merged: TaskListItem[] = [];
   const seen = new Set<string>();
   let cursor: string | undefined;
   let total = 0;
   let hasMore = false;
   let nextCursor: string | undefined;
+  let tabCounts: TaskTabCounts | undefined;
 
   while (merged.length < targetCount) {
     const remaining = targetCount - merged.length;
@@ -180,6 +192,9 @@ async function fetchTasksUpTo(
     total = res.total;
     hasMore = res.has_more;
     nextCursor = res.next_cursor;
+    if (res.tab_counts !== undefined) {
+      tabCounts = res.tab_counts;
+    }
     for (const task of res.tasks) {
       if (!seen.has(task.id)) {
         seen.add(task.id);
@@ -195,6 +210,7 @@ async function fetchTasksUpTo(
     total,
     has_more: hasMore,
     ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
+    ...(tabCounts !== undefined ? { tab_counts: tabCounts } : {}),
   };
 }
 
@@ -305,6 +321,7 @@ export function MyTasksPage({
   selectedId,
   readOnly = false,
   pendingSleepCount = 0,
+  globalNeedsYouCount,
   unifiedAgentStatuses,
   onTasksChanged,
 }: MyTasksPageProps) {
@@ -347,6 +364,10 @@ export function MyTasksPage({
   const [tasksTotal, setTasksTotal] = useState<number | null>(null);
   const [tasksHasMore, setTasksHasMore] = useState(false);
   const [tasksNextCursor, setTasksNextCursor] = useState<string | undefined>(undefined);
+  const [tabCounts, setTabCounts] = useState<TaskTabCounts | null>(null);
+  const [readOnlyAllTotal, setReadOnlyAllTotal] = useState<number | null>(null);
+  const [loadedTab, setLoadedTab] = useState<TaskTab | null>(null);
+  const [exactOutsideTabMatch, setExactOutsideTabMatch] = useState<TaskListItem | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const loadingMoreRef = useRef(false);
 
@@ -606,15 +627,28 @@ export function MyTasksPage({
   }, [replaceUrlWithFilters]);
 
   const apiFilterParams = useMemo<TaskListApiFilters>(() => {
-    const out: TaskListApiFilters = {};
+    const out: TaskListApiFilters = { tab };
     if (committedQuery !== "") out.q = committedQuery;
     if (projectFilter !== null) out.project = projectFilter;
     if (statusFilter !== null) out.state = statusFilter;
     // Per spec §2.5: in Needs you, Assignee is hidden & ignored (kept in URL for other tabs).
     if (tab !== "needs_you" && assigneeFilter !== null) out.assignee = assigneeFilter;
     if (priorityFilter !== null) out.priority = priorityFilter;
+    if (!readOnly && api.actor) {
+      out.tab_actor = api.actor;
+      out.include_tab_counts = true;
+    }
     return out;
-  }, [committedQuery, projectFilter, statusFilter, assigneeFilter, priorityFilter, tab]);
+  }, [
+    committedQuery,
+    projectFilter,
+    statusFilter,
+    assigneeFilter,
+    priorityFilter,
+    tab,
+    readOnly,
+    api.actor,
+  ]);
 
   const apiFilterParamsRef = useRef<TaskListApiFilters>(apiFilterParams);
   apiFilterParamsRef.current = apiFilterParams;
@@ -720,19 +754,33 @@ export function MyTasksPage({
       if (isInitialLoad) setLoadError(null);
 
       const filters = apiFilterParamsRef.current;
+      const requestedTab: TaskTab = filters.tab ?? tabRef.current;
 
       try {
         const targetCount =
           opts?.silent && !opts?.resetOffset
             ? Math.max(DEFAULT_TASKS_PAGE_SIZE, unfilteredTasksCountRef.current)
             : DEFAULT_TASKS_PAGE_SIZE;
-        const tasksRes =
+        const primaryPromise =
           targetCount === DEFAULT_TASKS_PAGE_SIZE
-            ? await api.listTasks(
+            ? api.listTasks(
                 { ...filters, limit: DEFAULT_TASKS_PAGE_SIZE },
                 { signal: controller.signal },
               )
-            : await fetchTasksUpTo(api, targetCount, filters, controller.signal);
+            : fetchTasksUpTo(api, targetCount, filters, controller.signal);
+
+        const readOnlyAllPromise =
+          readOnly && requestedTab === "done"
+            ? api
+                .listTasks({ ...filters, tab: "all", limit: 1 }, { signal: controller.signal })
+                .then((r) => r.total)
+                .catch(() => null)
+            : Promise.resolve(null);
+
+        const [tasksRes, readOnlyAllCount] = await Promise.all([
+          primaryPromise,
+          readOnlyAllPromise,
+        ]);
 
         if (seq !== fetchSeqRef.current) return;
 
@@ -741,30 +789,50 @@ export function MyTasksPage({
         setTasksTotal(tasksRes.total);
         setTasksHasMore(tasksRes.has_more);
         setTasksNextCursor(tasksRes.next_cursor);
+        if (tasksRes.tab_counts !== undefined) {
+          setTabCounts(tasksRes.tab_counts);
+        }
+        if (readOnly) {
+          setReadOnlyAllTotal(requestedTab === "all" ? tasksRes.total : readOnlyAllCount);
+        }
+        setLoadedTab(requestedTab);
         setLoadError(null);
+
+        const queryStr = filters.q ?? "";
+        const exactInPage =
+          queryStr !== "" ? findExactTaskIdMatch(tasksRes.tasks, queryStr) : undefined;
+        const allMatchingCount =
+          tasksRes.tab_counts?.all ??
+          (readOnly && requestedTab === "done"
+            ? (readOnlyAllCount ?? tasksRes.total)
+            : tasksRes.total);
+
+        let exactOutside: TaskListItem | null = null;
+        if (queryStr !== "" && requestedTab !== "all" && !exactInPage && allMatchingCount > 0) {
+          try {
+            const { tab: _t, tab_actor: _a, include_tab_counts: _i, ...baseQuery } = filters;
+            const allMatchRes = await api.listTasks(
+              { ...baseQuery, tab: "all", limit: 5 },
+              { signal: controller.signal },
+            );
+            if (seq !== fetchSeqRef.current) return;
+            exactOutside = findExactTaskIdMatch(allMatchRes.tasks, queryStr) ?? null;
+          } catch {
+            // Non-critical hint lookup; ignore errors
+          }
+        }
+        if (seq !== fetchSeqRef.current) return;
+        setExactOutsideTabMatch(exactOutside);
 
         // If Enter was pressed for an exact ID query, open that task once results arrive
         const pendingQ = pendingExactOpenQueryRef.current;
-        if (pendingQ !== null && pendingQ === (filters.q ?? "")) {
+        if (pendingQ !== null && pendingQ === queryStr) {
           pendingExactOpenQueryRef.current = null;
-          const exact = findExactTaskIdMatch(tasksRes.tasks, pendingQ);
+          const exact = exactInPage ?? exactOutside ?? undefined;
           if (exact) {
-            // Check whether current tab would show `exact`
-            const currentTab = tabRef.current;
             const visibleInTab =
-              currentTab === "all"
-                ? true
-                : currentTab === "done"
-                  ? isFinishedTask(exact)
-                  : currentTab === "created_by_me"
-                    ? exact.created_by === api.actor
-                    : currentTab === "waiting_on_agents"
-                      ? exact.created_by === api.actor &&
-                        (exact.assignee?.startsWith("agent:") ?? false) &&
-                        isActiveTask(exact)
-                      : exact.assignee === api.actor &&
-                        isActiveTask(exact) &&
-                        !exact.proposed_closure;
+              exactInPage !== undefined &&
+              (requestedTab !== "needs_you" || !exact.proposed_closure);
             openTaskFromExactQuery(exact, visibleInTab ? [exact] : []);
           }
         }
@@ -824,7 +892,7 @@ export function MyTasksPage({
         }
       }
     },
-    [api, openTaskFromExactQuery],
+    [api, readOnly, openTaskFromExactQuery],
   );
 
   const loadMoreTasks = useCallback(async () => {
@@ -846,6 +914,9 @@ export function MyTasksPage({
       setTasksTotal(res.total);
       setTasksHasMore(res.has_more);
       setTasksNextCursor(res.next_cursor);
+      if (res.tab_counts !== undefined) {
+        setTabCounts(res.tab_counts);
+      }
     } catch (err: unknown) {
       if (seq !== fetchSeqRef.current || isAbortError(err)) return;
       setError(formatApiError(err, { includeCode: true }));
@@ -943,20 +1014,30 @@ export function MyTasksPage({
     [api.actor, hiddenInboxIds],
   );
 
+  const hiddenNeedsYouCount = useMemo(
+    () =>
+      unfilteredTasks.filter(
+        (t) => hiddenInboxIds.has(t.id) && t.assignee === api.actor && isActiveTask(t),
+      ).length,
+    [unfilteredTasks, hiddenInboxIds, api.actor],
+  );
+
   const rawNeedsYouTasks = useMemo(
     () => allTasks.filter(isNeedsYouTask),
     [allTasks, isNeedsYouTask],
-  );
-
-  const unfilteredWaitingCount = useMemo(
-    () => unfilteredTasks.filter(isNeedsYouTask).length,
-    [unfilteredTasks, isNeedsYouTask],
   );
 
   const sortedNeedsYou = useMemo(
     () => sortInboxTasks(rawNeedsYouTasks, deepLinkedId),
     [rawNeedsYouTasks, deepLinkedId],
   );
+
+  const needsYouCount =
+    tabCounts !== null
+      ? Math.max(0, tabCounts.needs_you - hiddenNeedsYouCount)
+      : sortedNeedsYou.length;
+
+  const unfilteredWaitingCount = globalNeedsYouCount ?? needsYouCount;
 
   const pendingClosures = useMemo(
     () => sortedNeedsYou.filter((t) => Boolean(t.proposed_closure)),
@@ -1016,6 +1097,13 @@ export function MyTasksPage({
   );
 
   const doneTasks = useMemo(() => allTasks.filter((t) => isFinishedTask(t)), [allTasks]);
+
+  const waitingOnAgentsCount =
+    tabCounts !== null ? tabCounts.waiting_on_agents : waitingOnAgentsTasks.length;
+  const createdByMeCount = tabCounts !== null ? tabCounts.created_by_me : createdByMeTasks.length;
+  const allTabCount =
+    tabCounts !== null ? tabCounts.all : (readOnlyAllTotal ?? tasksTotal ?? allTasks.length);
+  const isTabLoading = loading || (loadedTab !== null && loadedTab !== tab && loadError === null);
 
   const tabTasks = useMemo(() => {
     switch (tab) {
@@ -1186,13 +1274,13 @@ export function MyTasksPage({
   // Default active selection to first visible item when current activeId is no longer in tab.
   // NEVER overwrite activeId with tabTasks[0] while a URL selectedId is active.
   useEffect(() => {
-    if (selectedId) return;
+    if (selectedId || isTabLoading) return;
     if (allTasks.length === 0) return;
     setActiveId((prev) => {
       if (prev && tabTasks.some((t) => t.id === prev)) return prev;
       return tabTasks[0]?.id;
     });
-  }, [tabTasks, allTasks, selectedId]);
+  }, [tabTasks, allTasks, selectedId, isTabLoading]);
 
   // Prefetch readConcept for the top 6 Needs you tasks so options & linked concepts appear immediately
   useEffect(() => {
@@ -1991,7 +2079,8 @@ export function MyTasksPage({
 
   const blockedTask = selectedTask?.blocks ? taskMap.get(selectedTask.blocks) : undefined;
   const projectRecord = selectedTask?.project ? projectMap.get(selectedTask.project) : undefined;
-  const tabCountsUnknown = loadError !== null || (loading && unfilteredTasks.length === 0);
+  const tabCountsUnknown =
+    loadError !== null || (loading && tabCounts === null && unfilteredTasks.length === 0);
 
   const selectedInboxTask =
     tab === "needs_you"
@@ -2060,14 +2149,15 @@ export function MyTasksPage({
     !(isInboxRoute && tab === "needs_you" && !readOnly);
 
   const showLoadMoreFooter =
-    !loading &&
+    !isTabLoading &&
     !loadError &&
     (tasksHasMore || (tasksTotal !== null && tasksTotal > unfilteredTasks.length));
 
   const renderLoadMoreFooter = () => {
     if (!showLoadMoreFooter) return null;
-    const shownCount = unfilteredTasks.length;
-    const totalCount = tasksTotal ?? shownCount;
+    const hiddenDelta = tab === "needs_you" ? hiddenNeedsYouCount : 0;
+    const shownCount = Math.max(0, unfilteredTasks.length - hiddenDelta);
+    const totalCount = Math.max(shownCount, (tasksTotal ?? unfilteredTasks.length) - hiddenDelta);
     return (
       <div class="tasks-load-more-bar" data-testid="tasks-load-more-bar">
         <span class="tasks-load-more-count">
@@ -2664,10 +2754,11 @@ export function MyTasksPage({
 
   const exactMatchOutsideTab = useMemo(() => {
     if (committedQuery === "" || tab === "all") return undefined;
-    const match = findExactTaskIdMatch(allTasks, committedQuery);
+    const match =
+      findExactTaskIdMatch(allTasks, committedQuery) ?? exactOutsideTabMatch ?? undefined;
     if (!match) return undefined;
     return tabTasks.some((t) => t.id === match.id) ? undefined : match;
-  }, [committedQuery, tab, allTasks, tabTasks]);
+  }, [committedQuery, tab, allTasks, exactOutsideTabMatch, tabTasks]);
 
   const renderExactOutsideTabNotice = () => {
     if (!exactMatchOutsideTab) return null;
@@ -2708,7 +2799,7 @@ export function MyTasksPage({
   );
 
   const renderActiveFilterEmpty = () => {
-    const serverTotal = tasksTotal ?? allTasks.length;
+    const serverTotal = allTabCount;
     if (serverTotal === 0) {
       if (isOnlyProjectFilter) {
         return renderProjectFilterEmpty();
@@ -2848,10 +2939,10 @@ export function MyTasksPage({
                 {loadError ? (
                   "Tasks unavailable"
                 ) : readOnly ? (
-                  `${tasksTotal ?? allTasks.length} ${(tasksTotal ?? allTasks.length) === 1 ? "task" : "tasks"}`
-                ) : sortedNeedsYou.length > 0 ? (
+                  `${allTabCount} ${allTabCount === 1 ? "task" : "tasks"}`
+                ) : needsYouCount > 0 ? (
                   <>
-                    <strong>{sortedNeedsYou.length} waiting</strong>
+                    <strong>{needsYouCount} waiting</strong>
                     {blockingCount > 0
                       ? ` · ${blockingCount} blocking ${blockingCount === 1 ? "agent" : "agents"}`
                       : ""}
@@ -2859,7 +2950,7 @@ export function MyTasksPage({
                 ) : projectFilter !== null ? (
                   projectFilterSubline({
                     label: activeProjectFilterLabel,
-                    filteredWaiting: sortedNeedsYou.length,
+                    filteredWaiting: needsYouCount,
                     unfilteredWaiting: unfilteredWaitingCount,
                     isNoProject: isNoProjectFilter,
                   })
@@ -2881,7 +2972,7 @@ export function MyTasksPage({
                   >
                     Needs you{" "}
                     <span class="underline-tab-count">
-                      {tabCountsUnknown ? "–" : sortedNeedsYou.length}
+                      {tabCountsUnknown ? "–" : needsYouCount}
                     </span>
                   </button>
                   <button
@@ -2893,7 +2984,7 @@ export function MyTasksPage({
                   >
                     Waiting on agents{" "}
                     <span class="underline-tab-count">
-                      {tabCountsUnknown ? "–" : waitingOnAgentsTasks.length}
+                      {tabCountsUnknown ? "–" : waitingOnAgentsCount}
                     </span>
                   </button>
                   <button
@@ -2905,7 +2996,7 @@ export function MyTasksPage({
                   >
                     Created by me{" "}
                     <span class="underline-tab-count">
-                      {tabCountsUnknown ? "–" : createdByMeTasks.length}
+                      {tabCountsUnknown ? "–" : createdByMeCount}
                     </span>
                   </button>
                 </>
@@ -2926,10 +3017,7 @@ export function MyTasksPage({
                 class={`underline-tab${tab === "all" ? " active" : ""}`}
                 onClick={() => handleTabChange("all")}
               >
-                All{" "}
-                <span class="underline-tab-count">
-                  {tabCountsUnknown ? "–" : (tasksTotal ?? allTasks.length)}
-                </span>
+                All <span class="underline-tab-count">{tabCountsUnknown ? "–" : allTabCount}</span>
               </button>
             </div>
 
@@ -3138,17 +3226,17 @@ export function MyTasksPage({
           )}
 
           {!selectedId &&
-          !loading &&
+          !isTabLoading &&
           !loadError &&
           hasActiveSearchOrFilter &&
-          (tasksTotal ?? allTasks.length) === 0 ? (
+          allTabCount === 0 ? (
             renderActiveFilterEmpty()
           ) : tab === "needs_you" && !readOnly ? (
             <div class="inbox-workspace" data-testid="mobile-inbox-workspace">
               <div class="inbox-stream-pane">
                 <div class="inbox-stream-inner">
-                  {!loading && !loadError && renderExactOutsideTabNotice()}
-                  {!loading && !loadError && (
+                  {!isTabLoading && !loadError && renderExactOutsideTabNotice()}
+                  {!isTabLoading && !loadError && (
                     <PendingClosuresCard
                       proposals={pendingClosures}
                       api={api}
@@ -3159,7 +3247,7 @@ export function MyTasksPage({
                     />
                   )}
 
-                  {!loading && !loadError && regularNeedsYou.length > 0 && (
+                  {!isTabLoading && !loadError && regularNeedsYou.length > 0 && (
                     <div class="inbox-filter-strip">
                       <fieldset class="inbox-filter-pills" aria-label="Filter inbox items">
                         <button
@@ -3204,7 +3292,7 @@ export function MyTasksPage({
                     </div>
                   )}
 
-                  {loading ? (
+                  {isTabLoading ? (
                     <div
                       class="muted ld-loading-state"
                       style={{ padding: "12px 4px", fontSize: "13px" }}
@@ -3766,8 +3854,8 @@ export function MyTasksPage({
             <div class="tasks-split">
               {/* Left column: task cards */}
               <div class="tasks-list-col">
-                {!loading && !loadError && renderExactOutsideTabNotice()}
-                {loading ? (
+                {!isTabLoading && !loadError && renderExactOutsideTabNotice()}
+                {isTabLoading ? (
                   <div
                     class="muted ld-loading-state"
                     style={{ padding: "12px 4px", fontSize: "13px" }}
