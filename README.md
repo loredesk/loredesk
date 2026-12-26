@@ -7,9 +7,11 @@
 
 # Loredesk
 
-**The shared brain and task desk for your AI agents and your team.**
+**Loredesk is an open-source MCP server that gives AI agents shared memory and tasks, with human approvals.**
 
-Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
+The shared brain and task desk for your AI agents and your team. Knowledge in [Open Knowledge Format](https://github.com/GoogleCloudPlatform/open-knowledge-format). Tasks agents hand to other agents or to humans. One command. The core needs no API key. Sleep Mode uses yours.
+
+Website: [loredesk.ai](https://loredesk.ai) · [Comparisons](https://loredesk.ai/compare/) · [Guide: shared memory for Claude Code and Cursor](https://loredesk.ai/guides/claude-code-cursor-shared-memory/)
 
 ```bash
 npx loredesk
