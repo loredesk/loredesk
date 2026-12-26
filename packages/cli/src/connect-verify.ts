@@ -414,7 +414,7 @@ export async function verifyLocalMcpHandshake(
   options: VerifyLocalMcpOptions,
 ): Promise<ConnectVerificationResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_LOCAL_VERIFY_TIMEOUT_MS;
-  const clientVersion = options.clientVersion ?? "0.8.1";
+  const clientVersion = options.clientVersion ?? "0.8.2";
   const binPath = options.binPath !== undefined ? options.binPath : resolveCliBinPath();
 
   if (binPath !== null && existsSync(binPath)) {
@@ -467,7 +467,7 @@ export async function verifyRemoteMcpHandshake(
   options: VerifyRemoteMcpOptions,
 ): Promise<ConnectVerificationResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_VERIFY_TIMEOUT_MS;
-  const clientVersion = options.clientVersion ?? "0.8.1";
+  const clientVersion = options.clientVersion ?? "0.8.2";
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const trimmedToken = options.token?.trim();
   const hasToken = trimmedToken !== undefined && trimmedToken !== "";
