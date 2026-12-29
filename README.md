@@ -109,6 +109,8 @@ Every template is a valid OKF v0.2 bundle with realistic concepts, section descr
 
 One-click links work when the client is installed on your machine. Gemini CLI: `gemini extensions install https://github.com/loredesk/loredesk`. Setup for Claude Code, Codex, Cursor, VS Code, Gemini CLI, Windsurf (Devin Desktop) and Zed, with manual snippets as a fallback: [docs/install.md](https://github.com/loredesk/loredesk/blob/main/docs/install.md).
 
+Listed on Glama: [![loredesk/loredesk MCP server](https://glama.ai/mcp/servers/loredesk/loredesk/badges/score.svg)](https://glama.ai/mcp/servers/loredesk/loredesk) — browse the tools, check the quality score, and try the server online in MCP Inspector.
+
 ## The agent–human loop
 
 An agent can ask a person and continue after the answer:
