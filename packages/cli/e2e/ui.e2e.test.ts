@@ -42,6 +42,41 @@ function findChromeExecutable(): string | undefined {
   return undefined;
 }
 
+const UTC_DAY_MS = 86_400_000;
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** UTC calendar date matching the desk default (no timezone configured). */
+function utcTodayIsoDate(now: Date = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+function addUtcCalendarDays(iso: string, days: number): string {
+  const ms = Date.parse(`${iso}T00:00:00.000Z`);
+  return new Date(ms + days * UTC_DAY_MS).toISOString().slice(0, 10);
+}
+
+/** Mirrors `formatScheduleShortDate` so chip assertions stay valid across years. */
+function formatScheduleChipDate(iso: string, referenceYear: number): string {
+  const year = Number(iso.slice(0, 4));
+  const month = Number(iso.slice(5, 7));
+  const day = iso.slice(8, 10);
+  const base = `${SHORT_MONTHS[month - 1] ?? ""} ${day}`;
+  return year !== referenceYear ? `${base}, ${year}` : base;
+}
+
 async function getBrowserStorageItem(
   page: { evaluate: <T, A>(fn: (arg: A) => T, arg: A) => Promise<T> },
   kind: "sessionStorage" | "localStorage",
@@ -909,6 +944,23 @@ describeUi("loredesk Web UI browser e2e", () => {
       kinds: ["epic", "story", "task"],
     });
 
+    // Keep overdue vs upcoming fixtures relative to UTC today so this e2e
+    // stays deterministic after the original hardcoded December 2026 dates.
+    const today = utcTodayIsoDate();
+    const todayYear = Number(today.slice(0, 4));
+    const epicStart = addUtcCalendarDays(today, -12);
+    const epicDue = addUtcCalendarDays(today, 8);
+    const overdueDue = addUtcCalendarDays(today, -14);
+    const scheduledStart = addUtcCalendarDays(today, -5);
+    const scheduledDue = addUtcCalendarDays(today, 6);
+    const derivedStart = addUtcCalendarDays(today, -6);
+    const derivedDue = addUtcCalendarDays(today, 16);
+    const invalidStart = addUtcCalendarDays(today, 8);
+    const invalidDue = today;
+    const editorStart = addUtcCalendarDays(today, 2);
+    const editorDue = addUtcCalendarDays(today, 10);
+    const editorChipLabel = `${formatScheduleChipDate(editorStart, todayYear)} → ${formatScheduleChipDate(editorDue, todayYear)}`;
+
     const ep1 = await postJson<{ id: string }>("/api/v1/tasks", {
       title: "Ingestion & Connector Pipeline",
       body: "Explicit epic range",
@@ -916,8 +968,8 @@ describeUi("loredesk Web UI browser e2e", () => {
       kind: "epic",
       priority: 0,
       tags: ["ingestion"],
-      start_date: "2026-12-08",
-      due_date: "2026-12-28",
+      start_date: epicStart,
+      due_date: epicDue,
     });
     const ep2 = await postJson<{ id: string }>("/api/v1/tasks", {
       title: "Tenant Isolation & ACL",
@@ -937,7 +989,7 @@ describeUi("loredesk Web UI browser e2e", () => {
       assignee: "human:patryk",
       priority: 0,
       tags: ["security", "ingestion"],
-      due_date: "2025-01-15",
+      due_date: overdueDue,
     });
     await postJson<{ id: string }>("/api/v1/tasks", {
       title: "Backfill worker checkpointing",
@@ -948,8 +1000,8 @@ describeUi("loredesk Web UI browser e2e", () => {
       assignee: "agent:kowal",
       priority: 1,
       tags: ["ingestion"],
-      start_date: "2026-12-15",
-      due_date: "2026-12-26",
+      start_date: scheduledStart,
+      due_date: scheduledDue,
     });
     await postJson<{ id: string }>("/api/v1/tasks", {
       title: "Row-level tenant migration",
@@ -960,8 +1012,8 @@ describeUi("loredesk Web UI browser e2e", () => {
       assignee: "agent:kowal",
       priority: 1,
       tags: ["security"],
-      start_date: "2026-12-14",
-      due_date: "2027-01-05",
+      start_date: derivedStart,
+      due_date: derivedDue,
     });
     const unscheduledTask = await postJson<{ id: string }>("/api/v1/tasks", {
       title: "Cold-storage archival retention policy",
@@ -1016,8 +1068,8 @@ describeUi("loredesk Web UI browser e2e", () => {
     // 3. Inline date editor validation + PATCH save
     await page.getByTestId(`date-chip-${unscheduledTask.id}`).click();
     await page.getByTestId(`date-popover-${unscheduledTask.id}`).waitFor({ state: "visible" });
-    await page.getByTestId("date-editor-start").fill("2026-12-28");
-    await page.getByTestId("date-editor-due").fill("2026-12-20");
+    await page.getByTestId("date-editor-start").fill(invalidStart);
+    await page.getByTestId("date-editor-due").fill(invalidDue);
     await page.getByTestId("date-editor-save").click();
     await page.getByTestId("date-editor-error").waitFor({ state: "visible" });
     expect(await page.getByTestId("date-editor-error").innerText()).toContain(
@@ -1027,14 +1079,14 @@ describeUi("loredesk Web UI browser e2e", () => {
     const patchPromise = page.waitForResponse(
       (res) => res.request().method() === "PATCH" && res.url().includes("/api/v1/tasks/"),
     );
-    await page.getByTestId("date-editor-start").fill("2026-12-22");
-    await page.getByTestId("date-editor-due").fill("2026-12-30");
+    await page.getByTestId("date-editor-start").fill(editorStart);
+    await page.getByTestId("date-editor-due").fill(editorDue);
     await page.getByTestId("date-editor-save").click();
     const patchRes = await patchPromise;
     expect(patchRes.ok()).toBe(true);
     await page
       .getByTestId(`date-chip-${unscheduledTask.id}`)
-      .filter({ hasText: "Dec 22 → Dec 30" })
+      .filter({ hasText: editorChipLabel })
       .waitFor({ state: "visible" });
 
     // Clear dates back so Unscheduled tray is exercised in Roadmap view
