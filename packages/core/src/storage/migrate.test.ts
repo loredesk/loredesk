@@ -81,7 +81,7 @@ describe("bundled migrations", () => {
     const postgresFiles = (await readdir(postgresDir)).sort();
 
     expect(postgresFiles).toEqual(sqliteFiles);
-    expect(postgresFiles).toHaveLength(22);
+    expect(postgresFiles).toHaveLength(23);
     for (const name of postgresFiles) {
       expect(name).toMatch(MIGRATION_FILE);
     }
@@ -97,7 +97,7 @@ describe("bundled migrations", () => {
     const pgSyncBundled = getBundledPostgresMigrations();
     const pgAsyncBundled = await loadBundledPostgresMigrations();
 
-    expect(pgSyncBundled).toHaveLength(22);
+    expect(pgSyncBundled).toHaveLength(23);
     expect(pgSyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
     expect(pgAsyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
 
@@ -122,7 +122,7 @@ describe("bundled migrations", () => {
 
   it("contains no SQLite-only constructs or placeholders in bundled PostgreSQL migrations", () => {
     const pgMigrations = getBundledPostgresMigrations();
-    expect(pgMigrations).toHaveLength(22);
+    expect(pgMigrations).toHaveLength(23);
 
     for (const { id, sql } of pgMigrations) {
       expect(sql, `${id} must not reference fts5`).not.toMatch(/fts5/i);
@@ -176,6 +176,13 @@ describe("bundled migrations", () => {
     expect(pgTaskSortOrder?.sql).toContain(
       "CREATE INDEX IF NOT EXISTS tasks_sort_order ON tasks(project_id, sort_order);",
     );
+    const sqliteNotif = getBundledMigrations().find((m) => m.id === "023_notification_channels");
+    const pgNotif = pgMigrations.find((m) => m.id === "023_notification_channels");
+    expect(sqliteNotif?.sql).toContain("CREATE TABLE webhook_reply_links");
+    expect(sqliteNotif?.sql).toContain("CREATE TABLE webhook_reply_dedup");
+    expect(pgNotif?.sql).toContain("ALTER TABLE webhooks DROP CONSTRAINT IF EXISTS");
+    expect(pgNotif?.sql).toContain("CREATE TABLE webhook_reply_links");
+    expect(pgNotif?.sql).toContain("CREATE TABLE webhook_reply_dedup");
   });
 
   it("applies all bundled migrations and afterSql steps cleanly against a fresh SQLite database", async () => {
@@ -184,7 +191,7 @@ describe("bundled migrations", () => {
     const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
     const migrations = await loadBundledMigrations();
-    expect(migrations).toHaveLength(22);
+    expect(migrations).toHaveLength(23);
     expect(migrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf("function");
     expect(migrations.find((m) => m.id === "016_desk_id")?.afterSql).toBeTypeOf("function");
 
@@ -202,5 +209,115 @@ describe("bundled migrations", () => {
 
     // Re-running is an idempotent no-op.
     expect(await migrate(storage, migrations, () => clock.now())).toEqual([]);
+  });
+
+  it("migrates existing webhooks and deliveries cleanly through 023_notification_channels with PRAGMA foreign_keys = ON", async () => {
+    const storage = openSqliteStorage();
+    opened.push(storage);
+    const clock = createFakeClock("2026-12-20T00:00:00.000Z");
+    const allMigrations = await loadBundledMigrations();
+    const pre023 = allMigrations.filter((m) => m.id !== "023_notification_channels");
+    const m023 = allMigrations.filter((m) => m.id === "023_notification_channels");
+    expect(m023).toHaveLength(1);
+
+    await migrate(storage, pre023, () => clock.now());
+
+    await storage.run(
+      "INSERT INTO actors (id, kind, name, created_at) VALUES ('human:alice', 'human', 'alice', ?)",
+      [clock.now()],
+    );
+    await storage.run(
+      "INSERT INTO events (at, actor, kind, concept_id, payload) VALUES (?, 'human:alice', 'task.created', 'tasks/t-mig1', '{}')",
+      [clock.now()],
+    );
+    const ev = await storage.get<{ seq: number }>("SELECT MAX(seq) AS seq FROM events");
+    const eventSeq = ev?.seq ?? 1;
+
+    await storage.run(
+      `INSERT INTO webhooks
+         (id, url, secret, kinds, created_by, created_at, disabled, consecutive_failures, last_delivered_seq, channel, filter_mode)
+       VALUES ('wh_legacy_1', 'https://hooks.slack.com/services/T1/B2/tok', 'sec_1234567890123456', '["task.created"]', 'human:alice', ?, 0, 0, ?, 'slack', 'blocking_human')`,
+      [clock.now(), eventSeq],
+    );
+    await storage.run(
+      `INSERT INTO webhook_deliveries
+         (id, webhook_id, event_seq, attempts, next_attempt_at, status, created_at, updated_at)
+       VALUES ('whd_legacy_1', 'wh_legacy_1', ?, 1, ?, 'pending', ?, ?)`,
+      [eventSeq, clock.now(), clock.now(), clock.now()],
+    );
+
+    const applied = await migrate(storage, allMigrations, () => clock.now());
+    expect(applied).toEqual(["023_notification_channels"]);
+
+    const fkErrors = await storage.all<Record<string, unknown>>("PRAGMA foreign_key_check");
+    expect(fkErrors).toEqual([]);
+
+    const preservedWh = await storage.get<{
+      id: string;
+      channel: string;
+      filter_mode: string;
+    }>("SELECT id, channel, filter_mode FROM webhooks WHERE id = 'wh_legacy_1'");
+    expect(preservedWh).toEqual({
+      id: "wh_legacy_1",
+      channel: "slack",
+      filter_mode: "blocking_human",
+    });
+
+    const preservedDelivery = await storage.get<{
+      id: string;
+      webhook_id: string;
+      attempts: number;
+    }>("SELECT id, webhook_id, attempts FROM webhook_deliveries WHERE id = 'whd_legacy_1'");
+    expect(preservedDelivery).toEqual({
+      id: "whd_legacy_1",
+      webhook_id: "wh_legacy_1",
+      attempts: 1,
+    });
+
+    // All new channels are accepted by the rebuilt CHECK constraint
+    for (const ch of ["telegram", "ntfy", "email"] as const) {
+      await storage.run(
+        `INSERT INTO webhooks
+           (id, url, secret, kinds, created_by, created_at, channel, filter_mode)
+         VALUES (?, 'https://example.com', 'sec_1234567890123456', '["*"]', 'human:alice', ?, ?, 'all')`,
+        [`wh_${ch}`, clock.now(), ch],
+      );
+    }
+
+    // Invalid channel is still rejected
+    await expect(
+      storage.run(
+        `INSERT INTO webhooks
+           (id, url, secret, kinds, created_by, created_at, channel, filter_mode)
+         VALUES ('wh_bad', 'https://example.com', 'sec_1234567890123456', '["*"]', 'human:alice', ?, 'carrier_pigeon', 'all')`,
+        [clock.now()],
+      ),
+    ).rejects.toThrow();
+
+    // New tables & ON DELETE CASCADE work cleanly
+    await storage.run(
+      `INSERT INTO webhook_reply_links (id, webhook_id, task_id, external_id, created_at)
+       VALUES ('wrl_1', 'wh_legacy_1', 'tasks/t-mig1', 'msg-42', ?)`,
+      [clock.now()],
+    );
+    await storage.run(
+      `INSERT INTO webhook_reply_dedup (webhook_id, reply_key, task_id, created_at)
+       VALUES ('wh_legacy_1', 'telegram:update:99', 'tasks/t-mig1', ?)`,
+      [clock.now()],
+    );
+
+    await storage.run("DELETE FROM webhooks WHERE id = 'wh_legacy_1'");
+    expect(
+      await storage.all("SELECT id FROM webhook_deliveries WHERE webhook_id = 'wh_legacy_1'"),
+    ).toEqual([]);
+    expect(
+      await storage.all("SELECT id FROM webhook_reply_links WHERE webhook_id = 'wh_legacy_1'"),
+    ).toEqual([]);
+    expect(
+      await storage.all(
+        "SELECT reply_key FROM webhook_reply_dedup WHERE webhook_id = 'wh_legacy_1'",
+      ),
+    ).toEqual([]);
+    expect(await storage.all("PRAGMA foreign_key_check")).toEqual([]);
   });
 });

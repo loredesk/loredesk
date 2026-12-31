@@ -12,6 +12,8 @@ import {
   type EventItem,
   encodeAclRuleId,
   extractTarGz,
+  extractTaskIdFromPlusAddress,
+  extractTaskIdFromText,
   GraphAgentViewQuerySchema,
   type GraphHealthFixInput,
   GraphHealthFixInputSchema,
@@ -39,6 +41,7 @@ import {
   ProjectCreateInputSchema,
   PUBLIC_READ_ONLY_MESSAGE,
   parseActorId,
+  parseRawRfc5322Email,
   RestAgentCoordinationQuerySchema,
   RestProjectRoadmapQuerySchema,
   RestSleepBriefQuerySchema,
@@ -64,14 +67,18 @@ import {
   SleepBeginInputSchema,
   type SleepOp,
   SleepRunOutputSchema,
+  stripQuotedEmailReply,
   stripUndefined,
   TagInputSchema,
   TaskClaimInputSchema,
   TaskCreateInputSchema,
   TaskReorderInputSchema,
+  TELEGRAM_SECRET_TOKEN_HEADER,
   type ToolName,
+  verifyBearerSecret,
   verifyDiscordInteractionSignature,
   verifySlackWebhookSignature,
+  verifyTelegramSecretToken,
   verifyWebhookSignature,
   WEBHOOK_SIGNATURE_HEADER,
   WEBHOOK_TIMESTAMP_HEADER,
@@ -2082,7 +2089,27 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
               nowSeconds,
             });
           }
+        } else if (wh.channel === "telegram") {
+          const tgSecret = c.req.raw.headers.get(TELEGRAM_SECRET_TOKEN_HEADER);
+          if (tgSecret !== null) {
+            verified = verifyTelegramSecretToken(wh.secret, tgSecret);
+          }
+        } else if (wh.channel === "ntfy") {
+          const loredeskSig = c.req.raw.headers.get(WEBHOOK_SIGNATURE_HEADER);
+          const loredeskTs = c.req.raw.headers.get(WEBHOOK_TIMESTAMP_HEADER);
+          if (loredeskSig !== null && loredeskTs !== null) {
+            verified = verifyWebhookSignature(wh.secret, loredeskTs, rawBody, loredeskSig, {
+              nowSeconds,
+            });
+          }
+          if (!verified) {
+            const authHeader = c.req.raw.headers.get("authorization");
+            if (authHeader !== null) {
+              verified = verifyBearerSecret(wh.secret, authHeader);
+            }
+          }
         } else {
+          // generic and email: Loredesk HMAC-SHA256 only
           const loredeskSig = c.req.raw.headers.get(WEBHOOK_SIGNATURE_HEADER);
           const loredeskTs = c.req.raw.headers.get(WEBHOOK_TIMESTAMP_HEADER);
           if (loredeskSig !== null && loredeskTs !== null) {
@@ -2102,9 +2129,324 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
 
       const rawContentType = c.req.raw.headers.get("content-type");
       const mediaType = rawContentType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      const headerReplyId = c.req.raw.headers.get("x-loredesk-reply-id")?.trim();
+      const headerTaskId = c.req.raw.headers.get("x-loredesk-task-id")?.trim();
 
+      const extractLeadingTaskAndReply = (
+        text: string,
+      ): { taskId: string; reply: string } | null => {
+        const trimmed = text.trim();
+        const match = /^(tasks\/t-[a-z0-9]+)\s+([\s\S]+)$/i.exec(trimmed);
+        if (!match?.[1] || !match[2]) return null;
+        return { taskId: match[1].toLowerCase(), reply: match[2].trim() };
+      };
+
+      let channelDedupKey: string | undefined;
       let rawReplyObj: unknown;
-      if (mediaType === "application/x-www-form-urlencoded") {
+
+      if (wh.channel === "telegram") {
+        if (mediaType !== "" && !isJsonContentType(rawContentType)) {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message: "Unsupported Media Type: Telegram webhook reply requires application/json",
+              },
+            },
+            415,
+          );
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawBody) as unknown;
+        } catch {
+          throw new LoredeskError("INVALID_INPUT", "Request body must be valid JSON");
+        }
+        if (parsedJson === null || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+          throw new LoredeskError("INVALID_INPUT", "Telegram reply body must be a JSON object");
+        }
+        const obj = parsedJson as Record<string, unknown>;
+        if (obj.update_id !== undefined && obj.update_id !== null) {
+          channelDedupKey = `telegram:update:${String(obj.update_id)}`;
+        }
+        if (typeof obj.task_id === "string" && typeof obj.reply === "string") {
+          rawReplyObj = obj;
+        } else if (
+          obj.message !== null &&
+          typeof obj.message === "object" &&
+          !Array.isArray(obj.message)
+        ) {
+          const msg = obj.message as Record<string, unknown>;
+          const chat =
+            msg.chat !== null && typeof msg.chat === "object" && !Array.isArray(msg.chat)
+              ? (msg.chat as Record<string, unknown>)
+              : null;
+
+          // Verify chat_id matches the configured webhook chat_id to block unauthorized chats.
+          let configuredChatId = "";
+          try {
+            configuredChatId = new URL(wh.url).searchParams.get("chat_id")?.trim() ?? "";
+          } catch {
+            configuredChatId = "";
+          }
+          if (
+            configuredChatId !== "" &&
+            chat !== null &&
+            chat.id !== undefined &&
+            chat.id !== null
+          ) {
+            const matchesConfigured = configuredChatId.startsWith("@")
+              ? typeof chat.username === "string" &&
+                `@${chat.username}`.toLowerCase() === configuredChatId.toLowerCase()
+              : String(chat.id) === configuredChatId;
+            if (!matchesConfigured) {
+              throw new LoredeskError(
+                "FORBIDDEN",
+                "Telegram message chat_id does not match configured webhook chat",
+              );
+            }
+          }
+
+          const msgText = typeof msg.text === "string" ? msg.text.trim() : "";
+          const replyTo =
+            msg.reply_to_message !== null &&
+            typeof msg.reply_to_message === "object" &&
+            !Array.isArray(msg.reply_to_message)
+              ? (msg.reply_to_message as Record<string, unknown>)
+              : null;
+
+          let resolvedTaskId: string | null = null;
+          let resolvedReply = msgText;
+
+          if (replyTo !== null && replyTo.message_id !== undefined && replyTo.message_id !== null) {
+            resolvedTaskId = await desk.webhooks.lookupReplyLink(wh.id, String(replyTo.message_id));
+          }
+          if (resolvedTaskId === null && replyTo !== null && typeof replyTo.text === "string") {
+            resolvedTaskId = extractTaskIdFromText(replyTo.text);
+          }
+          if (resolvedTaskId === null && msgText !== "") {
+            const leading = extractLeadingTaskAndReply(msgText);
+            if (leading !== null) {
+              resolvedTaskId = leading.taskId;
+              resolvedReply = leading.reply;
+            }
+          }
+          if (resolvedTaskId === null || resolvedReply === "") {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "Could not correlate Telegram reply to a task_id and non-empty reply text",
+            );
+          }
+          rawReplyObj = {
+            task_id: resolvedTaskId,
+            reply: resolvedReply,
+            ...(typeof obj.actor === "string" ? { actor: obj.actor } : {}),
+            ...(typeof obj.action === "string" ? { action: obj.action } : {}),
+          };
+        } else {
+          rawReplyObj = obj;
+        }
+      } else if (wh.channel === "ntfy") {
+        if (mediaType === "text/plain") {
+          const text = rawBody.trim();
+          let resolvedTaskId: string | null =
+            headerTaskId !== undefined && headerTaskId !== "" ? headerTaskId : null;
+          let resolvedReply = text;
+          if (resolvedTaskId === null) {
+            const leading = extractLeadingTaskAndReply(text);
+            if (leading !== null) {
+              resolvedTaskId = leading.taskId;
+              resolvedReply = leading.reply;
+            }
+          }
+          if (resolvedTaskId === null || resolvedReply === "") {
+            throw new LoredeskError(
+              "INVALID_INPUT",
+              "ntfy text/plain reply requires X-Loredesk-Task-Id header or '<task_id> <reply>' format",
+            );
+          }
+          rawReplyObj = { task_id: resolvedTaskId, reply: resolvedReply };
+        } else if (mediaType === "" || isJsonContentType(rawContentType)) {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawBody) as unknown;
+          } catch {
+            throw new LoredeskError("INVALID_INPUT", "Request body must be valid JSON");
+          }
+          if (parsedJson === null || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+            throw new LoredeskError("INVALID_INPUT", "ntfy reply body must be a JSON object");
+          }
+          const obj = parsedJson as Record<string, unknown>;
+          if (typeof obj.id === "string" && obj.id.trim() !== "") {
+            channelDedupKey = `ntfy:msg:${obj.id.trim()}`;
+          }
+          if (typeof obj.task_id === "string" && typeof obj.reply === "string") {
+            rawReplyObj = obj;
+          } else {
+            const rawMessage =
+              typeof obj.reply === "string"
+                ? obj.reply.trim()
+                : typeof obj.message === "string"
+                  ? obj.message.trim()
+                  : "";
+            let resolvedTaskId: string | null =
+              typeof obj.task_id === "string" && obj.task_id.trim() !== ""
+                ? obj.task_id.trim()
+                : headerTaskId !== undefined && headerTaskId !== ""
+                  ? headerTaskId
+                  : null;
+            if (
+              resolvedTaskId === null &&
+              typeof obj.reply_to === "string" &&
+              obj.reply_to.trim() !== ""
+            ) {
+              resolvedTaskId = await desk.webhooks.lookupReplyLink(wh.id, obj.reply_to.trim());
+            }
+            if (resolvedTaskId === null && typeof obj.id === "string" && obj.id.trim() !== "") {
+              resolvedTaskId = await desk.webhooks.lookupReplyLink(wh.id, obj.id.trim());
+            }
+            if (resolvedTaskId === null && typeof obj.title === "string") {
+              resolvedTaskId = extractTaskIdFromText(obj.title);
+            }
+            let resolvedReply = rawMessage;
+            if (resolvedTaskId === null && rawMessage !== "") {
+              const leading = extractLeadingTaskAndReply(rawMessage);
+              if (leading !== null) {
+                resolvedTaskId = leading.taskId;
+                resolvedReply = leading.reply;
+              }
+            }
+            if (resolvedTaskId === null || resolvedReply === "") {
+              throw new LoredeskError(
+                "INVALID_INPUT",
+                "Could not correlate ntfy reply to a task_id and non-empty reply text",
+              );
+            }
+            rawReplyObj = {
+              task_id: resolvedTaskId,
+              reply: resolvedReply,
+              ...(typeof obj.actor === "string" ? { actor: obj.actor } : {}),
+              ...(typeof obj.action === "string" ? { action: obj.action } : {}),
+            };
+          }
+        } else {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message:
+                  "Unsupported Media Type: ntfy webhook reply requires application/json or text/plain",
+              },
+            },
+            415,
+          );
+        }
+      } else if (wh.channel === "email") {
+        let explicitTaskId: string | undefined;
+        let toHeader: string | undefined;
+        let subjectHeader: string | undefined;
+        let inReplyTo: string | undefined;
+        let references: string[] = [];
+        let messageId: string | undefined;
+        let rawEmailReply = "";
+        let explicitActor: string | undefined;
+        let explicitAction: string | undefined;
+
+        if (mediaType === "message/rfc822" || mediaType === "text/plain") {
+          const parsedEmail = parseRawRfc5322Email(rawBody);
+          toHeader = parsedEmail.to;
+          subjectHeader = parsedEmail.subject;
+          inReplyTo = parsedEmail.inReplyTo;
+          references = parsedEmail.references ?? [];
+          messageId = parsedEmail.messageId;
+          rawEmailReply = parsedEmail.text;
+        } else if (mediaType === "" || isJsonContentType(rawContentType)) {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(rawBody) as unknown;
+          } catch {
+            throw new LoredeskError("INVALID_INPUT", "Request body must be valid JSON");
+          }
+          if (parsedJson === null || typeof parsedJson !== "object" || Array.isArray(parsedJson)) {
+            throw new LoredeskError("INVALID_INPUT", "Email reply body must be a JSON object");
+          }
+          const obj = parsedJson as Record<string, unknown>;
+          if (typeof obj.task_id === "string" && obj.task_id.trim() !== "") {
+            explicitTaskId = obj.task_id.trim();
+          }
+          if (typeof obj.to === "string") toHeader = obj.to;
+          if (typeof obj.subject === "string") subjectHeader = obj.subject;
+          if (typeof obj.in_reply_to === "string") inReplyTo = obj.in_reply_to;
+          if (Array.isArray(obj.references)) {
+            references = obj.references.filter((item): item is string => typeof item === "string");
+          } else if (typeof obj.references === "string") {
+            references = obj.references.match(/<[^<>\s]+>|\S+/g) ?? [];
+          }
+          if (typeof obj.message_id === "string") messageId = obj.message_id;
+          rawEmailReply =
+            typeof obj.reply === "string"
+              ? obj.reply
+              : typeof obj.text === "string"
+                ? obj.text
+                : "";
+          if (typeof obj.actor === "string") explicitActor = obj.actor;
+          if (typeof obj.action === "string") explicitAction = obj.action;
+        } else {
+          return c.json(
+            {
+              error: {
+                code: "INVALID_INPUT",
+                message:
+                  "Unsupported Media Type: email webhook reply requires application/json, message/rfc822, or text/plain",
+              },
+            },
+            415,
+          );
+        }
+
+        if (messageId !== undefined && messageId.trim() !== "") {
+          channelDedupKey = `email:msgid:${messageId.trim()}`;
+        }
+
+        let resolvedTaskId: string | null = explicitTaskId ?? null;
+        if (resolvedTaskId === null) {
+          const refCandidates: string[] = [];
+          if (inReplyTo !== undefined && inReplyTo.trim() !== "") {
+            refCandidates.push(inReplyTo.trim());
+          }
+          for (let i = references.length - 1; i >= 0; i -= 1) {
+            const ref = references[i]?.trim();
+            if (ref && !refCandidates.includes(ref)) {
+              refCandidates.push(ref);
+            }
+          }
+          for (const candidate of refCandidates) {
+            resolvedTaskId = await desk.webhooks.lookupReplyLink(wh.id, candidate);
+            if (resolvedTaskId !== null) break;
+          }
+        }
+        if (resolvedTaskId === null && toHeader !== undefined) {
+          resolvedTaskId = extractTaskIdFromPlusAddress(toHeader);
+        }
+        if (resolvedTaskId === null && subjectHeader !== undefined) {
+          resolvedTaskId = extractTaskIdFromText(subjectHeader);
+        }
+
+        const cleanedReply = stripQuotedEmailReply(rawEmailReply);
+        if (resolvedTaskId === null || cleanedReply === "") {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            "Could not correlate email reply to a task_id and non-empty reply text",
+          );
+        }
+
+        rawReplyObj = {
+          task_id: resolvedTaskId,
+          reply: cleanedReply,
+          ...(explicitActor !== undefined ? { actor: explicitActor } : {}),
+          ...(explicitAction !== undefined ? { action: explicitAction } : {}),
+        };
+      } else if (mediaType === "application/x-www-form-urlencoded") {
         const params = new URLSearchParams(rawBody);
         const rawPayload = params.get("payload");
         if (rawPayload !== null) {
@@ -2219,6 +2561,29 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
       }
 
       const acl = await desk.acl.viewFor(parsedActor.id);
+      const dedupKey =
+        headerReplyId !== undefined && headerReplyId !== ""
+          ? `header:${headerReplyId}`
+          : channelDedupKey;
+
+      if (dedupKey !== undefined) {
+        const existingDedup = await desk.webhooks.hasReplyDedup(wh.id, dedupKey);
+        if (existingDedup !== null) {
+          const readExisting = await desk.changes.read({ ids: [existingDedup.task_id] }, { acl });
+          const existingTask = readExisting.concepts[0]?.task;
+          return c.json(
+            WebhookReplyOutputSchema.parse({
+              ok: true,
+              task_id: existingDedup.task_id,
+              state: existingTask?.state ?? "done",
+              actor: parsedActor.id,
+              deduplicated: true,
+            }),
+            200,
+          );
+        }
+      }
+
       const action = input.action ?? "done";
 
       if (action === "comment") {
@@ -2227,6 +2592,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
           { id: input.task_id, comment: input.reply },
           { acl },
         );
+        if (dedupKey !== undefined) {
+          await desk.webhooks.recordReplyDedup(wh.id, dedupKey, updated.id);
+        }
         return c.json(
           WebhookReplyOutputSchema.parse({
             ok: true,
@@ -2253,6 +2621,9 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         { id: input.task_id, state: "done", result: input.reply },
         { acl },
       );
+      if (dedupKey !== undefined) {
+        await desk.webhooks.recordReplyDedup(wh.id, dedupKey, updated.id);
+      }
       return c.json(
         WebhookReplyOutputSchema.parse({
           ok: true,

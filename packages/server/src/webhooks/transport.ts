@@ -13,8 +13,12 @@ export interface WebhookTransportRequest {
   signal: AbortSignal;
 }
 
+export const MAX_WEBHOOK_RESPONSE_BODY_BYTES = 8192;
+
 export interface WebhookTransportResponse {
   status: number;
+  /** Bounded UTF-8 response body (up to 8192 bytes) used for reply-link extraction. */
+  body?: string;
 }
 
 export type WebhookTransport = (
@@ -27,6 +31,13 @@ export interface PinnedWebhookTransportOptions {
 }
 
 const connectedSocketErrors = new WeakSet<object>();
+
+/** Marks an error as having occurred after TCP connect completed. */
+export function markWebhookErrorAfterConnect(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    connectedSocketErrors.add(error);
+  }
+}
 
 /**
  * Returns true if the given transport error occurred on a socket after TCP connect had
@@ -230,12 +241,48 @@ export function createPinnedWebhookTransport(
 
       req.on("response", (res) => {
         const status = res.statusCode ?? 0;
-        res.on("error", () => {
-          // Ignore trailing stream errors while releasing the socket after status is known.
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+
+        const finish = () => {
+          const body =
+            chunks.length > 0
+              ? Buffer.concat(chunks, Math.min(totalBytes, MAX_WEBHOOK_RESPONSE_BODY_BYTES))
+                  .subarray(0, MAX_WEBHOOK_RESPONSE_BODY_BYTES)
+                  .toString("utf8")
+              : undefined;
+          resolveOnce(body !== undefined ? { status, body } : { status });
+        };
+
+        res.on("data", (chunk: Buffer | string) => {
+          if (settled) return;
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+          const remaining = MAX_WEBHOOK_RESPONSE_BODY_BYTES - totalBytes;
+          if (remaining > 0) {
+            chunks.push(buf.byteLength > remaining ? buf.subarray(0, remaining) : buf);
+            totalBytes += Math.min(buf.byteLength, remaining);
+          }
+          if (totalBytes >= MAX_WEBHOOK_RESPONSE_BODY_BYTES) {
+            res.destroy();
+            finish();
+          }
         });
-        res.resume();
-        res.destroy();
-        resolveOnce({ status });
+
+        res.on("end", () => {
+          finish();
+        });
+
+        res.on("close", () => {
+          if (!settled && !request.signal.aborted) {
+            finish();
+          }
+        });
+
+        res.on("error", () => {
+          if (!settled && !request.signal.aborted) {
+            finish();
+          }
+        });
       });
 
       req.end(bodyBuffer);

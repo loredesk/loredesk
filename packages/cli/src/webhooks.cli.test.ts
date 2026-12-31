@@ -136,22 +136,33 @@ describe("loredesk webhooks CLI and end-to-end blocking task reply flow", () => 
     expect(help).toContain("loredesk webhooks deliveries <id>");
     expect(help).toContain("LOREDESK_NOTIFY_SLACK_URL");
     expect(help).toContain("LOREDESK_NOTIFY_DISCORD_URL");
+    expect(help).toContain("LOREDESK_NOTIFY_TELEGRAM_URL");
+    expect(help).toContain("LOREDESK_NOTIFY_NTFY_URL");
+    expect(help).toContain("LOREDESK_NOTIFY_EMAIL_URL");
     expect(help).toContain("LOREDESK_NOTIFY_WEBHOOK_URL");
     expect(help).toContain("LOREDESK_NOTIFY_SECRET");
 
     const env = {
       LOREDESK_NOTIFY_SLACK_URL: "https://hooks.slack.com/services/T1/B2/diagSlackSecret888",
       LOREDESK_NOTIFY_DISCORD_URL: "https://discord.com/api/webhooks/12345/diagDiscordSecret777",
+      LOREDESK_NOTIFY_TELEGRAM_URL:
+        "https://api.telegram.org/bot4242:diagTelegramBotSecret555/sendMessage?chat_id=-1001",
+      LOREDESK_NOTIFY_NTFY_URL: "https://:tk_diagNtfySecret444@ntfy.sh/alerts",
+      LOREDESK_NOTIFY_EMAIL_URL:
+        "smtps://mailer:diagSmtpPassword333@smtp.example.com:465?from=a@b.com&to=c@d.com",
       LOREDESK_NOTIFY_WEBHOOK_URL: "https://hooks.example.com/notify?token=diagQueryToken666",
       LOREDESK_NOTIFY_SECRET: "diag_shared_notify_secret_999",
     };
     const secrets = collectDiagnosticSecrets(undefined, env);
     const scrubbed = redactDiagnosticSecrets(
-      `slack=${env.LOREDESK_NOTIFY_SLACK_URL} discord=${env.LOREDESK_NOTIFY_DISCORD_URL} query=diagQueryToken666 secret=${env.LOREDESK_NOTIFY_SECRET}`,
+      `slack=${env.LOREDESK_NOTIFY_SLACK_URL} discord=${env.LOREDESK_NOTIFY_DISCORD_URL} tg=bot4242:diagTelegramBotSecret555 ntfy=tk_diagNtfySecret444 smtp=diagSmtpPassword333 query=diagQueryToken666 secret=${env.LOREDESK_NOTIFY_SECRET}`,
       secrets,
     );
     expect(scrubbed).not.toContain("diagSlackSecret888");
     expect(scrubbed).not.toContain("diagDiscordSecret777");
+    expect(scrubbed).not.toContain("diagTelegramBotSecret555");
+    expect(scrubbed).not.toContain("tk_diagNtfySecret444");
+    expect(scrubbed).not.toContain("diagSmtpPassword333");
     expect(scrubbed).not.toContain("diagQueryToken666");
     expect(scrubbed).not.toContain("diag_shared_notify_secret_999");
   });
@@ -238,6 +249,63 @@ describe("loredesk webhooks CLI and end-to-end blocking task reply flow", () => 
     const emptyList = await captureCli(["webhooks", "list", "--db", dbPath, "--json"], env);
     expect(emptyList.code).toBe(0);
     expect(WebhookListOutputSchema.parse(JSON.parse(emptyList.stdout)).webhooks).toEqual([]);
+
+    // Add Telegram, ntfy, and Email webhooks via CLI with auto-detection and redaction
+    const tgAdd = await captureCli(
+      [
+        "webhooks",
+        "add",
+        "http://127.0.0.1:49999/bot111222:cliTgBotSecret/sendMessage?chat_id=-1001",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(tgAdd.code).toBe(0);
+    expect(tgAdd.stdout).not.toContain("cliTgBotSecret");
+    const tgCreated = WebhookCreateOutputSchema.parse(JSON.parse(tgAdd.stdout));
+    expect(tgCreated.channel).toBe("telegram");
+    expect(tgCreated.filter_mode).toBe("blocking_human");
+    expect(tgCreated.url).toBe("http://127.0.0.1:49999/bot<redacted>/sendMessage");
+
+    const ntfyAdd = await captureCli(
+      [
+        "webhooks",
+        "add",
+        "http://:tk_cliNtfySecret@127.0.0.1:49999/loredesk-topic",
+        "--channel",
+        "ntfy",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(ntfyAdd.code).toBe(0);
+    expect(ntfyAdd.stdout).not.toContain("tk_cliNtfySecret");
+    const ntfyCreated = WebhookCreateOutputSchema.parse(JSON.parse(ntfyAdd.stdout));
+    expect(ntfyCreated.channel).toBe("ntfy");
+    expect(ntfyCreated.filter_mode).toBe("blocking_human");
+    expect(ntfyCreated.url).toBe("http://127.0.0.1:49999/loredesk-topic");
+
+    const emailAdd = await captureCli(
+      [
+        "webhooks",
+        "add",
+        "smtp://mailer:cliSmtpSecret@127.0.0.1:1025?from=bot@example.com&to=you@example.com",
+        "--db",
+        dbPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(emailAdd.code).toBe(0);
+    expect(emailAdd.stdout).not.toContain("cliSmtpSecret");
+    const emailCreated = WebhookCreateOutputSchema.parse(JSON.parse(emailAdd.stdout));
+    expect(emailCreated.channel).toBe("email");
+    expect(emailCreated.filter_mode).toBe("blocking_human");
+    expect(emailCreated.url).toBe("smtp://127.0.0.1:1025");
   });
 
   it("delivers blocking human task to mock receiver, accepts signed reply, and unblocks waiting agent inbox", async () => {

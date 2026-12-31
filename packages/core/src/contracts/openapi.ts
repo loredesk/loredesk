@@ -1673,7 +1673,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
         post: {
           operationId: "replyWebhook",
           summary:
-            "Cryptographically signed inbound reply callback to complete or comment on a task (Loredesk HMAC, Slack v0=, or Discord Ed25519)",
+            "Cryptographically signed inbound reply callback to complete or comment on a task (Loredesk HMAC, Slack v0=, Discord Ed25519, Telegram secret token, or ntfy Bearer/HMAC)",
           tags: ["Webhooks"],
           security: [],
           parameters: [pathParam("id", "Webhook id")],
@@ -1691,6 +1691,12 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
                     payload: { type: "string" },
                   },
                 },
+              },
+              "text/plain": {
+                schema: { type: "string" },
+              },
+              "message/rfc822": {
+                schema: { type: "string" },
               },
             },
           },

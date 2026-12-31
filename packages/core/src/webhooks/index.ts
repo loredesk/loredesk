@@ -1,10 +1,26 @@
 export {
+  escapeTelegramHtml,
+  type FormattedEmailDelivery,
+  type FormattedNtfyDelivery,
   type FormatWebhookDeliveryOptions,
+  formatEmailDelivery,
+  formatEmailTestDelivery,
+  formatNtfyDelivery,
+  formatNtfyTestDelivery,
+  formatTelegramHtml,
+  formatTelegramTestHtml,
   formatWebhookDeliveryBody,
   formatWebhookTestBody,
   type WebhookEventBodyInput,
   type WebhookTaskContext,
 } from "./formatters.js";
+export {
+  extractTaskIdFromPlusAddress,
+  extractTaskIdFromText,
+  type ParsedRfc5322Email,
+  parseRawRfc5322Email,
+  stripQuotedEmailReply,
+} from "./reply-parser.js";
 export {
   DEFAULT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS,
   DISCORD_SIGNATURE_HEADER,
@@ -20,9 +36,12 @@ export {
   SLACK_TIMESTAMP_HEADER,
   signSlackWebhookPayload,
   signWebhookPayload,
+  TELEGRAM_SECRET_TOKEN_HEADER,
   type VerifyWebhookSignatureOptions,
+  verifyBearerSecret,
   verifyDiscordInteractionSignature,
   verifySlackWebhookSignature,
+  verifyTelegramSecretToken,
   verifyWebhookSignature,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
@@ -38,9 +57,12 @@ export {
   type PinnedAddress,
   type ResolvedAddress,
   type SafeWebhookUrlResult,
+  validateChannelWebhookUrl,
   validateWebhookUrlSyntax,
   type WebhookDnsLookup,
   type WebhookUrlCheckOptions,
+  type WebhookUrlSyntaxOptions,
+  webhookUrlCheckOptionsForChannel,
 } from "./ssrf.js";
 export {
   type ClaimedWebhookDelivery,

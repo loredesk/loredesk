@@ -1,5 +1,6 @@
 import { lookup as dnsLookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import type { WebhookChannel } from "../contracts/webhooks.js";
 import { LoredeskError } from "../errors.js";
 
 export interface ResolvedAddress {
@@ -33,8 +34,33 @@ export interface WebhookUrlCheckOptions {
   allowPrivate?: boolean;
   /** When true and `allowPrivate` is false, reject non-HTTPS (`http:`) webhook URLs. */
   requireHttps?: boolean;
+  /** Allowed URL protocols including trailing colon (default: `["http:", "https:"]`). */
+  allowedProtocols?: readonly string[];
+  /** Permit embedded URL userinfo credentials (`user:pass@`), used for ntfy and SMTP URLs (default: false). */
+  allowCredentials?: boolean;
   /** Injectable DNS resolver for SSRF checks (defaults to `node:dns/promises` `lookup`). */
   lookup?: WebhookDnsLookup;
+}
+
+export interface WebhookUrlSyntaxOptions {
+  /** Allowed URL protocols including trailing colon (default: `["http:", "https:"]`). */
+  allowedProtocols?: readonly string[];
+  /** Permit embedded URL userinfo credentials (`user:pass@`), used for ntfy and SMTP URLs (default: false). */
+  allowCredentials?: boolean;
+}
+
+const DEFAULT_ALLOWED_PROTOCOLS: readonly string[] = ["http:", "https:"];
+const TELEGRAM_PATH_RE = /\/bot([^/\s]+)\/sendMessage\/?$/;
+const TELEGRAM_CHAT_ID_RE = /^(?:-?\d+|@[A-Za-z0-9_]+)$/;
+const UNSIGNED_DIGITS_RE = /^\d+$/;
+const EMAIL_ADDRESS_RE = /^[^\s@<>(),;:"\\[\]]+@[^\s@<>(),;:"\\[\]]+$/;
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
 }
 
 export interface SafeWebhookUrlResult {
@@ -285,6 +311,188 @@ function isLocalhostHostname(bareHost: string): boolean {
   );
 }
 
+function isValidEmailAddress(raw: string): boolean {
+  if (raw === "" || hasControlChars(raw)) return false;
+  if (!EMAIL_ADDRESS_RE.test(raw)) return false;
+  const atIndex = raw.indexOf("@");
+  if (atIndex <= 0 || atIndex !== raw.lastIndexOf("@")) return false;
+  const domain = raw.slice(atIndex + 1);
+  if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
+  return true;
+}
+
+/**
+ * Returns SSRF check options appropriate for a given webhook channel.
+ */
+export function webhookUrlCheckOptionsForChannel(
+  channel: WebhookChannel,
+  base: Pick<WebhookUrlCheckOptions, "allowPrivate" | "lookup"> = {},
+): WebhookUrlCheckOptions {
+  if (channel === "email") {
+    return {
+      ...base,
+      allowedProtocols: ["smtp:", "smtps:"],
+      allowCredentials: true,
+      requireHttps: false,
+    };
+  }
+  if (channel === "ntfy") {
+    return {
+      ...base,
+      allowedProtocols: ["http:", "https:"],
+      allowCredentials: true,
+      requireHttps: false,
+    };
+  }
+  if (channel === "telegram" || channel === "slack" || channel === "discord") {
+    return {
+      ...base,
+      allowedProtocols: ["http:", "https:"],
+      allowCredentials: false,
+      requireHttps: true,
+    };
+  }
+  return {
+    ...base,
+    allowedProtocols: ["http:", "https:"],
+    allowCredentials: false,
+    requireHttps: false,
+  };
+}
+
+/**
+ * Validates channel-specific URL requirements (Telegram path/chat_id, ntfy topic,
+ * email smtp(s) from/to/reply_to/starttls query parameters).
+ * Pass `rawUrl` when available so path traversal segments normalized by WHATWG `new URL()`
+ * (such as `/../` or `/%2e%2e/`) are still detected and rejected.
+ * Throws `LoredeskError("INVALID_INPUT", ...)` on violation.
+ */
+export function validateChannelWebhookUrl(
+  channel: WebhookChannel,
+  parsed: URL,
+  rawUrl?: string,
+): void {
+  if (channel === "telegram") {
+    const match = TELEGRAM_PATH_RE.exec(parsed.pathname);
+    if (!match?.[1] || hasControlChars(match[1])) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Telegram webhook URL pathname must include '/bot<token>/sendMessage'",
+      );
+    }
+    const chatId = parsed.searchParams.get("chat_id")?.trim() ?? "";
+    if (!TELEGRAM_CHAT_ID_RE.test(chatId)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Telegram webhook URL must include a valid numeric or @username 'chat_id' query parameter",
+      );
+    }
+    const threadId = parsed.searchParams.get("message_thread_id");
+    if (threadId !== null && threadId !== "" && !UNSIGNED_DIGITS_RE.test(threadId.trim())) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Telegram 'message_thread_id' query parameter must be a numeric integer",
+      );
+    }
+    return;
+  }
+
+  if (channel === "ntfy") {
+    if (rawUrl !== undefined) {
+      const schemeEnd = rawUrl.indexOf("://");
+      const afterScheme = schemeEnd !== -1 ? rawUrl.slice(schemeEnd + 3) : rawUrl;
+      const pathStart = afterScheme.indexOf("/");
+      const rawPathWithQuery = pathStart !== -1 ? afterScheme.slice(pathStart) : "";
+      const queryOrHash = rawPathWithQuery.search(/[?#]/);
+      const rawPath =
+        queryOrHash === -1 ? rawPathWithQuery : rawPathWithQuery.slice(0, queryOrHash);
+      if (/(?:^|\/)(?:\.{1,2}|%2e%2e|%2e|%252e)(?:\/|$)/i.test(rawPath)) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "ntfy webhook URL must not contain path traversal segments",
+        );
+      }
+    }
+    const pathname = parsed.pathname;
+    if (/(?:^|\/)(?:\.{1,2}|%2e%2e|%2e)(?:\/|$)/i.test(pathname)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "ntfy webhook URL must not contain path traversal segments",
+      );
+    }
+    const segments = pathname.split("/").filter((s) => s.length > 0);
+    if (segments.length === 0) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "ntfy webhook URL must include a non-empty topic path segment (e.g. https://ntfy.sh/my-topic)",
+      );
+    }
+    for (const seg of segments) {
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        throw new LoredeskError("INVALID_INPUT", "ntfy webhook URL topic path is malformed");
+      }
+      if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "ntfy webhook URL must not contain path traversal segments",
+        );
+      }
+    }
+    return;
+  }
+
+  if (channel === "email") {
+    if (parsed.protocol !== "smtp:" && parsed.protocol !== "smtps:") {
+      throw new LoredeskError("INVALID_INPUT", "Email webhook URL must use smtp:// or smtps://");
+    }
+    const from = parsed.searchParams.get("from")?.trim() ?? "";
+    if (!isValidEmailAddress(from)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Email webhook URL must include a valid 'from' email address query parameter",
+      );
+    }
+    const rawTo = parsed.searchParams.get("to") ?? "";
+    if (hasControlChars(rawTo)) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Email webhook URL 'to' parameter must not contain control characters",
+      );
+    }
+    const recipients = rawTo
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (recipients.length === 0 || !recipients.every((addr) => isValidEmailAddress(addr))) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Email webhook URL must include one or more valid comma-separated 'to' email addresses",
+      );
+    }
+    const replyTo = parsed.searchParams.get("reply_to");
+    if (replyTo !== null && replyTo !== "") {
+      const trimmedReplyTo = replyTo.trim();
+      const substituted = trimmedReplyTo.replaceAll("{task_id}", "t-abc123");
+      if (hasControlChars(trimmedReplyTo) || !isValidEmailAddress(substituted)) {
+        throw new LoredeskError(
+          "INVALID_INPUT",
+          "Email webhook URL 'reply_to' parameter must be a valid email address",
+        );
+      }
+    }
+    const starttls = parsed.searchParams.get("starttls");
+    if (starttls !== null && starttls !== "" && starttls !== "0" && starttls !== "1") {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Email webhook URL 'starttls' query parameter must be '0' or '1'",
+      );
+    }
+  }
+}
+
 /**
  * Synchronous URL & literal-IP validation for webhook targets (no DNS lookup).
  * Throws `LoredeskError("INVALID_INPUT", ...)` on invalid or disallowed URLs.
@@ -293,12 +501,16 @@ export function validateWebhookUrlSyntax(
   rawUrl: string,
   allowPrivate = false,
   requireHttps = false,
+  options: WebhookUrlSyntaxOptions = {},
 ): URL {
+  const allowedProtocols =
+    options.allowedProtocols && options.allowedProtocols.length > 0
+      ? options.allowedProtocols
+      : DEFAULT_ALLOWED_PROTOCOLS;
+  const allowCredentials = options.allowCredentials ?? false;
+
   if (typeof rawUrl !== "string" || rawUrl.length === 0 || /\s/.test(rawUrl)) {
-    throw new LoredeskError(
-      "INVALID_INPUT",
-      "Webhook URL must be a valid http(s) URL without whitespace",
-    );
+    throw new LoredeskError("INVALID_INPUT", "Webhook URL must be a valid URL without whitespace");
   }
 
   let parsed: URL;
@@ -308,15 +520,19 @@ export function validateWebhookUrlSyntax(
     throw new LoredeskError("INVALID_INPUT", "Webhook URL is malformed");
   }
 
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new LoredeskError("INVALID_INPUT", "Webhook URL must use http or https protocol");
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    const allowedLabel = allowedProtocols.map((p) => p.replace(/:$/, "")).join(" or ");
+    throw new LoredeskError("INVALID_INPUT", `Webhook URL must use ${allowedLabel} protocol`);
   }
 
   if (requireHttps && !allowPrivate && parsed.protocol !== "https:") {
     throw new LoredeskError("INVALID_INPUT", "Webhook URL must use https protocol");
   }
 
-  if (parsed.username !== "" || parsed.password !== "" || hasAuthorityCredentialsMarker(rawUrl)) {
+  if (
+    !allowCredentials &&
+    (parsed.username !== "" || parsed.password !== "" || hasAuthorityCredentialsMarker(rawUrl))
+  ) {
     throw new LoredeskError("INVALID_INPUT", "Webhook URL must not contain embedded credentials");
   }
 
@@ -358,7 +574,14 @@ export async function assertSafeWebhookUrl(
   const allowPrivate = options.allowPrivate ?? false;
   const requireHttps = options.requireHttps ?? false;
   const lookup = options.lookup ?? defaultWebhookDnsLookup;
-  const parsed = validateWebhookUrlSyntax(rawUrl, allowPrivate, requireHttps);
+  const parsed = validateWebhookUrlSyntax(rawUrl, allowPrivate, requireHttps, {
+    ...(options.allowedProtocols !== undefined
+      ? { allowedProtocols: options.allowedProtocols }
+      : {}),
+    ...(options.allowCredentials !== undefined
+      ? { allowCredentials: options.allowCredentials }
+      : {}),
+  });
   const bareHost = normalizeBareHostname(parsed.hostname);
 
   const ipFamily = isIP(bareHost);

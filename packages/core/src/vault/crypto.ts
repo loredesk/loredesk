@@ -56,12 +56,19 @@ export function maskWebhookUrl(rawUrl: string): string {
   if (trimmed === "") return "••••";
   try {
     const parsed = new URL(trimmed);
+    const origin =
+      parsed.origin && parsed.origin !== "null"
+        ? parsed.origin
+        : `${parsed.protocol}//${parsed.host}`;
+    if (parsed.protocol === "smtp:" || parsed.protocol === "smtps:") {
+      return `${origin}/…/••••`;
+    }
     const segments = parsed.pathname.split("/").filter((s) => s.length > 0);
     const lastSegment = segments[segments.length - 1];
     const candidate =
       lastSegment !== undefined && lastSegment.length > 0 ? lastSegment : parsed.pathname;
     const maskedTail = maskSecret(candidate) ?? "••••";
-    return `${parsed.origin}/…/${maskedTail}`;
+    return `${origin}/…/${maskedTail}`;
   } catch {
     return maskSecret(trimmed) ?? "••••";
   }

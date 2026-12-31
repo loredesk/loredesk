@@ -151,6 +151,12 @@ export function formatWebhookChannelLabel(channel: VaultWebhookChannel): string 
       return "Slack";
     case "discord":
       return "Discord";
+    case "telegram":
+      return "Telegram";
+    case "ntfy":
+      return "ntfy";
+    case "email":
+      return "Email";
     case "generic":
       return "Webhook";
   }

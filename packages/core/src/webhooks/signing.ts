@@ -13,6 +13,8 @@ export const SLACK_TIMESTAMP_HEADER = "X-Slack-Request-Timestamp";
 export const DISCORD_SIGNATURE_HEADER = "X-Signature-Ed25519";
 export const DISCORD_TIMESTAMP_HEADER = "X-Signature-Timestamp";
 
+export const TELEGRAM_SECRET_TOKEN_HEADER = "x-telegram-bot-api-secret-token";
+
 /** Default replay-protection tolerance window for webhook timestamp verification (300s / 5m). */
 export const DEFAULT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS = 300;
 
@@ -42,6 +44,9 @@ const SENSITIVE_QUERY_PARAM_NAMES = new Set([
 
 const DISCORD_WEBHOOK_PATH_RE = /^\/api(?:\/v\d+)?\/webhooks\/([^/]+)\/([^/]+)(?:\/.*)?$/i;
 const DISCORD_WEBHOOK_DETECT_PATH_RE = /^\/api(?:\/v\d+)?\/webhooks\/[^/]+/i;
+const TELEGRAM_BOT_PATH_RE = /(\/bot)([^/]+)(\/.*)?$/i;
+const TELEGRAM_DETECT_PATH_RE = /\/bot[^/]+\/sendMessage\/?$/i;
+const BEARER_AUTH_RE = /^Bearer\s+(\S+)$/i;
 
 export interface VerifyWebhookSignatureOptions {
   /** Allowed clock skew / replay window in seconds (default 300). */
@@ -97,6 +102,21 @@ function isDiscordHost(host: string): boolean {
     host.endsWith(".discord.com") ||
     host.endsWith(".discordapp.com")
   );
+}
+
+function isTelegramHost(host: string): boolean {
+  return host === "api.telegram.org";
+}
+
+function isNtfyHost(host: string): boolean {
+  return host === "ntfy.sh" || host.endsWith(".ntfy.sh");
+}
+
+function safeOriginOf(parsed: URL): string {
+  if (parsed.origin && parsed.origin !== "null") {
+    return parsed.origin;
+  }
+  return `${parsed.protocol}//${parsed.host}`;
 }
 
 /** Generates a URL-safe webhook registration id (`wh_<24 hex chars>`). */
@@ -222,7 +242,39 @@ export function verifyDiscordInteractionSignature(
 }
 
 /**
+ * Constant-time verification of Telegram's `X-Telegram-Bot-Api-Secret-Token` header.
+ * Rejects empty secrets or empty header values.
+ */
+export function verifyTelegramSecretToken(secret: string, headerToken: string): boolean {
+  if (typeof secret !== "string" || typeof headerToken !== "string") return false;
+  if (secret.length === 0 || headerToken.length === 0) return false;
+  const a = Buffer.from(headerToken, "utf8");
+  const b = Buffer.from(secret, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
+ * Constant-time verification of an `Authorization: Bearer <secret>` header.
+ * Rejects empty secrets, missing/wrong schemes, or mismatched tokens.
+ */
+export function verifyBearerSecret(secret: string, authHeader: string): boolean {
+  if (typeof secret !== "string" || typeof authHeader !== "string") return false;
+  if (secret.length === 0) return false;
+  const match = BEARER_AUTH_RE.exec(authHeader.trim());
+  if (!match?.[1]) return false;
+  const token = match[1];
+  const a = Buffer.from(token, "utf8");
+  const b = Buffer.from(secret, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/**
  * Infers the webhook channel from a target URL:
+ * - `"email"` for `smtp:` / `smtps:`
+ * - `"telegram"` for `api.telegram.org` or `/bot<token>/sendMessage`
+ * - `"ntfy"` for `ntfy.sh` / `*.ntfy.sh`
  * - `"slack"` for `hooks.slack.com` / `hooks.slack-gov.com`
  * - `"discord"` for `discord.com` / `discordapp.com` / `*.discord.com` `/api/.../webhooks/`
  * - `"generic"` otherwise
@@ -234,7 +286,14 @@ export function detectWebhookChannel(rawUrl: string): WebhookChannel {
   } catch {
     return "generic";
   }
+  if (parsed.protocol === "smtp:" || parsed.protocol === "smtps:") {
+    return "email";
+  }
   const host = normalizeHost(parsed.hostname);
+  if (isTelegramHost(host) || TELEGRAM_DETECT_PATH_RE.test(parsed.pathname)) {
+    return "telegram";
+  }
+  if (isNtfyHost(host)) return "ntfy";
   if (isSlackHost(host)) return "slack";
   if (isDiscordHost(host) && DISCORD_WEBHOOK_DETECT_PATH_RE.test(parsed.pathname)) {
     return "discord";
@@ -244,7 +303,8 @@ export function detectWebhookChannel(rawUrl: string): WebhookChannel {
 
 /**
  * Redacts embedded credentials, URL fragments, sensitive query parameters, and
- * Slack/Discord webhook secret path segments for safe display in API/CLI output.
+ * channel-specific secret path segments (Slack, Discord, Telegram, ntfy, email SMTP)
+ * for safe display in API/CLI output.
  * Clean generic URLs (e.g. `https://hooks.example.com/events`) are returned unchanged.
  */
 export function redactWebhookUrl(rawUrl: string, channel?: WebhookChannel): string {
@@ -255,8 +315,25 @@ export function redactWebhookUrl(rawUrl: string, channel?: WebhookChannel): stri
     return "[REDACTED]";
   }
 
+  const origin = safeOriginOf(parsed);
+
+  if (channel === "email" || parsed.protocol === "smtp:" || parsed.protocol === "smtps:") {
+    return origin;
+  }
+
   const host = normalizeHost(parsed.hostname);
   let pathname = parsed.pathname;
+
+  if (channel === "telegram" || isTelegramHost(host) || TELEGRAM_BOT_PATH_RE.test(pathname)) {
+    pathname = TELEGRAM_BOT_PATH_RE.test(pathname)
+      ? pathname.replace(TELEGRAM_BOT_PATH_RE, "$1<redacted>$3")
+      : "/<redacted>";
+    return `${origin}${pathname}`;
+  }
+
+  if (channel === "ntfy" || isNtfyHost(host)) {
+    return `${origin}${pathname}`;
+  }
 
   if (channel === "slack" || isSlackHost(host) || pathname.startsWith("/services/")) {
     pathname = pathname.startsWith("/services/") ? "/services/[REDACTED]" : "/[REDACTED]";
@@ -284,7 +361,7 @@ export function redactWebhookUrl(rawUrl: string, channel?: WebhookChannel): stri
     search = anyRedacted ? `?${pairs.join("&")}` : parsed.search;
   }
 
-  return `${parsed.origin}${pathname}${search}`;
+  return `${origin}${pathname}${search}`;
 }
 
 /**
@@ -352,6 +429,23 @@ export function extractWebhookUrlSecrets(rawUrl: string): string[] {
       if (token !== undefined) add(decodeURIComponent(token), 4);
     } catch {
       // Ignore malformed percent-encoding.
+    }
+  }
+
+  const telegramMatch = TELEGRAM_BOT_PATH_RE.exec(parsed.pathname);
+  if (telegramMatch !== null) {
+    hasEmbeddedSecrets = true;
+    const botToken = telegramMatch[2];
+    add(botToken, 4);
+    if (botToken !== undefined) {
+      add(`bot${botToken}`, 4);
+      try {
+        const decoded = decodeURIComponent(botToken);
+        add(decoded, 4);
+        add(`bot${decoded}`, 4);
+      } catch {
+        // Ignore malformed percent-encoding.
+      }
     }
   }
 

@@ -26,7 +26,13 @@ import {
   redactWebhookSecret,
   redactWebhookUrl,
 } from "./signing.js";
-import { assertSafeWebhookUrl, defaultWebhookDnsLookup, type WebhookDnsLookup } from "./ssrf.js";
+import {
+  assertSafeWebhookUrl,
+  defaultWebhookDnsLookup,
+  validateChannelWebhookUrl,
+  type WebhookDnsLookup,
+  webhookUrlCheckOptionsForChannel,
+} from "./ssrf.js";
 
 export { redactWebhookSecret };
 
@@ -108,6 +114,7 @@ export interface WebhookDeleteResult {
 
 export interface WebhookReplyTarget {
   id: string;
+  url: string;
   secret: string;
   channel: WebhookChannel;
   filter_mode: WebhookFilterMode;
@@ -540,11 +547,14 @@ export class WebhookService {
       }
     }
 
-    const { url } = await assertSafeWebhookUrl(input.url, {
-      allowPrivate: this.#allowPrivate,
-      requireHttps: channel === "slack" || channel === "discord",
-      lookup: this.#lookup,
-    });
+    const { url } = await assertSafeWebhookUrl(
+      input.url,
+      webhookUrlCheckOptionsForChannel(channel, {
+        allowPrivate: this.#allowPrivate,
+        lookup: this.#lookup,
+      }),
+    );
+    validateChannelWebhookUrl(channel, url, input.url);
     const normalizedUrl = url.href;
     const secret = input.secret ?? generateWebhookSecret(this.#random);
     const id = generateWebhookId(this.#random);
@@ -648,6 +658,7 @@ export class WebhookService {
     const hasChannelCols = await this.#hasChannelColumns(this.#storage);
     const row = await this.#storage.get<{
       id: string;
+      url: string;
       secret: string;
       channel: string;
       filter_mode: string;
@@ -655,10 +666,10 @@ export class WebhookService {
       disabled: number;
     }>(
       hasChannelCols
-        ? `SELECT id, secret, channel, filter_mode, created_by, disabled
+        ? `SELECT id, url, secret, channel, filter_mode, created_by, disabled
            FROM webhooks
            WHERE id = ?`
-        : `SELECT id, secret, 'generic' AS channel, 'all' AS filter_mode, created_by, disabled
+        : `SELECT id, url, secret, 'generic' AS channel, 'all' AS filter_mode, created_by, disabled
            FROM webhooks
            WHERE id = ?`,
       [id],
@@ -666,12 +677,66 @@ export class WebhookService {
     if (!row) return null;
     return {
       id: row.id,
+      url: row.url,
       secret: row.secret,
       channel: parseStoredChannel(row.channel),
       filter_mode: parseStoredFilterMode(row.filter_mode),
       created_by: row.created_by,
       disabled: row.disabled === 1,
     };
+  }
+
+  /**
+   * Records a correlation link between an outbound notification external ID
+   * (e.g. Telegram message_id, ntfy message id, or email Message-ID) and a task ID.
+   */
+  async recordReplyLink(webhookId: string, taskId: string, externalId: string): Promise<void> {
+    const cleanExternal = externalId.trim();
+    if (cleanExternal === "" || taskId.trim() === "") return;
+    const id = `wrl_${Buffer.from(this.#random(12)).toString("hex")}`;
+    const now = this.#clock.now();
+    await this.#storage.run(
+      `INSERT INTO webhook_reply_links (id, webhook_id, task_id, external_id, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (webhook_id, external_id)
+       DO UPDATE SET task_id = excluded.task_id, created_at = excluded.created_at`,
+      [id, webhookId, taskId, cleanExternal, now],
+    );
+  }
+
+  /** Looks up the correlated Loredesk task ID for a given webhook and external message ID. */
+  async lookupReplyLink(webhookId: string, externalId: string): Promise<string | null> {
+    const cleanExternal = externalId.trim();
+    if (cleanExternal === "") return null;
+    const row = await this.#storage.get<{ task_id: string }>(
+      "SELECT task_id FROM webhook_reply_links WHERE webhook_id = ? AND external_id = ?",
+      [webhookId, cleanExternal],
+    );
+    return row?.task_id ?? null;
+  }
+
+  /** Checks whether an inbound reply key has already been processed for a webhook. */
+  async hasReplyDedup(webhookId: string, replyKey: string): Promise<{ task_id: string } | null> {
+    const cleanKey = replyKey.trim();
+    if (cleanKey === "") return null;
+    const row = await this.#storage.get<{ task_id: string }>(
+      "SELECT task_id FROM webhook_reply_dedup WHERE webhook_id = ? AND reply_key = ?",
+      [webhookId, cleanKey],
+    );
+    return row ?? null;
+  }
+
+  /** Records a processed inbound reply key for idempotency / deduplication. */
+  async recordReplyDedup(webhookId: string, replyKey: string, taskId: string): Promise<void> {
+    const cleanKey = replyKey.trim();
+    if (cleanKey === "" || taskId.trim() === "") return;
+    const now = this.#clock.now();
+    await this.#storage.run(
+      `INSERT INTO webhook_reply_dedup (webhook_id, reply_key, task_id, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (webhook_id, reply_key) DO NOTHING`,
+      [webhookId, cleanKey, taskId, now],
+    );
   }
 
   /** Looks up webhook delivery target for `POST /api/v1/webhooks/:id/test` (humans only). */
@@ -1066,7 +1131,7 @@ export class WebhookService {
           const shouldLoadTaskContext =
             eventRow.concept_id !== null &&
             eventRow.kind.startsWith("task.") &&
-            (channel === "slack" || channel === "discord" || filterMode === "blocking_human");
+            (channel !== "generic" || filterMode === "blocking_human");
           const taskContext = shouldLoadTaskContext
             ? await loadTaskContextForDelivery(tx, eventRow.concept_id as string, creatorAcl)
             : null;

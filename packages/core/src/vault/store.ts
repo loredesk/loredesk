@@ -6,6 +6,11 @@ import { type Clock, systemClock } from "../clock.js";
 import { LoredeskError } from "../errors.js";
 import { DEFAULT_EMBEDDING_BASE_URL, DEFAULT_EMBEDDING_MODEL } from "../search/embeddings.js";
 import { detectWebhookChannel } from "../webhooks/signing.js";
+import {
+  validateChannelWebhookUrl,
+  validateWebhookUrlSyntax,
+  webhookUrlCheckOptionsForChannel,
+} from "../webhooks/ssrf.js";
 import { decryptVaultPayload, encryptVaultPayload, maskSecret, maskWebhookUrl } from "./crypto.js";
 import {
   atomicWriteOwnerOnlyFile,
@@ -81,6 +86,9 @@ const EMBEDDINGS_ENV_VARS = [
 const WEBHOOK_ENV_VARS = [
   "LOREDESK_NOTIFY_SLACK_URL",
   "LOREDESK_NOTIFY_DISCORD_URL",
+  "LOREDESK_NOTIFY_TELEGRAM_URL",
+  "LOREDESK_NOTIFY_NTFY_URL",
+  "LOREDESK_NOTIFY_EMAIL_URL",
   "LOREDESK_NOTIFY_WEBHOOK_URL",
   "LOREDESK_NOTIFY_SECRET",
 ] as const;
@@ -778,9 +786,23 @@ export class LocalVaultStore {
       throw new LoredeskError("INVALID_INPUT", "Webhook URL is required");
     }
 
-    validateVaultEndpointUrlSyntax(rawUrl, "Webhook URL");
     const channel: VaultWebhookChannel =
       input.channel ?? existingItem?.channel ?? detectWebhookChannel(rawUrl);
+
+    if (channel === "email" || channel === "ntfy" || channel === "telegram") {
+      const checkOpts = webhookUrlCheckOptionsForChannel(channel, { allowPrivate: true });
+      const parsed = validateWebhookUrlSyntax(rawUrl, true, false, {
+        ...(checkOpts.allowedProtocols !== undefined
+          ? { allowedProtocols: checkOpts.allowedProtocols }
+          : {}),
+        ...(checkOpts.allowCredentials !== undefined
+          ? { allowCredentials: checkOpts.allowCredentials }
+          : {}),
+      });
+      validateChannelWebhookUrl(channel, parsed, rawUrl);
+    } else {
+      validateVaultEndpointUrlSyntax(rawUrl, "Webhook URL");
+    }
 
     const id =
       existingItem?.id ??

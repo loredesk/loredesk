@@ -12,8 +12,17 @@ export {
   type WebhookTickResult,
 } from "./dispatcher.js";
 export {
+  type SmtpEmailRequest,
+  type SmtpEmailResponse,
+  type SmtpTlsOptions,
+  type SmtpTransport,
+  sendPinnedSmtpEmail,
+} from "./smtp-transport.js";
+export {
   createPinnedWebhookLookup,
   createPinnedWebhookTransport,
+  MAX_WEBHOOK_RESPONSE_BODY_BYTES,
+  markWebhookErrorAfterConnect,
   type PinnedWebhookTransportOptions,
   sendPinnedWebhookRequest,
   type WebhookTransport,

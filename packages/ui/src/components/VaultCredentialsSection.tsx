@@ -65,7 +65,13 @@ function formatEnvVarsList(vars: readonly string[]): string {
 
 function detectChannelFromUrl(url: string): VaultWebhookChannel | null {
   try {
-    const host = new URL(url.trim()).hostname.toLowerCase();
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === "smtp:" || parsed.protocol === "smtps:") return "email";
+    const host = parsed.hostname.toLowerCase();
+    if (host === "api.telegram.org" || /\/bot[^/]+\/sendMessage\/?$/i.test(parsed.pathname)) {
+      return "telegram";
+    }
+    if (host === "ntfy.sh" || host.endsWith(".ntfy.sh")) return "ntfy";
     if (host === "hooks.slack.com" || host.endsWith(".slack.com")) return "slack";
     if (
       host === "discord.com" ||
@@ -78,6 +84,23 @@ function detectChannelFromUrl(url: string): VaultWebhookChannel | null {
     return "generic";
   } catch {
     return null;
+  }
+}
+
+function webhookUrlPlaceholder(channel: VaultWebhookChannel): string {
+  switch (channel) {
+    case "slack":
+      return "https://hooks.slack.com/services/...";
+    case "discord":
+      return "https://discord.com/api/webhooks/...";
+    case "telegram":
+      return "https://api.telegram.org/bot<token>/sendMessage?chat_id=<chat_id>";
+    case "ntfy":
+      return "https://ntfy.sh/my-loredesk-topic";
+    case "email":
+      return "smtps://user:pass@smtp.example.com:465?from=bot@example.com&to=you@example.com";
+    case "generic":
+      return "https://hooks.example.com/loredesk";
   }
 }
 
@@ -613,6 +636,9 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
             >
               <option value="slack">Slack</option>
               <option value="discord">Discord</option>
+              <option value="telegram">Telegram</option>
+              <option value="ntfy">ntfy</option>
+              <option value="email">Email (SMTP)</option>
               <option value="generic">Generic JSON</option>
             </select>
           </div>
@@ -646,7 +672,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                   ? editingItem.masked_hint
                     ? `Leave blank to keep ${editingItem.masked_hint}`
                     : "Leave blank to keep saved URL"
-                  : "https://hooks.slack.com/services/..."
+                  : webhookUrlPlaceholder(webhookChannel)
               }
               autocomplete="off"
               spellcheck={false}

@@ -7,7 +7,14 @@ export type WebhookKind = (typeof WEBHOOK_KINDS)[number];
 export const WebhookKindSchema = z.enum(WEBHOOK_KINDS);
 
 /** Supported outbound webhook payload formats. */
-export const WEBHOOK_CHANNELS = ["generic", "slack", "discord"] as const;
+export const WEBHOOK_CHANNELS = [
+  "generic",
+  "slack",
+  "discord",
+  "telegram",
+  "ntfy",
+  "email",
+] as const;
 export type WebhookChannel = (typeof WEBHOOK_CHANNELS)[number];
 export const WebhookChannelSchema = z.enum(WEBHOOK_CHANNELS);
 
@@ -27,7 +34,13 @@ export const WEBHOOK_SECRET_MAX_LENGTH = 512;
 /** POST /api/v1/webhooks request body. */
 export const WebhookCreateInputSchema = z
   .object({
-    url: z.string().min(1).max(2048).describe("Target http(s) URL for webhook POST deliveries"),
+    url: z
+      .string()
+      .min(1)
+      .max(2048)
+      .describe(
+        "Target http(s) URL for webhook POST deliveries (or smtp(s):// URL for email channel)",
+      ),
     kinds: z
       .array(WebhookKindSchema)
       .min(1)
@@ -45,7 +58,7 @@ export const WebhookCreateInputSchema = z
         "HMAC-SHA256 signing secret or Discord Ed25519 public key (16-512 characters; generated with crypto random bytes if omitted)",
       ),
     channel: WebhookChannelSchema.optional().describe(
-      "Payload format: 'generic' (default), 'slack', or 'discord'",
+      "Payload format: 'generic' (default), 'slack', 'discord', 'telegram', 'ntfy', or 'email'",
     ),
     filter_mode: WebhookFilterModeSchema.optional().describe(
       "Event filter mode: 'all' (default) or 'blocking_human' (only blocking tasks assigned to human:* actors)",
@@ -139,6 +152,7 @@ export const WebhookReplyOutputSchema = z.object({
   state: z.string(),
   actor: z.string(),
   unblocked_parent: z.string().optional(),
+  deduplicated: z.boolean().optional(),
 });
 
 /** JSON body POSTed to webhook receivers. */

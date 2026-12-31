@@ -98,6 +98,9 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
 
     expect(formatWebhookChannelLabel("slack")).toBe("Slack");
     expect(formatWebhookChannelLabel("discord")).toBe("Discord");
+    expect(formatWebhookChannelLabel("telegram")).toBe("Telegram");
+    expect(formatWebhookChannelLabel("ntfy")).toBe("ntfy");
+    expect(formatWebhookChannelLabel("email")).toBe("Email");
     expect(formatWebhookChannelLabel("generic")).toBe("Webhook");
   });
 
@@ -413,6 +416,9 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
     // Webhook event checkboxes inside drawer
     expect(src).toContain('type="checkbox"');
     expect(src).toContain("WEBHOOK_EVENT_CHOICES");
+    expect(src).toContain('<option value="telegram">Telegram</option>');
+    expect(src).toContain('<option value="ntfy">ntfy</option>');
+    expect(src).toContain('<option value="email">Email (SMTP)</option>');
   });
 
   it("never uses window.confirm() or modal-backdrop in vault/sleep UI components", () => {
