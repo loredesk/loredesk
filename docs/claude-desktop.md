@@ -6,9 +6,13 @@ Loredesk can be packaged as a `.mcpb` (MCP Bundle) file for Claude Desktop. The 
 
 ## Getting the bundle
 
+### From GitHub Releases
+
+For releases since `v0.8.3`, download `loredesk-<version>.mcpb` directly from the GitHub Releases page.
+
 ### From GitHub Actions
 
-The **MCPB bundle** workflow (`.github/workflows/mcpb.yml`) builds the bundle on pull requests, pushes to `main`, `v*` tags, and manual runs, and uploads it as the workflow artifact named `loredesk-mcpb`. It is **not** attached to GitHub Releases or published to any registry.
+The **MCPB bundle** workflow (`.github/workflows/mcpb.yml`) builds the bundle on pull requests, pushes to `main`, `v*` tags, published releases, and manual runs. It uploads the workflow artifact named `loredesk-mcpb`, and on published releases it attaches `loredesk-<version>.mcpb` to the GitHub Release; it is not published to any registry.
 
 ### Building from the repository
 

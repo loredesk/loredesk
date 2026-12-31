@@ -17,13 +17,21 @@ import { conceptsAt, readAuthorOfRevision, resolveAsOf } from "../concepts/asof.
 import {
   type ConceptRow,
   conceptFromState,
+  DEFAULT_CONCEPT_SALIENCE,
+  DEFAULT_LINK_WEIGHT,
   loadSectionDescriptions,
   loadState,
 } from "../concepts/change-service.js";
 import { currentTaskFields } from "../concepts/structured.js";
 import type { Concept } from "../concepts/types.js";
-import { conceptToDocument, serializeConceptFile } from "../frontmatter.js";
+import {
+  type ConceptExportMetadata,
+  conceptToDocument,
+  type ExportLinkMetadata,
+  serializeConceptFile,
+} from "../frontmatter.js";
 import { formatChangeId, parseChangeId } from "../ids.js";
+import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import { summarizeEvent } from "../tasks/inbox-service.js";
 import {
@@ -283,6 +291,7 @@ export async function renderBundle(
   let asOfChangeId: number | undefined;
   const concepts: Concept[] = [];
   const hiddenDraftIds = new Set<string>();
+  const aclHiddenIds = new Set<string>();
   let currentVisibility: AclVisibility | undefined;
 
   if (options.asOf !== undefined) {
@@ -359,6 +368,7 @@ export async function renderBundle(
       }
       const state = await loadState(storage, row);
       if (acl && !canReadConceptState(acl, row.id, state)) {
+        aclHiddenIds.add(row.id);
         continue;
       }
       const author = await readAuthorOfRevision(storage, row.id, row.version, row.author);
@@ -376,11 +386,91 @@ export async function renderBundle(
     }
   }
 
+  const exportedIds = new Set<string>(concepts.map((c) => c.id));
+  const salienceById = new Map<string, number>();
+  const linkMetaBySrc = new Map<string, ExportLinkMetadata[]>();
+
+  // Operational salience and live link metadata are not historically versioned, so only
+  // current-state (non-asOf) exports include `loredesk.salience` and `loredesk.links`.
+  if (options.asOf === undefined && concepts.length > 0) {
+    const statRows = await storage.all<{ concept_id: string; salience: number }>(
+      "SELECT concept_id, salience FROM concept_stats WHERE salience <> ?",
+      [DEFAULT_CONCEPT_SALIENCE],
+    );
+    for (const row of statRows) {
+      if (exportedIds.has(row.concept_id) && row.salience !== DEFAULT_CONCEPT_SALIENCE) {
+        salienceById.set(row.concept_id, row.salience);
+      }
+    }
+
+    const ordCol = linksOrderColumn(storage.dialect);
+    const linkRows = await storage.all<{
+      src: string;
+      dst: string;
+      weight: number;
+      kind: string | null;
+    }>(
+      `SELECT src, dst, weight, kind
+       FROM links
+       WHERE weight <> ? OR kind IS NOT NULL
+       ORDER BY src ASC, ${ordCol} ASC`,
+      [DEFAULT_LINK_WEIGHT],
+    );
+
+    const groupedBySrc = new Map<string, Map<string, { weight: number; kind: string | null }>>();
+    for (const row of linkRows) {
+      if (!exportedIds.has(row.src)) continue;
+      if (hiddenDraftIds.has(row.dst)) continue;
+      if (aclHiddenIds.has(row.dst)) continue;
+      if (currentVisibility && !currentVisibility.canReadId(row.dst)) continue;
+
+      const kind = row.kind !== null && row.kind.trim() !== "" ? row.kind : null;
+      if (row.weight === DEFAULT_LINK_WEIGHT && kind === null) continue;
+
+      let byDst = groupedBySrc.get(row.src);
+      if (!byDst) {
+        byDst = new Map();
+        groupedBySrc.set(row.src, byDst);
+      }
+      const prev = byDst.get(row.dst);
+      if (!prev) {
+        byDst.set(row.dst, { weight: row.weight, kind });
+      } else {
+        if (row.weight > prev.weight) prev.weight = row.weight;
+        if (prev.kind === null && kind !== null) prev.kind = kind;
+      }
+    }
+
+    for (const [src, byDst] of groupedBySrc) {
+      const entries: ExportLinkMetadata[] = [];
+      const sortedDsts = [...byDst.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      for (const dst of sortedDsts) {
+        const meta = byDst.get(dst);
+        if (!meta) continue;
+        const item: ExportLinkMetadata = { to: dst };
+        if (meta.weight !== DEFAULT_LINK_WEIGHT) item.weight = meta.weight;
+        if (meta.kind !== null) item.kind = meta.kind;
+        entries.push(item);
+      }
+      if (entries.length > 0) {
+        linkMetaBySrc.set(src, entries);
+      }
+    }
+  }
+
   const files = new Map<string, string>();
-  const exportedIds = new Set<string>();
   for (const concept of concepts) {
-    exportedIds.add(concept.id);
-    files.set(`${concept.id}.md`, serializeConceptFile(conceptToDocument(concept)));
+    let metadata: ConceptExportMetadata | undefined;
+    if (options.asOf === undefined) {
+      const salience = salienceById.get(concept.id);
+      const links = linkMetaBySrc.get(concept.id);
+      if (salience !== undefined || links !== undefined) {
+        metadata = {};
+        if (salience !== undefined) metadata.salience = salience;
+        if (links !== undefined) metadata.links = links;
+      }
+    }
+    files.set(`${concept.id}.md`, serializeConceptFile(conceptToDocument(concept, metadata)));
   }
 
   const events = await loadEvents(storage, asOfChangeId, hiddenDraftIds, acl, currentVisibility);

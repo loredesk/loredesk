@@ -192,15 +192,67 @@ export function projectToFrontmatter(project: ProjectState): Record<string, unkn
   return out;
 }
 
+/** Outgoing link metadata entry serialized in `loredesk.links`. */
+export interface ExportLinkMetadata {
+  to: string;
+  weight?: number;
+  kind?: string;
+}
+
+/** Optional operational metadata injected into `loredesk:` during current-state OKF export. */
+export interface ConceptExportMetadata {
+  salience?: number;
+  links?: readonly ExportLinkMetadata[];
+}
+
+const DEFAULT_EXPORT_SALIENCE = 0.5;
+const DEFAULT_EXPORT_LINK_WEIGHT = 0.5;
+
 /** Converts a Concept into an OKF v0.2 ConceptDocument ready for serializeConceptFile. */
-export function conceptToDocument(concept: Concept): ConceptDocument & { type: string } {
+export function conceptToDocument(
+  concept: Concept,
+  metadata?: ConceptExportMetadata,
+): ConceptDocument & { type: string } {
   const loredesk: Record<string, unknown> = {};
   if (concept.author !== undefined) loredesk.author = concept.author;
   loredesk.status = concept.status;
   loredesk.version = concept.version;
+  if (metadata !== undefined) {
+    if (
+      metadata.salience !== undefined &&
+      Number.isFinite(metadata.salience) &&
+      metadata.salience !== DEFAULT_EXPORT_SALIENCE
+    ) {
+      loredesk.salience = metadata.salience === 0 ? 0 : metadata.salience;
+    }
+    if (metadata.links !== undefined && metadata.links.length > 0) {
+      const entries: Record<string, unknown>[] = [];
+      const sorted = [...metadata.links].sort((a, b) => (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+      for (const link of sorted) {
+        const hasNonDefaultWeight =
+          link.weight !== undefined &&
+          Number.isFinite(link.weight) &&
+          link.weight !== DEFAULT_EXPORT_LINK_WEIGHT;
+        const hasKind = typeof link.kind === "string" && link.kind.trim() !== "";
+        if (!hasNonDefaultWeight && !hasKind) continue;
+        const entry: Record<string, unknown> = { to: link.to };
+        if (hasNonDefaultWeight && link.weight !== undefined) {
+          entry.weight = link.weight === 0 ? 0 : link.weight;
+        }
+        if (hasKind && link.kind !== undefined) {
+          entry.kind = link.kind;
+        }
+        entries.push(entry);
+      }
+      if (entries.length > 0) {
+        loredesk.links = entries;
+      }
+    }
+  }
   const extra: Record<string, unknown> = { ...concept.extra };
   if (isPlainObject(extra.loredesk)) {
     for (const [key, value] of Object.entries(extra.loredesk)) {
+      if (key === "salience" || key === "links") continue;
       if (!Object.hasOwn(loredesk, key) && value !== undefined) {
         loredesk[key] = value;
       }

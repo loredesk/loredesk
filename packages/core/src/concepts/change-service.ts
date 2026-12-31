@@ -187,7 +187,7 @@ export interface ChangeScope {
 
 const TAG_NAME = /^[a-z0-9][a-z0-9._-]*$/;
 export const DEFAULT_LINK_WEIGHT = 0.5;
-const DEFAULT_CONCEPT_SALIENCE = 0.5;
+export const DEFAULT_CONCEPT_SALIENCE = 0.5;
 export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
 const READ_STATS_BATCH_SIZE = 200;
 
