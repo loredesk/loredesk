@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAclView } from "../acl/index.js";
 import { createFakeClock } from "../clock.js";
-import { contentAuthorOf } from "../concepts/change-service.js";
+import { contentAuthorOf, DEFAULT_READ_STATS_FLUSH_MS } from "../concepts/change-service.js";
 import { createDesk, type Desk } from "../desk.js";
 import type { LoredeskError } from "../errors.js";
 import { renderBundle } from "../okf/export.js";
@@ -968,6 +968,33 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
       actor: "agent:night",
     });
 
+    // reads_since_sleep is reset to 0 immediately after commit (before post-commit reads),
+    // and stays 0 even after flushing buffered pre-commit reads (preRead) while preserving total reads.
+    const statsBeforeFlush = await storage.all<{
+      concept_id: string;
+      reads: number;
+      reads_since_sleep: number;
+    }>("SELECT concept_id, reads, reads_since_sleep FROM concept_stats ORDER BY concept_id");
+    expect(
+      statsBeforeFlush.filter((r) => r.reads_since_sleep !== 0),
+      `expected all reads_since_sleep == 0 immediately after commit, got: ${JSON.stringify(statsBeforeFlush)}`,
+    ).toEqual([]);
+
+    await desk.flushReadStats();
+    const statsAfterPreReadFlush = await storage.all<{
+      concept_id: string;
+      reads: number;
+      reads_since_sleep: number;
+    }>("SELECT concept_id, reads, reads_since_sleep FROM concept_stats ORDER BY concept_id");
+    expect(
+      statsAfterPreReadFlush.filter((r) => r.reads_since_sleep !== 0),
+      `expected all reads_since_sleep == 0 after flushing pre-commit reads, got: ${JSON.stringify(statsAfterPreReadFlush)}`,
+    ).toEqual([]);
+    expect(statsAfterPreReadFlush.find((r) => r.concept_id === "company/terms")).toMatchObject({
+      reads: 5,
+      reads_since_sleep: 0,
+    });
+
     // Verify all 7 ops took effect
     const post = await desk.changes.read({
       ids: [
@@ -1037,12 +1064,28 @@ describe("sleep_apply, sleep_end, protection rules, and atomic revert", () => {
       "Core company policies and guides",
     );
 
-    // reads_since_sleep reset to 0 for all concepts (Note: flush first or read before post-read;
-    // flushReadStats on preRead wasn't run during commit, verify via raw check before read or check directly)
-    const statsRows = await storage.all<{ concept_id: string; reads_since_sleep: number }>(
-      "SELECT concept_id, reads_since_sleep FROM concept_stats",
+    // Post-commit reads above legitimately count as new reads_since_sleep once flushed.
+    await desk.flushReadStats();
+    const statsAfterPostRead = await storage.all<{
+      concept_id: string;
+      reads: number;
+      reads_since_sleep: number;
+    }>("SELECT concept_id, reads, reads_since_sleep FROM concept_stats ORDER BY concept_id");
+    const postReadIds = new Set(post.concepts.map((c) => c.id));
+    expect(
+      statsAfterPostRead.filter((r) => postReadIds.has(r.concept_id)),
+      `expected post-commit reads to increment reads_since_sleep to 1, got: ${JSON.stringify(statsAfterPostRead)}`,
+    ).toEqual(
+      expect.arrayContaining(
+        [...postReadIds].map((id) =>
+          expect.objectContaining({ concept_id: id, reads_since_sleep: 1 }),
+        ),
+      ),
     );
-    expect(statsRows.every((r) => r.reads_since_sleep === 0)).toBe(true);
+    expect(
+      statsAfterPostRead.filter((r) => !postReadIds.has(r.concept_id) && r.reads_since_sleep !== 0),
+      `expected unread concepts to stay at reads_since_sleep == 0, got: ${JSON.stringify(statsAfterPostRead)}`,
+    ).toEqual([]);
 
     // Dream journal written as draft with summary + applied ops + why
     const journal = byId.get("sleep/2026-12-16");
@@ -3843,5 +3886,419 @@ describe("sleep propose op (SleepProposeOp)", () => {
       commit: false,
       summary: "Done ACL test",
     });
+  });
+});
+
+describe("sleep_end read-stats reset race safety", () => {
+  const desks: Desk[] = [];
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    while (desks.length > 0) {
+      await desks.pop()?.close();
+    }
+  });
+
+  async function openSleepStatsDesk(startIso = "2026-12-16T09:00:00.000Z") {
+    const clock = createFakeClock(startIso);
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({ storage, clock });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:night", "sleeper");
+    await desk.changes.write("agent:writer", {
+      id: "kb/alpha",
+      type: "Note",
+      title: "Alpha",
+      body: "Alpha body.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/beta",
+      type: "Note",
+      title: "Beta",
+      body: "Beta body.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/gamma",
+      type: "Note",
+      title: "Gamma",
+      body: "Gamma body.",
+    });
+    return { desk, storage, clock };
+  }
+
+  async function loadStats(storage: Storage) {
+    return storage.all<{
+      concept_id: string;
+      reads: number;
+      reads_since_sleep: number;
+      last_read_at: string | null;
+    }>(
+      "SELECT concept_id, reads, reads_since_sleep, last_read_at FROM concept_stats ORDER BY concept_id",
+    );
+  }
+
+  it("resets buffered pre-commit reads_since_sleep across timer flush while preserving reads and last_read_at (including directly constructed SleepService)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { desk, storage, clock } = await openSleepStatsDesk("2026-12-16T09:00:00.000Z");
+
+    // Cycle 1: standard desk.sleep with buffered reads whose timer fires AFTER commit.
+    const s1 = await desk.sleep.begin("agent:night");
+    clock.set("2026-12-16T09:05:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha", "kb/beta"] });
+    await desk.changes.read({ ids: ["kb/alpha"] });
+
+    await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: true,
+      summary: "Cycle 1 commit",
+    });
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_READ_STATS_FLUSH_MS);
+    await desk.flushReadStats();
+
+    const after1 = await loadStats(storage);
+    expect(
+      after1.filter((r) => r.reads_since_sleep !== 0),
+      `expected reads_since_sleep == 0 after timer flush on cycle 1, got: ${JSON.stringify(after1)}`,
+    ).toEqual([]);
+    expect(after1.find((r) => r.concept_id === "kb/alpha")).toEqual({
+      concept_id: "kb/alpha",
+      reads: 2,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:05:00.000Z",
+    });
+    expect(after1.find((r) => r.concept_id === "kb/beta")).toEqual({
+      concept_id: "kb/beta",
+      reads: 1,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:05:00.000Z",
+    });
+
+    // Cycle 2: directly constructed SleepService passing `changes` without `flushReadStats`.
+    await desk.changes.write("agent:writer", {
+      id: "kb/alpha",
+      expected_version: 1,
+      type: "Note",
+      title: "Alpha v2",
+      body: "Updated alpha.",
+    });
+    const directWithChanges = new SleepService({ storage, clock, changes: desk.changes });
+    const s2 = await directWithChanges.begin("agent:night");
+    clock.set("2026-12-16T09:10:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha"] });
+    await directWithChanges.end("agent:night", {
+      sleep_id: s2.sleep_id,
+      commit: true,
+      summary: "Cycle 2 direct with changes",
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_READ_STATS_FLUSH_MS);
+    await desk.flushReadStats();
+
+    const after2 = await loadStats(storage);
+    expect(
+      after2.filter((r) => r.reads_since_sleep !== 0),
+      `expected reads_since_sleep == 0 after direct SleepService(changes) commit, got: ${JSON.stringify(after2)}`,
+    ).toEqual([]);
+    expect(after2.find((r) => r.concept_id === "kb/alpha")).toEqual({
+      concept_id: "kb/alpha",
+      reads: 3,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:10:00.000Z",
+    });
+
+    // Cycle 3: directly constructed SleepService sharing only `storage` (no `changes` or `flushReadStats`).
+    await desk.changes.write("agent:writer", {
+      id: "kb/beta",
+      expected_version: 1,
+      type: "Note",
+      title: "Beta v2",
+      body: "Updated beta.",
+    });
+    const directStorageOnly = new SleepService({ storage, clock });
+    const s3 = await directStorageOnly.begin("agent:night");
+    clock.set("2026-12-16T09:15:00.000Z");
+    await desk.changes.read({ ids: ["kb/beta"] });
+    await directStorageOnly.end("agent:night", {
+      sleep_id: s3.sleep_id,
+      commit: true,
+      summary: "Cycle 3 direct storage-only",
+    });
+    await vi.advanceTimersByTimeAsync(DEFAULT_READ_STATS_FLUSH_MS);
+    await desk.flushReadStats();
+
+    const after3 = await loadStats(storage);
+    expect(
+      after3.filter((r) => r.reads_since_sleep !== 0),
+      `expected reads_since_sleep == 0 after direct SleepService(storage) commit, got: ${JSON.stringify(after3)}`,
+    ).toEqual([]);
+    expect(after3.find((r) => r.concept_id === "kb/beta")).toEqual({
+      concept_id: "kb/beta",
+      reads: 2,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:15:00.000Z",
+    });
+  });
+
+  it("synchronizes with an in-flight read-stats flush so neither in-flight nor concurrently buffered pre-commit reads revive reads_since_sleep", async () => {
+    const clock = createFakeClock("2026-12-16T09:00:00.000Z");
+    const rawStorage = await openDatabase({ path: ":memory:", clock });
+
+    let pauseNextReadStatsFlush = false;
+    let notifyFlushEntered!: () => void;
+    const flushEntered = new Promise<void>((resolve) => {
+      notifyFlushEntered = resolve;
+    });
+    let releaseFlush!: () => void;
+    const flushGate = new Promise<void>((resolve) => {
+      releaseFlush = resolve;
+    });
+
+    const wrappedStorage: Storage = {
+      dialect: rawStorage.dialect,
+      run: (sql, params) => rawStorage.run(sql, params),
+      all: (sql, params) => rawStorage.all(sql, params),
+      get: (sql, params) => rawStorage.get(sql, params),
+      exec: (sql) => rawStorage.exec(sql),
+      transaction: async (fn) => {
+        // Pause after flushReadStats() has drained #pendingReads and set #flushInFlight,
+        // before acquiring SQLite's single-connection queue so concurrent reads stay non-blocking.
+        if (pauseNextReadStatsFlush) {
+          pauseNextReadStatsFlush = false;
+          notifyFlushEntered();
+          await flushGate;
+        }
+        return rawStorage.transaction(fn);
+      },
+      close: () => rawStorage.close(),
+    };
+
+    const desk = createDesk({ storage: wrappedStorage, clock });
+    desks.push(desk);
+    await desk.actors.grantRole("agent:night", "sleeper");
+    await desk.changes.write("agent:writer", {
+      id: "kb/alpha",
+      type: "Note",
+      title: "Alpha",
+      body: "Alpha body.",
+    });
+    await desk.changes.write("agent:writer", {
+      id: "kb/beta",
+      type: "Note",
+      title: "Beta",
+      body: "Beta body.",
+    });
+
+    const sleep = await desk.sleep.begin("agent:night");
+
+    // 1. Buffer a read on kb/alpha and start flushing it, pausing inside the DB transaction.
+    clock.set("2026-12-16T09:05:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha"] });
+    pauseNextReadStatsFlush = true;
+    const flushPromise = desk.changes.flushReadStats();
+    await flushEntered;
+
+    // 2. While flushPromise is in-flight, start sleep.end(commit: true) and buffer another read on kb/beta.
+    const endPromise = desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Commit overlapping in-flight flush",
+    });
+    clock.set("2026-12-16T09:06:00.000Z");
+    await desk.changes.read({ ids: ["kb/beta"] });
+
+    // 3. Release the in-flight flush and wait for both to finish, then flush any remaining buffered stats.
+    releaseFlush();
+    const [, ended] = await Promise.all([flushPromise, endPromise]);
+    expect(ended.state).toBe("committed");
+    await desk.flushReadStats();
+
+    const stats = await loadStats(wrappedStorage);
+    expect(
+      stats.filter((r) => r.reads_since_sleep !== 0),
+      `expected reads_since_sleep == 0 after in-flight flush + sleep commit, got: ${JSON.stringify(stats)}`,
+    ).toEqual([]);
+    expect(stats.find((r) => r.concept_id === "kb/alpha")).toEqual({
+      concept_id: "kb/alpha",
+      reads: 1,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:05:00.000Z",
+    });
+    expect(stats.find((r) => r.concept_id === "kb/beta")).toEqual({
+      concept_id: "kb/beta",
+      reads: 1,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:06:00.000Z",
+    });
+  });
+
+  it("counts post-commit reads as new reads_since_sleep even when buffered alongside pre-commit reads", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const { desk, storage, clock } = await openSleepStatsDesk("2026-12-16T09:00:00.000Z");
+
+    const sleep = await desk.sleep.begin("agent:night");
+
+    // Pre-commit reads (left buffered, not flushed).
+    clock.set("2026-12-16T09:05:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha", "kb/beta"] });
+
+    await desk.sleep.end("agent:night", {
+      sleep_id: sleep.sleep_id,
+      commit: true,
+      summary: "Commit before post-commit reads",
+    });
+
+    // Post-commit reads happen BEFORE the pre-commit buffer timer fires.
+    clock.set("2026-12-16T09:20:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha", "kb/gamma"] });
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_READ_STATS_FLUSH_MS);
+    await desk.flushReadStats();
+
+    const stats = await loadStats(storage);
+    expect(
+      stats.find((r) => r.concept_id === "kb/alpha"),
+      `unexpected kb/alpha stats: ${JSON.stringify(stats)}`,
+    ).toEqual({
+      concept_id: "kb/alpha",
+      reads: 2,
+      reads_since_sleep: 1,
+      last_read_at: "2026-12-16T09:20:00.000Z",
+    });
+    expect(
+      stats.find((r) => r.concept_id === "kb/beta"),
+      `unexpected kb/beta stats: ${JSON.stringify(stats)}`,
+    ).toEqual({
+      concept_id: "kb/beta",
+      reads: 1,
+      reads_since_sleep: 0,
+      last_read_at: "2026-12-16T09:05:00.000Z",
+    });
+    expect(
+      stats.find((r) => r.concept_id === "kb/gamma"),
+      `unexpected kb/gamma stats: ${JSON.stringify(stats)}`,
+    ).toEqual({
+      concept_id: "kb/gamma",
+      reads: 1,
+      reads_since_sleep: 1,
+      last_read_at: "2026-12-16T09:20:00.000Z",
+    });
+  });
+
+  it("does not reset persisted or buffered reads_since_sleep on unauthorized, aborted, expired, or rolled-back sleep_end", async () => {
+    const { desk, storage, clock } = await openSleepStatsDesk("2026-12-16T09:00:00.000Z");
+    await desk.actors.grantRole("agent:other-sleeper", "sleeper");
+
+    // Seed persisted DB read count on kb/alpha.
+    clock.set("2026-12-16T09:01:00.000Z");
+    await desk.changes.read({ ids: ["kb/alpha"] });
+    await desk.flushReadStats();
+
+    // 1. Unauthorized sleeper (NOT_SLEEPER) and wrong sleeper (FORBIDDEN) must not reset counts.
+    const s1 = await desk.sleep.begin("agent:night", { lease_seconds: 120 });
+    clock.set("2026-12-16T09:02:00.000Z");
+    await desk.changes.read({ ids: ["kb/beta"] }); // buffered
+
+    await expect(
+      desk.sleep.end("agent:not-sleeper", {
+        sleep_id: s1.sleep_id,
+        commit: true,
+        summary: "Unauthorized",
+      }),
+    ).rejects.toMatchObject({ code: "NOT_SLEEPER" });
+    await expect(
+      desk.sleep.end("agent:other-sleeper", {
+        sleep_id: s1.sleep_id,
+        commit: true,
+        summary: "Wrong owner",
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    // 2. Abort (commit: false) must not reset persisted or buffered counts.
+    const aborted = await desk.sleep.end("agent:night", {
+      sleep_id: s1.sleep_id,
+      commit: false,
+      summary: "Aborted",
+    });
+    expect(aborted.state).toBe("aborted");
+
+    await desk.flushReadStats();
+    let stats = await loadStats(storage);
+    expect(
+      stats.find((r) => r.concept_id === "kb/alpha"),
+      `unexpected stats after unauthorized/abort: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+    expect(
+      stats.find((r) => r.concept_id === "kb/beta"),
+      `unexpected stats after unauthorized/abort: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+
+    // 3. Expired lease must not reset persisted or buffered counts.
+    const s2 = await desk.sleep.begin("agent:night", { lease_seconds: 60 });
+    clock.set("2026-12-16T09:02:30.000Z");
+    await desk.changes.read({ ids: ["kb/gamma"] }); // buffered
+    clock.advance(120_000); // past lease
+
+    await expect(
+      desk.sleep.end("agent:night", {
+        sleep_id: s2.sleep_id,
+        commit: true,
+        summary: "Expired lease",
+      }),
+    ).rejects.toMatchObject({ code: "SLEEP_NOT_RUNNING" });
+
+    await desk.flushReadStats();
+    stats = await loadStats(storage);
+    expect(
+      stats.find((r) => r.concept_id === "kb/alpha"),
+      `unexpected stats after expiry: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+    expect(
+      stats.find((r) => r.concept_id === "kb/beta"),
+      `unexpected stats after expiry: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+    expect(
+      stats.find((r) => r.concept_id === "kb/gamma"),
+      `unexpected stats after expiry: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+
+    // 4. Mid-commit fault / rollback must not reset persisted or buffered counts.
+    const flakySleep = new SleepService({
+      storage,
+      clock,
+      changes: desk.changes,
+      onOpApplied: () => {
+        throw new Error("Simulated mid-commit rollback");
+      },
+    });
+    const s3 = await flakySleep.begin("agent:night");
+    await flakySleep.apply("agent:night", {
+      sleep_id: s3.sleep_id,
+      ops: [{ op: "salience", id: "kb/alpha", value: 0.9 }],
+    });
+    clock.advance(5_000);
+    await desk.changes.read({ ids: ["kb/alpha", "kb/gamma"] }); // buffered before rollback
+
+    await expect(
+      flakySleep.end("agent:night", {
+        sleep_id: s3.sleep_id,
+        commit: true,
+        summary: "Will roll back",
+      }),
+    ).rejects.toThrow("Simulated mid-commit rollback");
+
+    await desk.flushReadStats();
+    stats = await loadStats(storage);
+    expect(
+      stats.find((r) => r.concept_id === "kb/alpha"),
+      `unexpected stats after rollback: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 2, reads_since_sleep: 2 });
+    expect(
+      stats.find((r) => r.concept_id === "kb/beta"),
+      `unexpected stats after rollback: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 1, reads_since_sleep: 1 });
+    expect(
+      stats.find((r) => r.concept_id === "kb/gamma"),
+      `unexpected stats after rollback: ${JSON.stringify(stats)}`,
+    ).toMatchObject({ reads: 2, reads_since_sleep: 2 });
   });
 });

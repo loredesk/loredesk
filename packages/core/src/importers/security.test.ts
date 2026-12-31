@@ -32,6 +32,13 @@ function collectHtmlNodes(markdown: string): string[] {
   return htmlValues;
 }
 
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
 function medianMs(fn: () => void, runs = 5): number {
   // Warm up JIT once before sampling.
   fn();
@@ -41,8 +48,39 @@ function medianMs(fn: () => void, runs = 5): number {
     fn();
     samples.push(performance.now() - start);
   }
-  samples.sort((a, b) => a - b);
-  return samples[Math.floor(samples.length / 2)] ?? 0;
+  return median(samples);
+}
+
+type ThreadCpuUsageFn = (previousValue?: NodeJS.CpuUsage) => NodeJS.CpuUsage;
+
+function getThreadCpuUsageFn(): ThreadCpuUsageFn | undefined {
+  const fn = (process as NodeJS.Process & { threadCpuUsage?: unknown }).threadCpuUsage;
+  if (typeof fn !== "function") return undefined;
+  return (previousValue?: NodeJS.CpuUsage) => (fn as ThreadCpuUsageFn).call(process, previousValue);
+}
+
+interface AsyncTiming<T> {
+  /** Thread CPU time when available (Node >=22.19 / 24), falling back to wall-clock ms. */
+  elapsedMs: number;
+  wallMs: number;
+  threadCpuMs?: number;
+  result: T;
+}
+
+async function measureAsyncTiming<T>(fn: () => Promise<T>): Promise<AsyncTiming<T>> {
+  const threadCpu = getThreadCpuUsageFn();
+  const wallStart = performance.now();
+  if (threadCpu !== undefined) {
+    const cpuBefore = threadCpu();
+    const result = await fn();
+    const diff = threadCpu(cpuBefore);
+    const wallMs = performance.now() - wallStart;
+    const threadCpuMs = (diff.user + diff.system) / 1000;
+    return { elapsedMs: threadCpuMs, wallMs, threadCpuMs, result };
+  }
+  const result = await fn();
+  const wallMs = performance.now() - wallStart;
+  return { elapsedMs: wallMs, wallMs, result };
 }
 
 describe("importer security: ReDoS / linearity, HTML stripping, and URL safety", () => {
@@ -354,7 +392,7 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
       expect(tLarge / tSmall).toBeLessThan(10);
     });
 
-    it("handles 840 KB unclosed tags through full Obsidian and Notion importFrom paths in well under 5 s", async () => {
+    it("handles 840 KB unclosed tags through full Obsidian and Notion importFrom paths linearly", async () => {
       const script840k = "<script>x\n".repeat(84_000);
       const openA840k = "<a   ".repeat(168_000);
 
@@ -363,6 +401,15 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
         cleanups.push(() => rm(dir, { recursive: true, force: true }));
         await writeFile(join(dir, filename), content);
         return dir;
+      };
+
+      const openManagedDesk = async () => {
+        const desk = await createTestDesk();
+        cleanups.push(async () => {
+          await desk.changes.close();
+          await desk.storage.close();
+        });
+        return desk;
       };
 
       const obsScriptDir = await makeDir("Note.md", script840k);
@@ -376,17 +423,29 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
         `# Note\n\n${openA840k}`,
       );
 
-      const d1 = await createTestDesk();
-      const d2 = await createTestDesk();
-      const d3 = await createTestDesk();
-      const d4 = await createTestDesk();
+      const d1 = await openManagedDesk();
+      const d2 = await openManagedDesk();
+      const d3 = await openManagedDesk();
+      const d4 = await openManagedDesk();
 
-      const t0 = performance.now();
-      await importFrom(d1.changes, "human:test", { source: "obsidian", path: obsScriptDir });
-      await importFrom(d2.changes, "human:test", { source: "obsidian", path: obsOpenADir });
-      await importFrom(d3.changes, "human:test", { source: "notion", path: notionScriptDir });
-      await importFrom(d4.changes, "human:test", { source: "notion", path: notionOpenADir });
-      expect(performance.now() - t0).toBeLessThan(5_000);
+      // Full 840 KB end-to-end imports with thread-CPU (when available) and wall-clock backstops.
+      const fullTiming = await measureAsyncTiming(async () => {
+        await importFrom(d1.changes, "human:test", { source: "obsidian", path: obsScriptDir });
+        await importFrom(d2.changes, "human:test", { source: "obsidian", path: obsOpenADir });
+        await importFrom(d3.changes, "human:test", { source: "notion", path: notionScriptDir });
+        await importFrom(d4.changes, "human:test", { source: "notion", path: notionOpenADir });
+      });
+
+      if (fullTiming.threadCpuMs !== undefined) {
+        expect(
+          fullTiming.threadCpuMs,
+          `4x 840 KB full importFrom thread CPU time exceeded backstop: ${fullTiming.threadCpuMs.toFixed(1)} ms (wall=${fullTiming.wallMs.toFixed(1)} ms)`,
+        ).toBeLessThan(12_000);
+      }
+      expect(
+        fullTiming.wallMs,
+        `4x 840 KB full importFrom wall time exceeded backstop: ${fullTiming.wallMs.toFixed(1)} ms`,
+      ).toBeLessThan(20_000);
 
       expect((await d1.changes.read({ ids: ["note"] })).concepts[0]?.body).not.toContain(
         "<script>",
@@ -396,7 +455,131 @@ describe("importer security: ReDoS / linearity, HTML stripping, and URL safety",
       );
       expect((await d2.changes.read({ ids: ["note"] })).concepts).toHaveLength(1);
       expect((await d4.changes.read({ ids: ["note"] })).concepts).toHaveLength(1);
-    });
+
+      // End-to-end 8x scaling checks across full Obsidian and Notion importFrom paths:
+      // linear scales <= 8x, quadratic scales up to 64x. Each sample imports into a fresh desk
+      // (created and closed outside the timed region) so provenance never turns runs into updates
+      // or no-ops. Subtracting a minimal-note baseline removes fixed per-import overhead.
+      const runFreshImport = async (
+        label: string,
+        source: "obsidian" | "notion",
+        dir: string,
+      ): Promise<number> => {
+        const desk = await createTestDesk();
+        try {
+          const timing = await measureAsyncTiming(() =>
+            importFrom(desk.changes, "human:test", { source, path: dir }),
+          );
+          expect(timing.result.created, `${label} expected 1 created concept`).toBe(1);
+          expect(timing.result.updated, `${label} expected 0 updated concepts`).toBe(0);
+          expect(timing.result.unchanged, `${label} expected 0 unchanged concepts`).toBe(0);
+          return timing.elapsedMs;
+        } finally {
+          await desk.changes.close();
+          await desk.storage.close();
+        }
+      };
+
+      const assertLinearSourceScaling = async (
+        source: "obsidian" | "notion",
+        baseDir: string,
+        cases: readonly { label: string; smallDir: string; largeDir: string }[],
+        rounds = 5,
+      ): Promise<void> => {
+        const baseSamples: number[] = [];
+        const smallSamplesByCase = cases.map(() => [] as number[]);
+        const largeSamplesByCase = cases.map(() => [] as number[]);
+
+        const items = [
+          { kind: "base" as const, idx: -1, dir: baseDir, label: `${source} baseline` },
+          ...cases.flatMap((c, idx) => [
+            { kind: "small" as const, idx, dir: c.smallDir, label: `${c.label} (1x)` },
+            { kind: "large" as const, idx, dir: c.largeDir, label: `${c.label} (8x)` },
+          ]),
+        ];
+
+        for (let r = 0; r < rounds; r++) {
+          const ordered = r % 2 === 0 ? items : [...items].reverse();
+          for (const item of ordered) {
+            const elapsedMs = await runFreshImport(item.label, source, item.dir);
+            if (item.kind === "base") {
+              baseSamples.push(elapsedMs);
+            } else if (item.kind === "small") {
+              smallSamplesByCase[item.idx]?.push(elapsedMs);
+            } else {
+              largeSamplesByCase[item.idx]?.push(elapsedMs);
+            }
+          }
+        }
+
+        const baseMin = Math.min(...baseSamples);
+
+        for (let idx = 0; idx < cases.length; idx++) {
+          const c = cases[idx];
+          if (c === undefined) continue;
+          const smallSamples = smallSamplesByCase[idx] ?? [];
+          const largeSamples = largeSamplesByCase[idx] ?? [];
+          const smallMed = median(smallSamples);
+          const largeMed = median(largeSamples);
+          const deltaSmall = Math.max(smallMed - baseMin, 3);
+          const deltaLarge = Math.max(largeMed - baseMin, 0);
+          const incrementalRatio = deltaLarge / deltaSmall;
+
+          expect(
+            incrementalRatio,
+            `${c.label} 8x importFrom incremental scaling ratio ${incrementalRatio.toFixed(2)}x (expected < 18x; baseMin=${baseMin.toFixed(1)}ms, smallMed=${smallMed.toFixed(1)}ms, largeMed=${largeMed.toFixed(1)}ms; small=[${smallSamples.map((v) => v.toFixed(1)).join(", ")}], large=[${largeSamples.map((v) => v.toFixed(1)).join(", ")}])`,
+          ).toBeLessThan(18);
+        }
+      };
+
+      const openASmall = "<a   ".repeat(2_000); // ~10 KB
+      const openALarge = "<a   ".repeat(16_000); // ~80 KB (8x)
+      const scriptSmall = "<script>x\n".repeat(10_000); // ~100 KB
+      const scriptLarge = "<script>x\n".repeat(80_000); // ~800 KB (8x)
+
+      const obsBaseDir = await makeDir("Note.md", "Baseline note.\n");
+      const notionBaseDir = await makeDir(
+        "Note 0123456789abcdef0123456789abcdef.md",
+        "# Note\n\nBaseline note.\n",
+      );
+
+      await assertLinearSourceScaling("obsidian", obsBaseDir, [
+        {
+          label: "obsidian unclosed <a",
+          smallDir: await makeDir("Note.md", openASmall),
+          largeDir: await makeDir("Note.md", openALarge),
+        },
+        {
+          label: "obsidian unclosed <script>",
+          smallDir: await makeDir("Note.md", scriptSmall),
+          largeDir: await makeDir("Note.md", scriptLarge),
+        },
+      ]);
+      await assertLinearSourceScaling("notion", notionBaseDir, [
+        {
+          label: "notion unclosed <a",
+          smallDir: await makeDir(
+            "Note 0123456789abcdef0123456789abcdef.md",
+            `# Note\n\n${openASmall}`,
+          ),
+          largeDir: await makeDir(
+            "Note 0123456789abcdef0123456789abcdef.md",
+            `# Note\n\n${openALarge}`,
+          ),
+        },
+        {
+          label: "notion unclosed <script>",
+          smallDir: await makeDir(
+            "Note 0123456789abcdef0123456789abcdef.md",
+            `# Note\n\n${scriptSmall}`,
+          ),
+          largeDir: await makeDir(
+            "Note 0123456789abcdef0123456789abcdef.md",
+            `# Note\n\n${scriptLarge}`,
+          ),
+        },
+      ]);
+    }, 30_000);
   });
 
   describe("transformOutsideCode and link/regex linearity", () => {

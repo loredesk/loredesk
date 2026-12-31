@@ -171,6 +171,12 @@ export interface ChangeScope {
    * Returns false when the concept does not exist.
    */
   setSalience(conceptId: string, salience: number): Promise<boolean>;
+  /**
+   * Resets `concept_stats.reads_since_sleep = 0` inside this transaction and, once
+   * committed, clears buffered pre-commit `reads_since_sleep` deltas while preserving
+   * total `reads` and `last_read_at`.
+   */
+  resetReadsSinceSleep(): Promise<void>;
   event(kind: string, conceptId: string | null, payload: Record<string, unknown>): Promise<void>;
   read(input: ReadInput, options?: { acl?: AclView | null }): Promise<ReadResult>;
   /** The formatted change id (`c-<n>`) opened so far, if any. */
@@ -186,8 +192,35 @@ export const DEFAULT_READ_STATS_FLUSH_MS = 1000;
 const READ_STATS_BATCH_SIZE = 200;
 
 interface PendingReadStat {
-  count: number;
+  reads: number;
+  readsSinceSleep: number;
   lastReadAt: string;
+}
+
+const changeServicesByStorage = new WeakMap<Storage, Set<ChangeService>>();
+
+function registerChangeServiceForStorage(storage: Storage, service: ChangeService): void {
+  let set = changeServicesByStorage.get(storage);
+  if (!set) {
+    set = new Set();
+    changeServicesByStorage.set(storage, set);
+  }
+  set.add(service);
+}
+
+function unregisterChangeServiceForStorage(storage: Storage, service: ChangeService): void {
+  const set = changeServicesByStorage.get(storage);
+  if (!set) return;
+  set.delete(service);
+  if (set.size === 0) changeServicesByStorage.delete(storage);
+}
+
+function relatedChangeServices(storage: Storage, primary: ChangeService): ChangeService[] {
+  const set = changeServicesByStorage.get(storage);
+  if (!set || set.size === 0) return [primary];
+  const result = new Set<ChangeService>(set);
+  result.add(primary);
+  return [...result];
 }
 
 const servicesWithPendingReads = new Set<ChangeService>();
@@ -471,6 +504,14 @@ export interface ChangeServiceOptions {
   onConceptsChanged?: (conceptIds: readonly string[]) => void;
 }
 
+export interface TransactOptions {
+  /**
+   * Pauses new read-stats flushes and awaits any in-flight flush before starting the
+   * transaction so `scope.resetReadsSinceSleep()` cannot race with a concurrent flush.
+   */
+  coordinateReadStatsReset?: boolean;
+}
+
 /**
  * The only writer of concepts, concept_revisions, changes, links, tags, the FTS
  * index and events. Every mutation is one transaction that records a change.
@@ -485,6 +526,9 @@ export class ChangeService {
   #pendingReads = new Map<string, PendingReadStat>();
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #flushInFlight: Promise<void> | undefined;
+  #sleepResetEpoch = 0;
+  #flushPausedCount = 0;
+  #flushResumeWaiters: (() => void)[] = [];
   #closed = false;
 
   constructor(options: ChangeServiceOptions) {
@@ -493,6 +537,7 @@ export class ChangeService {
     this.#agentWrites = options.agentWrites ?? "published";
     this.#readStatsFlushMs = options.readStatsFlushMs ?? DEFAULT_READ_STATS_FLUSH_MS;
     this.#onConceptsChanged = options.onConceptsChanged;
+    registerChangeServiceForStorage(this.#storage, this);
   }
 
   #notifyConceptsChanged(conceptIds: readonly string[]): void {
@@ -570,15 +615,27 @@ export class ChangeService {
     }
   }
 
-  #enqueueReadStats(ids: readonly string[], now: string): void {
+  #enqueueReadStats(
+    ids: readonly string[],
+    now: string,
+    epochAtReadStart = this.#sleepResetEpoch,
+  ): void {
     if (this.#closed || ids.length === 0) return;
+    // If a sleep commit completed after this read began observing pre-commit state,
+    // preserve total `reads` and `last_read_at` without reviving `reads_since_sleep`.
+    const sleepDelta = epochAtReadStart === this.#sleepResetEpoch ? 1 : 0;
     for (const id of ids) {
       const existing = this.#pendingReads.get(id);
       if (existing) {
-        existing.count += 1;
+        existing.reads += 1;
+        existing.readsSinceSleep += sleepDelta;
         if (now > existing.lastReadAt) existing.lastReadAt = now;
       } else {
-        this.#pendingReads.set(id, { count: 1, lastReadAt: now });
+        this.#pendingReads.set(id, {
+          reads: 1,
+          readsSinceSleep: sleepDelta,
+          lastReadAt: now,
+        });
       }
     }
     registerPendingService(this);
@@ -591,9 +648,51 @@ export class ChangeService {
     }
   }
 
-  async #writeReadStatsBatch(batch: Map<string, PendingReadStat>): Promise<void> {
+  #waitForFlushResume(): Promise<void> {
+    if (this.#flushPausedCount === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.#flushResumeWaiters.push(resolve);
+    });
+  }
+
+  #pauseReadStatsFlush(): () => void {
+    this.#flushPausedCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#flushPausedCount = Math.max(0, this.#flushPausedCount - 1);
+      if (this.#flushPausedCount === 0 && this.#flushResumeWaiters.length > 0) {
+        const waiters = this.#flushResumeWaiters;
+        this.#flushResumeWaiters = [];
+        for (const resolve of waiters) resolve();
+      }
+    };
+  }
+
+  async #awaitInFlightReadStatsFlush(): Promise<void> {
+    while (this.#flushInFlight) {
+      await this.#flushInFlight;
+    }
+  }
+
+  #applyCommittedSleepReadReset(): void {
+    this.#sleepResetEpoch += 1;
+    for (const stat of this.#pendingReads.values()) {
+      stat.readsSinceSleep = 0;
+    }
+  }
+
+  async #writeReadStatsBatch(
+    batch: Map<string, PendingReadStat>,
+    epochAtStart: number,
+  ): Promise<void> {
     try {
-      await recordReadStatsBatch(this.#storage, [...batch.entries()]);
+      await recordReadStatsBatch(
+        this.#storage,
+        [...batch.entries()],
+        () => this.#sleepResetEpoch === epochAtStart,
+      );
     } catch (error) {
       warnReadStatsFailureOnce(error);
     }
@@ -605,16 +704,22 @@ export class ChangeService {
    */
   async flushReadStats(): Promise<void> {
     this.#clearFlushTimer();
-    if (this.#flushInFlight) {
-      await this.#flushInFlight;
+    while (this.#flushPausedCount > 0 || this.#flushInFlight) {
+      if (this.#flushPausedCount > 0) {
+        await this.#waitForFlushResume();
+      }
+      if (this.#flushInFlight) {
+        await this.#flushInFlight;
+      }
     }
     if (this.#pendingReads.size === 0) {
       servicesWithPendingReads.delete(this);
       return;
     }
+    const epochAtStart = this.#sleepResetEpoch;
     const batch = this.#pendingReads;
     this.#pendingReads = new Map();
-    const run = this.#writeReadStatsBatch(batch);
+    const run = this.#writeReadStatsBatch(batch, epochAtStart);
     this.#flushInFlight = run;
     try {
       await run;
@@ -627,12 +732,22 @@ export class ChangeService {
     }
   }
 
+  /**
+   * Flushes buffered read stats across this ChangeService and any sibling ChangeService
+   * instances sharing the same Storage handle (e.g. directly constructed SleepService).
+   */
+  async flushAllReadStats(): Promise<void> {
+    const related = relatedChangeServices(this.#storage, this);
+    await Promise.all(related.map((svc) => svc.flushReadStats()));
+  }
+
   /** Flushes buffered read counters and stops any pending flush timer before shutdown. */
   async close(): Promise<void> {
     this.#closed = true;
     await this.flushReadStats();
     this.#clearFlushTimer();
     servicesWithPendingReads.delete(this);
+    unregisterChangeServiceForStorage(this.#storage, this);
   }
 
   /** Create (no expected_version) or update (expected_version = current) a concept. */
@@ -803,12 +918,13 @@ export class ChangeService {
     if (input.as_of === undefined) {
       await expireExpiredLeases(this);
     }
+    const readEpoch = this.#sleepResetEpoch;
     return readConcepts(
       this.#storage,
       input,
       this.#clock.now(),
       (ids, at) => {
-        this.#enqueueReadStats(ids, at);
+        this.#enqueueReadStats(ids, at, readEpoch);
       },
       options.acl,
     );
@@ -823,137 +939,162 @@ export class ChangeService {
     kind: ChangeKind,
     message: string | null,
     fn: (scope: ChangeScope) => Promise<T>,
+    options: TransactOptions = {},
   ): Promise<T> {
     if (actor !== null) parseActorId(actor);
-    const changedIds = new Set<string>();
-    const emittedEvents: EventItem[] = [];
-    const txResult = await this.#storage.transaction(async (tx) => {
-      const now = this.#clock.now();
-      if (actor !== null) await ensureActor(tx, actor, now);
-      let change: ChangeContext | undefined;
-      const readyQueue: ReadyTransition[] = [];
-      const scope: ChangeScope = {
-        tx,
-        actor,
-        now,
-        load: async (id) => {
-          const row = await getRow(tx, id);
-          return row ? { row, state: await loadState(tx, row) } : undefined;
-        },
-        put: async (id, next, options = {}) => {
-          validateConceptId(id);
-          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-          const version = await putConcept(
-            tx,
-            change,
-            id,
-            next,
-            await getRow(tx, id),
-            options,
-            readyQueue,
-            emittedEvents,
-          );
-          changedIds.add(id);
-          return version;
-        },
-        setLease: (id, lease) => setLease(tx, id, lease, now),
-        setSectionDescription: async (path, description) => {
-          const res = await writeSectionDescription(tx, path, description, now);
-          if (res.changed) {
-            change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-            await recordChangeMeta(tx, change.id, {
-              kind: "section",
-              src: res.normalized,
-              beforeDescription: res.before,
-              afterDescription: res.after,
-            });
-          }
-          return res.changed;
-        },
-        setLinkMetadata: async (src, dst, weight, linkKind) => {
-          const ordCol = linksOrderColumn(tx.dialect);
-          const existing = await tx.get<{ weight: number; kind: string | null }>(
-            `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} LIMIT 1`,
-            [src, dst],
-          );
-          if (!existing) return false;
-          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-          await tx.run("UPDATE links SET weight = ?, kind = ? WHERE src = ? AND dst = ?", [
-            weight,
-            linkKind,
-            src,
-            dst,
-          ]);
-          await syncLinkMetaEntry(tx, src, dst, weight, linkKind);
-          await recordChangeMeta(tx, change.id, {
-            kind: "link",
-            src,
-            dst,
-            beforeWeight: existing.weight,
-            beforeKind: existing.kind,
-            afterWeight: weight,
-            afterKind: linkKind,
-          });
-          return true;
-        },
-        setSalience: async (conceptId, salience) => {
-          const concept = await tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ?", [
-            conceptId,
-          ]);
-          if (!concept) return false;
-          const existing = await tx.get<{ salience: number }>(
-            "SELECT salience FROM concept_stats WHERE concept_id = ?",
-            [conceptId],
-          );
-          const beforeSalience = existing?.salience ?? DEFAULT_CONCEPT_SALIENCE;
-          change ??= await openChange(tx, this.#clock, actor, kind, message, null);
-          await tx.run(
-            `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
-             ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
-            [conceptId, salience],
-          );
-          await recordChangeMeta(tx, change.id, {
-            kind: "salience",
-            src: conceptId,
-            beforeSalience,
-            afterSalience: salience,
-          });
-          return true;
-        },
-        event: async (eventKind, conceptId, payload) => {
-          await appendEvent(
-            tx,
-            change ?? { id: 0, actor, at: now },
-            eventKind,
-            conceptId,
-            payload,
-            emittedEvents,
-          );
-        },
-        read: (input, readOptions) =>
-          readConcepts(
-            tx,
-            input,
-            now,
-            (ids, at) => {
-              this.#enqueueReadStats(ids, at);
-            },
-            readOptions?.acl,
-          ),
-        change: () => (change ? formatChangeId(change.id) : undefined),
-        changeId: () => change?.id,
-      };
-      const result = await fn(scope);
-      if (change && readyQueue.length > 0) {
-        await emitReadyEvents(tx, change, readyQueue, emittedEvents);
+    const related = options.coordinateReadStatsReset
+      ? relatedChangeServices(this.#storage, this)
+      : [];
+    const releasePauses = related.map((svc) => svc.#pauseReadStatsFlush());
+    try {
+      if (related.length > 0) {
+        await Promise.all(related.map((svc) => svc.#awaitInFlightReadStatsFlush()));
       }
-      return result;
-    });
-    if (changedIds.size > 0) {
-      this.#notifyConceptsChanged([...changedIds]);
+      const changedIds = new Set<string>();
+      const emittedEvents: EventItem[] = [];
+      let readsSinceSleepReset = false;
+      const txResult = await this.#storage.transaction(async (tx) => {
+        const now = this.#clock.now();
+        if (actor !== null) await ensureActor(tx, actor, now);
+        let change: ChangeContext | undefined;
+        const readyQueue: ReadyTransition[] = [];
+        const scope: ChangeScope = {
+          tx,
+          actor,
+          now,
+          load: async (id) => {
+            const row = await getRow(tx, id);
+            return row ? { row, state: await loadState(tx, row) } : undefined;
+          },
+          put: async (id, next, putOptions = {}) => {
+            validateConceptId(id);
+            change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+            const version = await putConcept(
+              tx,
+              change,
+              id,
+              next,
+              await getRow(tx, id),
+              putOptions,
+              readyQueue,
+              emittedEvents,
+            );
+            changedIds.add(id);
+            return version;
+          },
+          setLease: (id, lease) => setLease(tx, id, lease, now),
+          setSectionDescription: async (path, description) => {
+            const res = await writeSectionDescription(tx, path, description, now);
+            if (res.changed) {
+              change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+              await recordChangeMeta(tx, change.id, {
+                kind: "section",
+                src: res.normalized,
+                beforeDescription: res.before,
+                afterDescription: res.after,
+              });
+            }
+            return res.changed;
+          },
+          setLinkMetadata: async (src, dst, weight, linkKind) => {
+            const ordCol = linksOrderColumn(tx.dialect);
+            const existing = await tx.get<{ weight: number; kind: string | null }>(
+              `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} LIMIT 1`,
+              [src, dst],
+            );
+            if (!existing) return false;
+            change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+            await tx.run("UPDATE links SET weight = ?, kind = ? WHERE src = ? AND dst = ?", [
+              weight,
+              linkKind,
+              src,
+              dst,
+            ]);
+            await syncLinkMetaEntry(tx, src, dst, weight, linkKind);
+            await recordChangeMeta(tx, change.id, {
+              kind: "link",
+              src,
+              dst,
+              beforeWeight: existing.weight,
+              beforeKind: existing.kind,
+              afterWeight: weight,
+              afterKind: linkKind,
+            });
+            return true;
+          },
+          setSalience: async (conceptId, salience) => {
+            const concept = await tx.get<{ id: string }>("SELECT id FROM concepts WHERE id = ?", [
+              conceptId,
+            ]);
+            if (!concept) return false;
+            const existing = await tx.get<{ salience: number }>(
+              "SELECT salience FROM concept_stats WHERE concept_id = ?",
+              [conceptId],
+            );
+            const beforeSalience = existing?.salience ?? DEFAULT_CONCEPT_SALIENCE;
+            change ??= await openChange(tx, this.#clock, actor, kind, message, null);
+            await tx.run(
+              `INSERT INTO concept_stats (concept_id, salience) VALUES (?, ?)
+               ON CONFLICT(concept_id) DO UPDATE SET salience = excluded.salience`,
+              [conceptId, salience],
+            );
+            await recordChangeMeta(tx, change.id, {
+              kind: "salience",
+              src: conceptId,
+              beforeSalience,
+              afterSalience: salience,
+            });
+            return true;
+          },
+          resetReadsSinceSleep: async () => {
+            await tx.run("UPDATE concept_stats SET reads_since_sleep = 0");
+            readsSinceSleepReset = true;
+          },
+          event: async (eventKind, conceptId, payload) => {
+            await appendEvent(
+              tx,
+              change ?? { id: 0, actor, at: now },
+              eventKind,
+              conceptId,
+              payload,
+              emittedEvents,
+            );
+          },
+          read: (input, readOptions) => {
+            const readEpoch = this.#sleepResetEpoch;
+            return readConcepts(
+              tx,
+              input,
+              now,
+              (ids, at) => {
+                this.#enqueueReadStats(ids, at, readEpoch);
+              },
+              readOptions?.acl,
+            );
+          },
+          change: () => (change ? formatChangeId(change.id) : undefined),
+          changeId: () => change?.id,
+        };
+        const result = await fn(scope);
+        if (change && readyQueue.length > 0) {
+          await emitReadyEvents(tx, change, readyQueue, emittedEvents);
+        }
+        return result;
+      });
+      if (readsSinceSleepReset) {
+        const targets = related.length > 0 ? related : relatedChangeServices(this.#storage, this);
+        for (const svc of targets) {
+          svc.#applyCommittedSleepReadReset();
+        }
+      }
+      if (changedIds.size > 0) {
+        this.#notifyConceptsChanged([...changedIds]);
+      }
+      this.#notifyEvents(emittedEvents);
+      return txResult;
+    } finally {
+      for (const release of releasePauses) release();
     }
-    this.#notifyEvents(emittedEvents);
-    return txResult;
   }
 
   async #loadVisibleHistoryRows(id: string, acl: AclView) {
@@ -2640,21 +2781,23 @@ export async function readConcepts(
 async function recordReadStatsBatch(
   db: Storage,
   entries: readonly (readonly [string, PendingReadStat])[],
+  includeReadsSinceSleep: () => boolean = () => true,
 ): Promise<void> {
   if (entries.length === 0) return;
   await db.transaction(async (tx) => {
     for (let i = 0; i < entries.length; i += READ_STATS_BATCH_SIZE) {
       const chunk = entries.slice(i, i + READ_STATS_BATCH_SIZE);
-      const values = chunk.map(() => "(?, CAST(? AS BIGINT), ?)").join(", ");
+      const countSleepReads = includeReadsSinceSleep();
+      const values = chunk.map(() => "(?, CAST(? AS BIGINT), CAST(? AS BIGINT), ?)").join(", ");
       const params: (string | number)[] = [];
       for (const [id, stat] of chunk) {
-        params.push(id, stat.count, stat.lastReadAt);
+        params.push(id, stat.reads, countSleepReads ? stat.readsSinceSleep : 0, stat.lastReadAt);
       }
       // Join against live concepts so a concept deleted before flush does not fail FK checks.
       await tx.run(
-        `WITH batch(concept_id, delta, last_read_at) AS (VALUES ${values})
+        `WITH batch(concept_id, reads_delta, sleep_delta, last_read_at) AS (VALUES ${values})
          INSERT INTO concept_stats (concept_id, reads, reads_since_sleep, last_read_at)
-         SELECT b.concept_id, b.delta, b.delta, b.last_read_at
+         SELECT b.concept_id, b.reads_delta, b.sleep_delta, b.last_read_at
          FROM batch b
          JOIN concepts c ON c.id = b.concept_id
          WHERE true
@@ -2680,7 +2823,7 @@ async function recordReadsBestEffort(
   try {
     const entries: [string, PendingReadStat][] = ids.map((id) => [
       id,
-      { count: 1, lastReadAt: now },
+      { reads: 1, readsSinceSleep: 1, lastReadAt: now },
     ]);
     await recordReadStatsBatch(db, entries);
   } catch (error) {

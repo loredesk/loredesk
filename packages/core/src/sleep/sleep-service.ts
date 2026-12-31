@@ -524,8 +524,9 @@ export class SleepService {
     const readAcl = hasReadRestrictions(options.acl) ? options.acl : null;
 
     // Flush any buffered read counters before opening the sleep transaction so hot/stale/cold
-    // reflect recent reads deterministically.
+    // reflect recent reads deterministically (covering directly constructed SleepService instances).
     await this.#flushReadStats?.();
+    await this.#changes.flushAllReadStats();
 
     return this.#changes.transact(ref.id, "sleep", null, async (scope) => {
       const tx = scope.tx;
@@ -1246,7 +1247,7 @@ export class SleepService {
         }
         const formattedChangeId = formatChangeId(changeNum);
 
-        await tx.run("UPDATE concept_stats SET reads_since_sleep = 0");
+        await scope.resetReadsSinceSleep();
         await tx.run(
           "UPDATE sleeps SET state = 'committed', change_id = ?, report_id = ?, ended_at = ? WHERE id = ?",
           [changeNum, report.id, scope.now, sleepId],
@@ -1270,6 +1271,7 @@ export class SleepService {
           },
         };
       },
+      { coordinateReadStatsReset: input.commit },
     );
 
     if (outcome.expired) {
