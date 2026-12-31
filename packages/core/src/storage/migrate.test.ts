@@ -81,7 +81,7 @@ describe("bundled migrations", () => {
     const postgresFiles = (await readdir(postgresDir)).sort();
 
     expect(postgresFiles).toEqual(sqliteFiles);
-    expect(postgresFiles).toHaveLength(23);
+    expect(postgresFiles).toHaveLength(24);
     for (const name of postgresFiles) {
       expect(name).toMatch(MIGRATION_FILE);
     }
@@ -97,7 +97,7 @@ describe("bundled migrations", () => {
     const pgSyncBundled = getBundledPostgresMigrations();
     const pgAsyncBundled = await loadBundledPostgresMigrations();
 
-    expect(pgSyncBundled).toHaveLength(23);
+    expect(pgSyncBundled).toHaveLength(24);
     expect(pgSyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
     expect(pgAsyncBundled.map((m) => m.id)).toEqual(sqliteBundled.map((m) => m.id));
 
@@ -122,7 +122,7 @@ describe("bundled migrations", () => {
 
   it("contains no SQLite-only constructs or placeholders in bundled PostgreSQL migrations", () => {
     const pgMigrations = getBundledPostgresMigrations();
-    expect(pgMigrations).toHaveLength(23);
+    expect(pgMigrations).toHaveLength(24);
 
     for (const { id, sql } of pgMigrations) {
       expect(sql, `${id} must not reference fts5`).not.toMatch(/fts5/i);
@@ -183,6 +183,10 @@ describe("bundled migrations", () => {
     expect(pgNotif?.sql).toContain("ALTER TABLE webhooks DROP CONSTRAINT IF EXISTS");
     expect(pgNotif?.sql).toContain("CREATE TABLE webhook_reply_links");
     expect(pgNotif?.sql).toContain("CREATE TABLE webhook_reply_dedup");
+    const sqliteGitSync = getBundledMigrations().find((m) => m.id === "024_git_sync");
+    const pgGitSync = pgMigrations.find((m) => m.id === "024_git_sync");
+    expect(sqliteGitSync?.sql).toContain("CREATE TABLE IF NOT EXISTS git_sync_config");
+    expect(pgGitSync?.sql).toContain("CREATE TABLE IF NOT EXISTS git_sync_config");
   });
 
   it("applies all bundled migrations and afterSql steps cleanly against a fresh SQLite database", async () => {
@@ -191,7 +195,7 @@ describe("bundled migrations", () => {
     const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
     const migrations = await loadBundledMigrations();
-    expect(migrations).toHaveLength(23);
+    expect(migrations).toHaveLength(24);
     expect(migrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf("function");
     expect(migrations.find((m) => m.id === "016_desk_id")?.afterSql).toBeTypeOf("function");
 
@@ -216,7 +220,8 @@ describe("bundled migrations", () => {
     opened.push(storage);
     const clock = createFakeClock("2026-12-20T00:00:00.000Z");
     const allMigrations = await loadBundledMigrations();
-    const pre023 = allMigrations.filter((m) => m.id !== "023_notification_channels");
+    const pre023 = allMigrations.filter((m) => m.id < "023_notification_channels");
+    const upTo023 = allMigrations.filter((m) => m.id <= "023_notification_channels");
     const m023 = allMigrations.filter((m) => m.id === "023_notification_channels");
     expect(m023).toHaveLength(1);
 
@@ -246,7 +251,7 @@ describe("bundled migrations", () => {
       [eventSeq, clock.now(), clock.now(), clock.now()],
     );
 
-    const applied = await migrate(storage, allMigrations, () => clock.now());
+    const applied = await migrate(storage, upTo023, () => clock.now());
     expect(applied).toEqual(["023_notification_channels"]);
 
     const fkErrors = await storage.all<Record<string, unknown>>("PRAGMA foreign_key_check");

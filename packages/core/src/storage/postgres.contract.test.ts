@@ -82,13 +82,13 @@ if (!POSTGRES_URL) {
         }
       });
 
-      it("applies all 22 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
+      it("applies all 24 bundled PostgreSQL migrations and afterSql steps idempotently", async () => {
         const storage = await createStorage();
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
 
         const sqliteMigrations = getBundledMigrations();
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(23);
+        expect(pgMigrations).toHaveLength(24);
         expect(pgMigrations.map((m) => m.id)).toEqual(sqliteMigrations.map((m) => m.id));
         expect(pgMigrations.find((m) => m.id === "010_content_author")?.afterSql).toBeTypeOf(
           "function",
@@ -257,7 +257,7 @@ if (!POSTGRES_URL) {
 
         const clock = createFakeClock("2026-12-18T00:00:00.000Z");
         const pgMigrations = getBundledPostgresMigrations();
-        expect(pgMigrations).toHaveLength(23);
+        expect(pgMigrations).toHaveLength(24);
 
         const [a1, a2, a3] = await Promise.all([
           migrate(s1, pgMigrations, () => clock.now()),
@@ -1019,6 +1019,52 @@ if (!POSTGRES_URL) {
         await expect(desk.tasks.listTasksPage({ q: "z".repeat(201) })).rejects.toSatisfy(
           (err: unknown) => isLoredeskError(err) && err.code === "INVALID_INPUT",
         );
+      });
+
+      it("persists git_sync_config, tracks publish events, and masks auth_token on PostgreSQL 17", async () => {
+        const storage = await createStorage();
+        const clock = createFakeClock("2026-12-31T10:00:00.000Z");
+        await migrate(storage, getBundledPostgresMigrations(), () => clock.now());
+        const desk = createDesk({ storage, clock });
+
+        const initial = await desk.gitSync.getConfig();
+        expect(initial.enabled).toBe(false);
+        expect(initial.has_auth_token).toBe(false);
+
+        const configured = await desk.gitSync.configure("human:pgadmin", {
+          enabled: true,
+          remote_url: "https://github.com/org/pg-mirror.git",
+          branch: "main",
+          subdir: "okf",
+          auth_token: "ghp_pgSecretToken_999999",
+        });
+        expect(configured.enabled).toBe(true);
+        expect(configured.has_auth_token).toBe(true);
+        expect("auth_token" in configured).toBe(false);
+
+        // Draft write does not trigger pending publish when include_drafts is false
+        await desk.changes.write("human:pgadmin", {
+          id: "kb/pg-draft",
+          type: "Note",
+          title: "Draft",
+          body: "Not published yet.",
+          status: "draft",
+        });
+        expect((await desk.gitSync.hasPendingPublishEvents()).pending).toBe(false);
+
+        // Publishing triggers pending publish event
+        await desk.changes.write("human:pgadmin", {
+          id: "kb/pg-pub",
+          type: "Note",
+          title: "Published",
+          body: "Ready for mirror.",
+          status: "published",
+        });
+        expect((await desk.gitSync.hasPendingPublishEvents()).pending).toBe(true);
+
+        const disabled = await desk.gitSync.disable("human:pgadmin");
+        expect(disabled.enabled).toBe(false);
+        expect(disabled.has_auth_token).toBe(false);
       });
     });
   });

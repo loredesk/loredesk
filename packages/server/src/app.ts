@@ -93,6 +93,8 @@ export interface CreateAppOptions {
   sleepRunner?: SleepRunner;
   /** Optional webhook test delivery callback (wired from WebhookDispatcher.sendTest). */
   webhookTestSender?: WebhookTestSender;
+  /** Optional callback notifying GitSyncDispatcher of a publish-affecting REST mutation. */
+  onGitSyncPublish?: () => void;
   /** Optional environment map for sleeper configuration detection and secret redaction. */
   env?: Record<string, string | undefined>;
   /**
@@ -442,6 +444,9 @@ export function createApp(options: CreateAppOptions): Hono {
     ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
     ...(options.webhookTestSender !== undefined
       ? { webhookTestSender: options.webhookTestSender }
+      : {}),
+    ...(options.onGitSyncPublish !== undefined
+      ? { onGitSyncPublish: options.onGitSyncPublish }
       : {}),
     ...(options.env !== undefined ? { env: options.env } : {}),
     ...(explicitVault !== undefined ? { vault: explicitVault } : {}),

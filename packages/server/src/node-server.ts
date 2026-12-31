@@ -21,6 +21,7 @@ import type { Hono } from "hono";
 import { type AuthMode, DEFAULT_LOCAL_ACTOR, resolveAuthMode } from "./actor.js";
 import { createApp } from "./app.js";
 import { removeServerDiscovery, writeServerDiscovery } from "./discovery.js";
+import { GitSyncDispatcher, parseGitSyncBoolEnv } from "./git-sync/index.js";
 import { MCP_SERVER_VERSION } from "./mcp/server.js";
 import type { SleepRunner } from "./rest/sleep-redact.js";
 import { detectInstallMethod, SystemUpdateService } from "./system-update.js";
@@ -45,6 +46,19 @@ export interface StartNodeServerWebhookOptions {
   /** Per-request HTTP delivery timeout in ms (default 10_000). */
   requestTimeoutMs?: number;
   /** Start the background webhook dispatcher (default true). */
+  enabled?: boolean;
+}
+
+export interface StartNodeServerGitSyncOptions {
+  /** Permit loopback/private HTTPS or SSH remotes (default: `LOREDESK_GIT_SYNC_ALLOW_PRIVATE=1`, else false). */
+  allowPrivate?: boolean;
+  /** Permit local filesystem / file:// remotes (default: `LOREDESK_GIT_SYNC_ALLOW_LOCAL=1`, else false). */
+  allowLocalRemote?: boolean;
+  /** Background Git sync dispatcher tick interval in ms (default 1_000). */
+  tickIntervalMs?: number;
+  /** Per-git-command timeout in ms (default 60_000). */
+  timeoutMs?: number;
+  /** Start the background Git sync dispatcher (default true). */
   enabled?: boolean;
 }
 
@@ -91,6 +105,8 @@ export interface StartNodeServerOptions {
   schedulerTickMs?: number;
   /** Optional webhook SSRF / dispatcher settings. */
   webhooks?: StartNodeServerWebhookOptions;
+  /** Optional Git sync OKF mirror / dispatcher settings. */
+  gitSync?: StartNodeServerGitSyncOptions;
   /** Optional embedding provider for hybrid vector search (defaults to LOREDESK_EMBEDDING_* env vars; off by default). */
   embeddingProvider?: EmbeddingProvider;
   /** Optional stderr writer for startup warnings (defaults to `process.stderr.write`). */
@@ -128,6 +144,7 @@ export interface RunningNodeServer {
   readonly desk: Desk;
   readonly app: Hono;
   readonly webhookDispatcher: WebhookDispatcher;
+  readonly gitSyncDispatcher: GitSyncDispatcher;
   close(): Promise<void>;
 }
 
@@ -214,6 +231,10 @@ export async function startNodeServer(
   const env = options.env ?? process.env;
   const envAllowPrivate = parseWebhookAllowPrivateEnv(env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
   const webhookAllowPrivate = options.webhooks?.allowPrivate ?? envAllowPrivate;
+  const gitSyncAllowPrivate =
+    options.gitSync?.allowPrivate ?? parseGitSyncBoolEnv(env.LOREDESK_GIT_SYNC_ALLOW_PRIVATE);
+  const gitSyncAllowLocal =
+    options.gitSync?.allowLocalRemote ?? parseGitSyncBoolEnv(env.LOREDESK_GIT_SYNC_ALLOW_LOCAL);
 
   const ownsDesk = options.desk === undefined;
   const embeddingProvider = ownsDesk
@@ -234,6 +255,13 @@ export async function startNodeServer(
         allowPrivate: webhookAllowPrivate,
         ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
       },
+      gitSync: {
+        allowPrivate: gitSyncAllowPrivate,
+        allowLocalRemote: gitSyncAllowLocal,
+        ...(options.gitSync?.timeoutMs !== undefined
+          ? { timeoutMs: options.gitSync.timeoutMs }
+          : {}),
+      },
     }));
 
   try {
@@ -245,6 +273,7 @@ export async function startNodeServer(
     const notifyActor =
       parseActorId(candidateActor).kind === "human" ? candidateActor : DEFAULT_LOCAL_ACTOR;
     await bootstrapNotifyWebhooksFromEnv(desk, notifyActor, env);
+    await desk.gitSync.bootstrapFromEnv(env, notifyActor);
   } catch (error) {
     if (ownsDesk) await desk.close();
     throw error;
@@ -267,6 +296,13 @@ export async function startNodeServer(
     ...(options.webhooks?.requestTimeoutMs !== undefined
       ? { requestTimeoutMs: options.webhooks.requestTimeoutMs }
       : {}),
+  });
+  const gitSyncDispatcher = new GitSyncDispatcher({
+    desk,
+    ...(options.gitSync?.tickIntervalMs !== undefined
+      ? { tickIntervalMs: options.gitSync.tickIntervalMs }
+      : {}),
+    ...(options.stderr !== undefined ? { stderr: options.stderr } : {}),
   });
 
   const allowSelfUpgrade =
@@ -317,6 +353,9 @@ export async function startNodeServer(
     ...(options.mcp !== undefined ? { mcp: options.mcp } : {}),
     ...(options.sleepRunner !== undefined ? { sleepRunner: options.sleepRunner } : {}),
     webhookTestSender: (target) => webhookDispatcher.sendTest(target),
+    ...(options.gitSync?.enabled === false
+      ? {}
+      : { onGitSyncPublish: () => gitSyncDispatcher.notifyPublish() }),
     env,
     ...(options.headless
       ? { uiDir: false }
@@ -338,6 +377,14 @@ export async function startNodeServer(
             ? { tickIntervalMs: options.webhooks.tickIntervalMs }
             : {},
         );
+  const stopGitSync =
+    options.gitSync?.enabled === false
+      ? () => {}
+      : gitSyncDispatcher.start(
+          options.gitSync?.tickIntervalMs !== undefined
+            ? { tickIntervalMs: options.gitSync.tickIntervalMs }
+            : {},
+        );
 
   let server: ReturnType<typeof serve>;
   let actualPort: number;
@@ -356,6 +403,7 @@ export async function startNodeServer(
     server = started.server;
     actualPort = started.port;
   } catch (error) {
+    stopGitSync();
     stopWebhooks();
     stopScheduler();
     stopSweep();
@@ -381,9 +429,11 @@ export async function startNodeServer(
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    stopGitSync();
     stopWebhooks();
     stopScheduler();
     stopSweep();
+    await gitSyncDispatcher.whenIdle();
     if (useDiscovery) {
       await removeServerDiscovery(dbPath, discoveryUrl);
     }
@@ -413,5 +463,16 @@ export async function startNodeServer(
     }
   }
 
-  return { url, host, port: actualPort, dbPath, authMode, desk, app, webhookDispatcher, close };
+  return {
+    url,
+    host,
+    port: actualPort,
+    dbPath,
+    authMode,
+    desk,
+    app,
+    webhookDispatcher,
+    gitSyncDispatcher,
+    close,
+  };
 }

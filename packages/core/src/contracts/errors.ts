@@ -38,6 +38,7 @@ export const ERROR_HTTP_STATUS: Record<ErrorCode, number> = {
   CYCLE_DETECTED: 409,
   NOT_READY: 409,
   VAULT_ERROR: 500,
+  GIT_SYNC_FAILED: 502,
 };
 
 /** Wire error format used by both MCP tool errors and REST error responses. */

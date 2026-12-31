@@ -60,6 +60,17 @@ export {
   mapError,
 } from "./errors.js";
 export {
+  GIT_SYNC_STATUS_KINDS,
+  type GitSyncConfigInput,
+  GitSyncConfigInputSchema,
+  type GitSyncConfigSummary,
+  GitSyncConfigSummarySchema,
+  type GitSyncRunResult,
+  GitSyncRunResultSchema,
+  type GitSyncStatusKind,
+  GitSyncStatusKindSchema,
+} from "./git-sync.js";
+export {
   generateOpenApiSpec,
   type OpenApiDocument,
   type OpenApiOptions,

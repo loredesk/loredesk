@@ -1153,3 +1153,49 @@ export type WebhookTestResponse =
       status_code?: number;
       error: string;
     };
+
+export type GitSyncStatusKind = "ok" | "noop" | "error";
+
+export interface GitSyncConfigSummary {
+  enabled: boolean;
+  remote_url: string;
+  branch: string;
+  subdir: string;
+  include_drafts: boolean;
+  commit_author_name: string;
+  commit_author_email: string;
+  commit_message: string;
+  has_auth_token: boolean;
+  allow_local_remote: boolean;
+  last_event_seq: number;
+  last_sync_at: string | null;
+  last_sync_status: GitSyncStatusKind | null;
+  last_commit_sha: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+export interface GitSyncConfigInput {
+  enabled?: boolean;
+  remote_url?: string;
+  branch?: string;
+  subdir?: string;
+  include_drafts?: boolean;
+  commit_author_name?: string;
+  commit_author_email?: string;
+  commit_message?: string;
+  auth_token?: string;
+  clear_auth_token?: boolean;
+  allow_local_remote?: boolean;
+}
+
+export interface GitSyncRunResult {
+  status: "ok" | "noop";
+  commit_sha: string | null;
+  files_exported: number;
+  files_removed: number;
+  synced_at: string;
+  event_seq: number;
+}

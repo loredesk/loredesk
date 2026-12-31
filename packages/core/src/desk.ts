@@ -2,6 +2,7 @@ import { AclService } from "./acl/index.js";
 import { ActorService } from "./actors.js";
 import { type Clock, systemClock } from "./clock.js";
 import { type AgentWriteMode, ChangeService } from "./concepts/change-service.js";
+import { GitSyncService, type GitSyncServiceOptions } from "./git-sync/index.js";
 import { GraphService } from "./graph/graph-service.js";
 import type { RandomBytes } from "./ids.js";
 import { PublicReadService } from "./public-read.js";
@@ -31,6 +32,11 @@ export type WebhookDeskOptions = Pick<
   "allowPrivate" | "lookup" | "backoffMs" | "maxAttempts" | "maxConsecutiveFailures"
 >;
 
+export type GitSyncDeskOptions = Pick<
+  GitSyncServiceOptions,
+  "allowPrivate" | "allowLocalRemote" | "gitRunner" | "timeoutMs"
+>;
+
 export type EmbeddingsDeskOptions = Pick<
   VectorEmbeddingServiceOptions,
   "provider" | "autoSync" | "minSimilarity" | "onError"
@@ -48,6 +54,8 @@ export interface DeskOptions {
   schedulerTickMs?: number;
   /** Optional webhook SSRF / retry configuration. */
   webhooks?: WebhookDeskOptions;
+  /** Optional Git sync OKF mirror configuration. */
+  gitSync?: GitSyncDeskOptions;
   /** Optional hybrid vector embeddings configuration (off by default). */
   embeddings?: EmbeddingsDeskOptions;
   /** Shorthand for `embeddings: { provider }` (off by default). */
@@ -86,6 +94,7 @@ export interface Desk {
   readonly publicRead: PublicReadService;
   readonly retention: RetentionService;
   readonly webhooks: WebhookService;
+  readonly gitSync: GitSyncService;
   getDeskId(): Promise<string>;
   getHealthCounts(): Promise<DeskHealthCounts>;
   getTimezone(): Promise<string | undefined>;
@@ -210,6 +219,11 @@ export function createDesk(options: DeskOptions): Desk {
     ...(options.random !== undefined ? { random: options.random } : {}),
     ...options.webhooks,
   });
+  const gitSync = new GitSyncService({
+    storage: options.storage,
+    clock,
+    ...options.gitSync,
+  });
 
   return {
     storage: options.storage,
@@ -231,6 +245,7 @@ export function createDesk(options: DeskOptions): Desk {
     publicRead,
     retention,
     webhooks,
+    gitSync,
     getDeskId: () => ensureDeskId(options.storage, clock, options.random),
     getHealthCounts: () => readHealthCounts(options.storage),
     getTimezone: () => loadDeskTimezone(options.storage),
@@ -259,6 +274,7 @@ export async function openDesk(options: OpenDeskOptions = {}): Promise<Desk> {
   if (options.sleep !== undefined) deskOptions.sleep = options.sleep;
   if (options.schedulerTickMs !== undefined) deskOptions.schedulerTickMs = options.schedulerTickMs;
   if (options.webhooks !== undefined) deskOptions.webhooks = options.webhooks;
+  if (options.gitSync !== undefined) deskOptions.gitSync = options.gitSync;
   if (options.embeddings !== undefined) deskOptions.embeddings = options.embeddings;
   if (options.embeddingProvider !== undefined) {
     deskOptions.embeddingProvider = options.embeddingProvider;

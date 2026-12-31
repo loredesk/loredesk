@@ -137,6 +137,15 @@ export interface ParsedCli {
     remote: string | undefined;
     mode: string | undefined;
     connect: string | undefined;
+    branch: string | undefined;
+    subdir: string | undefined;
+    clearToken: boolean;
+    allowLocal: boolean;
+    enable: boolean;
+    disable: boolean;
+    authorName: string | undefined;
+    authorEmail: string | undefined;
+    commitMessage: string | undefined;
   };
 }
 
@@ -483,6 +492,11 @@ const STRING_OPTION_NAMES = new Set([
   "remote",
   "mode",
   "connect",
+  "branch",
+  "subdir",
+  "author-name",
+  "author-email",
+  "commit-message",
 ]);
 
 function detectCommand(argv: readonly string[]): string | undefined {
@@ -625,6 +639,15 @@ function parseRawArgs(argv: readonly string[]) {
         remote: { type: "string" },
         mode: { type: "string" },
         connect: { type: "string" },
+        branch: { type: "string" },
+        subdir: { type: "string" },
+        "clear-token": { type: "boolean", default: false },
+        "allow-local": { type: "boolean", default: false },
+        enable: { type: "boolean", default: false },
+        disable: { type: "boolean", default: false },
+        "author-name": { type: "string" },
+        "author-email": { type: "string" },
+        "commit-message": { type: "string" },
       },
     });
   } catch (error) {
@@ -819,6 +842,15 @@ export function parseCliArgs(
       remote: values.remote,
       mode: values.mode,
       connect: values.connect,
+      branch: values.branch,
+      subdir: values.subdir,
+      clearToken: values["clear-token"],
+      allowLocal: values["allow-local"],
+      enable: values.enable,
+      disable: values.disable,
+      authorName: values["author-name"],
+      authorEmail: values["author-email"],
+      commitMessage: values["commit-message"],
     },
   };
 }

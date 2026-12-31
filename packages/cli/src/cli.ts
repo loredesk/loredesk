@@ -15,6 +15,9 @@ import {
   detectImportSource,
   detectWebhookChannel,
   exportBundle,
+  type GitSyncConfigInput,
+  type GitSyncConfigSummary,
+  type GitSyncRunResult,
   hashActorToken,
   type ImportExistingStrategy,
   type ImportResult,
@@ -62,6 +65,7 @@ import {
   isLoopbackHost,
   isUnspecifiedHost,
   isValidSemver,
+  parseGitSyncBoolEnv,
   parseWebhookAllowPrivateEnv,
   probeServerInfo,
   type SleepRunner,
@@ -242,6 +246,10 @@ export function formatHelp(): string {
     "  loredesk webhooks enable <id> Re-enable a disabled webhook",
     "  loredesk webhooks remove <id> Remove a webhook registration",
     "  loredesk webhooks deliveries <id>  Show recent delivery queue entries (--limit N)",
+    "  loredesk git-sync status      Show Git sync (OKF mirror) configuration and last sync status",
+    "  loredesk git-sync configure   Configure Git sync (--remote <url>, --branch, --subdir, --token, --clear-token, --include-drafts, --allow-local, --enable|--disable, --author-name, --author-email, --commit-message)",
+    "  loredesk git-sync run         Trigger an immediate OKF bundle mirror sync to Git",
+    "  loredesk git-sync disable     Disable Git sync and clear any stored auth token",
     "",
     "Options (or LOREDESK_* env vars):",
     "  --db <path>                   SQLite database path (LOREDESK_DB, default ./lore.db)",
@@ -325,6 +333,13 @@ export function formatHelp(): string {
     "  LOREDESK_NOTIFY_EMAIL_URL         Auto-register a blocking_human SMTP email webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_WEBHOOK_URL       Auto-register a blocking_human generic webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_SECRET            Optional shared signing secret for LOREDESK_NOTIFY_* auto-registered webhooks (never logged)",
+    "  LOREDESK_GIT_SYNC_URL             Auto-configure Git sync remote URL on server start (never logged with credentials)",
+    "  LOREDESK_GIT_SYNC_BRANCH          Target Git branch for Git sync (default main)",
+    "  LOREDESK_GIT_SYNC_SUBDIR          Optional relative subdirectory inside the Git repository",
+    "  LOREDESK_GIT_SYNC_TOKEN           HTTPS auth token for Git sync (passed via ephemeral GIT_ASKPASS; never logged)",
+    "  LOREDESK_GIT_SYNC_INCLUDE_DRAFTS  Include draft concepts in Git sync bundle (1/true, default off)",
+    "  LOREDESK_GIT_SYNC_ALLOW_LOCAL     Permit file:// or local filesystem Git remotes (1/true, default off)",
+    "  LOREDESK_GIT_SYNC_ALLOW_PRIVATE   Permit loopback/private HTTPS/SSH Git remotes (1/true, default off)",
     "",
   ].join("\n");
 }
@@ -1006,10 +1021,16 @@ async function runWithDesk(
   assertDbPathUsable(config.dbPath, { allowMissingParent: false });
   const embeddingProvider = createEmbeddingProviderFromEnv(env);
   const allowPrivate = parseWebhookAllowPrivateEnv(env.LOREDESK_WEBHOOK_ALLOW_PRIVATE);
+  const gitSyncAllowPrivate = parseGitSyncBoolEnv(env.LOREDESK_GIT_SYNC_ALLOW_PRIVATE);
+  const gitSyncAllowLocal = parseGitSyncBoolEnv(env.LOREDESK_GIT_SYNC_ALLOW_LOCAL);
   const desk = await openDesk({
     path: config.dbPath,
     agentWrites: config.agentWrites,
     webhooks: { allowPrivate },
+    gitSync: {
+      allowPrivate: gitSyncAllowPrivate,
+      allowLocalRemote: gitSyncAllowLocal,
+    },
     ...(embeddingProvider !== undefined ? { embeddingProvider } : {}),
   });
   try {
@@ -3558,6 +3579,186 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
 
         throw new Error(
           "Usage: loredesk webhooks list | add <url> [--channel generic|slack|discord|telegram|ntfy|email] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] | enable <id> | remove <id> | deliveries <id> [--limit N]",
+        );
+      }
+
+      case "git-sync": {
+        const action = positionals[0] ?? "status";
+        const actor = config.actor ?? DEFAULT_LOCAL_ACTOR;
+        const makeRemoteClient = () => {
+          if (config.url === undefined) return undefined;
+          const baseUrl = normalizeBaseUrl(config.url);
+          // In `git-sync configure --url <server> --token <git-token>`, use LOREDESK_TOKEN
+          // for server auth so --token can supply the Git HTTPS auth token without leaking it.
+          const serverToken =
+            action === "configure" && flags.explicitToken !== undefined
+              ? env.LOREDESK_TOKEN
+              : config.token;
+          return createClient({
+            baseUrl,
+            ...(serverToken !== undefined && serverToken !== ""
+              ? { token: serverToken }
+              : { actor }),
+            ...(io.fetch !== undefined ? { fetch: io.fetch } : {}),
+          });
+        };
+
+        const renderSummary = (summary: GitSyncConfigSummary) => {
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(summary, null, 2)}\n`);
+            return;
+          }
+          io.stdout(`Status:        ${summary.enabled ? "enabled" : "disabled"}\n`);
+          io.stdout(`Remote:        ${summary.remote_url || "(not configured)"}\n`);
+          io.stdout(`Branch:        ${summary.branch}\n`);
+          io.stdout(`Subdir:        ${summary.subdir || "(repo root)"}\n`);
+          io.stdout(`Drafts:        ${summary.include_drafts ? "included" : "excluded"}\n`);
+          io.stdout(`Auth token:    ${summary.has_auth_token ? "configured" : "not set"}\n`);
+          io.stdout(`Local remote:  ${summary.allow_local_remote ? "allowed" : "disabled"}\n`);
+          io.stdout(
+            `Author:        ${summary.commit_author_name} <${summary.commit_author_email}>\n`,
+          );
+          io.stdout(`Last sync:     ${summary.last_sync_at ?? "never"}\n`);
+          if (summary.last_sync_status !== null) {
+            io.stdout(`Last status:   ${summary.last_sync_status}\n`);
+          }
+          if (summary.last_commit_sha !== null) {
+            io.stdout(`Last commit:   ${summary.last_commit_sha}\n`);
+          }
+          if (summary.last_error !== null) {
+            io.stdout(`Last error:    ${summary.last_error}\n`);
+          }
+        };
+
+        const renderRunResult = (result: GitSyncRunResult) => {
+          if (flags.json) {
+            io.stdout(`${JSON.stringify(result, null, 2)}\n`);
+            return;
+          }
+          if (result.status === "noop") {
+            io.stdout(
+              `Git sync noop (no changes; ${result.files_exported} files, commit ${result.commit_sha ?? "none"})\n`,
+            );
+            return;
+          }
+          io.stdout(
+            `Git sync ok: commit ${result.commit_sha ?? "unknown"} (${result.files_exported} exported, ${result.files_removed} removed)\n`,
+          );
+        };
+
+        if (action === "status") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk git-sync status [--db <path> | --url <url>] [--json]");
+          }
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderSummary(await remote.getGitSync());
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderSummary(await desk.gitSync.getConfig());
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "configure") {
+          if (positionals.length > 1) {
+            throw new Error(
+              "Usage: loredesk git-sync configure --remote <url> [--branch <branch>] [--subdir <path>] [--token <token>] [--clear-token] [--include-drafts] [--allow-local] [--enable|--disable] [--author-name <name>] [--author-email <email>] [--commit-message <msg>] [--json]",
+            );
+          }
+          if (flags.enable && flags.disable) {
+            throw new Error("Cannot pass both --enable and --disable to `git-sync configure`");
+          }
+          const input: GitSyncConfigInput = {};
+          if (flags.remote !== undefined) input.remote_url = flags.remote;
+          if (flags.branch !== undefined) input.branch = flags.branch;
+          if (flags.subdir !== undefined) input.subdir = flags.subdir;
+          if (flags.includeDrafts) input.include_drafts = true;
+          if (flags.allowLocal) input.allow_local_remote = true;
+          if (flags.clearToken) {
+            input.clear_auth_token = true;
+          } else if (flags.explicitToken !== undefined) {
+            input.auth_token = flags.explicitToken;
+          }
+          if (flags.authorName !== undefined) input.commit_author_name = flags.authorName;
+          if (flags.authorEmail !== undefined) input.commit_author_email = flags.authorEmail;
+          if (flags.commitMessage !== undefined) input.commit_message = flags.commitMessage;
+          if (flags.enable) {
+            input.enabled = true;
+          } else if (flags.disable) {
+            input.enabled = false;
+          } else if (flags.remote !== undefined) {
+            input.enabled = true;
+          }
+
+          if (Object.keys(input).length === 0) {
+            throw new Error(
+              "Usage: loredesk git-sync configure --remote <url> [--branch <branch>] [--subdir <path>] [--token <token>] [--clear-token] [--include-drafts] [--allow-local] [--enable|--disable] [--author-name <name>] [--author-email <email>] [--commit-message <msg>] [--json]",
+            );
+          }
+
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderSummary(await remote.updateGitSync(input));
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderSummary(await desk.gitSync.configure(actor, input));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "run") {
+          if (positionals.length > 1) {
+            throw new Error("Usage: loredesk git-sync run [--db <path> | --url <url>] [--json]");
+          }
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderRunResult(await remote.runGitSync());
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderRunResult(await desk.gitSync.syncNow({ actor }));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        if (action === "disable") {
+          if (positionals.length > 1) {
+            throw new Error(
+              "Usage: loredesk git-sync disable [--db <path> | --url <url>] [--json]",
+            );
+          }
+          const remote = makeRemoteClient();
+          if (remote !== undefined) {
+            renderSummary(await remote.disableGitSync());
+            return 0;
+          }
+          await runWithDesk(
+            config,
+            async (desk) => {
+              renderSummary(await desk.gitSync.disable(actor));
+            },
+            env,
+          );
+          return 0;
+        }
+
+        throw new Error(
+          "Usage: loredesk git-sync status | configure --remote <url> [--branch <branch>] [--subdir <path>] [--token <token>] [--clear-token] [--include-drafts] [--allow-local] [--enable|--disable] | run | disable",
         );
       }
 
