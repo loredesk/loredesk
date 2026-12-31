@@ -9,7 +9,14 @@ export const VAULT_AUTO_SLEEP_INTERVALS = ["manual", "12h", "24h", "7d"] as cons
 export type VaultAutoSleepInterval = (typeof VAULT_AUTO_SLEEP_INTERVALS)[number];
 export const VaultAutoSleepIntervalSchema = z.enum(VAULT_AUTO_SLEEP_INTERVALS);
 
-export const VAULT_WEBHOOK_CHANNELS = ["slack", "discord", "generic"] as const;
+export const VAULT_WEBHOOK_CHANNELS = [
+  "slack",
+  "discord",
+  "telegram",
+  "ntfy",
+  "email",
+  "generic",
+] as const;
 export type VaultWebhookChannel = (typeof VAULT_WEBHOOK_CHANNELS)[number];
 export const VaultWebhookChannelSchema = z.enum(VAULT_WEBHOOK_CHANNELS);
 

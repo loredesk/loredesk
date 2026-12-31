@@ -19,6 +19,7 @@ import {
   SLACK_TIMESTAMP_HEADER,
   signSlackWebhookPayload,
   signWebhookPayload,
+  TELEGRAM_SECRET_TOKEN_HEADER,
   verifyWebhookSignature,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
@@ -45,6 +46,8 @@ import {
 import {
   createPinnedWebhookLookup,
   createPinnedWebhookTransport,
+  type SmtpEmailRequest,
+  type SmtpTransport,
   WebhookDispatcher,
   type WebhookDispatcherOptions,
   type WebhookTransport,
@@ -3446,5 +3449,525 @@ describe("Issue #158: webhook channels, deliveries, test endpoint, signed inboun
     expect(spec.components.schemas.WebhookReplyInput).toBeDefined();
     expect(spec.components.schemas.WebhookReplyOutput).toBeDefined();
     expect(admin.token).toBeTruthy();
+  });
+
+  it("delivers Telegram, ntfy, and Email notifications and supports reply-to-answer with correlation, auth isolation, and dedup", async () => {
+    const clock = createFakeClock("2026-12-20T15:00:00.000Z");
+    const nowSec = Math.floor(Date.parse(clock.now()) / 1000);
+    const notifLookup: WebhookDnsLookup = async (hostname) => {
+      if (
+        hostname === "api.telegram.org" ||
+        hostname === "ntfy.sh" ||
+        hostname === "smtp.example.com" ||
+        hostname === "hooks.slack.com" ||
+        hostname === "discord.com" ||
+        hostname === "hooks.example.com"
+      ) {
+        return [{ address: "93.184.216.34", family: 4 }];
+      }
+      return PUBLIC_LOOKUP(hostname);
+    };
+
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: notifLookup },
+    });
+    cleanups.push(() => desk.close());
+
+    const admin = await desk.actors.addActor("human:admin", { withToken: true });
+    await desk.actors.addActor("agent:builder", { withToken: true });
+
+    const httpCalls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const smtpCalls: SmtpEmailRequest[] = [];
+
+    const mockHttpTransport: WebhookTransport = async (req) => {
+      httpCalls.push({ url: req.url.href, headers: { ...req.headers }, body: req.body });
+      if (req.url.hostname === "api.telegram.org") {
+        return {
+          status: 200,
+          body: JSON.stringify({ ok: true, result: { message_id: 9001 } }),
+        };
+      }
+      if (req.url.hostname === "ntfy.sh") {
+        return {
+          status: 200,
+          body: JSON.stringify({ id: "ntfyMsg777", topic: "loredesk-ops" }),
+        };
+      }
+      return { status: 200, body: JSON.stringify({ ok: true }) };
+    };
+
+    const mockSmtpTransport: SmtpTransport = async (req) => {
+      smtpCalls.push(req);
+      return { status: 250, messageId: req.messageId };
+    };
+
+    const dispatcher = new WebhookDispatcher({
+      webhooks: desk.webhooks,
+      clock,
+      lookup: notifLookup,
+      transport: mockHttpTransport,
+      smtpTransport: mockSmtpTransport,
+    });
+
+    const app = createApp({
+      desk,
+      authMode: "token",
+      uiDir: false,
+      webhookTestSender: (target) => dispatcher.sendTest(target),
+    });
+
+    const authHeaders = {
+      Authorization: `Bearer ${admin.token}`,
+      "Content-Type": "application/json",
+    };
+
+    // 1. Register Telegram, ntfy, and Email webhooks via REST
+    const tgRegRes = await app.request("/api/v1/webhooks", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://api.telegram.org/bot123456:TG_SECRET_TOKEN/sendMessage?chat_id=-100999&message_thread_id=12",
+        channel: "telegram",
+        filter_mode: "blocking_human",
+        secret: "tg_reply_secret_token_12345",
+      }),
+    });
+    expect(tgRegRes.status).toBe(201);
+    const whTg = WebhookCreateOutputSchema.parse(await tgRegRes.json());
+    expect(whTg.url).toBe("https://api.telegram.org/bot<redacted>/sendMessage");
+
+    const ntfyRegRes = await app.request("/api/v1/webhooks", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://:tk_ntfySecretToken@ntfy.sh/loredesk-ops",
+        channel: "ntfy",
+        filter_mode: "blocking_human",
+        secret: "ntfy_reply_secret_123456",
+      }),
+    });
+    expect(ntfyRegRes.status).toBe(201);
+    const whNtfy = WebhookCreateOutputSchema.parse(await ntfyRegRes.json());
+    expect(whNtfy.url).toBe("https://ntfy.sh/loredesk-ops");
+
+    const emailRegRes = await app.request("/api/v1/webhooks", {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "smtps://mailer:smtpPass123@smtp.example.com:465?from=bot@example.com&to=admin@example.com&reply_to=reply%2B%7Btask_id%7D@inbound.example.com",
+        channel: "email",
+        filter_mode: "blocking_human",
+        secret: "email_reply_secret_123456",
+      }),
+    });
+    expect(emailRegRes.status).toBe(201);
+    const whEmail = WebhookCreateOutputSchema.parse(await emailRegRes.json());
+    expect(whEmail.url).toBe("smtps://smtp.example.com:465");
+
+    // GET /api/v1/webhooks never exposes secrets, bot tokens, ntfy tokens, or SMTP passwords
+    const listRes = await app.request("/api/v1/webhooks", {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    const listText = await listRes.text();
+    expect(listText).not.toContain("TG_SECRET_TOKEN");
+    expect(listText).not.toContain("tk_ntfySecretToken");
+    expect(listText).not.toContain("smtpPass123");
+    expect(listText).not.toContain("tg_reply_secret_token_12345");
+    expect(WebhookListOutputSchema.parse(JSON.parse(listText)).webhooks).toHaveLength(3);
+
+    // POST /api/v1/webhooks/:id/test succeeds for all 3 new channels
+    for (const wh of [whTg, whNtfy, whEmail]) {
+      const testRes = await app.request(`/api/v1/webhooks/${wh.id}/test`, {
+        method: "POST",
+        headers: authHeaders,
+        body: "{}",
+      });
+      expect(testRes.status).toBe(200);
+      expect(WebhookTestOutputSchema.parse(await testRes.json()).ok).toBe(true);
+    }
+    httpCalls.length = 0;
+    smtpCalls.length = 0;
+
+    // 2. Create blocking human task -> dispatcher delivers to Telegram, ntfy, and Email and stores reply links
+    const parentTask = await desk.tasks.taskCreate("agent:builder", {
+      title: "Launch v2",
+      body: "Parent task",
+      assignee: "agent:builder",
+    });
+    await desk.tasks.taskClaim("agent:builder", { id: parentTask.id });
+
+    const tgTask = await desk.tasks.taskCreate("agent:builder", {
+      title: "Approve Telegram deploy?",
+      body: "Please confirm.",
+      assignee: "human:admin",
+      blocks: parentTask.id,
+    });
+
+    const tick = await dispatcher.tick();
+    expect(tick.delivered).toBe(3);
+
+    // Verify Telegram delivery
+    const tgReq = httpCalls.find((c) => c.url.includes("api.telegram.org"));
+    expect(tgReq?.url).toBe("https://api.telegram.org/bot123456:TG_SECRET_TOKEN/sendMessage");
+    const tgBody = JSON.parse(tgReq?.body ?? "{}") as Record<string, unknown>;
+    expect(tgBody.chat_id).toBe("-100999");
+    expect(tgBody.message_thread_id).toBe(12);
+    expect(tgBody.parse_mode).toBe("HTML");
+    expect(String(tgBody.text)).toContain(tgTask.id);
+    expect(await desk.webhooks.lookupReplyLink(whTg.id, "9001")).toBe(tgTask.id);
+
+    // Verify ntfy delivery
+    const ntfyReq = httpCalls.find((c) => c.url.includes("ntfy.sh"));
+    expect(ntfyReq?.url).toBe("https://ntfy.sh/loredesk-ops");
+    expect(ntfyReq?.headers.Authorization).toBe("Bearer tk_ntfySecretToken");
+    expect(ntfyReq?.headers.Priority).toBe("high");
+    expect(ntfyReq?.headers["X-Loredesk-Task-Id"]).toBe(tgTask.id);
+    expect(await desk.webhooks.lookupReplyLink(whNtfy.id, "ntfyMsg777")).toBe(tgTask.id);
+
+    // Verify Email delivery
+    expect(smtpCalls).toHaveLength(1);
+    const sentMail = smtpCalls[0];
+    expect(sentMail?.from).toBe("bot@example.com");
+    expect(sentMail?.to).toEqual(["admin@example.com"]);
+    expect(sentMail?.replyTo).toBe(
+      `reply+${tgTask.id.replace(/^tasks\//, "")}@inbound.example.com`,
+    );
+    expect(sentMail?.subject).toContain(tgTask.id);
+    const outboundMessageId = sentMail?.messageId ?? "";
+    expect(await desk.webhooks.lookupReplyLink(whEmail.id, outboundMessageId)).toBe(tgTask.id);
+
+    // 3. Telegram inbound reply: wrong chat_id rejected 403
+    const wrongChatRes = await app.request(`/api/v1/webhooks/${whTg.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [TELEGRAM_SECRET_TOKEN_HEADER]: whTg.secret,
+      },
+      body: JSON.stringify({
+        update_id: 500,
+        message: {
+          message_id: 9002,
+          chat: { id: -999999 },
+          text: "Hijack attempt",
+          reply_to_message: { message_id: 9001 },
+        },
+      }),
+    });
+    expect(wrongChatRes.status).toBe(403);
+
+    // Telegram inbound reply: valid reply_to_message correlation via webhook_reply_links
+    const tgReplyPayload = JSON.stringify({
+      update_id: 501,
+      message: {
+        message_id: 9003,
+        chat: { id: -100999 },
+        text: "Approved from Telegram!",
+        reply_to_message: { message_id: 9001 },
+      },
+    });
+    const tgReplyRes = await app.request(`/api/v1/webhooks/${whTg.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [TELEGRAM_SECRET_TOKEN_HEADER]: whTg.secret,
+      },
+      body: tgReplyPayload,
+    });
+    expect(tgReplyRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await tgReplyRes.json())).toMatchObject({
+      ok: true,
+      task_id: tgTask.id,
+      state: "done",
+      actor: "human:admin",
+      unblocked_parent: parentTask.id,
+    });
+
+    // Duplicate Telegram update_id returns 200 deduplicated: true without re-mutating
+    const tgDupRes = await app.request(`/api/v1/webhooks/${whTg.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [TELEGRAM_SECRET_TOKEN_HEADER]: whTg.secret,
+      },
+      body: tgReplyPayload,
+    });
+    expect(tgDupRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await tgDupRes.json())).toEqual({
+      ok: true,
+      task_id: tgTask.id,
+      state: "done",
+      actor: "human:admin",
+      deduplicated: true,
+    });
+
+    // 4. ntfy inbound replies: Bearer auth (native JSON + dedup) and HMAC auth (text/plain)
+    const ntfyTask1 = await desk.tasks.taskCreate("agent:builder", {
+      title: "ntfy task 1",
+      body: "Answer via ntfy JSON",
+      assignee: "human:admin",
+    });
+    const ntfyJsonPayload = JSON.stringify({
+      id: "ntfy_in_1",
+      title: `Re: ${ntfyTask1.id}`,
+      message: "Confirmed via ntfy Bearer!",
+    });
+    const ntfyJsonRes = await app.request(`/api/v1/webhooks/${whNtfy.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${whNtfy.secret}`,
+      },
+      body: ntfyJsonPayload,
+    });
+    expect(ntfyJsonRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await ntfyJsonRes.json())).toMatchObject({
+      ok: true,
+      task_id: ntfyTask1.id,
+      state: "done",
+    });
+
+    // Duplicate ntfy message id is deduplicated
+    const ntfyDupRes = await app.request(`/api/v1/webhooks/${whNtfy.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${whNtfy.secret}`,
+      },
+      body: ntfyJsonPayload,
+    });
+    expect(ntfyDupRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await ntfyDupRes.json()).deduplicated).toBe(true);
+
+    // ntfy text/plain with HMAC auth and leading task id
+    const ntfyTask2 = await desk.tasks.taskCreate("agent:builder", {
+      title: "ntfy task 2",
+      body: "Answer via ntfy text/plain",
+      assignee: "human:admin",
+    });
+    const ntfyPlainBody = `${ntfyTask2.id} Shipped via plain text!`;
+    const ntfyPlainRes = await app.request(`/api/v1/webhooks/${whNtfy.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "text/plain",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(whNtfy.secret, nowSec, ntfyPlainBody),
+      },
+      body: ntfyPlainBody,
+    });
+    expect(ntfyPlainRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await ntfyPlainRes.json())).toMatchObject({
+      ok: true,
+      task_id: ntfyTask2.id,
+      state: "done",
+    });
+
+    // 5. Email inbound replies: In-Reply-To correlation (JSON) + plus-address raw RFC-5322 + quote stripping + dedup
+    const emailTask1 = await desk.tasks.taskCreate("agent:builder", {
+      title: "Email task 1",
+      body: "Answer via In-Reply-To",
+      assignee: "human:admin",
+    });
+    await desk.webhooks.recordReplyLink(whEmail.id, emailTask1.id, "<loredesk.out1@example.com>");
+
+    const emailJsonBody = JSON.stringify({
+      message_id: "<reply-email-1@mail.example.com>",
+      in_reply_to: "<loredesk.out1@example.com>",
+      text: "Looks great, approved!\n\nOn Dec 20, 2026 Bot <bot@example.com> wrote:\n> Original prompt",
+    });
+    const emailJsonRes = await app.request(`/api/v1/webhooks/${whEmail.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(whEmail.secret, nowSec, emailJsonBody),
+      },
+      body: emailJsonBody,
+    });
+    expect(emailJsonRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await emailJsonRes.json())).toMatchObject({
+      ok: true,
+      task_id: emailTask1.id,
+      state: "done",
+    });
+    const readEmailTask1 = await desk.changes.read({ ids: [emailTask1.id] });
+    expect(readEmailTask1.concepts[0]?.task?.result).toBe("Looks great, approved!");
+
+    // Duplicate email Message-ID is deduplicated
+    const emailDupRes = await app.request(`/api/v1/webhooks/${whEmail.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(whEmail.secret, nowSec, emailJsonBody),
+      },
+      body: emailJsonBody,
+    });
+    expect(emailDupRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await emailDupRes.json()).deduplicated).toBe(true);
+
+    // Raw RFC-5322 email correlated via +task_id subaddress
+    const emailTask2 = await desk.tasks.taskCreate("agent:builder", {
+      title: "Email task 2",
+      body: "Answer via plus address",
+      assignee: "human:admin",
+    });
+    const rawRfc5322 = [
+      "From: Admin <admin@example.com>",
+      `To: reply+${emailTask2.id.replace(/^tasks\//, "")}@inbound.example.com`,
+      "Subject: Re: Quick question",
+      "Message-ID: <reply-raw-2@mail.example.com>",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Use PostgreSQL 17.",
+      "",
+      "-- ",
+      "Admin Signature",
+    ].join("\r\n");
+    const emailRawRes = await app.request(`/api/v1/webhooks/${whEmail.id}/reply`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "message/rfc822",
+        [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+        [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(whEmail.secret, nowSec, rawRfc5322),
+      },
+      body: rawRfc5322,
+    });
+    expect(emailRawRes.status).toBe(200);
+    expect(WebhookReplyOutputSchema.parse(await emailRawRes.json())).toMatchObject({
+      ok: true,
+      task_id: emailTask2.id,
+      state: "done",
+    });
+    const readEmailTask2 = await desk.changes.read({ ids: [emailTask2.id] });
+    expect(readEmailTask2.concepts[0]?.task?.result).toBe("Use PostgreSQL 17.");
+
+    // 6. Cross-channel signature confusion rejection across all 6 channels
+    const whGeneric = await desk.webhooks.register("human:admin", {
+      url: "https://hooks.example.com/cross-generic",
+      channel: "generic",
+      secret: "cross_generic_secret_1234",
+    });
+    const dummyBody = JSON.stringify({ task_id: tgTask.id, reply: "confused" });
+
+    // Telegram rejects HMAC and Bearer
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whTg.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [WEBHOOK_TIMESTAMP_HEADER]: String(nowSec),
+            [WEBHOOK_SIGNATURE_HEADER]: signWebhookPayload(whTg.secret, nowSec, dummyBody),
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whTg.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${whTg.secret}`,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+
+    // ntfy rejects Telegram secret header and Slack HMAC
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whNtfy.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TELEGRAM_SECRET_TOKEN_HEADER]: whNtfy.secret,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whNtfy.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [SLACK_TIMESTAMP_HEADER]: String(nowSec),
+            [SLACK_SIGNATURE_HEADER]: signSlackWebhookPayload(whNtfy.secret, nowSec, dummyBody),
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+
+    // Email rejects Bearer and Telegram secret header
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whEmail.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${whEmail.secret}`,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whEmail.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TELEGRAM_SECRET_TOKEN_HEADER]: whEmail.secret,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+
+    // Generic rejects Telegram secret header and Bearer
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            [TELEGRAM_SECRET_TOKEN_HEADER]: whGeneric.secret,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await app.request(`/api/v1/webhooks/${whGeneric.id}/reply`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${whGeneric.secret}`,
+          },
+          body: dummyBody,
+        })
+      ).status,
+    ).toBe(401);
+
+    // 7. Env bootstrap registers LOREDESK_NOTIFY_TELEGRAM_URL, LOREDESK_NOTIFY_NTFY_URL, LOREDESK_NOTIFY_EMAIL_URL idempotently
+    const bootEnv = {
+      LOREDESK_NOTIFY_TELEGRAM_URL:
+        "https://api.telegram.org/bot555:ENV_TG_SECRET/sendMessage?chat_id=-100555",
+      LOREDESK_NOTIFY_NTFY_URL: "https://:tk_envNtfySecret@ntfy.sh/env-topic",
+      LOREDESK_NOTIFY_EMAIL_URL:
+        "smtps://envuser:envpass@smtp.example.com:465?from=env@example.com&to=you@example.com",
+      LOREDESK_NOTIFY_SECRET: "shared_env_all_channels_1234",
+    };
+    expect(await bootstrapNotifyWebhooksFromEnv(desk, "human:admin", bootEnv)).toBe(3);
+    expect(await bootstrapNotifyWebhooksFromEnv(desk, "human:admin", bootEnv)).toBe(0);
   });
 });

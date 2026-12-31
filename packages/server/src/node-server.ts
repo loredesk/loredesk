@@ -26,6 +26,7 @@ import type { SleepRunner } from "./rest/sleep-redact.js";
 import { detectInstallMethod, SystemUpdateService } from "./system-update.js";
 import {
   parseWebhookAllowPrivateEnv,
+  type SmtpTransport,
   WebhookDispatcher,
   type WebhookTransport,
 } from "./webhooks/index.js";
@@ -37,6 +38,8 @@ export interface StartNodeServerWebhookOptions {
   lookup?: WebhookDnsLookup;
   /** Injectable IP-pinned HTTP(S) transport for webhook delivery. */
   transport?: WebhookTransport;
+  /** Injectable IP-pinned SMTP(S) transport for email webhook delivery. */
+  smtpTransport?: SmtpTransport;
   /** Background webhook dispatcher tick interval in ms (default 1_000). */
   tickIntervalMs?: number;
   /** Per-request HTTP delivery timeout in ms (default 10_000). */
@@ -150,6 +153,9 @@ function discoveryHostFor(host: string): string {
  * Idempotently registers outbound notification webhooks configured via environment variables:
  * - `LOREDESK_NOTIFY_SLACK_URL` (channel: `"slack"`)
  * - `LOREDESK_NOTIFY_DISCORD_URL` (channel: `"discord"`)
+ * - `LOREDESK_NOTIFY_TELEGRAM_URL` (channel: `"telegram"`)
+ * - `LOREDESK_NOTIFY_NTFY_URL` (channel: `"ntfy"`)
+ * - `LOREDESK_NOTIFY_EMAIL_URL` (channel: `"email"`)
  * - `LOREDESK_NOTIFY_WEBHOOK_URL` (channel: `"generic"`)
  *
  * Each webhook uses `filter_mode: "blocking_human"` and optional `LOREDESK_NOTIFY_SECRET`.
@@ -163,6 +169,9 @@ export async function bootstrapNotifyWebhooksFromEnv(
   const entries: readonly { envKey: string; channel: WebhookChannel }[] = [
     { envKey: "LOREDESK_NOTIFY_SLACK_URL", channel: "slack" },
     { envKey: "LOREDESK_NOTIFY_DISCORD_URL", channel: "discord" },
+    { envKey: "LOREDESK_NOTIFY_TELEGRAM_URL", channel: "telegram" },
+    { envKey: "LOREDESK_NOTIFY_NTFY_URL", channel: "ntfy" },
+    { envKey: "LOREDESK_NOTIFY_EMAIL_URL", channel: "email" },
     { envKey: "LOREDESK_NOTIFY_WEBHOOK_URL", channel: "generic" },
   ];
   const rawSecret = env.LOREDESK_NOTIFY_SECRET?.trim();
@@ -249,6 +258,9 @@ export async function startNodeServer(
     allowPrivate: effectiveAllowPrivate,
     ...(options.webhooks?.lookup !== undefined ? { lookup: options.webhooks.lookup } : {}),
     ...(options.webhooks?.transport !== undefined ? { transport: options.webhooks.transport } : {}),
+    ...(options.webhooks?.smtpTransport !== undefined
+      ? { smtpTransport: options.webhooks.smtpTransport }
+      : {}),
     ...(options.webhooks?.tickIntervalMs !== undefined
       ? { tickIntervalMs: options.webhooks.tickIntervalMs }
       : {}),

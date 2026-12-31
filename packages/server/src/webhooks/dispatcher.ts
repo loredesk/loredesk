@@ -3,6 +3,12 @@ import {
   type ClaimedWebhookDelivery,
   type Clock,
   DEFAULT_WEBHOOK_CLAIM_LEASE_MS,
+  formatEmailDelivery,
+  formatEmailTestDelivery,
+  formatNtfyDelivery,
+  formatNtfyTestDelivery,
+  formatTelegramHtml,
+  formatTelegramTestHtml,
   formatWebhookDeliveryBody,
   formatWebhookTestBody,
   generateWebhookDeliveryId,
@@ -10,6 +16,7 @@ import {
   redactWebhookSecret,
   type SafeWebhookUrlResult,
   signWebhookPayload,
+  validateChannelWebhookUrl,
   WEBHOOK_DELIVERY_HEADER,
   WEBHOOK_EVENT_HEADER,
   WEBHOOK_SIGNATURE_HEADER,
@@ -18,7 +25,13 @@ import {
   type WebhookDnsLookup,
   type WebhookService,
   type WebhookTestOutput,
+  webhookUrlCheckOptionsForChannel,
 } from "@loredesk/core";
+import {
+  type SmtpEmailResponse,
+  type SmtpTransport,
+  sendPinnedSmtpEmail,
+} from "./smtp-transport.js";
 import {
   sendPinnedWebhookRequest,
   type WebhookTransport,
@@ -47,6 +60,8 @@ export interface WebhookDispatcherOptions {
   clock: Clock;
   /** Injectable IP-pinned HTTP(S) transport (defaults to Node `http`/`https` pinned transport). */
   transport?: WebhookTransport;
+  /** Injectable IP-pinned SMTP(S) transport (defaults to Node `net`/`tls` pinned SMTP client). */
+  smtpTransport?: SmtpTransport;
   /** Injectable DNS resolver for delivery-time SSRF checks (defaults to `webhooks.lookup`). */
   lookup?: WebhookDnsLookup;
   /** Opt-in to allow loopback/private targets (defaults to `webhooks.allowPrivate`). */
@@ -148,6 +163,90 @@ function isStorageClosedError(error: unknown): boolean {
   return error instanceof Error && error.message === "Storage is closed";
 }
 
+function decodeUrlCredential(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function buildNtfyAuthHeader(url: URL): string | undefined {
+  if (url.username === "" && url.password === "") return undefined;
+  const username = decodeUrlCredential(url.username);
+  const password = decodeUrlCredential(url.password);
+  if (username === "" && password.startsWith("tk_")) {
+    return `Bearer ${password}`;
+  }
+  return `Basic ${Buffer.from(`${username}:${password}`, "utf8").toString("base64")}`;
+}
+
+function parseEmailTargetParams(
+  url: URL,
+  taskId: string | undefined,
+): { from: string; to: string[]; replyTo?: string; fromDomain: string } {
+  const from = url.searchParams.get("from")?.trim() ?? "";
+  const to = (url.searchParams.get("to") ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const rawReplyTo = url.searchParams.get("reply_to")?.trim();
+  let replyTo: string | undefined;
+  if (rawReplyTo !== undefined && rawReplyTo !== "") {
+    if (rawReplyTo.includes("{task_id}")) {
+      if (taskId !== undefined) {
+        const slug = taskId.replace(/^tasks\//, "");
+        replyTo = rawReplyTo.replaceAll("{task_id}", slug);
+      }
+    } else {
+      replyTo = rawReplyTo;
+    }
+  }
+  const atIdx = from.lastIndexOf("@");
+  const fromDomain =
+    atIdx !== -1 && atIdx + 1 < from.length ? from.slice(atIdx + 1) : "loredesk.local";
+  return {
+    from,
+    to,
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    fromDomain,
+  };
+}
+
+function extractTelegramMessageId(responseBody: string | undefined): string | null {
+  if (!responseBody) return null;
+  try {
+    const parsed = JSON.parse(responseBody) as { result?: { message_id?: unknown } };
+    const msgId = parsed?.result?.message_id;
+    if (typeof msgId === "number" || typeof msgId === "string") {
+      const str = String(msgId).trim();
+      return str !== "" ? str : null;
+    }
+  } catch {
+    // Ignore non-JSON response bodies.
+  }
+  return null;
+}
+
+function extractNtfyMessageId(responseBody: string | undefined): string | null {
+  if (!responseBody) return null;
+  try {
+    const parsed = JSON.parse(responseBody) as { id?: unknown };
+    if (typeof parsed?.id === "string" && parsed.id.trim() !== "") {
+      return parsed.id.trim();
+    }
+  } catch {
+    // Ignore non-JSON response bodies.
+  }
+  return null;
+}
+
+function resolveTaskIdForClaim(claimed: ClaimedWebhookDelivery): string | undefined {
+  if (claimed.taskContext?.id) return claimed.taskContext.id;
+  if (claimed.event.concept_id?.startsWith("tasks/")) return claimed.event.concept_id;
+  return undefined;
+}
+
 function deduplicateAddresses(addresses: readonly PinnedAddress[]): PinnedAddress[] {
   const unique: PinnedAddress[] = [];
   const seen = new Set<string>();
@@ -191,6 +290,7 @@ export class WebhookDispatcher {
   readonly #webhooks: WebhookService;
   readonly #clock: Clock;
   readonly #transport: WebhookTransport;
+  readonly #smtpTransport: SmtpTransport;
   readonly #lookup: WebhookDnsLookup;
   readonly #allowPrivate: boolean;
   readonly #defaultTickIntervalMs: number;
@@ -211,6 +311,7 @@ export class WebhookDispatcher {
     this.#webhooks = options.webhooks;
     this.#clock = options.clock;
     this.#transport = options.transport ?? sendPinnedWebhookRequest;
+    this.#smtpTransport = options.smtpTransport ?? sendPinnedSmtpEmail;
     this.#lookup = options.lookup ?? options.webhooks.lookup;
     this.#allowPrivate = options.allowPrivate ?? options.webhooks.allowPrivate;
     this.#defaultTickIntervalMs = Math.max(
@@ -391,11 +492,14 @@ export class WebhookDispatcher {
     // Resolve DNS and validate every address once per attempt, then pin connect to vetted IPs.
     let safeTarget: SafeWebhookUrlResult;
     try {
-      safeTarget = await assertSafeWebhookUrl(claimed.url, {
-        allowPrivate: this.#allowPrivate,
-        requireHttps: claimed.channel === "slack" || claimed.channel === "discord",
-        lookup: this.#lookup,
-      });
+      safeTarget = await assertSafeWebhookUrl(
+        claimed.url,
+        webhookUrlCheckOptionsForChannel(claimed.channel, {
+          allowPrivate: this.#allowPrivate,
+          lookup: this.#lookup,
+        }),
+      );
+      validateChannelWebhookUrl(claimed.channel, safeTarget.url, claimed.url);
     } catch (error) {
       return this.#recordFailureOutcome(
         claimed,
@@ -408,20 +512,8 @@ export class WebhookDispatcher {
       return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
     }
 
-    const rawBody = formatWebhookDeliveryBody(claimed.channel, claimed.event, {
-      filterMode: claimed.filterMode,
-      task: claimed.taskContext,
-    });
-    const timestamp = String(Math.floor(Date.parse(this.#clock.now()) / 1000));
-    const signature = signWebhookPayload(claimed.secret, timestamp, rawBody);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
-      [WEBHOOK_SIGNATURE_HEADER]: signature,
-      [WEBHOOK_EVENT_HEADER]: claimed.event.kind,
-      [WEBHOOK_DELIVERY_HEADER]: claimed.deliveryId,
-      "User-Agent": "Loredesk-Webhook/0.2",
-    };
+    const now = this.#clock.now();
+    const taskId = resolveTaskIdForClaim(claimed);
 
     const requestController = new AbortController();
     let timedOut = false;
@@ -439,6 +531,135 @@ export class WebhookDispatcher {
     }, this.#requestTimeoutMs);
     timeoutTimer.unref?.();
 
+    if (claimed.channel === "email") {
+      const emailParams = parseEmailTargetParams(safeTarget.url, taskId);
+      const formatted = formatEmailDelivery(claimed.event, {
+        filterMode: claimed.filterMode,
+        task: claimed.taskContext,
+      });
+      const messageId = `<loredesk.${claimed.deliveryId}@${emailParams.fromDomain}>`;
+
+      let smtpResponse: SmtpEmailResponse | undefined;
+      try {
+        for (let i = 0; i < candidateAddresses.length; i += 1) {
+          const pinnedAddress = candidateAddresses[i];
+          if (!pinnedAddress) continue;
+          try {
+            smtpResponse = await this.#smtpTransport({
+              url: safeTarget.url,
+              pinnedAddress,
+              allowPrivate: this.#allowPrivate,
+              from: emailParams.from,
+              to: emailParams.to,
+              ...(emailParams.replyTo !== undefined ? { replyTo: emailParams.replyTo } : {}),
+              subject: formatted.subject,
+              text: formatted.text,
+              messageId,
+              date: now,
+              ...(taskId !== undefined ? { taskId } : {}),
+              signal: requestController.signal,
+            });
+            break;
+          } catch (error) {
+            const abortedOrStopped =
+              shutdownSignal.aborted ||
+              this.#stopped ||
+              timedOut ||
+              requestController.signal.aborted;
+            if (
+              !abortedOrStopped &&
+              i + 1 < candidateAddresses.length &&
+              isRetryableConnectError(error)
+            ) {
+              continue;
+            }
+            throw error;
+          }
+        }
+      } catch (error) {
+        if ((shutdownSignal.aborted || this.#stopped) && !timedOut) {
+          await this.#releaseBestEffort(claimed.deliveryId);
+          return "aborted";
+        }
+        const message = timedOut
+          ? `Request timed out after ${this.#requestTimeoutMs}ms`
+          : formatSafeError(error, claimed.secret, claimed.url);
+        return this.#recordFailureOutcome(claimed, message);
+      } finally {
+        clearTimeout(timeoutTimer);
+        shutdownSignal.removeEventListener("abort", onShutdown);
+      }
+
+      if (!smtpResponse) {
+        return this.#recordFailureOutcome(claimed, "Webhook hostname resolved to no addresses");
+      }
+
+      try {
+        if (taskId !== undefined) {
+          await this.#webhooks.recordReplyLink(claimed.webhookId, taskId, smtpResponse.messageId);
+        }
+        await this.#webhooks.recordDeliverySuccess(claimed.deliveryId, claimed.webhookId);
+      } catch (error) {
+        if (isStorageClosedError(error) || this.#stopped) return "aborted";
+        throw error;
+      }
+      return "delivered";
+    }
+
+    let requestUrl = safeTarget.url;
+    let rawBody: string;
+    const timestamp = String(Math.floor(Date.parse(now) / 1000));
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
+      [WEBHOOK_EVENT_HEADER]: claimed.event.kind,
+      [WEBHOOK_DELIVERY_HEADER]: claimed.deliveryId,
+      "User-Agent": "Loredesk-Webhook/0.2",
+    };
+
+    if (claimed.channel === "telegram") {
+      const chatId = safeTarget.url.searchParams.get("chat_id")?.trim() ?? "";
+      const threadId = safeTarget.url.searchParams.get("message_thread_id")?.trim();
+      const endpointUrl = new URL(safeTarget.url.href);
+      endpointUrl.search = "";
+      requestUrl = endpointUrl;
+
+      const text = formatTelegramHtml(claimed.event, claimed.taskContext);
+      const tgPayload: Record<string, unknown> = {
+        chat_id: chatId,
+        text,
+        parse_mode: "HTML",
+      };
+      if (threadId !== undefined && threadId !== "") {
+        tgPayload.message_thread_id = Number.parseInt(threadId, 10);
+      }
+      rawBody = JSON.stringify(tgPayload);
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(claimed.secret, timestamp, rawBody);
+    } else if (claimed.channel === "ntfy") {
+      const authHeader = buildNtfyAuthHeader(safeTarget.url);
+      const cleanUrl = new URL(safeTarget.url.href);
+      cleanUrl.username = "";
+      cleanUrl.password = "";
+      requestUrl = cleanUrl;
+
+      const formatted = formatNtfyDelivery(claimed.event, {
+        filterMode: claimed.filterMode,
+        task: claimed.taskContext,
+      });
+      rawBody = formatted.body;
+      Object.assign(headers, formatted.headers);
+      if (authHeader !== undefined) {
+        headers.Authorization = authHeader;
+      }
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(claimed.secret, timestamp, rawBody);
+    } else {
+      rawBody = formatWebhookDeliveryBody(claimed.channel, claimed.event, {
+        filterMode: claimed.filterMode,
+        task: claimed.taskContext,
+      });
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(claimed.secret, timestamp, rawBody);
+    }
+
     let response: WebhookTransportResponse | undefined;
     try {
       for (let i = 0; i < candidateAddresses.length; i += 1) {
@@ -446,7 +667,7 @@ export class WebhookDispatcher {
         if (!pinnedAddress) continue;
         try {
           response = await this.#transport({
-            url: safeTarget.url,
+            url: requestUrl,
             pinnedAddress,
             allowPrivate: this.#allowPrivate,
             headers,
@@ -487,6 +708,17 @@ export class WebhookDispatcher {
 
     if (response.status >= 200 && response.status < 300) {
       try {
+        if (taskId !== undefined) {
+          const externalId =
+            claimed.channel === "telegram"
+              ? extractTelegramMessageId(response.body)
+              : claimed.channel === "ntfy"
+                ? extractNtfyMessageId(response.body)
+                : null;
+          if (externalId !== null) {
+            await this.#webhooks.recordReplyLink(claimed.webhookId, taskId, externalId);
+          }
+        }
         await this.#webhooks.recordDeliverySuccess(claimed.deliveryId, claimed.webhookId);
       } catch (error) {
         if (isStorageClosedError(error) || this.#stopped) return "aborted";
@@ -527,11 +759,14 @@ export class WebhookDispatcher {
   async sendTest(target: WebhookTestDeliveryTarget): Promise<WebhookTestOutput> {
     let safeTarget: SafeWebhookUrlResult;
     try {
-      safeTarget = await assertSafeWebhookUrl(target.url, {
-        allowPrivate: this.#allowPrivate,
-        requireHttps: target.channel === "slack" || target.channel === "discord",
-        lookup: this.#lookup,
-      });
+      safeTarget = await assertSafeWebhookUrl(
+        target.url,
+        webhookUrlCheckOptionsForChannel(target.channel, {
+          allowPrivate: this.#allowPrivate,
+          lookup: this.#lookup,
+        }),
+      );
+      validateChannelWebhookUrl(target.channel, safeTarget.url, target.url);
     } catch (error) {
       return {
         ok: false,
@@ -545,18 +780,7 @@ export class WebhookDispatcher {
     }
 
     const now = this.#clock.now();
-    const rawBody = formatWebhookTestBody(target.channel, target.id, now);
-    const timestamp = String(Math.floor(Date.parse(now) / 1000));
-    const signature = signWebhookPayload(target.secret, timestamp, rawBody);
     const deliveryId = generateWebhookDeliveryId();
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
-      [WEBHOOK_SIGNATURE_HEADER]: signature,
-      [WEBHOOK_EVENT_HEADER]: "webhook.test",
-      [WEBHOOK_DELIVERY_HEADER]: deliveryId,
-      "User-Agent": "Loredesk-Webhook/0.2",
-    };
 
     const requestController = new AbortController();
     let timedOut = false;
@@ -566,6 +790,105 @@ export class WebhookDispatcher {
     }, this.#requestTimeoutMs);
     timeoutTimer.unref?.();
 
+    if (target.channel === "email") {
+      const emailParams = parseEmailTargetParams(safeTarget.url, undefined);
+      const formatted = formatEmailTestDelivery(target.id, now);
+      const messageId = `<loredesk.${deliveryId}@${emailParams.fromDomain}>`;
+
+      let smtpResponse: SmtpEmailResponse | undefined;
+      try {
+        for (let i = 0; i < candidateAddresses.length; i += 1) {
+          const pinnedAddress = candidateAddresses[i];
+          if (!pinnedAddress) continue;
+          try {
+            smtpResponse = await this.#smtpTransport({
+              url: safeTarget.url,
+              pinnedAddress,
+              allowPrivate: this.#allowPrivate,
+              from: emailParams.from,
+              to: emailParams.to,
+              ...(emailParams.replyTo !== undefined ? { replyTo: emailParams.replyTo } : {}),
+              subject: formatted.subject,
+              text: formatted.text,
+              messageId,
+              date: now,
+              signal: requestController.signal,
+            });
+            break;
+          } catch (error) {
+            if (
+              !timedOut &&
+              !requestController.signal.aborted &&
+              i + 1 < candidateAddresses.length &&
+              isRetryableConnectError(error)
+            ) {
+              continue;
+            }
+            throw error;
+          }
+        }
+      } catch (error) {
+        const message = timedOut
+          ? `Request timed out after ${this.#requestTimeoutMs}ms`
+          : formatSafeError(error, target.secret, target.url);
+        return { ok: false, error: message };
+      } finally {
+        clearTimeout(timeoutTimer);
+      }
+
+      if (!smtpResponse) {
+        return { ok: false, error: "Webhook hostname resolved to no addresses" };
+      }
+      return { ok: true, status: smtpResponse.status };
+    }
+
+    let requestUrl = safeTarget.url;
+    let rawBody: string;
+    const timestamp = String(Math.floor(Date.parse(now) / 1000));
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      [WEBHOOK_TIMESTAMP_HEADER]: timestamp,
+      [WEBHOOK_EVENT_HEADER]: "webhook.test",
+      [WEBHOOK_DELIVERY_HEADER]: deliveryId,
+      "User-Agent": "Loredesk-Webhook/0.2",
+    };
+
+    if (target.channel === "telegram") {
+      const chatId = safeTarget.url.searchParams.get("chat_id")?.trim() ?? "";
+      const threadId = safeTarget.url.searchParams.get("message_thread_id")?.trim();
+      const endpointUrl = new URL(safeTarget.url.href);
+      endpointUrl.search = "";
+      requestUrl = endpointUrl;
+
+      const tgPayload: Record<string, unknown> = {
+        chat_id: chatId,
+        text: formatTelegramTestHtml(target.id, now),
+        parse_mode: "HTML",
+      };
+      if (threadId !== undefined && threadId !== "") {
+        tgPayload.message_thread_id = Number.parseInt(threadId, 10);
+      }
+      rawBody = JSON.stringify(tgPayload);
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(target.secret, timestamp, rawBody);
+    } else if (target.channel === "ntfy") {
+      const authHeader = buildNtfyAuthHeader(safeTarget.url);
+      const cleanUrl = new URL(safeTarget.url.href);
+      cleanUrl.username = "";
+      cleanUrl.password = "";
+      requestUrl = cleanUrl;
+
+      const formatted = formatNtfyTestDelivery(target.id, now);
+      rawBody = formatted.body;
+      Object.assign(headers, formatted.headers);
+      if (authHeader !== undefined) {
+        headers.Authorization = authHeader;
+      }
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(target.secret, timestamp, rawBody);
+    } else {
+      rawBody = formatWebhookTestBody(target.channel, target.id, now);
+      headers[WEBHOOK_SIGNATURE_HEADER] = signWebhookPayload(target.secret, timestamp, rawBody);
+    }
+
     let response: WebhookTransportResponse | undefined;
     try {
       for (let i = 0; i < candidateAddresses.length; i += 1) {
@@ -573,7 +896,7 @@ export class WebhookDispatcher {
         if (!pinnedAddress) continue;
         try {
           response = await this.#transport({
-            url: safeTarget.url,
+            url: requestUrl,
             pinnedAddress,
             allowPrivate: this.#allowPrivate,
             headers,

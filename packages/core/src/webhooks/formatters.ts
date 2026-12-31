@@ -26,6 +26,16 @@ export interface FormatWebhookDeliveryOptions {
   task?: WebhookTaskContext | null;
 }
 
+export interface FormattedNtfyDelivery {
+  body: string;
+  headers: Record<string, string>;
+}
+
+export interface FormattedEmailDelivery {
+  subject: string;
+  text: string;
+}
+
 const MAX_EXCERPT_CHARS = 400;
 const DISCORD_BLOCKING_COLOR = 0xe67e22;
 const DISCORD_DEFAULT_COLOR = 0x3498db;
@@ -35,6 +45,33 @@ function truncate(text: string, maxChars: number): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, Math.max(1, maxChars - 3))}...`;
+}
+
+/** Strips CR/LF/control characters so text is safe for single-line headers/subjects. */
+function sanitizeSingleLineHeader(text: string, maxChars = 200): string {
+  let out = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? " " : text[i];
+  }
+  const cleaned = out.replace(/\s+/g, " ").trim();
+  return truncate(cleaned, maxChars);
+}
+
+/** Converts a header value to HTTP-header-safe ASCII (prevents Node ERR_INVALID_CHAR on Unicode). */
+function sanitizeHttpHeaderAscii(text: string, maxChars = 200): string {
+  const singleLine = sanitizeSingleLineHeader(text, maxChars);
+  let out = "";
+  for (let i = 0; i < singleLine.length; i += 1) {
+    const code = singleLine.charCodeAt(i);
+    out += code >= 0x20 && code <= 0x7e ? singleLine[i] : "-";
+  }
+  return out;
+}
+
+/** Escapes Telegram HTML special characters (`&`, `<`, `>`). */
+export function escapeTelegramHtml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
 /** Escapes Slack mrkdwn special control characters to prevent mention/link injection. */
@@ -204,9 +241,199 @@ function formatDiscordPayload(
   };
 }
 
+/** Formats an outbound Telegram HTML message (`parse_mode: "HTML"`). */
+export function formatTelegramHtml(
+  event: WebhookEventBodyInput,
+  task: WebhookTaskContext | null,
+): string {
+  if (task !== null) {
+    const safeTitle = escapeTelegramHtml(truncate(task.title, 200));
+    const safeId = escapeTelegramHtml(task.id);
+    const safeAssignee = escapeTelegramHtml(task.assignee ?? "unassigned");
+    const safeRequester = escapeTelegramHtml(task.created_by ?? event.actor ?? "unknown");
+    const blockedLabel =
+      task.blocks !== null
+        ? task.blocked_title
+          ? `${escapeTelegramHtml(task.blocked_title)} (<code>${escapeTelegramHtml(task.blocks)}</code>)`
+          : `<code>${escapeTelegramHtml(task.blocks)}</code>`
+        : "none";
+
+    const lines: string[] = [
+      `<b>${safeTitle}</b>`,
+      `<b>Task:</b> <code>${safeId}</code>`,
+      `<b>Assignee:</b> ${safeAssignee}`,
+      `<b>Requested by:</b> ${safeRequester}`,
+      `<b>Blocks:</b> ${blockedLabel}`,
+    ];
+    if (task.project_id !== null) {
+      lines.push(`<b>Project:</b> <code>${escapeTelegramHtml(task.project_id)}</code>`);
+    }
+    if (task.body_excerpt !== undefined && task.body_excerpt.trim() !== "") {
+      lines.push("", escapeTelegramHtml(truncate(task.body_excerpt, MAX_EXCERPT_CHARS)));
+    }
+    lines.push(
+      "",
+      `<i>Reply directly to this message or send <code>${safeId} &lt;answer&gt;</code></i>`,
+    );
+    return lines.join("\n");
+  }
+
+  const safeKind = escapeTelegramHtml(event.kind);
+  const safeConcept = escapeTelegramHtml(event.concept_id ?? "n/a");
+  const safeActor = escapeTelegramHtml(event.actor ?? "system");
+  return [
+    `<b>Loredesk event:</b> <code>${safeKind}</code>`,
+    `<b>Concept:</b> <code>${safeConcept}</code>`,
+    `<b>Actor:</b> ${safeActor}`,
+  ].join("\n");
+}
+
+/** Formats a Telegram HTML test delivery message. */
+export function formatTelegramTestHtml(webhookId: string, now: string): string {
+  return [
+    "<b>Loredesk webhook test</b>",
+    `Webhook <code>${escapeTelegramHtml(webhookId)}</code> is connected and receiving deliveries.`,
+    `<i>Sent at ${escapeTelegramHtml(now)}</i>`,
+  ].join("\n");
+}
+
+/** Formats an outbound ntfy plain-text body and ntfy-specific HTTP headers. */
+export function formatNtfyDelivery(
+  event: WebhookEventBodyInput,
+  options: FormatWebhookDeliveryOptions = {},
+): FormattedNtfyDelivery {
+  const filterMode = options.filterMode ?? "all";
+  const task = options.task ?? null;
+  const isBlocking = filterMode === "blocking_human" || task?.blocks !== null;
+
+  if (task !== null) {
+    const titlePrefix = task.blocks !== null ? "Action needed: " : "Loredesk task: ";
+    const headerTitle = sanitizeHttpHeaderAscii(`${titlePrefix}${task.title}`, 200);
+    const lines: string[] = [
+      `Task: ${task.id}`,
+      `Assignee: ${task.assignee ?? "unassigned"}`,
+      `Requested by: ${task.created_by ?? event.actor ?? "unknown"}`,
+      `Blocks: ${
+        task.blocks !== null
+          ? task.blocked_title
+            ? `${task.blocked_title} (${task.blocks})`
+            : task.blocks
+          : "none"
+      }`,
+    ];
+    if (task.project_id !== null) {
+      lines.push(`Project: ${task.project_id}`);
+    }
+    if (task.body_excerpt !== undefined && task.body_excerpt.trim() !== "") {
+      lines.push("", truncate(task.body_excerpt, MAX_EXCERPT_CHARS));
+    }
+    lines.push("", `Reply with "${task.id} <answer>" or complete this task in Loredesk.`);
+
+    return {
+      body: lines.join("\n"),
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        Title: headerTitle,
+        Priority: isBlocking ? "high" : "default",
+        Tags: isBlocking ? "loredesk,warning" : "loredesk",
+        "X-Loredesk-Task-Id": sanitizeHttpHeaderAscii(task.id, 200),
+      },
+    };
+  }
+
+  const conceptLabel = event.concept_id ?? "n/a";
+  const actorLabel = event.actor ?? "system";
+  return {
+    body: `Event #${event.seq}: ${event.kind}\nConcept: ${conceptLabel}\nActor: ${actorLabel}`,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      Title: sanitizeHttpHeaderAscii(`Loredesk: ${event.kind}`, 200),
+      Priority: filterMode === "blocking_human" ? "high" : "default",
+      Tags: "loredesk",
+      ...(event.concept_id?.startsWith("tasks/")
+        ? { "X-Loredesk-Task-Id": sanitizeHttpHeaderAscii(event.concept_id, 200) }
+        : {}),
+    },
+  };
+}
+
+/** Formats an ntfy test delivery payload and headers. */
+export function formatNtfyTestDelivery(webhookId: string, now: string): FormattedNtfyDelivery {
+  return {
+    body: `Webhook ${webhookId} is connected and receiving deliveries.\nSent at ${now}`,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      Title: "Loredesk webhook test",
+      Priority: "default",
+      Tags: "loredesk,white_check_mark",
+    },
+  };
+}
+
+/** Formats an outbound email notification `{ subject, text }`. */
+export function formatEmailDelivery(
+  event: WebhookEventBodyInput,
+  options: FormatWebhookDeliveryOptions = {},
+): FormattedEmailDelivery {
+  const task = options.task ?? null;
+  if (task !== null) {
+    const cleanTitle = sanitizeSingleLineHeader(task.title, 140);
+    const subject = sanitizeSingleLineHeader(`[Loredesk] [${task.id}] ${cleanTitle}`, 200);
+    const lines: string[] = [
+      `Task: ${task.id}`,
+      `Title: ${truncate(task.title, 200)}`,
+      `Assignee: ${task.assignee ?? "unassigned"}`,
+      `Requested by: ${task.created_by ?? event.actor ?? "unknown"}`,
+      `Blocks: ${
+        task.blocks !== null
+          ? task.blocked_title
+            ? `${task.blocked_title} (${task.blocks})`
+            : task.blocks
+          : "none"
+      }`,
+    ];
+    if (task.project_id !== null) {
+      lines.push(`Project: ${task.project_id}`);
+    }
+    if (task.body_excerpt !== undefined && task.body_excerpt.trim() !== "") {
+      lines.push("", truncate(task.body_excerpt, MAX_EXCERPT_CHARS));
+    }
+    lines.push(
+      "",
+      "---",
+      `Reply directly to this email to answer and complete ${task.id} (or include "${task.id}" in the subject).`,
+    );
+    return { subject, text: lines.join("\n") };
+  }
+
+  const conceptLabel = event.concept_id ?? "n/a";
+  const actorLabel = event.actor ?? "system";
+  const subject = sanitizeSingleLineHeader(`[Loredesk] ${event.kind} (${conceptLabel})`, 200);
+  const text = [
+    `Event: ${event.kind} (#${event.seq})`,
+    `Concept: ${conceptLabel}`,
+    `Actor: ${actorLabel}`,
+    `At: ${event.at}`,
+  ].join("\n");
+  return { subject, text };
+}
+
+/** Formats a test email notification `{ subject, text }`. */
+export function formatEmailTestDelivery(webhookId: string, now: string): FormattedEmailDelivery {
+  return {
+    subject: sanitizeSingleLineHeader(`[Loredesk] Webhook test (${webhookId})`, 200),
+    text: [
+      "Loredesk webhook test",
+      "",
+      `Webhook ${webhookId} is connected and receiving email deliveries.`,
+      `Sent at: ${now}`,
+    ].join("\n"),
+  };
+}
+
 /**
- * Formats the JSON request body for an outbound webhook delivery according to its channel
- * (`generic`, `slack`, `discord`) and filter mode.
+ * Formats the request body for an outbound webhook delivery according to its channel
+ * (`generic`, `slack`, `discord`, `telegram`, `ntfy`, `email`) and filter mode.
  *
  * For `generic` with `filterMode === "all"` (or omitted), outputs the exact legacy
  * `{ seq, at, kind, actor, concept_id, payload }` JSON structure for 100% backwards compatibility.
@@ -224,6 +451,18 @@ export function formatWebhookDeliveryBody(
   }
   if (channel === "discord") {
     return JSON.stringify(formatDiscordPayload(event, task));
+  }
+  if (channel === "telegram") {
+    return JSON.stringify({
+      text: formatTelegramHtml(event, task),
+      parse_mode: "HTML",
+    });
+  }
+  if (channel === "ntfy") {
+    return formatNtfyDelivery(event, options).body;
+  }
+  if (channel === "email") {
+    return JSON.stringify(formatEmailDelivery(event, options));
   }
 
   const base: Record<string, unknown> = {
@@ -279,6 +518,21 @@ export function formatWebhookTestBody(
         },
       ],
     });
+  }
+
+  if (channel === "telegram") {
+    return JSON.stringify({
+      text: formatTelegramTestHtml(webhookId, now),
+      parse_mode: "HTML",
+    });
+  }
+
+  if (channel === "ntfy") {
+    return formatNtfyTestDelivery(webhookId, now).body;
+  }
+
+  if (channel === "email") {
+    return JSON.stringify(formatEmailTestDelivery(webhookId, now));
   }
 
   return JSON.stringify({

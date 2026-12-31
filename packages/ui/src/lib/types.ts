@@ -1002,7 +1002,7 @@ export type VaultSleepProvider = SleepProviderPreset;
 export type AutoSleepInterval = "manual" | "12h" | "24h" | "7d";
 export type VaultAutoSleepInterval = AutoSleepInterval;
 
-export type VaultWebhookChannel = "slack" | "discord" | "generic";
+export type VaultWebhookChannel = "slack" | "discord" | "telegram" | "ntfy" | "email" | "generic";
 export type VaultCredentialMutationKind = "sleep_llm" | "embeddings_api" | "webhook";
 
 export interface VaultStatus {

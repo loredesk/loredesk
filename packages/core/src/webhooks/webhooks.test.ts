@@ -12,18 +12,34 @@ import {
   classifyIpAddress,
   DEFAULT_WEBHOOK_MAX_CONSECUTIVE_FAILURES,
   detectWebhookChannel,
+  escapeTelegramHtml,
+  extractTaskIdFromPlusAddress,
+  extractTaskIdFromText,
   extractWebhookUrlSecrets,
+  formatEmailDelivery,
+  formatEmailTestDelivery,
+  formatNtfyDelivery,
+  formatNtfyTestDelivery,
+  formatTelegramHtml,
+  formatTelegramTestHtml,
   formatWebhookDeliveryBody,
   formatWebhookTestBody,
   isBlockedWebhookIp,
+  parseRawRfc5322Email,
   redactWebhookSecret,
   redactWebhookUrl,
   signSlackWebhookPayload,
   signWebhookPayload,
+  stripQuotedEmailReply,
+  TELEGRAM_SECRET_TOKEN_HEADER,
+  validateChannelWebhookUrl,
+  verifyBearerSecret,
   verifyDiscordInteractionSignature,
   verifySlackWebhookSignature,
+  verifyTelegramSecretToken,
   verifyWebhookSignature,
   type WebhookDnsLookup,
+  webhookUrlCheckOptionsForChannel,
 } from "./index.js";
 
 const PUBLIC_LOOKUP: WebhookDnsLookup = async (hostname) => {
@@ -1187,5 +1203,344 @@ describe("webhook channels, redaction, signatures, SSRF, and blocking_human filt
     expect(claimed[0]?.taskContext?.blocks).toBeNull();
     expect(claimed[0]?.taskContext?.blocked_title).toBeUndefined();
     expect(claimed[0]?.taskContext?.body_excerpt).toBeUndefined();
+  });
+});
+
+describe("Telegram, ntfy, and email notification channels", () => {
+  const NOTIF_LOOKUP: WebhookDnsLookup = async (hostname) => {
+    if (
+      hostname === "api.telegram.org" ||
+      hostname === "ntfy.sh" ||
+      hostname === "smtp.example.com"
+    ) {
+      return [{ address: "93.184.216.34", family: 4 }];
+    }
+    if (hostname === "private-smtp.internal") {
+      return [{ address: "10.0.0.25", family: 4 }];
+    }
+    if (hostname === "metadata-smtp.internal") {
+      return [{ address: "169.254.169.254", family: 4 }];
+    }
+    return PUBLIC_LOOKUP(hostname);
+  };
+
+  it("detects channels, validates channel-specific URLs, and blocks SSRF on smtp(s)://", async () => {
+    expect(
+      detectWebhookChannel("https://api.telegram.org/bot123:ABC/sendMessage?chat_id=-1001"),
+    ).toBe("telegram");
+    expect(detectWebhookChannel("https://ntfy.sh/loredesk-alerts")).toBe("ntfy");
+    expect(
+      detectWebhookChannel("smtps://user:pass@smtp.example.com:465?from=a@b.com&to=c@d.com"),
+    ).toBe("email");
+    expect(detectWebhookChannel("smtp://smtp.example.com:587?from=a@b.com&to=c@d.com")).toBe(
+      "email",
+    );
+
+    // Valid Telegram, ntfy, and email URLs pass SSRF + channel validation
+    const tg = await assertSafeWebhookUrl(
+      "https://api.telegram.org/bot123456:ABC-DEF/sendMessage?chat_id=-10012345&message_thread_id=7",
+      webhookUrlCheckOptionsForChannel("telegram", { lookup: NOTIF_LOOKUP }),
+    );
+    expect(() => validateChannelWebhookUrl("telegram", tg.url)).not.toThrow();
+
+    const ntfy = await assertSafeWebhookUrl(
+      "https://:tk_secretToken123@ntfy.sh/ops-alerts",
+      webhookUrlCheckOptionsForChannel("ntfy", { lookup: NOTIF_LOOKUP }),
+    );
+    expect(() => validateChannelWebhookUrl("ntfy", ntfy.url)).not.toThrow();
+
+    const mail = await assertSafeWebhookUrl(
+      "smtps://mailer:s3cr3t@smtp.example.com:465?from=bot@example.com&to=alice@example.com,bob@example.com&reply_to=reply%2B%7Btask_id%7D@example.com&starttls=1",
+      webhookUrlCheckOptionsForChannel("email", { lookup: NOTIF_LOOKUP }),
+    );
+    expect(mail.addresses).toEqual([{ address: "93.184.216.34", family: 4 }]);
+    expect(() => validateChannelWebhookUrl("email", mail.url)).not.toThrow();
+
+    // SSRF on smtp(s):// blocks private and metadata IPs
+    await expect(
+      assertSafeWebhookUrl(
+        "smtp://private-smtp.internal:587?from=a@b.com&to=c@d.com",
+        webhookUrlCheckOptionsForChannel("email", { allowPrivate: false, lookup: NOTIF_LOOKUP }),
+      ),
+    ).rejects.toThrow(/blocked/i);
+
+    await expect(
+      assertSafeWebhookUrl(
+        "smtps://metadata-smtp.internal:465?from=a@b.com&to=c@d.com",
+        webhookUrlCheckOptionsForChannel("email", { allowPrivate: true, lookup: NOTIF_LOOKUP }),
+      ),
+    ).rejects.toThrow(/blocked/i);
+
+    // Invalid Telegram URLs
+    expect(() =>
+      validateChannelWebhookUrl(
+        "telegram",
+        new URL("https://api.telegram.org/sendMessage?chat_id=1"),
+      ),
+    ).toThrow(/bot<token>\/sendMessage/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "telegram",
+        new URL("https://api.telegram.org/bot123:ABC/sendMessage"),
+      ),
+    ).toThrow(/chat_id/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "telegram",
+        new URL("https://api.telegram.org/bot123:ABC/sendMessage?chat_id=1&message_thread_id=abc"),
+      ),
+    ).toThrow(/message_thread_id/i);
+
+    // Invalid ntfy URLs
+    expect(() => validateChannelWebhookUrl("ntfy", new URL("https://ntfy.sh/"))).toThrow(/topic/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "ntfy",
+        new URL("https://ntfy.sh/%2e%2e/secret"),
+        "https://ntfy.sh/%2e%2e/secret",
+      ),
+    ).toThrow(/traversal/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "ntfy",
+        new URL("https://ntfy.sh/a/../secret"),
+        "https://ntfy.sh/a/../secret",
+      ),
+    ).toThrow(/traversal/i);
+
+    // Invalid email URLs
+    expect(() =>
+      validateChannelWebhookUrl("email", new URL("smtp://smtp.example.com:587?to=c@d.com")),
+    ).toThrow(/from/i);
+    expect(() =>
+      validateChannelWebhookUrl("email", new URL("smtp://smtp.example.com:587?from=a@b.com")),
+    ).toThrow(/to/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "email",
+        new URL("smtp://smtp.example.com:587?from=a@b.com&to=c@d.com&starttls=maybe"),
+      ),
+    ).toThrow(/starttls/i);
+    expect(() =>
+      validateChannelWebhookUrl(
+        "email",
+        new URL("smtp://smtp.example.com:587?from=a@b.com%0d%0aBcc:evil@x.com&to=c@d.com"),
+      ),
+    ).toThrow(/from/i);
+  });
+
+  it("redacts Telegram bot tokens, ntfy tokens, and SMTP passwords in URLs and error messages", () => {
+    const tgUrl =
+      "https://api.telegram.org/bot999111:AAH_superSecretBotToken/sendMessage?chat_id=-10042";
+    expect(redactWebhookUrl(tgUrl, "telegram")).toBe(
+      "https://api.telegram.org/bot<redacted>/sendMessage",
+    );
+    const tgSecrets = extractWebhookUrlSecrets(tgUrl);
+    expect(tgSecrets).toContain("999111:AAH_superSecretBotToken");
+    expect(
+      redactWebhookSecret("Error calling bot999111:AAH_superSecretBotToken", undefined, tgUrl),
+    ).not.toContain("AAH_superSecretBotToken");
+
+    const ntfyUrl = "https://:tk_ntfyTopSecret999@ntfy.sh/my-alerts?auth=extraSecret";
+    expect(redactWebhookUrl(ntfyUrl, "ntfy")).toBe("https://ntfy.sh/my-alerts");
+    expect(
+      redactWebhookSecret("401 for tk_ntfyTopSecret999 and extraSecret", undefined, ntfyUrl),
+    ).toBe("401 for [REDACTED] and [REDACTED]");
+
+    const smtpUrl = "smtps://mailer:smtpSuperPass777@smtp.example.com:465?from=a@b.com&to=c@d.com";
+    expect(redactWebhookUrl(smtpUrl, "email")).toBe("smtps://smtp.example.com:465");
+    expect(redactWebhookSecret("AUTH failed with smtpSuperPass777", undefined, smtpUrl)).toBe(
+      "AUTH failed with [REDACTED]",
+    );
+  });
+
+  it("verifies Telegram secret tokens and Bearer secrets in constant time", () => {
+    expect(TELEGRAM_SECRET_TOKEN_HEADER).toBe("x-telegram-bot-api-secret-token");
+    expect(verifyTelegramSecretToken("my_tg_secret_1234", "my_tg_secret_1234")).toBe(true);
+    expect(verifyTelegramSecretToken("my_tg_secret_1234", "wrong_secret_1234")).toBe(false);
+    expect(verifyTelegramSecretToken("", "")).toBe(false);
+    expect(verifyTelegramSecretToken("my_tg_secret_1234", "")).toBe(false);
+
+    expect(verifyBearerSecret("ntfy_secret_token", "Bearer ntfy_secret_token")).toBe(true);
+    expect(verifyBearerSecret("ntfy_secret_token", "bearer ntfy_secret_token")).toBe(true);
+    expect(verifyBearerSecret("ntfy_secret_token", "Basic ntfy_secret_token")).toBe(false);
+    expect(verifyBearerSecret("ntfy_secret_token", "Bearer wrong")).toBe(false);
+    expect(verifyBearerSecret("", "Bearer ")).toBe(false);
+  });
+
+  it("formats Telegram HTML, ntfy plain-text + headers, and Email subject + body safely", () => {
+    const ev = {
+      seq: 7,
+      at: "2026-12-20T10:00:00.000Z",
+      kind: "task.created",
+      actor: "agent:builder",
+      concept_id: "tasks/t-abc123",
+      payload: { assignee: "human:alice" },
+    };
+    const task = {
+      id: "tasks/t-abc123",
+      title: "Approve <prod> & staging deploy — v2",
+      assignee: "human:alice",
+      blocks: "tasks/t-parent1",
+      blocked_title: "Ship release",
+      created_by: "agent:builder",
+      project_id: "projects/launch",
+      body_excerpt: "Confirm <tag> & checksum before release.",
+      state: "open",
+    };
+
+    expect(escapeTelegramHtml("<b>&</b>")).toBe("&lt;b&gt;&amp;&lt;/b&gt;");
+    const tgHtml = formatTelegramHtml(ev, task);
+    expect(tgHtml).toContain("<b>Approve &lt;prod&gt; &amp; staging deploy");
+    expect(tgHtml).toContain("<code>tasks/t-abc123</code>");
+    expect(tgHtml).toContain("human:alice");
+    expect(tgHtml).toContain("agent:builder");
+    expect(tgHtml).toContain("<code>tasks/t-parent1</code>");
+    expect(tgHtml).toContain("<code>projects/launch</code>");
+    expect(tgHtml).toContain("Confirm &lt;tag&gt; &amp; checksum");
+    expect(tgHtml).toContain("Reply directly to this message or send <code>tasks/t-abc123");
+    expect(formatTelegramTestHtml("wh_test", ev.at)).toContain("<code>wh_test</code>");
+
+    const ntfy = formatNtfyDelivery(ev, { filterMode: "blocking_human", task });
+    expect(ntfy.headers["Content-Type"]).toBe("text/plain; charset=utf-8");
+    expect(ntfy.headers.Priority).toBe("high");
+    expect(ntfy.headers["X-Loredesk-Task-Id"]).toBe("tasks/t-abc123");
+    expect(ntfy.headers.Tags).toContain("loredesk");
+    // Title must be HTTP-header-safe ASCII (no Unicode em-dash causing ERR_INVALID_CHAR)
+    expect(ntfy.headers.Title).not.toMatch(/[^\x20-\x7e]/);
+    expect(ntfy.body).toContain("Task: tasks/t-abc123");
+    expect(ntfy.body).toContain("Blocks: Ship release (tasks/t-parent1)");
+
+    const ntfyDefault = formatNtfyDelivery(
+      { ...ev, kind: "concept.written", concept_id: "docs/a" },
+      { filterMode: "all", task: null },
+    );
+    expect(ntfyDefault.headers.Priority).toBe("default");
+    expect(formatNtfyTestDelivery("wh_test", ev.at).headers.Title).toBe("Loredesk webhook test");
+
+    const email = formatEmailDelivery(ev, { filterMode: "blocking_human", task });
+    expect(email.subject).toBe("[Loredesk] [tasks/t-abc123] Approve <prod> & staging deploy — v2");
+    expect(email.subject).not.toMatch(/[\r\n]/);
+    expect(email.text).toContain("Task: tasks/t-abc123");
+    expect(email.text).toContain("Reply directly to this email");
+    expect(formatEmailTestDelivery("wh_test", ev.at).subject).toContain("wh_test");
+
+    // Generic wrappers also support all 6 channels
+    expect(JSON.parse(formatWebhookDeliveryBody("telegram", ev, { task })).parse_mode).toBe("HTML");
+    expect(formatWebhookDeliveryBody("ntfy", ev, { task })).toContain("tasks/t-abc123");
+    expect(JSON.parse(formatWebhookDeliveryBody("email", ev, { task })).subject).toContain(
+      "tasks/t-abc123",
+    );
+    expect(JSON.parse(formatWebhookTestBody("telegram", "wh_1", ev.at)).parse_mode).toBe("HTML");
+    expect(formatWebhookTestBody("ntfy", "wh_1", ev.at)).toContain("wh_1");
+    expect(JSON.parse(formatWebhookTestBody("email", "wh_1", ev.at)).subject).toContain("wh_1");
+  });
+
+  it("parses reply task IDs, plus addresses, quoted email replies, and raw RFC-5322 emails", () => {
+    expect(extractTaskIdFromText("Re: [Loredesk] [TASKS/T-AbC99] Deploy?")).toBe("tasks/t-abc99");
+    expect(extractTaskIdFromText("No task here")).toBeNull();
+
+    expect(extractTaskIdFromPlusAddress("reply+t-xyz123@inbound.example.com")).toBe(
+      "tasks/t-xyz123",
+    );
+    expect(extractTaskIdFromPlusAddress("Loredesk <reply+tasks-t-XYZ9@example.com>")).toBe(
+      "tasks/t-xyz9",
+    );
+    expect(extractTaskIdFromPlusAddress("alice@example.com")).toBeNull();
+
+    // Gmail single-line & wrapped 2-line quotes + > lines + signature
+    expect(
+      stripQuotedEmailReply(
+        "Approved, ship it!\n\nOn Tue, Dec 31, 2026 at 10:00 AM Bot <bot@example.com> wrote:\n> Task: tasks/t-1\n> Please confirm",
+      ),
+    ).toBe("Approved, ship it!");
+
+    expect(
+      stripQuotedEmailReply(
+        "Yes, go ahead.\n\nOn Tue, Dec 31, 2026 at 10:00 AM\nLoredesk <bot@example.com> wrote:\n> Old body",
+      ),
+    ).toBe("Yes, go ahead.");
+
+    // Outlook Original Message & From:/Sent: headers & signature
+    expect(
+      stripQuotedEmailReply(
+        "LGTM.\n\n-----Original Message-----\nFrom: bot@example.com\nSent: Tuesday\nBody",
+      ),
+    ).toBe("LGTM.");
+
+    expect(
+      stripQuotedEmailReply(
+        "Use option B.\n\nFrom: Bot <bot@example.com>\nSent: Today\nSubject: Hi",
+      ),
+    ).toBe("Use option B.");
+
+    expect(stripQuotedEmailReply("Done!\n\n-- \nAlice\nVP Engineering")).toBe("Done!");
+
+    // Raw RFC-5322 email with folded Subject and multipart/alternative
+    const rawMultipart = [
+      "From: Alice <alice@example.com>",
+      "To: reply+t-abc123@inbound.example.com",
+      "Subject: Re: [Loredesk] [tasks/t-abc123]",
+      " Approve production release",
+      "Message-ID: <reply-99@mail.example.com>",
+      "In-Reply-To: <loredesk.whd_1@example.com>",
+      "References: <root@example.com> <loredesk.whd_1@example.com>",
+      'Content-Type: multipart/alternative; boundary="bnd42"',
+      "",
+      "--bnd42",
+      "Content-Type: text/plain; charset=utf-8",
+      "",
+      "Ship v1.0 now!",
+      "",
+      "On Dec 31, 2026 Bot wrote:",
+      "> Please approve",
+      "--bnd42",
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      "<p>Ship v1.0 now!</p>",
+      "--bnd42--",
+    ].join("\r\n");
+
+    const parsed = parseRawRfc5322Email(rawMultipart);
+    expect(parsed.from).toBe("Alice <alice@example.com>");
+    expect(parsed.to).toBe("reply+t-abc123@inbound.example.com");
+    expect(parsed.subject).toBe("Re: [Loredesk] [tasks/t-abc123] Approve production release");
+    expect(parsed.messageId).toBe("<reply-99@mail.example.com>");
+    expect(parsed.inReplyTo).toBe("<loredesk.whd_1@example.com>");
+    expect(parsed.references).toEqual(["<root@example.com>", "<loredesk.whd_1@example.com>"]);
+    expect(stripQuotedEmailReply(parsed.text)).toBe("Ship v1.0 now!");
+  });
+
+  it("stores, upserts, and queries webhook_reply_links and webhook_reply_dedup", async () => {
+    const clock = createFakeClock("2026-12-20T12:00:00.000Z");
+    const storage = await openDatabase({ path: ":memory:", clock });
+    const desk = createDesk({
+      storage,
+      clock,
+      webhooks: { lookup: NOTIF_LOOKUP },
+    });
+    cleanups.push(() => desk.close());
+
+    const wh = await desk.webhooks.register("human:alice", {
+      url: "https://api.telegram.org/bot123456:ABC-DEF/sendMessage?chat_id=-10099",
+      channel: "telegram",
+      filter_mode: "blocking_human",
+    });
+
+    expect(await desk.webhooks.lookupReplyLink(wh.id, "4201")).toBeNull();
+    await desk.webhooks.recordReplyLink(wh.id, "tasks/t-first", "4201");
+    expect(await desk.webhooks.lookupReplyLink(wh.id, "4201")).toBe("tasks/t-first");
+
+    // Upsert updates existing mapping cleanly
+    await desk.webhooks.recordReplyLink(wh.id, "tasks/t-second", "4201");
+    expect(await desk.webhooks.lookupReplyLink(wh.id, "4201")).toBe("tasks/t-second");
+
+    // Dedup records are idempotent
+    expect(await desk.webhooks.hasReplyDedup(wh.id, "telegram:update:77")).toBeNull();
+    await desk.webhooks.recordReplyDedup(wh.id, "telegram:update:77", "tasks/t-second");
+    await desk.webhooks.recordReplyDedup(wh.id, "telegram:update:77", "tasks/t-other");
+    expect(await desk.webhooks.hasReplyDedup(wh.id, "telegram:update:77")).toEqual({
+      task_id: "tasks/t-second",
+    });
   });
 });

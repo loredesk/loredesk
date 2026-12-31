@@ -176,11 +176,17 @@ export function collectDiagnosticSecrets(
   add(env?.LOREDESK_NOTIFY_SECRET);
   add(env?.LOREDESK_NOTIFY_SLACK_URL);
   add(env?.LOREDESK_NOTIFY_DISCORD_URL);
+  add(env?.LOREDESK_NOTIFY_TELEGRAM_URL);
+  add(env?.LOREDESK_NOTIFY_NTFY_URL);
+  add(env?.LOREDESK_NOTIFY_EMAIL_URL);
   add(env?.LOREDESK_NOTIFY_WEBHOOK_URL);
 
   for (const notifyUrl of [
     env?.LOREDESK_NOTIFY_SLACK_URL,
     env?.LOREDESK_NOTIFY_DISCORD_URL,
+    env?.LOREDESK_NOTIFY_TELEGRAM_URL,
+    env?.LOREDESK_NOTIFY_NTFY_URL,
+    env?.LOREDESK_NOTIFY_EMAIL_URL,
     env?.LOREDESK_NOTIFY_WEBHOOK_URL,
   ]) {
     if (notifyUrl === undefined || notifyUrl.trim() === "") continue;

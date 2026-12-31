@@ -301,7 +301,7 @@ export function formatHelp(): string {
     "  --event-days <n>              Events archive cutoff in days (1-36500, default 90)",
     "  --archive-dir <dir>           Directory for archived events JSONL files",
     "  --archive-file <path>         Explicit JSONL output path for `retention run`",
-    "  --channel <type>              Webhook channel for `webhooks add`: generic | slack | discord (auto-detected if omitted)",
+    "  --channel <type>              Webhook channel for `webhooks add`: generic | slack | discord | telegram | ntfy | email (auto-detected if omitted)",
     "  --filter <mode>               Webhook filter mode for `webhooks add`: all | blocking_human",
     "  --kinds <k1,k2,...>           Comma-separated event kinds for `webhooks add`",
     "  --secret <secret>             Signing secret / Discord Ed25519 public key for `webhooks add`",
@@ -320,6 +320,9 @@ export function formatHelp(): string {
     "  LOREDESK_CLONE_ALLOW_PRIVATE=1    Permit loopback/private HTTP(S) targets for `clone` (default off; link-local/metadata stay blocked)",
     "  LOREDESK_NOTIFY_SLACK_URL         Auto-register a blocking_human Slack incoming webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_DISCORD_URL       Auto-register a blocking_human Discord webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_TELEGRAM_URL      Auto-register a blocking_human Telegram bot webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_NTFY_URL          Auto-register a blocking_human ntfy notification webhook on server start (never logged)",
+    "  LOREDESK_NOTIFY_EMAIL_URL         Auto-register a blocking_human SMTP email webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_WEBHOOK_URL       Auto-register a blocking_human generic webhook on server start (never logged)",
     "  LOREDESK_NOTIFY_SECRET            Optional shared signing secret for LOREDESK_NOTIFY_* auto-registered webhooks (never logged)",
     "",
@@ -3404,13 +3407,12 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
           const rawUrl = positionals[1];
           if (rawUrl === undefined || rawUrl === "" || positionals.length > 2) {
             throw new Error(
-              "Usage: loredesk webhooks add <url> [--channel generic|slack|discord] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] [--json]",
+              "Usage: loredesk webhooks add <url> [--channel generic|slack|discord|telegram|ntfy|email] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] [--json]",
             );
           }
           const channel: WebhookChannel = flags.channel ?? detectWebhookChannel(rawUrl);
           const filterMode: WebhookFilterMode =
-            flags.filter ??
-            (channel === "slack" || channel === "discord" ? "blocking_human" : "all");
+            flags.filter ?? (channel === "generic" ? "all" : "blocking_human");
           const input = {
             url: rawUrl,
             channel,
@@ -3555,7 +3557,7 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo): Pr
         }
 
         throw new Error(
-          "Usage: loredesk webhooks list | add <url> [--channel generic|slack|discord] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] | enable <id> | remove <id> | deliveries <id> [--limit N]",
+          "Usage: loredesk webhooks list | add <url> [--channel generic|slack|discord|telegram|ntfy|email] [--filter all|blocking_human] [--kinds k1,k2] [--secret <secret>] | enable <id> | remove <id> | deliveries <id> [--limit N]",
         );
       }
 
