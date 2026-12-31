@@ -11,6 +11,11 @@ import {
   DiffOutputSchema,
   ERROR_HTTP_STATUS,
   ErrorEnvelopeSchema,
+  type GitSyncConfigInput,
+  type GitSyncConfigSummary,
+  GitSyncConfigSummarySchema,
+  type GitSyncRunResult,
+  GitSyncRunResultSchema,
   type GraphOutput,
   GraphOutputSchema,
   type GraphQueryInput,
@@ -752,6 +757,22 @@ export class LoredeskClient {
       WebhookTestOutputSchema,
       { body: {} },
     );
+  }
+
+  async getGitSync(): Promise<GitSyncConfigSummary> {
+    return this.#json("GET", "/api/v1/git-sync", GitSyncConfigSummarySchema);
+  }
+
+  async updateGitSync(input: GitSyncConfigInput): Promise<GitSyncConfigSummary> {
+    return this.#json("PUT", "/api/v1/git-sync", GitSyncConfigSummarySchema, { body: input });
+  }
+
+  async runGitSync(): Promise<GitSyncRunResult> {
+    return this.#json("POST", "/api/v1/git-sync/run", GitSyncRunResultSchema, { body: {} });
+  }
+
+  async disableGitSync(): Promise<GitSyncConfigSummary> {
+    return this.#json("DELETE", "/api/v1/git-sync", GitSyncConfigSummarySchema);
   }
 
   async #json<T>(

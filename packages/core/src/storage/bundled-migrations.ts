@@ -22,6 +22,7 @@ import pgSql020WebhookChannels from "./migrations/postgres/020_webhook_channels.
 import pgSql021TaskSchedule from "./migrations/postgres/021_task_schedule.sql";
 import pgSql022TaskSortOrder from "./migrations/postgres/022_task_sort_order.sql";
 import pgSql023NotificationChannels from "./migrations/postgres/023_notification_channels.sql";
+import pgSql024GitSync from "./migrations/postgres/024_git_sync.sql";
 import sql001Init from "./migrations/sqlite/001_init.sql";
 import sql002RevisionStorage from "./migrations/sqlite/002_revision_storage.sql";
 import sql003SearchTrigram from "./migrations/sqlite/003_search_trigram.sql";
@@ -45,6 +46,7 @@ import sql020WebhookChannels from "./migrations/sqlite/020_webhook_channels.sql"
 import sql021TaskSchedule from "./migrations/sqlite/021_task_schedule.sql";
 import sql022TaskSortOrder from "./migrations/sqlite/022_task_sort_order.sql";
 import sql023NotificationChannels from "./migrations/sqlite/023_notification_channels.sql";
+import sql024GitSync from "./migrations/sqlite/024_git_sync.sql";
 
 export interface BundledSqlMigration {
   readonly id: string;
@@ -80,6 +82,7 @@ export const BUNDLED_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "021_task_schedule", sql: sql021TaskSchedule },
   { id: "022_task_sort_order", sql: sql022TaskSortOrder },
   { id: "023_notification_channels", sql: sql023NotificationChannels },
+  { id: "024_git_sync", sql: sql024GitSync },
 ];
 
 /**
@@ -110,4 +113,5 @@ export const BUNDLED_POSTGRES_SQL_MIGRATIONS: readonly BundledSqlMigration[] = [
   { id: "021_task_schedule", sql: pgSql021TaskSchedule },
   { id: "022_task_sort_order", sql: pgSql022TaskSortOrder },
   { id: "023_notification_channels", sql: pgSql023NotificationChannels },
+  { id: "024_git_sync", sql: pgSql024GitSync },
 ];

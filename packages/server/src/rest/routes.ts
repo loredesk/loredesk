@@ -14,6 +14,9 @@ import {
   extractTarGz,
   extractTaskIdFromPlusAddress,
   extractTaskIdFromText,
+  GitSyncConfigInputSchema,
+  GitSyncConfigSummarySchema,
+  GitSyncRunResultSchema,
   GraphAgentViewQuerySchema,
   type GraphHealthFixInput,
   GraphHealthFixInputSchema,
@@ -121,6 +124,7 @@ export interface RegisterRestOptions {
   resolveBearerToken?: ResolveBearerToken;
   sleepRunner?: SleepRunner;
   webhookTestSender?: WebhookTestSender;
+  onGitSyncPublish?: () => void;
   env?: Record<string, string | undefined>;
   allowLocalVault?: boolean;
   vault?: LocalVaultStore;
@@ -380,6 +384,8 @@ function isAdminRestRoute(method: string, path: string): boolean {
   if (
     path === "/api/v1/webhooks" ||
     path.startsWith("/api/v1/webhooks/") ||
+    path === "/api/v1/git-sync" ||
+    path.startsWith("/api/v1/git-sync/") ||
     path === "/api/v1/vault" ||
     path.startsWith("/api/v1/vault/") ||
     path === "/api/v1/sleep/test"
@@ -487,10 +493,13 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
     return principal.actor;
   };
-  const requireUnrestrictedHumanAdmin = async (c: Context): Promise<string> => {
+  const requireUnrestrictedHumanAdmin = async (
+    c: Context,
+    subject = "webhooks",
+  ): Promise<string> => {
     const principal = await actorPrincipalOf(c);
     if (parseActorId(principal.actor).kind !== "human") {
-      throw new LoredeskError("FORBIDDEN", "Only human actors may manage webhooks", {
+      throw new LoredeskError("FORBIDDEN", `Only human actors may manage ${subject}`, {
         actor: principal.actor,
       });
     }
@@ -498,7 +507,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     if (hasReadRestrictions(acl) || hasWriteRestrictions(acl)) {
       throw new LoredeskError(
         "FORBIDDEN",
-        "Managing webhooks requires unrestricted full-desk ACL access.",
+        `Managing ${subject} requires unrestricted full-desk ACL access.`,
         { actor: principal.actor },
       );
     }
@@ -791,6 +800,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         }),
         { acl },
       );
+      options.onGitSyncPublish?.();
       c.header("ETag", `"${result.version}"`);
       const status: ContentfulStatusCode =
         expectedVersion === undefined && result.version === 1 ? 201 : 200;
@@ -1190,6 +1200,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         ...stripUndefined(body),
         acl,
       });
+      options.onGitSyncPublish?.();
       return c.json(result);
     } catch (error) {
       return errorResponse(c, error);
@@ -2668,6 +2679,55 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
+  // GET /api/v1/git-sync (unrestricted human admins only; never returns auth_token; denied anonymously)
+  app.get("/api/v1/git-sync", async (c) => {
+    setNoStore(c);
+    try {
+      await requireUnrestrictedHumanAdmin(c, "Git sync");
+      const summary = await desk.gitSync.getConfig();
+      return c.json(GitSyncConfigSummarySchema.parse(summary));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // PUT /api/v1/git-sync (unrestricted human admins only; returns masked config summary)
+  app.put("/api/v1/git-sync", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireUnrestrictedHumanAdmin(c, "Git sync");
+      const input = GitSyncConfigInputSchema.parse(await parseJsonBody(c.req.raw));
+      const summary = await desk.gitSync.configure(actor, stripUndefined(input));
+      return c.json(GitSyncConfigSummarySchema.parse(summary));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // POST /api/v1/git-sync/run (unrestricted human admins only; immediate serialized OKF mirror)
+  app.post("/api/v1/git-sync/run", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireUnrestrictedHumanAdmin(c, "Git sync");
+      const result = await desk.gitSync.syncNow({ actor });
+      return c.json(GitSyncRunResultSchema.parse(result));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // DELETE /api/v1/git-sync (unrestricted human admins only; disables and clears auth_token)
+  app.delete("/api/v1/git-sync", async (c) => {
+    setNoStore(c);
+    try {
+      const actor = await requireUnrestrictedHumanAdmin(c, "Git sync");
+      const summary = await desk.gitSync.disable(actor);
+      return c.json(GitSyncConfigSummarySchema.parse(summary));
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
   // POST /api/v1/import?onExisting=skip|update|error&mode=merge|replace&default_type=&default_status=&log=
   app.post("/api/v1/import", async (c) => {
     setNoStore(c);
@@ -2734,6 +2794,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
           log,
         }),
       );
+      options.onGitSyncPublish?.();
       return c.json(result, 200);
     } catch (error) {
       return errorResponse(c, error);

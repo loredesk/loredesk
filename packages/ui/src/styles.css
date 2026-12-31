@@ -10033,6 +10033,60 @@ button.date-chip:hover {
   overflow-wrap: break-word;
 }
 
+.gitsync-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.gitsync-status-grid {
+  margin-bottom: 2px;
+}
+
+.gitsync-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.gitsync-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.gitsync-token-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.gitsync-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.gitsync-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.gitsync-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .gitsync-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .update-pill {
   display: inline-flex;
   align-items: center;

@@ -8,6 +8,9 @@ import type {
   DiffOutput,
   EmbeddingsTestInput,
   EventItem,
+  GitSyncConfigInput,
+  GitSyncConfigSummary,
+  GitSyncRunResult,
   GraphAgentViewOutput,
   GraphHealthFixInput,
   GraphHealthFixOutput,
@@ -397,6 +400,10 @@ export interface ApiClient {
   testSleepConnection(body?: SleepTestInput): Promise<SleepTestResponse>;
   testEmbeddingsCredential(body?: EmbeddingsTestInput): Promise<SleepTestResponse>;
   testWebhookCredential(id: string): Promise<WebhookTestResponse>;
+  getGitSync(): Promise<GitSyncConfigSummary>;
+  updateGitSync(input: GitSyncConfigInput): Promise<GitSyncConfigSummary>;
+  runGitSync(): Promise<GitSyncRunResult>;
+  disableGitSync(): Promise<GitSyncConfigSummary>;
 }
 
 export interface CreateApiClientOptions {
@@ -1007,5 +1014,14 @@ export function createApiClient(
         `/api/v1/vault/credentials/webhook/${encodeURIComponent(id)}/test`,
         { body: {} },
       ),
+
+    getGitSync: () => request<GitSyncConfigSummary>("GET", "/api/v1/git-sync"),
+
+    updateGitSync: (input) =>
+      request<GitSyncConfigSummary>("PUT", "/api/v1/git-sync", { body: input }),
+
+    runGitSync: () => request<GitSyncRunResult>("POST", "/api/v1/git-sync/run", { body: {} }),
+
+    disableGitSync: () => request<GitSyncConfigSummary>("DELETE", "/api/v1/git-sync"),
   };
 }

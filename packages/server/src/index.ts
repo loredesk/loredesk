@@ -42,6 +42,13 @@ export {
   type ServerHealthInfo,
   writeServerDiscovery,
 } from "./discovery.js";
+export {
+  DEFAULT_GIT_SYNC_TICK_MS,
+  GitSyncDispatcher,
+  type GitSyncDispatcherOptions,
+  type GitSyncDispatcherStartOptions,
+  parseGitSyncBoolEnv,
+} from "./git-sync/index.js";
 export { type CallToolOptions, callPublicReadTool, callTool } from "./mcp/dispatch.js";
 export { handleMcpHttpRequest, type McpHttpOptions } from "./mcp/http.js";
 export {
@@ -62,6 +69,7 @@ export {
 export {
   bootstrapNotifyWebhooksFromEnv,
   type RunningNodeServer,
+  type StartNodeServerGitSyncOptions,
   type StartNodeServerOptions,
   type StartNodeServerWebhookOptions,
   startNodeServer,

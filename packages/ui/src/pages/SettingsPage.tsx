@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { GitSyncCard } from "../components/GitSyncCard.js";
 import {
   IconArrowUp,
   IconCheck,
@@ -593,6 +594,8 @@ export function SettingsPage({
                 </p>
               )}
             </section>
+
+            <GitSyncCard api={api} readOnly={readOnly} />
 
             {!canShowUpdateUI ? (
               <section class="update-card" data-testid="settings-restricted">

@@ -11,6 +11,12 @@ import {
 import { ConceptSchema } from "./common.js";
 import { ErrorEnvelopeSchema } from "./errors.js";
 import {
+  GitSyncConfigInputSchema,
+  GitSyncConfigSummarySchema,
+  GitSyncRunResultSchema,
+  GitSyncStatusKindSchema,
+} from "./git-sync.js";
+import {
   ActorSummarySchema,
   AgentCoordinationOutputSchema,
   ConceptHistoryOutputSchema,
@@ -408,6 +414,10 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   WebhookTestOutput: WebhookTestOutputSchema,
   WebhookReplyInput: WebhookReplyInputSchema,
   WebhookReplyOutput: WebhookReplyOutputSchema,
+  GitSyncStatusKind: GitSyncStatusKindSchema,
+  GitSyncConfigSummary: GitSyncConfigSummarySchema,
+  GitSyncConfigInput: GitSyncConfigInputSchema,
+  GitSyncRunResult: GitSyncRunResultSchema,
   ImportResult: ImportResultSchema,
   InstallMethod: InstallMethodSchema,
   UpdateStatus: UpdateStatusSchema,
@@ -1711,6 +1721,57 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             "404": errorResponseDoc("Task not found"),
             "413": errorResponseDoc("Reply body exceeds 64 KiB limit"),
             "415": errorResponseDoc("Unsupported Content-Type"),
+          },
+        },
+      },
+      "/api/v1/git-sync": {
+        get: {
+          operationId: "getGitSyncConfig",
+          summary:
+            "Get Git sync (OKF mirror) configuration and status without secrets (unrestricted human admin only; denied anonymously)",
+          tags: ["Git Sync", "Admin"],
+          responses: {
+            "200": jsonResponse("Git sync configuration summary", "GitSyncConfigSummary"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+        put: {
+          operationId: "updateGitSyncConfig",
+          summary:
+            "Configure Git sync (OKF mirror) remote, branch, subdir, auth token, and publish options (unrestricted human admin only)",
+          tags: ["Git Sync", "Admin"],
+          requestBody: jsonRequestBody("GitSyncConfigInput"),
+          responses: {
+            "200": jsonResponse("Updated Git sync configuration summary", "GitSyncConfigSummary"),
+            "400": errorResponseDoc("Invalid remote URL, branch, subdir, or input"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+        delete: {
+          operationId: "disableGitSync",
+          summary: "Disable Git sync and clear stored auth token (unrestricted human admin only)",
+          tags: ["Git Sync", "Admin"],
+          responses: {
+            "200": jsonResponse("Disabled Git sync configuration summary", "GitSyncConfigSummary"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+          },
+        },
+      },
+      "/api/v1/git-sync/run": {
+        post: {
+          operationId: "runGitSync",
+          summary:
+            "Trigger an immediate OKF bundle mirror sync to the configured Git repository (unrestricted human admin only)",
+          tags: ["Git Sync", "Admin"],
+          responses: {
+            "200": jsonResponse("Git sync execution result", "GitSyncRunResult"),
+            "400": errorResponseDoc("Git sync not configured or invalid config"),
+            "401": errorResponseDoc("Unauthorized"),
+            "403": errorResponseDoc("Forbidden or public-read-only"),
+            "502": errorResponseDoc("Git remote operation failed (GIT_SYNC_FAILED)"),
           },
         },
       },

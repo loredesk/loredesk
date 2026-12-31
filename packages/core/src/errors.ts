@@ -33,6 +33,7 @@ export const ERROR_CODES = [
   "CYCLE_DETECTED",
   "NOT_READY",
   "VAULT_ERROR",
+  "GIT_SYNC_FAILED",
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

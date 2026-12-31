@@ -1,3 +1,8 @@
+export type {
+  GitSyncConfigInput,
+  GitSyncConfigSummary,
+  GitSyncRunResult,
+} from "@loredesk/core";
 export {
   type AgentCoordinationOutput,
   type ApproveProposalResult,

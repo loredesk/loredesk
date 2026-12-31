@@ -705,6 +705,8 @@ describe("error mapping", () => {
         expect(status).toBe(503);
       } else if (code === "VAULT_ERROR") {
         expect(status).toBe(500);
+      } else if (code === "GIT_SYNC_FAILED") {
+        expect(status).toBe(502);
       } else {
         expect(status).toBeLessThan(500);
       }
