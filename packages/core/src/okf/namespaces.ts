@@ -1,5 +1,7 @@
+import { DEFAULT_LINK_WEIGHT } from "../concepts/change-service.js";
 import { type ConceptStatus, isConceptStatus } from "../frontmatter.js";
 import { isValidConceptId, parseActorId } from "../ids.js";
+import { resolveLinkTarget } from "../links.js";
 import { validateKinds } from "../tasks/project-service.js";
 import { parseRrule } from "../tasks/rrule.js";
 import { extractCalendarDate, isIsoCalendarDate } from "../tasks/schedule.js";
@@ -31,6 +33,24 @@ function isValidActor(value: unknown): value is string {
   }
 }
 
+export interface ParsedLoredeskLink {
+  to: string;
+  /**
+   * True when `to` was resolved from a Markdown link path (e.g. `../company/pricing.md`)
+   * against the final concept id rather than written as a bare concept id.
+   */
+  resolvedFromPath?: boolean;
+  /** Defined when omitted (default 0.5) or valid/clamped; undefined when present-but-invalid (keep existing/default). */
+  weight?: number;
+  /** Defined when omitted/null (null) or valid non-empty string; undefined when present-but-invalid (keep existing/default). */
+  kind?: string | null;
+}
+
+export interface ParsedLoredeskMetadata {
+  salience?: number;
+  links?: ParsedLoredeskLink[];
+}
+
 /** Extracts `status` from `loredesk:` namespace; falls back to defaultStatus on invalid values. */
 export function parseLoredeskStatus(
   raw: Record<string, unknown> | undefined,
@@ -42,6 +62,118 @@ export function parseLoredeskStatus(
   if (isConceptStatus(raw.status)) return raw.status;
   warn(warnings, path, `Invalid loredesk.status '${String(raw.status)}', using '${defaultStatus}'`);
   return defaultStatus;
+}
+
+/**
+ * Parses `salience` and `links` from the `loredesk:` namespace. Never throws;
+ * invalid or out-of-range values produce `INVALID_NAMESPACE` warnings and are
+ * ignored or clamped.
+ */
+export function parseLoredeskMetadata(
+  raw: Record<string, unknown> | undefined,
+  fromId: string,
+  path: string,
+  warnings: ImportWarning[],
+): ParsedLoredeskMetadata {
+  const out: ParsedLoredeskMetadata = {};
+  if (!raw) return out;
+
+  if (raw.salience !== undefined) {
+    if (typeof raw.salience !== "number" || !Number.isFinite(raw.salience)) {
+      warn(warnings, path, `Invalid loredesk.salience '${String(raw.salience)}', ignored`);
+    } else if (raw.salience < 0 || raw.salience > 1) {
+      const clamped = Math.min(1, Math.max(0, raw.salience));
+      warn(
+        warnings,
+        path,
+        `loredesk.salience ${raw.salience} out of [0, 1], clamped to ${clamped}`,
+      );
+      out.salience = clamped;
+    } else {
+      out.salience = raw.salience === 0 ? 0 : raw.salience;
+    }
+  }
+
+  if (raw.links !== undefined) {
+    if (!Array.isArray(raw.links)) {
+      warn(warnings, path, "loredesk.links must be a list, ignored");
+    } else {
+      const byTarget = new Map<string, ParsedLoredeskLink>();
+      for (const item of raw.links) {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          warn(warnings, path, "Invalid entry in loredesk.links (expected mapping), ignored");
+          continue;
+        }
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.to !== "string" || rec.to.trim() === "") {
+          warn(warnings, path, "loredesk.links entry missing string 'to', ignored");
+          continue;
+        }
+        const rawTo = rec.to.trim();
+        const isConceptId = isValidConceptId(rawTo);
+        const resolvedTo = isConceptId ? rawTo : resolveLinkTarget(rawTo, fromId);
+        if (resolvedTo === undefined) {
+          warn(warnings, path, `Invalid loredesk.links target '${rawTo}', ignored`);
+          continue;
+        }
+
+        let weight: number | undefined;
+        if (rec.weight === undefined) {
+          weight = DEFAULT_LINK_WEIGHT;
+        } else if (typeof rec.weight === "number" && Number.isFinite(rec.weight)) {
+          if (rec.weight < 0 || rec.weight > 1) {
+            weight = Math.min(1, Math.max(0, rec.weight));
+            warn(
+              warnings,
+              path,
+              `loredesk.links['${resolvedTo}'].weight ${rec.weight} out of [0, 1], clamped to ${weight}`,
+            );
+          } else {
+            weight = rec.weight === 0 ? 0 : rec.weight;
+          }
+        } else {
+          warn(
+            warnings,
+            path,
+            `Invalid loredesk.links['${resolvedTo}'].weight '${String(rec.weight)}', ignored`,
+          );
+        }
+
+        let kind: string | null | undefined;
+        if (rec.kind === undefined || rec.kind === null) {
+          kind = null;
+        } else if (typeof rec.kind === "string" && rec.kind.trim() !== "") {
+          kind = rec.kind;
+        } else {
+          warn(
+            warnings,
+            path,
+            `Invalid loredesk.links['${resolvedTo}'].kind '${String(rec.kind)}', ignored`,
+          );
+        }
+
+        if (byTarget.has(resolvedTo)) {
+          warn(
+            warnings,
+            path,
+            `Duplicate loredesk.links entry for '${resolvedTo}', using last entry`,
+          );
+          byTarget.delete(resolvedTo);
+        }
+        const parsedLink: ParsedLoredeskLink = { to: resolvedTo };
+        if (!isConceptId) parsedLink.resolvedFromPath = true;
+        if (weight !== undefined) parsedLink.weight = weight;
+        if (kind !== undefined) parsedLink.kind = kind;
+        byTarget.set(resolvedTo, parsedLink);
+      }
+
+      if (byTarget.size > 0) {
+        out.links = [...byTarget.values()];
+      }
+    }
+  }
+
+  return out;
 }
 
 /** Parses `project:` frontmatter into ProjectState. Never throws; invalid fields become warnings. */

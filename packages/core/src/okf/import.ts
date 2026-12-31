@@ -11,6 +11,7 @@ import {
   type ChangeService,
   type ConceptRow,
   type CurrentConcept,
+  DEFAULT_CONCEPT_SALIENCE,
   loadState,
 } from "../concepts/change-service.js";
 import { sameState } from "../concepts/revisions.js";
@@ -25,7 +26,13 @@ import { extractLinks } from "../links.js";
 import { linksOrderColumn } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
 import type { TaskState } from "../tasks/types.js";
-import { parseLoredeskStatus, parseProjectNamespace, parseTaskNamespace } from "./namespaces.js";
+import {
+  type ParsedLoredeskLink,
+  parseLoredeskMetadata,
+  parseLoredeskStatus,
+  parseProjectNamespace,
+  parseTaskNamespace,
+} from "./namespaces.js";
 import {
   DEFAULT_MAX_ARCHIVE_BYTES,
   DEFAULT_MAX_FILE_BYTES,
@@ -53,6 +60,33 @@ interface ParsedEntry {
   path: string;
   state: ConceptState;
   rawContent: string;
+  salience?: number;
+  linksMeta?: ParsedLoredeskLink[];
+}
+
+function remapParsedLinks(
+  links: readonly ParsedLoredeskLink[],
+  mapTarget: (link: ParsedLoredeskLink) => string,
+  path: string,
+  warnings: ImportWarning[],
+): ParsedLoredeskLink[] {
+  const byTarget = new Map<string, ParsedLoredeskLink>();
+  for (const link of links) {
+    const mapped = mapTarget(link);
+    if (byTarget.has(mapped)) {
+      warnings.push({
+        code: "INVALID_NAMESPACE",
+        path,
+        message: `Duplicate loredesk.links entry for '${mapped}', using last entry`,
+      });
+    }
+    const next: ParsedLoredeskLink = { to: mapped };
+    if (link.resolvedFromPath) next.resolvedFromPath = true;
+    if (link.weight !== undefined) next.weight = link.weight;
+    if (link.kind !== undefined) next.kind = link.kind;
+    byTarget.set(mapped, next);
+  }
+  return [...byTarget.values()].sort((a, b) => (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -560,6 +594,7 @@ async function loadExistingImportState(db: Storage): Promise<{
 function applySourceKeyMatching(
   entries: ParsedEntry[],
   existingIdBySourceKey: ReadonlyMap<string, string>,
+  warnings: ImportWarning[],
 ): void {
   if (existingIdBySourceKey.size === 0) return;
 
@@ -594,6 +629,14 @@ function applySourceKeyMatching(
 
   if (idRemap.size > 0) {
     for (const entry of entries) {
+      if (entry.linksMeta !== undefined && entry.linksMeta.length > 0) {
+        entry.linksMeta = remapParsedLinks(
+          entry.linksMeta,
+          (link) => idRemap.get(link.to) ?? link.to,
+          entry.path,
+          warnings,
+        );
+      }
       const task = entry.state.task;
       if (!task) continue;
       if (task.parent !== undefined) {
@@ -708,7 +751,7 @@ async function prepareOrderedEntries(
   skipped: string[],
   warnings: ImportWarning[],
 ): Promise<{ orderedEntries: ParsedEntry[]; keepIds: Set<string> }> {
-  applySourceKeyMatching(parsed, existingIdBySourceKey);
+  applySourceKeyMatching(parsed, existingIdBySourceKey, warnings);
 
   const keepIds = new Set<string>(parsed.map((entry) => entry.id));
 
@@ -958,6 +1001,7 @@ export async function importFiles(
     }
 
     const status = parseLoredeskStatus(doc.loredesk, defaultStatus, relPath, warnings);
+    const loredeskMeta = parseLoredeskMetadata(doc.loredesk, id, relPath, warnings);
     const extra: Record<string, unknown> = { ...doc.extra };
     if (
       doc.loredesk &&
@@ -1007,12 +1051,29 @@ export async function importFiles(
     if (doc.task !== undefined) {
       state.task = parseTaskNamespace(doc.task, actor, relPath, warnings);
     }
-    parsed.push({ id, path: relPath, state, rawContent: file.content });
+    const entry: ParsedEntry = { id, path: relPath, state, rawContent: file.content };
+    if (loredeskMeta.salience !== undefined) entry.salience = loredeskMeta.salience;
+    if (loredeskMeta.links !== undefined) entry.linksMeta = loredeskMeta.links;
+    parsed.push(entry);
   }
 
-  // Prefix in-batch task references (parent, blocks, depends_on, project) when matching an unprefixed in-batch id.
+  // Prefix in-batch task references (parent, blocks, depends_on, project) and bare concept-id
+  // loredesk.links targets when matching an unprefixed in-batch id. Path-resolved targets were
+  // already resolved against the final prefixed concept id and must not be prefixed again.
   if (prefix !== undefined) {
     for (const entry of parsed) {
+      if (entry.linksMeta !== undefined && entry.linksMeta.length > 0) {
+        entry.linksMeta = remapParsedLinks(
+          entry.linksMeta,
+          (link) => {
+            if (link.resolvedFromPath || !unprefixedBatchIds.has(link.to)) return link.to;
+            const prefixedTarget = `${prefix}/${link.to}`;
+            return isValidConceptId(prefixedTarget) ? prefixedTarget : link.to;
+          },
+          entry.path,
+          warnings,
+        );
+      }
       const task = entry.state.task;
       if (!task) continue;
       for (const field of ["parent", "blocks", "project"] as const) {
@@ -1034,6 +1095,12 @@ export async function importFiles(
             }),
           ),
         ].sort();
+      }
+    }
+  } else {
+    for (const entry of parsed) {
+      if (entry.linksMeta !== undefined && entry.linksMeta.length > 1) {
+        entry.linksMeta.sort((a, b) => (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
       }
     }
   }
@@ -1122,6 +1189,7 @@ export async function importFiles(
       const importedIds: string[] = [];
       const createIds: string[] = [];
       const updateIds: string[] = [];
+      const unchangedIds = new Set<string>();
       let created = 0;
       let updated = 0;
       let unchanged = 0;
@@ -1131,6 +1199,7 @@ export async function importFiles(
         if (current) {
           if (isUnchangedImportState(current.state, entry.state)) {
             unchanged++;
+            unchangedIds.add(entry.id);
           } else {
             updated++;
             updateIds.push(entry.id);
@@ -1140,6 +1209,69 @@ export async function importFiles(
           createIds.push(entry.id);
         }
         importedIds.push(entry.id);
+      }
+
+      const ordCol = linksOrderColumn(db.dialect);
+      for (const entry of orderedEntries) {
+        const isUnchangedContent = unchangedIds.has(entry.id);
+        let metaChanged = false;
+
+        if (isUnchangedContent && entry.salience !== undefined) {
+          const statRow = await db.get<{ salience: number }>(
+            "SELECT salience FROM concept_stats WHERE concept_id = ?",
+            [entry.id],
+          );
+          const currentSalience = statRow?.salience ?? DEFAULT_CONCEPT_SALIENCE;
+          if (entry.salience !== currentSalience) {
+            metaChanged = true;
+          }
+        }
+
+        if (entry.linksMeta !== undefined && entry.linksMeta.length > 0) {
+          if (isUnchangedContent) {
+            for (const link of entry.linksMeta) {
+              const existingLinks = await db.all<{ weight: number; kind: string | null }>(
+                `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} ASC`,
+                [entry.id, link.to],
+              );
+              if (existingLinks.length === 0) {
+                warnings.push({
+                  code: "INVALID_NAMESPACE",
+                  path: entry.path,
+                  message: `loredesk.links target '${link.to}' is not linked from the body, ignored`,
+                });
+                continue;
+              }
+              const first = existingLinks[0];
+              if (!first) continue;
+              const targetWeight = link.weight ?? first.weight;
+              const targetKind = link.kind !== undefined ? link.kind : first.kind;
+              if (
+                existingLinks.some((row) => row.weight !== targetWeight || row.kind !== targetKind)
+              ) {
+                metaChanged = true;
+              }
+            }
+          } else {
+            const bodyDsts = new Set(extractLinks(entry.state.body, entry.id).map((l) => l.dst));
+            for (const link of entry.linksMeta) {
+              if (!bodyDsts.has(link.to)) {
+                warnings.push({
+                  code: "INVALID_NAMESPACE",
+                  path: entry.path,
+                  message: `loredesk.links target '${link.to}' is not linked from the body, ignored`,
+                });
+              }
+            }
+          }
+        }
+
+        if (metaChanged && isUnchangedContent) {
+          unchangedIds.delete(entry.id);
+          unchanged--;
+          updated++;
+          updateIds.push(entry.id);
+        }
       }
 
       const toDelete =
@@ -1228,6 +1360,7 @@ export async function importFiles(
 
     const importedIds: string[] = [];
     const pathById = new Map<string, string>();
+    const unchangedIds = new Set<string>();
     let created = 0;
     let updated = 0;
     let unchanged = 0;
@@ -1237,6 +1370,7 @@ export async function importFiles(
       if (current) {
         if (isUnchangedImportState(current.state, entry.state)) {
           unchanged++;
+          unchangedIds.add(entry.id);
           importedIds.push(entry.id);
           pathById.set(entry.id, entry.path);
           continue;
@@ -1259,6 +1393,65 @@ export async function importFiles(
       await scope.put(id, null);
     }
     const deleted = toDelete.length;
+
+    // Apply loredesk.salience and loredesk.links after all concepts in the batch are
+    // written so all links rows exist. Only call setters when values actually differ so
+    // re-imports remain idempotent and open no change on no-ops.
+    const ordCol = linksOrderColumn(scope.tx.dialect);
+    for (const entry of orderedEntries) {
+      let metaChanged = false;
+
+      if (entry.salience !== undefined) {
+        const statRow = await scope.tx.get<{ salience: number }>(
+          "SELECT salience FROM concept_stats WHERE concept_id = ?",
+          [entry.id],
+        );
+        const currentSalience = statRow?.salience ?? DEFAULT_CONCEPT_SALIENCE;
+        if (entry.salience !== currentSalience) {
+          const applied = await scope.setSalience(entry.id, entry.salience);
+          if (applied) metaChanged = true;
+        }
+      }
+
+      if (entry.linksMeta !== undefined && entry.linksMeta.length > 0) {
+        for (const link of entry.linksMeta) {
+          const existingLinks = await scope.tx.all<{ weight: number; kind: string | null }>(
+            `SELECT weight, kind FROM links WHERE src = ? AND dst = ? ORDER BY ${ordCol} ASC`,
+            [entry.id, link.to],
+          );
+          if (existingLinks.length === 0) {
+            warnings.push({
+              code: "INVALID_NAMESPACE",
+              path: entry.path,
+              message: `loredesk.links target '${link.to}' is not linked from the body, ignored`,
+            });
+            continue;
+          }
+          const first = existingLinks[0];
+          if (!first) continue;
+          const targetWeight = link.weight ?? first.weight;
+          const targetKind = link.kind !== undefined ? link.kind : first.kind;
+          const differs = existingLinks.some(
+            (row) => row.weight !== targetWeight || row.kind !== targetKind,
+          );
+          if (differs) {
+            const applied = await scope.setLinkMetadata(
+              entry.id,
+              link.to,
+              targetWeight,
+              targetKind,
+            );
+            if (applied) metaChanged = true;
+          }
+        }
+      }
+
+      if (metaChanged && unchangedIds.has(entry.id)) {
+        unchangedIds.delete(entry.id);
+        unchanged--;
+        updated++;
+      }
+    }
 
     let sectionsUpdated = 0;
     if (sectionDescriptions.size > 0) {

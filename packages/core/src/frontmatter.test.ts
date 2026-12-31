@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   type ConceptDocument,
+  conceptToDocument,
   MAPPED_KEYS,
   parseConceptFile,
   serializeConceptFile,
@@ -123,6 +124,61 @@ describe("serializeConceptFile", () => {
       num: "1.0",
       date: "2026-12-17",
       empty: "",
+    });
+  });
+});
+
+describe("conceptToDocument metadata", () => {
+  const baseConcept = {
+    id: "deals/acme",
+    type: "Deal",
+    tags: [],
+    extra: {},
+    body: "Body.\n",
+    status: "published" as const,
+    author: "agent:sales",
+    version: 3,
+    updated_at: "2026-12-15T00:00:00Z",
+    links: ["company/pricing", "customers/acme"],
+  };
+
+  it("emits non-default salience and deterministically sorted links while omitting defaults", () => {
+    const doc = conceptToDocument(baseConcept, {
+      salience: 0.82,
+      links: [
+        { to: "customers/acme", weight: 0.2 },
+        { to: "company/pricing", weight: 0.9, kind: "depends_on" },
+        { to: "notes/default", weight: 0.5 },
+      ],
+    });
+    expect(doc.loredesk).toEqual({
+      author: "agent:sales",
+      status: "published",
+      version: 3,
+      salience: 0.82,
+      links: [
+        { to: "company/pricing", weight: 0.9, kind: "depends_on" },
+        { to: "customers/acme", weight: 0.2 },
+      ],
+    });
+  });
+
+  it("never emits stale salience or links from extra.loredesk", () => {
+    const doc = conceptToDocument({
+      ...baseConcept,
+      extra: {
+        loredesk: {
+          merged_into: "deals/master",
+          salience: 0.99,
+          links: [{ to: "stale/target", weight: 0.1 }],
+        },
+      },
+    });
+    expect(doc.loredesk).toEqual({
+      author: "agent:sales",
+      status: "published",
+      version: 3,
+      merged_into: "deals/master",
     });
   });
 });

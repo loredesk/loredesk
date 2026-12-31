@@ -110,6 +110,7 @@ export {
   type CurrentConcept,
   contentAuthorOf,
   contentAuthorOfRevision,
+  DEFAULT_CONCEPT_SALIENCE,
   DEFAULT_LINK_WEIGHT,
   DEFAULT_READ_STATS_FLUSH_MS,
   type EventListener,
@@ -163,8 +164,10 @@ export {
 export {
   CONCEPT_STATUSES,
   type ConceptDocument,
+  type ConceptExportMetadata,
   type ConceptStatus,
   conceptToDocument,
+  type ExportLinkMetadata,
   isConceptStatus,
   MAPPED_KEYS,
   type ParseResult,
