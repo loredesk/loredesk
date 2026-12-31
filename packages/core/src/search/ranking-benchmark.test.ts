@@ -8,6 +8,13 @@ import { ORIENT_KEY_CONCEPTS_LIMIT } from "../tasks/inbox-service.js";
 const DAY_MS = 86_400_000;
 const BENCHMARK_NOW = "2026-12-20T12:00:00.000Z";
 
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid] ?? 0;
+  return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
+}
+
 interface ContradictionCase {
   query: string;
   oldNoteId: string;
@@ -350,46 +357,71 @@ describe("Issue #156 ranking benchmark (before vs after)", () => {
       "secret hygiene policy",
       "legacy operations runbook",
     ];
+    const expectedTop1 = new Map(CONTRADICTION_CASES.map((tc) => [tc.query, tc.decisionId]));
 
-    // Warm-up both paths so SQLite statement caches and JIT tiers stabilize
+    // Warm-up both paths so statement caches and JIT tiers stabilize.
     for (let i = 0; i < 10; i++) {
       for (const query of queries) {
-        await desk.search.search({ query, limit: 10 }, { applyRankingBoost: false });
-        await desk.search.search({ query, limit: 10 }, { applyRankingBoost: true });
-      }
-    }
-
-    // Interleaved measurement rounds to eliminate ordering/GC drift
-    let beforeTotalMs = 0;
-    let afterTotalMs = 0;
-    const rounds = 6;
-    const repsPerRound = 4;
-
-    for (let round = 0; round < rounds; round++) {
-      const runBeforeFirst = round % 2 === 0;
-      const runPhase = async (applyRankingBoost: boolean): Promise<number> => {
-        const start = performance.now();
-        for (let rep = 0; rep < repsPerRound; rep++) {
-          for (const query of queries) {
-            await desk.search.search({ query, limit: 10 }, { applyRankingBoost });
+        const before = await desk.search.search({ query, limit: 10 }, { applyRankingBoost: false });
+        const after = await desk.search.search({ query, limit: 10 }, { applyRankingBoost: true });
+        if (i === 0) {
+          expect(before.hits.length, `empty before hits for "${query}"`).toBeGreaterThan(0);
+          expect(after.hits.length, `empty after hits for "${query}"`).toBeGreaterThan(0);
+          const wantTop1 = expectedTop1.get(query);
+          if (wantTop1 !== undefined) {
+            expect(after.hits[0]?.id, `blended top-1 mismatch for "${query}"`).toBe(wantTop1);
           }
         }
-        return performance.now() - start;
-      };
-
-      if (runBeforeFirst) {
-        beforeTotalMs += await runPhase(false);
-        afterTotalMs += await runPhase(true);
-      } else {
-        afterTotalMs += await runPhase(true);
-        beforeTotalMs += await runPhase(false);
       }
     }
 
-    const regressionRatio = (afterTotalMs - beforeTotalMs) / beforeTotalMs;
+    // Interleaved ABBA/BAAB pairs per query across independent rounds; taking the median of
+    // per-round ratios resists isolated GC/scheduler/DB spikes while still catching real >20% regressions.
+    const rounds = 9;
+    const roundRatios: number[] = [];
+    const roundBeforeMs: number[] = [];
+    const roundAfterMs: number[] = [];
+
+    for (let round = 0; round < rounds; round++) {
+      let beforeMs = 0;
+      let afterMs = 0;
+      const order: readonly boolean[] =
+        round % 2 === 0 ? [false, true, true, false] : [true, false, false, true];
+
+      for (const query of queries) {
+        const wantTop1 = expectedTop1.get(query);
+        for (const applyRankingBoost of order) {
+          const start = performance.now();
+          const res = await desk.search.search({ query, limit: 10 }, { applyRankingBoost });
+          const elapsed = performance.now() - start;
+
+          if (applyRankingBoost) {
+            afterMs += elapsed;
+          } else {
+            beforeMs += elapsed;
+          }
+
+          expect(
+            res.hits.length,
+            `empty hits during benchmark for "${query}" (boost=${String(applyRankingBoost)})`,
+          ).toBeGreaterThan(0);
+          if (applyRankingBoost && wantTop1 !== undefined) {
+            expect(res.hits[0]?.id, `blended top-1 mismatch for "${query}"`).toBe(wantTop1);
+          }
+        }
+      }
+
+      roundBeforeMs.push(beforeMs);
+      roundAfterMs.push(afterMs);
+      roundRatios.push((afterMs - beforeMs) / beforeMs);
+    }
+
+    const medianRegression = median(roundRatios);
+    const medianBefore = median(roundBeforeMs);
+    const medianAfter = median(roundAfterMs);
     expect(
-      regressionRatio,
-      `Search latency regression ${(regressionRatio * 100).toFixed(2)}% (before=${beforeTotalMs.toFixed(2)}ms, after=${afterTotalMs.toFixed(2)}ms)`,
+      medianRegression,
+      `Search latency regression ${(medianRegression * 100).toFixed(2)}% (median before=${medianBefore.toFixed(2)}ms, after=${medianAfter.toFixed(2)}ms; round ratios=${roundRatios.map((r) => `${(r * 100).toFixed(1)}%`).join(", ")})`,
     ).toBeLessThanOrEqual(0.2);
   });
 });
