@@ -31,36 +31,36 @@ describe("styles.css design invariants & dark mode palette", () => {
     const darkBlock = clean.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1] ?? "";
 
     // Light mode helper variables added without altering existing light tokens
-    expect(rootBlock).toContain("--bg-page: #fbfbfc;");
+    expect(rootBlock).toContain("--bg-page: #faf9f7;");
     expect(rootBlock).toContain("--bg-surface: #ffffff;");
-    expect(rootBlock).toContain("--status-urgent-border: #f3c4b5;");
-    expect(rootBlock).toContain("--status-high-border: #f2d59b;");
-    expect(rootBlock).toContain("--status-review-border: #dcdbf8;");
-    expect(rootBlock).toContain("--status-story-border: #bfd6f8;");
-    expect(rootBlock).toContain("--status-epic-border: #d8c2f5;");
+    expect(rootBlock).toContain("--status-urgent-border: #eadfd9;");
+    expect(rootBlock).toContain("--status-high-border: #e9e2d4;");
+    expect(rootBlock).toContain("--status-review-border: #e1e0ee;");
+    expect(rootBlock).toContain("--status-story-border: #dfe3ea;");
+    expect(rootBlock).toContain("--status-epic-border: #e3e0ea;");
     expect(rootBlock).toContain("--roadmap-today-line: var(--accent);");
     expect(rootBlock).toContain("--graph-link-cross: #e6e6eb;");
 
     // Dark mode core surfaces, translucent borders, text ladder, status & graph tokens
-    expect(darkBlock).toContain("--bg-page: #0e0e12;");
-    expect(darkBlock).toContain("--bg-sidebar: #111218;");
-    expect(darkBlock).toContain("--bg-surface: #15161e;");
-    expect(darkBlock).toContain("--bg-subtle: #1c1d28;");
-    expect(darkBlock).toContain("--bg-hover: #1e202c;");
-    expect(darkBlock).toContain("--bg-active: #252736;");
-    expect(darkBlock).toContain("--bg-selected: rgba(91, 91, 214, 0.14);");
-    expect(darkBlock).toContain("--border-soft: rgba(255, 255, 255, 0.06);");
-    expect(darkBlock).toContain("--border: rgba(255, 255, 255, 0.09);");
-    expect(darkBlock).toContain("--border-control: rgba(255, 255, 255, 0.14);");
-    expect(darkBlock).toContain("--border-selected: rgba(124, 124, 245, 0.42);");
-    expect(darkBlock).toContain("--text: #f2f3f7;");
-    expect(darkBlock).toContain("--text-muted: #8b90a6;");
-    expect(darkBlock).toContain("--accent: #5b5bd6;");
-    expect(darkBlock).toContain("--accent-text: #b4b3ff;");
-    expect(darkBlock).toContain("--status-urgent-text: #fda4af;");
-    expect(darkBlock).toContain("--status-waiting-text: #fcd34d;");
-    expect(darkBlock).toContain("--status-epic-border: rgba(192, 132, 252, 0.32);");
-    expect(darkBlock).toContain("--status-story-border: rgba(56, 189, 248, 0.28);");
+    expect(darkBlock).toContain("--bg-page: #111113;");
+    expect(darkBlock).toContain("--bg-sidebar: #0d0d10;");
+    expect(darkBlock).toContain("--bg-surface: #16161a;");
+    expect(darkBlock).toContain("--bg-subtle: #1b1b20;");
+    expect(darkBlock).toContain("--bg-hover: #1e1e24;");
+    expect(darkBlock).toContain("--bg-active: #26262d;");
+    expect(darkBlock).toContain("--bg-selected: rgba(110, 106, 222, 0.16);");
+    expect(darkBlock).toContain("--border-soft: rgba(255, 255, 255, 0.05);");
+    expect(darkBlock).toContain("--border: rgba(255, 255, 255, 0.08);");
+    expect(darkBlock).toContain("--border-control: rgba(255, 255, 255, 0.12);");
+    expect(darkBlock).toContain("--border-selected: rgba(110, 106, 222, 0.42);");
+    expect(darkBlock).toContain("--text: #ededef;");
+    expect(darkBlock).toContain("--text-muted: #8b8b94;");
+    expect(darkBlock).toContain("--accent: #6e6ade;");
+    expect(darkBlock).toContain("--accent-text: #b7b4f5;");
+    expect(darkBlock).toContain("--status-urgent-text: #f0a89a;");
+    expect(darkBlock).toContain("--status-waiting-text: #e0b872;");
+    expect(darkBlock).toContain("--status-epic-border: rgba(255, 255, 255, 0.08);");
+    expect(darkBlock).toContain("--status-story-border: rgba(255, 255, 255, 0.08);");
     expect(darkBlock).toContain("--roadmap-today-line: rgba(124, 124, 245, 0.55);");
     expect(darkBlock).toContain("--graph-folder-1: #818cf8;");
     expect(darkBlock).toContain("--graph-folder-6: #eab354;");
@@ -77,28 +77,28 @@ describe("styles.css design invariants & dark mode palette", () => {
     const darkBlock = clean.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1] ?? "";
 
     // Light mode diff gutter & actor attribution tokens (Issue #191)
-    expect(rootBlock).toContain("--diff-add-gutter: #d6efdf;");
-    expect(rootBlock).toContain("--diff-del-gutter: #f9d8d8;");
-    expect(rootBlock).toContain("--agent-bg: #efeffd;");
-    expect(rootBlock).toContain("--agent-ink: #3b39b5;");
-    expect(rootBlock).toContain("--agent-border: #d0cff7;");
-    expect(rootBlock).toContain("--human-bg: #eef6f1;");
-    expect(rootBlock).toContain("--human-ink: #176b40;");
-    expect(rootBlock).toContain("--human-border: #c5e3d1;");
+    expect(rootBlock).toContain("--diff-add-gutter: #e6f0ea;");
+    expect(rootBlock).toContain("--diff-del-gutter: #f6e8e6;");
+    expect(rootBlock).toContain("--agent-bg: #f4f4f8;");
+    expect(rootBlock).toContain("--agent-ink: #4a48b8;");
+    expect(rootBlock).toContain("--agent-border: #e1e0ee;");
+    expect(rootBlock).toContain("--human-bg: #f4f6f4;");
+    expect(rootBlock).toContain("--human-ink: #1f6b45;");
+    expect(rootBlock).toContain("--human-border: #d9e6dd;");
 
     // Dark mode diff & actor attribution tokens (Issue #191)
     expect(darkBlock).toContain("--diff-add-bg: rgba(16, 185, 129, 0.12);");
-    expect(darkBlock).toContain("--diff-add-gutter: rgba(16, 185, 129, 0.18);");
+    expect(darkBlock).toContain("--diff-add-gutter: rgba(74, 180, 128, 0.14);");
     expect(darkBlock).toContain("--diff-add-ink: #6ee7b7;");
     expect(darkBlock).toContain("--diff-del-bg: rgba(244, 63, 94, 0.12);");
-    expect(darkBlock).toContain("--diff-del-gutter: rgba(244, 63, 94, 0.18);");
+    expect(darkBlock).toContain("--diff-del-gutter: rgba(244, 114, 102, 0.14);");
     expect(darkBlock).toContain("--diff-del-ink: #fda4af;");
-    expect(darkBlock).toContain("--agent-bg: rgba(91, 91, 214, 0.16);");
-    expect(darkBlock).toContain("--agent-ink: #b4b3ff;");
-    expect(darkBlock).toContain("--agent-border: rgba(124, 124, 245, 0.34);");
-    expect(darkBlock).toContain("--human-bg: rgba(31, 157, 92, 0.13);");
-    expect(darkBlock).toContain("--human-ink: #7ae5ab;");
-    expect(darkBlock).toContain("--human-border: rgba(31, 157, 92, 0.32);");
+    expect(darkBlock).toContain("--agent-bg: rgba(255, 255, 255, 0.04);");
+    expect(darkBlock).toContain("--agent-ink: #b7b4f5;");
+    expect(darkBlock).toContain("--agent-border: rgba(255, 255, 255, 0.08);");
+    expect(darkBlock).toContain("--human-bg: rgba(255, 255, 255, 0.04);");
+    expect(darkBlock).toContain("--human-ink: #86d3ab;");
+    expect(darkBlock).toContain("--human-border: rgba(255, 255, 255, 0.08);");
   });
 
   it("styles .oss-cloud-banner as a flat responsive card with zero box-shadow and zero gradients", () => {

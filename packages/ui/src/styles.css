@@ -1,28 +1,29 @@
 :root {
   /* Design system core tokens (docs/design-system.md) */
-  --bg-page: #fbfbfc;
+  --bg-page: #faf9f7;
   --bg-surface: #ffffff;
-  --bg-sidebar: #f5f5f8;
-  --bg-subtle: #f0f0f4;
-  --bg-hover: #f4f4f7;
-  --bg-active: #e9e9ef;
-  --bg-selected: #f0f0fd;
+  --bg-sidebar: #f3f2ee;
+  --bg-subtle: #f4f3f0;
+  --bg-hover: #ecebe6;
+  --bg-active: #e6e4de;
+  --bg-selected: #f1f1fb;
 
-  --border: #e6e6eb;
-  --border-control: #e2e2e8;
-  --border-soft: #efeff3;
-  --border-selected: #dcdbf8;
+  --border: #e6e4df;
+  --border-control: #dcdad4;
+  --border-soft: rgba(24, 24, 27, 0.06);
+  --border-selected: #d9d8f2;
+  --hairline: rgba(24, 24, 27, 0.08);
 
-  --text: #16161d;
-  --text-body: #26262e;
-  --text-strong-2: #3a3a44;
-  --text-secondary: #4a4a55;
-  --text-muted: #62626c;
+  --text: #18181b;
+  --text-body: #27272a;
+  --text-strong-2: #3f3f46;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
   --text-faint: #9a9aa5;
 
   --accent: #5b5bd6;
-  --accent-text: #3b39b5;
-  --link: #4f4dd1;
+  --accent-text: #4a48b8;
+  --link: #4f4dc4;
   --on-accent: #ffffff;
   --logo-ink: #16161d;
 
@@ -31,7 +32,7 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --mono: var(--font-mono);
 
-  --r-xs: 4px;
+  --r-xs: 5px;
   --r-sm: 6px;
   --r-md: 8px;
   --radius-md: var(--r-md);
@@ -41,38 +42,38 @@
   --motion-fast: 150ms ease-out;
 
   /* Status tokens (docs/design-system.md §2) */
-  --status-urgent-text: #a3360f;
-  --status-urgent-bg: #fdede6;
-  --status-urgent-border: #f3c4b5;
-  --status-high-text: #8a5300;
-  --status-high-bg: #fff4de;
-  --status-high-border: #f2d59b;
-  --status-waiting-text: #7a4a00;
-  --status-waiting-bg: #fff7e8;
-  --status-waiting-border: #f5ddb0;
-  --status-done-text: #176b40;
-  --status-done-bg: #e6f5ec;
-  --status-review-text: #3b39b5;
-  --status-review-bg: #ecebfc;
-  --status-review-border: #dcdbf8;
-  --status-story-text: #1f5fb8;
-  --status-story-bg: #e8f1fd;
-  --status-story-border: #bfd6f8;
-  --status-epic-text: #6b2fbf;
-  --status-epic-bg: #f2eafd;
-  --status-epic-border: #d8c2f5;
-  --status-diff-del-text: #9b1c1c;
-  --status-diff-del-bg: #fdecec;
-  --status-diff-add-text: #176b40;
-  --status-diff-add-bg: #e8f6ee;
-  --destructive-border: #f0c4c4;
+  --status-urgent-text: #9a3b1c;
+  --status-urgent-bg: #f7f5f3;
+  --status-urgent-border: #eadfd9;
+  --status-high-text: #8a5a12;
+  --status-high-bg: #f7f5f3;
+  --status-high-border: #e9e2d4;
+  --status-waiting-text: #7a5410;
+  --status-waiting-bg: #f7f5f3;
+  --status-waiting-border: #e9e2d4;
+  --status-done-text: #1f6b45;
+  --status-done-bg: #f4f6f4;
+  --status-review-text: #4a48b8;
+  --status-review-bg: #f4f4f8;
+  --status-review-border: #e1e0ee;
+  --status-story-text: #3d5878;
+  --status-story-bg: #f4f5f7;
+  --status-story-border: #dfe3ea;
+  --status-epic-text: #5c5270;
+  --status-epic-bg: #f5f4f7;
+  --status-epic-border: #e3e0ea;
+  --status-diff-del-text: #9b2c2c;
+  --status-diff-del-bg: #fbf4f3;
+  --status-diff-add-text: #1f6b45;
+  --status-diff-add-bg: #f2f7f4;
+  --destructive-border: #ecd9d7;
 
   /* Status dots */
-  --dot-working: #1f9d5c;
-  --dot-claimed: #2f7be5;
-  --dot-blocked: #f5a524;
-  --dot-stale: #a3360f;
-  --dot-idle: #9a9aa5;
+  --dot-working: #3d9a68;
+  --dot-claimed: #5b7fb8;
+  --dot-blocked: #c4923a;
+  --dot-stale: #b4543c;
+  --dot-idle: #a1a1aa;
   --status-ok: var(--dot-working);
   --status-warn: var(--dot-blocked);
   --status-danger: var(--dot-stale);
@@ -93,10 +94,10 @@
   --graph-canvas-bg: var(--bg-surface);
 
   /* Surfaces & identity */
-  --code-block-bg: #16161d;
-  --code-block-ink: #ededf2;
-  --avatar-bg: #e7e6fb;
-  --avatar-ink: #3b39b5;
+  --code-block-bg: #1c1c1f;
+  --code-block-ink: #ededef;
+  --avatar-bg: #ecebf6;
+  --avatar-ink: #4a48b8;
 
   /* Layout metrics */
   --sidebar-width: 204px;
@@ -117,7 +118,7 @@
   --ink-muted: var(--text-muted);
 
   --accent-strong: var(--accent-text);
-  --accent-hover: #4f4dc4;
+  --accent-hover: #4f4fc4;
   --accent-link: var(--link);
   --accent-soft: var(--bg-selected);
   --accent-border: var(--border-selected);
@@ -159,7 +160,7 @@
 
   --success: var(--status-done-text);
   --success-soft: var(--status-done-bg);
-  --success-border: #bfe5ce;
+  --success-border: #d9e6dd;
   --warn: var(--status-high-text);
   --warn-soft: var(--status-high-bg);
   --warn-border: var(--status-waiting-border);
@@ -170,21 +171,21 @@
   --info-soft: var(--status-story-bg);
 
   --diff-add-bg: var(--status-diff-add-bg);
-  --diff-add-gutter: #d6efdf;
+  --diff-add-gutter: #e6f0ea;
   --diff-add-ink: var(--status-diff-add-text);
   --diff-del-bg: var(--status-diff-del-bg);
-  --diff-del-gutter: #f9d8d8;
+  --diff-del-gutter: #f6e8e6;
   --diff-del-ink: var(--status-diff-del-text);
   --diff-hunk-bg: var(--status-story-bg);
   --diff-hunk-ink: var(--status-story-text);
 
   /* Actor attribution tokens (Issue #191) */
-  --agent-bg: #efeffd;
-  --agent-ink: #3b39b5;
-  --agent-border: #d0cff7;
-  --human-bg: #eef6f1;
-  --human-ink: #176b40;
-  --human-border: #c5e3d1;
+  --agent-bg: #f4f4f8;
+  --agent-ink: #4a48b8;
+  --agent-border: #e1e0ee;
+  --human-bg: #f4f6f4;
+  --human-ink: #1f6b45;
+  --human-border: #d9e6dd;
 
   --radius: var(--r-md);
   --radius-sm: var(--r-sm);
@@ -195,89 +196,90 @@
 
 [data-theme="dark"] {
   /* Core identity — PRESERVED (--bg-page & --accent) */
-  --bg-page: #0e0e12;
-  --bg-sidebar: #111218;
-  --bg-surface: #15161e;
-  --bg-subtle: #1c1d28;
-  --bg-hover: #1e202c;
-  --bg-active: #252736;
-  --bg-selected: rgba(91, 91, 214, 0.14);
+  --bg-page: #111113;
+  --bg-sidebar: #0d0d10;
+  --bg-surface: #16161a;
+  --bg-subtle: #1b1b20;
+  --bg-hover: #1e1e24;
+  --bg-active: #26262d;
+  --bg-selected: rgba(110, 106, 222, 0.16);
 
   /* Crisp translucent hairline borders (zero muddy greys) */
-  --border-soft: rgba(255, 255, 255, 0.06);
-  --border: rgba(255, 255, 255, 0.09);
-  --border-control: rgba(255, 255, 255, 0.14);
-  --border-selected: rgba(124, 124, 245, 0.42);
+  --border-soft: rgba(255, 255, 255, 0.05);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-control: rgba(255, 255, 255, 0.12);
+  --border-selected: rgba(110, 106, 222, 0.42);
+  --hairline: rgba(255, 255, 255, 0.08);
 
   /* Cool-tinted neutral text ladder (WCAG AA verified on #15161E & #1C1D28) */
-  --text: #f2f3f7;
-  --text-body: #d8dae5;
-  --text-strong-2: #c2c5d4;
-  --text-secondary: #a6aabf;
-  --text-muted: #8b90a6;
+  --text: #ededef;
+  --text-body: #dcdce0;
+  --text-strong-2: #c8c8ce;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b94;
   --text-faint: #5c6073;
 
   /* Primary indigo accent */
-  --accent: #5b5bd6;
-  --accent-hover: #6b6be2;
-  --accent-text: #b4b3ff;
-  --link: #a9a8ff;
+  --accent: #6e6ade;
+  --accent-hover: #7d79e6;
+  --accent-text: #b7b4f5;
+  --link: #a9a6f2;
   --on-accent: #ffffff;
   --logo-ink: #16161d;
 
   /* Semantic & status tokens — translucent low-sat tints + luminous clean fg */
-  --status-urgent-text: #fda4af;
-  --status-urgent-bg: rgba(244, 63, 94, 0.13);
-  --status-urgent-border: rgba(244, 63, 94, 0.3);
+  --status-urgent-text: #f0a89a;
+  --status-urgent-bg: rgba(255, 255, 255, 0.035);
+  --status-urgent-border: rgba(255, 255, 255, 0.08);
 
-  --status-high-text: #fdba74;
-  --status-high-bg: rgba(251, 146, 60, 0.12);
-  --status-high-border: rgba(251, 146, 60, 0.28);
+  --status-high-text: #e0b872;
+  --status-high-bg: rgba(255, 255, 255, 0.035);
+  --status-high-border: rgba(255, 255, 255, 0.08);
 
-  --status-waiting-text: #fcd34d;
-  --status-waiting-bg: rgba(245, 158, 11, 0.1);
-  --status-waiting-border: rgba(245, 158, 11, 0.28);
+  --status-waiting-text: #e0b872;
+  --status-waiting-bg: rgba(255, 255, 255, 0.035);
+  --status-waiting-border: rgba(255, 255, 255, 0.08);
 
-  --status-done-text: #6ee7b7;
-  --status-done-bg: rgba(16, 185, 129, 0.12);
-  --success-border: rgba(16, 185, 129, 0.28);
+  --status-done-text: #86d3ab;
+  --status-done-bg: rgba(255, 255, 255, 0.035);
+  --success-border: rgba(255, 255, 255, 0.08);
 
-  --status-review-text: #b4b3ff;
-  --status-review-bg: rgba(91, 91, 214, 0.18);
-  --status-review-border: rgba(124, 124, 245, 0.32);
+  --status-review-text: #b7b4f5;
+  --status-review-bg: rgba(255, 255, 255, 0.035);
+  --status-review-border: rgba(255, 255, 255, 0.08);
 
-  --status-story-text: #7dd3fc;
-  --status-story-bg: rgba(56, 189, 248, 0.12);
-  --status-story-border: rgba(56, 189, 248, 0.28);
+  --status-story-text: #a9bfd8;
+  --status-story-bg: rgba(255, 255, 255, 0.035);
+  --status-story-border: rgba(255, 255, 255, 0.08);
 
-  --status-epic-text: #d8b4fe;
-  --status-epic-bg: rgba(168, 85, 247, 0.14);
-  --status-epic-border: rgba(192, 132, 252, 0.32);
+  --status-epic-text: #c4bdd4;
+  --status-epic-bg: rgba(255, 255, 255, 0.035);
+  --status-epic-border: rgba(255, 255, 255, 0.08);
 
-  --status-diff-del-text: #fda4af;
-  --status-diff-del-bg: rgba(244, 63, 94, 0.12);
-  --status-diff-add-text: #6ee7b7;
-  --status-diff-add-bg: rgba(16, 185, 129, 0.12);
+  --status-diff-del-text: #f0a8a4;
+  --status-diff-del-bg: rgba(244, 114, 102, 0.08);
+  --status-diff-add-text: #86d3ab;
+  --status-diff-add-bg: rgba(74, 180, 128, 0.08);
   --diff-add-bg: rgba(16, 185, 129, 0.12);
-  --diff-add-gutter: rgba(16, 185, 129, 0.18);
+  --diff-add-gutter: rgba(74, 180, 128, 0.14);
   --diff-add-ink: #6ee7b7;
   --diff-del-bg: rgba(244, 63, 94, 0.12);
-  --diff-del-gutter: rgba(244, 63, 94, 0.18);
+  --diff-del-gutter: rgba(244, 114, 102, 0.14);
   --diff-del-ink: #fda4af;
-  --agent-bg: rgba(91, 91, 214, 0.16);
-  --agent-ink: #b4b3ff;
-  --agent-border: rgba(124, 124, 245, 0.34);
-  --human-bg: rgba(31, 157, 92, 0.13);
-  --human-ink: #7ae5ab;
-  --human-border: rgba(31, 157, 92, 0.32);
-  --destructive-border: rgba(244, 63, 94, 0.32);
+  --agent-bg: rgba(255, 255, 255, 0.04);
+  --agent-ink: #b7b4f5;
+  --agent-border: rgba(255, 255, 255, 0.08);
+  --human-bg: rgba(255, 255, 255, 0.04);
+  --human-ink: #86d3ab;
+  --human-border: rgba(255, 255, 255, 0.08);
+  --destructive-border: rgba(240, 168, 164, 0.28);
 
   /* Status dots */
-  --dot-working: #34d399;
-  --dot-claimed: #38bdf8;
-  --dot-blocked: #fbbf24;
-  --dot-stale: #fb7185;
-  --dot-idle: #6b7085;
+  --dot-working: #5fbf8c;
+  --dot-claimed: #8aa6d6;
+  --dot-blocked: #d6ad62;
+  --dot-stale: #e08a78;
+  --dot-idle: #71717a;
 
   /* Roadmap timeline */
   --roadmap-today-line: rgba(124, 124, 245, 0.55);
@@ -295,10 +297,10 @@
   --graph-canvas-bg: var(--bg-page);
 
   /* Surfaces & identity */
-  --code-block-bg: #0a0b0f;
-  --code-block-ink: #f2f3f7;
-  --avatar-bg: rgba(91, 91, 214, 0.18);
-  --avatar-ink: #b4b3ff;
+  --code-block-bg: #0d0d10;
+  --code-block-ink: #ededef;
+  --avatar-bg: rgba(110, 106, 222, 0.2);
+  --avatar-ink: #c9c7f7;
 
   /* Flat design invariants */
   --shadow: none;
@@ -13258,5 +13260,360 @@ button.date-chip:hover {
   .ld-turning-pages .ld-turning-ghost,
   .ld-turning-pages .ld-turning-front {
     animation: none;
+  }
+}
+
+/* ==========================================================================
+   Web UI style refresh — typography, surfaces, controls, and badges
+   Color tokens are defined in the primary :root and [data-theme="dark"] blocks.
+   These component rules come last to preserve the intended cascade.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   3. Typography
+   -------------------------------------------------------------------------- */
+html,
+body {
+  font-size: 13.5px;
+  line-height: 1.55;
+  letter-spacing: -0.003em;
+  background: var(--bg-page);
+  color: var(--text);
+}
+
+.page-title,
+.concept-title,
+.agents-page-title {
+  letter-spacing: -0.022em;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.concept-title {
+  letter-spacing: -0.026em;
+}
+
+.markdown {
+  line-height: 1.65;
+  color: var(--text-body);
+}
+
+.markdown h2,
+.markdown h3 {
+  letter-spacing: -0.014em;
+  font-weight: 600;
+}
+
+.concept-description {
+  color: var(--text-secondary);
+}
+
+/* --------------------------------------------------------------------------
+   4. Shell and sidebar
+   -------------------------------------------------------------------------- */
+.sidebar {
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--hairline);
+}
+
+.sidebar-nav-link {
+  color: var(--text-secondary);
+  border-radius: var(--r-sm);
+}
+
+.sidebar-nav-link:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.sidebar-nav-link.active {
+  background: var(--bg-active);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.sidebar-nav-icon {
+  color: var(--text-muted);
+}
+
+.sidebar-search input {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+  border-radius: var(--r-md);
+}
+
+.sidebar-version-badge {
+  background: transparent;
+  border-color: var(--hairline);
+  color: var(--text-muted);
+  font-weight: 450;
+}
+
+.nav-badge {
+  background: var(--bg-active);
+  color: var(--text-secondary);
+  font-weight: 550;
+}
+
+.nav-badge-warn {
+  background: var(--bg-subtle);
+  color: var(--status-waiting-text);
+  border: 1px solid var(--hairline);
+}
+
+.page-topbar,
+.topbar {
+  border-bottom-color: var(--hairline);
+}
+
+/* --------------------------------------------------------------------------
+   5. Controls: buttons, inputs, tabs
+   -------------------------------------------------------------------------- */
+.btn,
+.agents-btn,
+.closure-btn {
+  border-color: var(--border-control);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  font-weight: 500;
+}
+
+.btn:hover:not(:disabled),
+.agents-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.btn-primary,
+.agents-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-primary:hover:not(:disabled),
+.agents-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
+.input,
+.textarea,
+.select,
+.agents-input,
+.filter-input,
+.filter-select,
+.tasks-filter-select {
+  border-color: var(--border-control);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  color: var(--text);
+}
+
+.input:focus,
+.textarea:focus,
+.select:focus,
+.sidebar-search input:focus {
+  border-color: var(--accent);
+}
+
+.settings-tabs-bar,
+.tabs {
+  border-bottom-color: var(--hairline);
+}
+
+/* --------------------------------------------------------------------------
+   6. Cards and panels
+   -------------------------------------------------------------------------- */
+.card,
+.inbox-card,
+.brief-card,
+.agents-card,
+.agents-chain-card,
+.settings-card,
+.closure-card,
+.decision-card,
+.health-card,
+.project-card {
+  background: var(--bg-surface);
+  border-color: var(--hairline);
+  border-radius: var(--r-lg);
+}
+
+.card {
+  padding: 18px;
+}
+
+/* --------------------------------------------------------------------------
+   7. Badges, pills, chips — muted surfaces
+   -------------------------------------------------------------------------- */
+.badge,
+.brief-badge,
+.tag-chip,
+.inbox-project-chip,
+.inbox-blocking-chip,
+.inbox-due-chip,
+.inbox-linked-chip,
+.actor-pill,
+.closure-count-pill,
+.inbox-pill-count {
+  font-weight: 500;
+  border-radius: var(--r-xs);
+}
+
+.badge-urgent,
+.badge-p0,
+.badge-high,
+.badge-p1,
+.badge-draft,
+.badge-blocked,
+.badge-warn,
+.badge-review,
+.badge-policy,
+.badge-open,
+.badge-published,
+.badge-done,
+.badge-active,
+.badge-ready,
+.badge-story,
+.badge-epic,
+.badge-neutral,
+.badge-p2,
+.badge-p3 {
+  border: 1px solid var(--hairline);
+  background: var(--bg-subtle);
+}
+
+.badge-urgent,
+.badge-p0 {
+  color: var(--status-urgent-text);
+}
+
+.badge-high,
+.badge-p1,
+.badge-draft,
+.badge-blocked,
+.badge-warn {
+  color: var(--status-high-text);
+}
+
+.badge-review,
+.badge-policy,
+.badge-open {
+  color: var(--status-review-text);
+}
+
+.badge-published,
+.badge-done,
+.badge-active,
+.badge-ready {
+  color: var(--status-done-text);
+}
+
+.badge-story {
+  color: var(--status-story-text);
+}
+
+.badge-epic {
+  color: var(--status-epic-text);
+}
+
+.tag-chip,
+.inbox-project-chip,
+.inbox-linked-chip {
+  background: var(--bg-subtle);
+  border-color: var(--hairline);
+  color: var(--text-secondary);
+}
+
+.actor-pill-agent,
+.actor-pill-human {
+  background: var(--bg-subtle);
+  border-color: var(--hairline);
+}
+
+/* --------------------------------------------------------------------------
+   8. Banners and coloured left stripes
+   -------------------------------------------------------------------------- */
+.closure-detail-banner {
+  border: 1px solid var(--hairline);
+  border-left: 1px solid var(--hairline);
+  background: var(--bg-subtle);
+  border-radius: var(--r-md);
+}
+
+.agents-chain-node.node-root-human,
+.agents-chain-node.node-root-stale,
+.agents-chain-node.node-root-agent {
+  border-left-width: 1px;
+  border-left-color: var(--hairline);
+}
+
+.banner,
+.banner-warn,
+.banner-success,
+.banner-error,
+.inbox-dep-note,
+.blocking-callout {
+  border-radius: var(--r-md);
+  border-color: var(--hairline);
+}
+
+/* --------------------------------------------------------------------------
+   9. Comments (N) — quiet, no coloured stripe
+   -------------------------------------------------------------------------- */
+.inbox-comments {
+  border-top: 1px solid var(--hairline);
+  border-left: 0;
+  background: transparent;
+}
+
+.inbox-comments-toggle {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.inbox-comments-toggle .meta,
+.inbox-thread-head .when {
+  color: var(--text-muted);
+}
+
+.inbox-thread-item {
+  border-top: 1px solid var(--border-soft);
+  border-left: 0;
+  background: transparent;
+}
+
+.inbox-comment-body {
+  color: var(--text-body);
+}
+
+/* --------------------------------------------------------------------------
+   10. Markdown code and quotes
+   -------------------------------------------------------------------------- */
+.markdown pre,
+.code-pre {
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline);
+}
+
+.markdown blockquote {
+  border-left: 2px solid var(--border-control);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+/* --------------------------------------------------------------------------
+   11. Mobile: keep existing touch targets and 16px inputs.
+   Do not reduce min-height or font-size here.
+   -------------------------------------------------------------------------- */
+@media (max-width: 860px) {
+  .card {
+    padding: 16px;
   }
 }
