@@ -6,6 +6,8 @@
     "scripts/*.mjs",
     "vitest.config.ts",
     "vitest.e2e.config.ts",
-    "vitest.postgres.config.ts"
+    "vitest.postgres.config.ts",
+    "e2e.config.ts",
+    "tests/e2e-web/*.ts"
   ]
 }
