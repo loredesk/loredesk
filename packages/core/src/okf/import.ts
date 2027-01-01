@@ -5,6 +5,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import {
   canWriteSectionPath,
   effectiveConceptStateAccess,
+  effectiveLiveConceptAccess,
   hasWriteRestrictions,
 } from "../acl/index.js";
 import {
@@ -1183,6 +1184,14 @@ export async function importFiles(
               id: entry.id,
             });
           }
+          if (existingConcepts.has(entry.id)) {
+            const currentAccess = await effectiveLiveConceptAccess(db, acl, entry.id);
+            if (currentAccess !== "write") {
+              throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
+                id: entry.id,
+              });
+            }
+          }
         }
       }
 
@@ -1354,6 +1363,14 @@ export async function importFiles(
           throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
             id: entry.id,
           });
+        }
+        if (existingConcepts.has(entry.id)) {
+          const currentAccess = await effectiveLiveConceptAccess(scope.tx, acl, entry.id);
+          if (currentAccess !== "write") {
+            throw new LoredeskError("FORBIDDEN", `Write access denied for '${entry.id}'`, {
+              id: entry.id,
+            });
+          }
         }
       }
     }

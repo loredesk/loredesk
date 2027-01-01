@@ -65,19 +65,28 @@ function buildAclBodyRedactor(options: {
     const description = state.description !== undefined ? redactText(state.description) : undefined;
     const resource = state.resource !== undefined ? redactText(state.resource) : undefined;
     let redactedTask = state.task;
-    if (state.task?.proposed_closure !== undefined) {
+    if (state.task !== undefined) {
+      const rawResult = state.task.result;
+      const nextResult = rawResult !== undefined ? redactBody(rawResult, id) : undefined;
       const p = state.task.proposed_closure;
-      const redactedResult = redactText(p.result);
-      const redactedComment = p.comment !== undefined ? redactText(p.comment) : undefined;
-      if (redactedResult !== p.result || redactedComment !== p.comment) {
-        redactedTask = {
-          ...state.task,
-          proposed_closure: {
+      let nextClosure = p;
+      if (p !== undefined) {
+        const redactedResult = redactBody(p.result, id);
+        const redactedComment = p.comment !== undefined ? redactBody(p.comment, id) : undefined;
+        if (redactedResult !== p.result || redactedComment !== p.comment) {
+          nextClosure = {
             result: redactedResult,
             ...(redactedComment !== undefined ? { comment: redactedComment } : {}),
             proposed_by: p.proposed_by,
             proposed_at: p.proposed_at,
-          },
+          };
+        }
+      }
+      if (nextResult !== rawResult || nextClosure !== p) {
+        redactedTask = {
+          ...state.task,
+          ...(nextResult !== undefined ? { result: nextResult } : {}),
+          ...(nextClosure !== undefined ? { proposed_closure: nextClosure } : {}),
         };
       }
     }
