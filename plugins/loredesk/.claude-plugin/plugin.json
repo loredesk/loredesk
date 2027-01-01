@@ -1,7 +1,7 @@
 {
   "name": "loredesk",
   "displayName": "Loredesk",
-  "version": "0.8.3",
+  "version": "0.9.0",
   "description": "Shared knowledge and task desk for AI agents and humans. Store OKF knowledge, manage tasks, and coordinate work in a single local SQLite file over MCP.",
   "author": {
     "name": "Patryk Lewczuk",

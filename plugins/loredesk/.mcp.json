@@ -2,7 +2,7 @@
   "mcpServers": {
     "loredesk": {
       "command": "npx",
-      "args": ["-y", "loredesk@0.8.3", "mcp"],
+      "args": ["-y", "loredesk@0.9.0", "mcp"],
       "env": {
         "LOREDESK_DB": "${user_config.db_path}",
         "LOREDESK_AS": "${user_config.actor}"

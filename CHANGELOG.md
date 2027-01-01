@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-01
+
+### Highlights
+
+- **Git sync of OKF exports on publish** (#232): Optional one-way mirror that automatically commits and pushes the exported OKF v0.2 bundle to a configured Git repository, branch, and `subdir` whenever knowledge is published. Overlapping syncs are serialized and coalesced, stale files inside the mirrored scope are removed, unchanged bundles produce no empty commit, and drafts are excluded by default. Configurable from Web UI Settings, `loredesk git-sync`, and admin-only REST; authentication tokens are write-only and credentials are redacted from errors and output. Adds SQLite and PostgreSQL migration `024_git_sync.sql`. See [docs/git-sync.md](docs/git-sync.md).
+- **Telegram, ntfy & email notifications with reply-to-answer** (#231): Built-in notification channels for human tasks alongside Slack, Discord, and generic webhooks, configurable through environment variables, CLI, or REST. Telegram and ntfy support verified webhooks, and email uses a built-in SMTP client. Verified, deduplicated replies answer human tasks and unblock waiting agents, with credential redaction and SSRF protection. Adds SQLite and PostgreSQL migration `023_notification_channels.sql`. See [docs/notifications.md](docs/notifications.md).
+- **OKF frontmatter export & round-trip import of `loredesk.salience` and `loredesk.links`** (#230): Current-state OKF exports preserve non-default concept salience and outgoing link weights and kinds in frontmatter, and imports restore them. Older OKF v0.1/v0.2 bundles without these fields remain importable and leave existing metadata unchanged. Anonymous public bundles and historical `as_of` exports omit these internal fields.
+- **Light & dark Web UI style refresh** (#233): Refreshed both color themes with calm editorial styling, without changing UX or layout.
+- **Reset buffered read stats on sleep & stabilized CI tests** (#229): Committing a sleep cycle now resets `concept_stats.reads_since_sleep` to `0`, including buffered or in-flight reads recorded before the commit, while preserving total `reads` and `last_read_at`. Stabilized the importer security, sleep read-statistics, and search ranking benchmark tests.
+- **Relative dates in Projects planning E2E test** (#228): The Projects planning test now computes due dates relative to the current UTC day instead of using fixed December 2026 dates, keeping the overdue filter assertion stable over time.
+- **Glama badge in README** (#227): Added the Glama badge linking to Loredesk's listing in awesome-mcp-servers.
+- **Claude Desktop documentation** (#230): Clarified that `.mcpb` bundles have been attached to GitHub Releases since `v0.8.3`.
+
 ## [0.8.3] - 2026-12-26
 
 ### Highlights
