@@ -3,9 +3,11 @@ import {
   ANONYMOUS_ACL_ACTOR,
   type Clock,
   type Desk,
+  LoredeskError,
   parseActorId,
   type Storage,
 } from "@loredesk/core";
+import { readBoundedBodyBytes } from "../bounded-body.js";
 import type {
   AuthorizationServerMetadata,
   HandleOAuthEndpointContext,
@@ -41,6 +43,28 @@ const NO_STORE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "no-store",
   Pragma: "no-cache",
 };
+
+/** Maximum request body accepted on `/oauth/*` endpoints (64 KiB), checked on `Content-Length` and while streaming. */
+export const MAX_OAUTH_REQUEST_BODY_BYTES = 64 * 1024;
+/** Maximum number of `redirect_uris` accepted by dynamic client registration. */
+export const MAX_OAUTH_REDIRECT_URIS = 10;
+/** Maximum length (characters) of a single registered `redirect_uri`. */
+export const MAX_OAUTH_REDIRECT_URI_LENGTH = 2048;
+/** Per-IP fixed-window limit for `POST /oauth/register` (requests per window). */
+export const OAUTH_REGISTER_IP_RATE_LIMIT = 20;
+export const OAUTH_REGISTER_IP_RATE_WINDOW_MS = 10 * 60_000;
+/** Per-IP fixed-window limit (requests per minute) for the other `/oauth/*` endpoints. */
+export const OAUTH_ENDPOINT_IP_RATE_LIMIT = 120;
+/** Maximum dynamically registered OAuth clients kept in `oauth_clients`. */
+export const MAX_OAUTH_CLIENTS = 1000;
+/** Durable limit of dynamic client registrations per rolling hour across the desk. */
+export const OAUTH_REGISTER_HOURLY_LIMIT = 120;
+const OAUTH_REGISTER_WINDOW_MS = 60 * 60_000;
+/** Unused dynamic clients older than this are pruned first when the client cap is reached. */
+const OAUTH_UNUSED_CLIENT_PRUNE_AGE_MS = 24 * 60 * 60_000;
+/** Prefix of dynamically registered client ids. */
+const DYNAMIC_CLIENT_ID_PREFIX = "ld_client_";
+const OAUTH_REGISTER_LOCK_KEY = "loredesk_oauth_register";
 
 const DISCOVERY_CACHE_HEADERS: Readonly<Record<string, string>> = {
   "Cache-Control": "public, max-age=300",
@@ -327,16 +351,52 @@ function resolveTtlSeconds(value: number | undefined, fallback: number): number 
   return Math.floor(value);
 }
 
-async function parseFormOrJsonParams(request: Request): Promise<Record<string, string> | null> {
+type BoundedOAuthBodyResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly response: Response };
+
+function oauthBodyTooLarge(): Response {
+  return oauthError(
+    413,
+    "invalid_request",
+    `Request body must not exceed ${MAX_OAUTH_REQUEST_BODY_BYTES} bytes.`,
+  );
+}
+
+/** Reads an `/oauth/*` request body with the 64 KiB streaming cap (covers chunked bodies too). */
+async function readBoundedOAuthBodyText(request: Request): Promise<BoundedOAuthBodyResult> {
+  try {
+    const bytes = await readBoundedBodyBytes(
+      request,
+      MAX_OAUTH_REQUEST_BODY_BYTES,
+      "OAuth request body",
+    );
+    return { ok: true, text: new TextDecoder().decode(bytes) };
+  } catch (error) {
+    if (error instanceof LoredeskError && error.code === "PAYLOAD_TOO_LARGE") {
+      return { ok: false, response: oauthBodyTooLarge() };
+    }
+    throw error;
+  }
+}
+
+async function parseFormOrJsonParams(
+  request: Request,
+): Promise<
+  | { readonly ok: true; readonly params: Record<string, string> | null }
+  | { readonly ok: false; readonly response: Response }
+> {
   const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-  const raw = await request.text();
+  const bounded = await readBoundedOAuthBodyText(request);
+  if (!bounded.ok) return bounded;
+  const raw = bounded.text;
 
   if (contentType === "application/json" || contentType?.endsWith("+json")) {
-    if (raw.trim() === "") return {};
+    if (raw.trim() === "") return { ok: true, params: {} };
     try {
       const parsed = JSON.parse(raw) as unknown;
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return null;
+        return { ok: true, params: null };
       }
       const out: Record<string, string> = {};
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -344,9 +404,9 @@ async function parseFormOrJsonParams(request: Request): Promise<Record<string, s
           out[k] = v;
         }
       }
-      return out;
+      return { ok: true, params: out };
     } catch {
-      return null;
+      return { ok: true, params: null };
     }
   }
 
@@ -355,16 +415,16 @@ async function parseFormOrJsonParams(request: Request): Promise<Record<string, s
     contentType === undefined ||
     contentType === ""
   ) {
-    if (raw.trim() === "") return {};
+    if (raw.trim() === "") return { ok: true, params: {} };
     const params = new URLSearchParams(raw);
     const out: Record<string, string> = {};
     for (const [k, v] of params.entries()) {
       out[k] = v;
     }
-    return out;
+    return { ok: true, params: out };
   }
 
-  return null;
+  return { ok: true, params: null };
 }
 
 interface OAuthClientRow {
@@ -412,6 +472,61 @@ function parseJsonStringArray(raw: string): string[] {
   }
 }
 
+function oauthRateLimited(retryAfterSeconds: number, description: string): Response {
+  return Response.json(
+    { error: "temporarily_unavailable", error_description: description },
+    {
+      status: 429,
+      headers: { ...NO_STORE_HEADERS, "Retry-After": String(Math.max(1, retryAfterSeconds)) },
+    },
+  );
+}
+
+async function countDynamicOAuthClients(tx: Storage): Promise<number> {
+  const row = await tx.get<{ n: number | string }>(
+    "SELECT COUNT(*) AS n FROM oauth_clients WHERE substr(client_id, 1, ?) = ?",
+    [DYNAMIC_CLIENT_ID_PREFIX.length, DYNAMIC_CLIENT_ID_PREFIX],
+  );
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * Deletes up to `limit` oldest dynamically registered clients created before `staleBefore` that
+ * never obtained a token and have no unexpired authorization code. Returns the number deleted.
+ * Clients that completed an authorization are never pruned.
+ */
+async function pruneUnusedDynamicOAuthClients(
+  tx: Storage,
+  staleBefore: string,
+  nowIso: string,
+  limit: number,
+): Promise<number> {
+  if (limit <= 0) return 0;
+  const candidates = await tx.all<{ client_id: string }>(
+    `SELECT c.client_id
+     FROM oauth_clients c
+     WHERE substr(c.client_id, 1, ?) = ?
+       AND c.created_at <= ?
+       AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id)
+       AND NOT EXISTS (
+         SELECT 1 FROM oauth_codes k WHERE k.client_id = c.client_id AND k.expires_at > ?
+       )
+     ORDER BY c.created_at ASC, c.client_id ASC
+     LIMIT ?`,
+    [
+      DYNAMIC_CLIENT_ID_PREFIX.length,
+      DYNAMIC_CLIENT_ID_PREFIX,
+      staleBefore,
+      nowIso,
+      Math.floor(limit),
+    ],
+  );
+  for (const candidate of candidates) {
+    await tx.run("DELETE FROM oauth_clients WHERE client_id = ?", [candidate.client_id]);
+  }
+  return candidates.length;
+}
+
 async function handleOAuthRegister(
   request: Request,
   storage: Storage,
@@ -426,7 +541,11 @@ async function handleOAuthRegister(
 
   let body: Record<string, unknown>;
   try {
-    const text = await request.text();
+    const bounded = await readBoundedOAuthBodyText(request);
+    if (!bounded.ok) {
+      return bounded.response;
+    }
+    const text = bounded.text;
     const parsed = JSON.parse(text) as unknown;
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       return oauthError(400, "invalid_client_metadata", "Request body must be a JSON object.");
@@ -441,9 +560,23 @@ async function handleOAuthRegister(
   if (!Array.isArray(rawRedirectUris) || rawRedirectUris.length === 0) {
     return oauthError(400, "invalid_redirect_uri", "redirect_uris must be a non-empty array.");
   }
+  if (rawRedirectUris.length > MAX_OAUTH_REDIRECT_URIS) {
+    return oauthError(
+      400,
+      "invalid_redirect_uri",
+      `redirect_uris must contain at most ${MAX_OAUTH_REDIRECT_URIS} entries.`,
+    );
+  }
   const redirectUris: string[] = [];
   const seenUris = new Set<string>();
   for (const item of rawRedirectUris) {
+    if (typeof item === "string" && item.length > MAX_OAUTH_REDIRECT_URI_LENGTH) {
+      return oauthError(
+        400,
+        "invalid_redirect_uri",
+        `Each redirect_uri must be at most ${MAX_OAUTH_REDIRECT_URI_LENGTH} characters.`,
+      );
+    }
     if (typeof item !== "string" || !validateRedirectUri(item)) {
       return oauthError(
         400,
@@ -531,22 +664,81 @@ async function handleOAuthRegister(
 
   const clientId = `ld_client_${randomBytes(16).toString("base64url")}`;
   const createdAt = clock.now();
-  const issuedAt = Math.floor(Date.parse(createdAt) / 1000);
+  const nowMs = Date.parse(createdAt);
+  const issuedAt = Math.floor(nowMs / 1000);
 
-  await storage.run(
-    `INSERT INTO oauth_clients (
-      client_id, client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      clientId,
-      clientName,
-      JSON.stringify(redirectUris),
-      JSON.stringify(grantTypes),
-      JSON.stringify(responseTypes),
-      "none",
-      createdAt,
-    ],
-  );
+  // Durable registration limits (#013), serialized so concurrent registrations cannot overshoot
+  // the hourly limit or the client cap (SQLite BEGIN IMMEDIATE; Postgres advisory xact lock).
+  const admission = await storage.transaction(async (tx) => {
+    if (tx.dialect === "postgres") {
+      await tx.get("SELECT pg_advisory_xact_lock(hashtext(?)) AS locked", [
+        OAUTH_REGISTER_LOCK_KEY,
+      ]);
+    }
+
+    const windowStart = new Date(nowMs - OAUTH_REGISTER_WINDOW_MS).toISOString();
+    const recent = await tx.get<{ n: number | string; oldest: string | null }>(
+      `SELECT COUNT(*) AS n, MIN(created_at) AS oldest
+       FROM oauth_clients
+       WHERE substr(client_id, 1, ?) = ? AND created_at > ?`,
+      [DYNAMIC_CLIENT_ID_PREFIX.length, DYNAMIC_CLIENT_ID_PREFIX, windowStart],
+    );
+    if (Number(recent?.n ?? 0) >= OAUTH_REGISTER_HOURLY_LIMIT) {
+      const oldestMs = recent?.oldest ? Date.parse(recent.oldest) : Number.NaN;
+      const retryAfterSeconds = Number.isFinite(oldestMs)
+        ? Math.max(1, Math.ceil((oldestMs + OAUTH_REGISTER_WINDOW_MS - nowMs) / 1000))
+        : Math.ceil(OAUTH_REGISTER_WINDOW_MS / 1000);
+      return { kind: "rate_limited" as const, retryAfterSeconds };
+    }
+
+    const total = await countDynamicOAuthClients(tx);
+    if (total >= MAX_OAUTH_CLIENTS) {
+      const needed = total - MAX_OAUTH_CLIENTS + 1;
+      // Prefer pruning unused clients older than 24h, then any unused client (oldest first).
+      const prunedOld = await pruneUnusedDynamicOAuthClients(
+        tx,
+        new Date(nowMs - OAUTH_UNUSED_CLIENT_PRUNE_AGE_MS).toISOString(),
+        createdAt,
+        needed,
+      );
+      if (prunedOld < needed) {
+        await pruneUnusedDynamicOAuthClients(tx, createdAt, createdAt, needed - prunedOld);
+      }
+      const afterPrune = await countDynamicOAuthClients(tx);
+      if (afterPrune >= MAX_OAUTH_CLIENTS) {
+        return { kind: "cap_reached" as const };
+      }
+    }
+
+    await tx.run(
+      `INSERT INTO oauth_clients (
+        client_id, client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [
+        clientId,
+        clientName,
+        JSON.stringify(redirectUris),
+        JSON.stringify(grantTypes),
+        JSON.stringify(responseTypes),
+        "none",
+        createdAt,
+      ],
+    );
+    return { kind: "created" as const };
+  });
+
+  if (admission.kind === "rate_limited") {
+    return oauthRateLimited(
+      admission.retryAfterSeconds,
+      "Too many client registrations in the last hour. Try again later.",
+    );
+  }
+  if (admission.kind === "cap_reached") {
+    return oauthRateLimited(
+      3600,
+      `This desk already has the maximum of ${MAX_OAUTH_CLIENTS} registered OAuth clients. Revoke unused connections and try again later.`,
+    );
+  }
 
   return oauthJson(
     {
@@ -582,7 +774,11 @@ async function handleOAuthAuthorize(ctx: HandleOAuthEndpointContext): Promise<Re
       params[k] = v;
     }
   } else {
-    const parsed = await parseFormOrJsonParams(request);
+    const parsedBody = await parseFormOrJsonParams(request);
+    if (!parsedBody.ok) {
+      return parsedBody.response;
+    }
+    const parsed = parsedBody.params;
     if (parsed === null) {
       return oauthError(
         400,
@@ -790,7 +986,11 @@ async function handleOAuthToken(ctx: {
     );
   }
 
-  const params = await parseFormOrJsonParams(request);
+  const parsedBody = await parseFormOrJsonParams(request);
+  if (!parsedBody.ok) {
+    return parsedBody.response;
+  }
+  const params = parsedBody.params;
   if (params === null) {
     return oauthError(
       400,
@@ -1239,7 +1439,11 @@ async function handleOAuthRevoke(
     );
   }
 
-  const params = await parseFormOrJsonParams(request);
+  const parsedBody = await parseFormOrJsonParams(request);
+  if (!parsedBody.ok) {
+    return parsedBody.response;
+  }
+  const params = parsedBody.params;
   if (params === null) {
     return oauthError(
       400,

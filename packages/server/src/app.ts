@@ -31,6 +31,9 @@ import {
   handleOAuthDiscoveryRequest,
   handleOAuthEndpointRequest,
   isHttpsRequest,
+  OAUTH_ENDPOINT_IP_RATE_LIMIT,
+  OAUTH_REGISTER_IP_RATE_LIMIT,
+  OAUTH_REGISTER_IP_RATE_WINDOW_MS,
   type OAuthOptions,
   parseCorsOrigins,
   resolveOAuthAccessToken,
@@ -307,14 +310,53 @@ export function createApp(options: CreateAppOptions): Hono {
     app.all("/.well-known/oauth-protected-resource/mcp", handleDiscovery);
     app.all("/.well-known/oauth-authorization-server", handleDiscovery);
 
-    const handleOAuthEndpoint = (c: Context) =>
-      handleOAuthEndpointRequest({
+    // Per-IP limits for unauthenticated OAuth endpoints (#013). Registration is stricter because
+    // every accepted call persists a new oauth_clients row.
+    const oauthClockNow = options.rateLimitNow ?? (() => Date.parse(options.desk.clock.now()));
+    const oauthRegisterLimiter = createRateLimiter({
+      limit: OAUTH_REGISTER_IP_RATE_LIMIT,
+      windowMs: OAUTH_REGISTER_IP_RATE_WINDOW_MS,
+      now: oauthClockNow,
+    });
+    const oauthEndpointLimiter = createRateLimiter({
+      limit: OAUTH_ENDPOINT_IP_RATE_LIMIT,
+      windowMs: 60_000,
+      now: oauthClockNow,
+    });
+    const handleOAuthEndpoint = (c: Context) => {
+      const isRegister = new URL(c.req.url).pathname === "/oauth/register";
+      const limiter =
+        isRegister && c.req.method.toUpperCase() === "POST"
+          ? oauthRegisterLimiter
+          : oauthEndpointLimiter;
+      const decision = limiter.consume(getClientIp(c, { trustProxy }));
+      if (!decision.allowed) {
+        const retryAfter = decision.retryAfterSeconds ?? 1;
+        return Response.json(
+          {
+            error: "temporarily_unavailable",
+            error_description: isRegister
+              ? "Too many client registration requests from this address. Try again later."
+              : "Too many OAuth requests from this address. Try again later.",
+          },
+          {
+            status: 429,
+            headers: {
+              "Cache-Control": "no-store",
+              Pragma: "no-cache",
+              "Retry-After": String(retryAfter),
+            },
+          },
+        );
+      }
+      return handleOAuthEndpointRequest({
         request: c.req.raw,
         storage: options.desk.storage,
         desk: options.desk,
         urls: resolveRequestOAuthUrls(c.req.raw),
         ...(options.oauth !== undefined ? { options: options.oauth } : {}),
       });
+    };
     app.all("/oauth/register", handleOAuthEndpoint);
     app.all("/oauth/authorize", handleOAuthEndpoint);
     app.all("/oauth/token", handleOAuthEndpoint);
