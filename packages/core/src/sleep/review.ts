@@ -9,6 +9,7 @@ import {
   loadCurrentAclVisibility,
 } from "../acl/index.js";
 import {
+  type AgentWriteMode,
   type ChangeService,
   contentAuthorOf,
   DEFAULT_LINK_WEIGHT,
@@ -20,9 +21,11 @@ import { relativeConceptLink } from "../graph/graph-modes.js";
 import { formatChangeId, isValidConceptId, parseActorId } from "../ids.js";
 import { extractLinks } from "../links.js";
 import { DEFAULT_CONCEPT_TYPE } from "../okf/types.js";
+import { safeHref } from "../safe-href.js";
 import { resolveVerifiedAt } from "../search/ranking.js";
 import { stringPosition } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
+
 import { rewriteMarkdownLinks, type StagedSleepOp } from "./ops.js";
 
 export const SLEEP_REVIEW_PROPOSAL_KINDS = [
@@ -351,7 +354,8 @@ function parseEvidenceList(raw: unknown): SleepProposalEvidence[] | undefined {
     const value = nonEmptyString(item.value);
     if (!label || !value) continue;
     const entry: SleepProposalEvidence = { label, value };
-    const href = nonEmptyString(item.href);
+    // #003: never surface an evidence href with an unsafe scheme (javascript:, data:, ...).
+    const href = safeHref(nonEmptyString(item.href));
     if (href !== undefined) entry.href = href;
     out.push(entry);
   }
@@ -771,6 +775,141 @@ async function isProposalReadableUnderAcl(
   return true;
 }
 
+/**
+ * #016: true when the concept was created as a proposal by the sleep pipeline (or restored
+ * by an admin/local bundle import). Concepts that merely carry type SleepProposal or
+ * extra.proposal written through regular writes are never treated as proposals.
+ */
+async function isServerSleepProposal(tx: Storage, proposalId: string): Promise<boolean> {
+  const row = await tx.get<{ concept_id: string }>(
+    "SELECT concept_id FROM sleep_proposal_origins WHERE concept_id = ?",
+    [proposalId],
+  );
+  return row !== undefined;
+}
+
+/**
+ * #016: checks write ACL on concepts that a proposal approval mutates beyond its declared
+ * targets (merge rewrites inbound links in other concepts). Hidden concepts yield
+ * NOT_FOUND, read-only concepts yield FORBIDDEN, matching assertProposalMutationAcl.
+ */
+async function assertWriteAccessToMutatedConcept(
+  tx: Storage,
+  acl: AclView | null,
+  proposalId: string,
+  conceptId: string,
+): Promise<void> {
+  if (acl === null) return;
+  if (!hasReadRestrictions(acl) && !hasWriteRestrictions(acl)) return;
+  const access = await effectiveLiveConceptAccess(tx, acl, conceptId);
+  if (access === "none") {
+    throw new LoredeskError("NOT_FOUND", `Proposal '${proposalId}' does not exist`, {
+      proposal_id: proposalId,
+    });
+  }
+  if (access !== "write") {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      `Write access denied for concept '${conceptId}' whose links would be rewritten by merge proposal '${proposalId}'`,
+      { proposal_id: proposalId, concept_id: conceptId },
+    );
+  }
+}
+
+/**
+ * #010: in `--agent-writes draft` mode an agent may still review proposals, but approving
+ * must not publish content or modify published content (the same boundary ordinary agent
+ * writes obey). Rejects with FORBIDDEN before any mutation when approval would:
+ * - publish a draft or create a new published concept (promote),
+ * - modify, archive, or rewrite links in a published concept,
+ * - or update a proposal concept that is itself published.
+ * Approvals that only touch draft concepts stay allowed.
+ */
+async function assertDraftOnlyAgentApproval(
+  tx: Storage,
+  proposalId: string,
+  meta: ParsedProposalMeta,
+  proposalStatus: string,
+): Promise<void> {
+  const blocked = (conceptId: string, reason: string): never => {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      `Agents may not approve sleep proposal '${proposalId}' in draft-only mode: ${reason}`,
+      { proposal_id: proposalId, concept_id: conceptId },
+    );
+  };
+  if (proposalStatus === "published") {
+    blocked(proposalId, `proposal '${proposalId}' is published`);
+  }
+  const statusOf = async (id: string): Promise<string | undefined> => {
+    const row = await tx.get<{ status: string }>("SELECT status FROM concepts WHERE id = ?", [id]);
+    return row?.status;
+  };
+  const requireNotPublished = async (id: string): Promise<void> => {
+    if ((await statusOf(id)) === "published") {
+      blocked(id, `approving would modify published concept '${id}'`);
+    }
+  };
+
+  switch (meta.kind) {
+    case "merge": {
+      const fromId = meta.merge_from ?? meta.targets[0];
+      const intoId = meta.merge_into ?? meta.targets[1];
+      if (!fromId || !intoId || fromId === intoId) return;
+      await requireNotPublished(fromId);
+      await requireNotPublished(intoId);
+      const inboundLinkRows = await tx.all<{ src: string }>(
+        "SELECT DISTINCT src FROM links WHERE dst = ? AND src <> ? AND src <> ? ORDER BY src ASC",
+        [fromId, fromId, intoId],
+      );
+      const inboundWikiRows = await tx.all<{ src: string }>(
+        `SELECT id AS src FROM concepts
+         WHERE id <> ? AND id <> ? AND status <> 'draft' AND status <> 'archived'
+           AND ${stringPosition(tx.dialect, "body", "'[['")} > 0
+         ORDER BY id ASC`,
+        [fromId, intoId],
+      );
+      const inboundIds = [
+        ...new Set([...inboundLinkRows.map((r) => r.src), ...inboundWikiRows.map((r) => r.src)]),
+      ].sort();
+      for (const inboundId of inboundIds) {
+        const srcCur = await tx.get<{ status: string; body: string }>(
+          "SELECT status, body FROM concepts WHERE id = ?",
+          [inboundId],
+        );
+        if (!srcCur || srcCur.status === "draft" || srcCur.status === "archived") continue;
+        const rewritten = rewriteMarkdownLinks(srcCur.body, inboundId, fromId, intoId);
+        if (rewritten !== srcCur.body && srcCur.status === "published") {
+          blocked(inboundId, `approving would rewrite links in published concept '${inboundId}'`);
+        }
+      }
+      return;
+    }
+    case "promote": {
+      const targetId = meta.targets[0];
+      if (!targetId) return;
+      const status = await statusOf(targetId);
+      if (status === undefined) {
+        blocked(targetId, `approving would create published concept '${targetId}'`);
+      }
+      if (status === "draft" || status === "published") {
+        blocked(targetId, `approving would publish or modify concept '${targetId}'`);
+      }
+      return;
+    }
+    case "link": {
+      const srcId = meta.link_src ?? meta.targets[0];
+      if (srcId) await requireNotPublished(srcId);
+      return;
+    }
+    default: {
+      for (const targetId of meta.targets.slice(0, 1)) {
+        await requireNotPublished(targetId);
+      }
+    }
+  }
+}
+
 async function assertProposalMutationAcl(
   tx: Storage,
   acl: AclView | null,
@@ -876,6 +1015,7 @@ async function loadAllVisibleProposalsInTx(
     `SELECT id, type, title, description, tags, extra, body, status, author, version, created_at, updated_at
      FROM concepts
      WHERE type = 'SleepProposal' AND status <> 'archived'
+       AND id IN (SELECT concept_id FROM sleep_proposal_origins)
      ORDER BY created_at DESC, id ASC`,
   );
   if (rows.length === 0) return [];
@@ -1250,7 +1390,7 @@ export async function approveSleepProposal(
   changes: ChangeService,
   actor: string,
   input: ApproveProposalInput,
-  options: { acl?: AclView | null } = {},
+  options: { acl?: AclView | null; agentWrites?: AgentWriteMode } = {},
 ): Promise<ApproveProposalResult> {
   const ref = parseActorId(actor);
   const proposalId = input.proposal_id?.trim();
@@ -1260,6 +1400,7 @@ export async function approveSleepProposal(
     });
   }
   const acl = options.acl ?? null;
+  const draftOnlyAgent = options.agentWrites === "draft" && ref.kind === "agent";
 
   return changes.transact(
     ref.id,
@@ -1268,7 +1409,10 @@ export async function approveSleepProposal(
     async (scope) => {
       const tx = scope.tx;
       const currentProp = await scope.load(proposalId);
-      if (currentProp?.row.type !== "SleepProposal") {
+      if (
+        currentProp?.row.type !== "SleepProposal" ||
+        !(await isServerSleepProposal(tx, proposalId))
+      ) {
         throw new LoredeskError("NOT_FOUND", `Proposal '${proposalId}' does not exist`, {
           proposal_id: proposalId,
         });
@@ -1289,6 +1433,10 @@ export async function approveSleepProposal(
           `Proposal '${proposalId}' cannot be approved from status '${meta.status}'`,
           { proposal_id: proposalId, status: meta.status },
         );
+      }
+
+      if (draftOnlyAgent) {
+        await assertDraftOnlyAgentApproval(tx, proposalId, meta, currentProp.row.status);
       }
 
       // Apply target mutation(s) according to normalized proposal kind.
@@ -1368,6 +1516,8 @@ export async function approveSleepProposal(
             }
             const rewritten = rewriteMarkdownLinks(srcCur.state.body, inboundId, fromId, intoId);
             if (rewritten !== srcCur.state.body) {
+              // #016: the approver must be allowed to write every concept whose links change.
+              await assertWriteAccessToMutatedConcept(tx, acl, proposalId, inboundId);
               await scope.put(inboundId, {
                 ...srcCur.state,
                 tags: [...srcCur.state.tags],
@@ -1684,7 +1834,10 @@ export async function rejectSleepProposal(
   return changes.transact(ref.id, "sleep", `reject sleep proposal ${proposalId}`, async (scope) => {
     const tx = scope.tx;
     const currentProp = await scope.load(proposalId);
-    if (currentProp?.row.type !== "SleepProposal") {
+    if (
+      currentProp?.row.type !== "SleepProposal" ||
+      !(await isServerSleepProposal(tx, proposalId))
+    ) {
       throw new LoredeskError("NOT_FOUND", `Proposal '${proposalId}' does not exist`, {
         proposal_id: proposalId,
       });
@@ -1755,7 +1908,7 @@ export async function approveSafeSleepProposals(
   changes: ChangeService,
   actor: string,
   input: ApproveSafeProposalsInput = {},
-  options: { acl?: AclView | null } = {},
+  options: { acl?: AclView | null; agentWrites?: AgentWriteMode } = {},
 ): Promise<ApproveSafeProposalsResult> {
   parseActorId(actor);
   const acl = options.acl ?? null;
@@ -1801,7 +1954,10 @@ export async function approveSafeSleepProposals(
         changes,
         actor,
         { proposal_id: proposalId },
-        { acl },
+        {
+          acl,
+          ...(options.agentWrites !== undefined ? { agentWrites: options.agentWrites } : {}),
+        },
       );
       approved.push(result);
     } catch (error) {
@@ -1844,7 +2000,7 @@ export async function revertSleepProposal(
        FROM concepts WHERE id = ?`,
       [proposalId],
     );
-    if (row?.type !== "SleepProposal") {
+    if (row?.type !== "SleepProposal" || !(await isServerSleepProposal(tx, proposalId))) {
       throw new LoredeskError("NOT_FOUND", `Proposal '${proposalId}' does not exist`, {
         proposal_id: proposalId,
       });

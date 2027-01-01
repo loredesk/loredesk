@@ -1424,7 +1424,10 @@ export class SleepService {
     input: ApproveProposalInput,
     options: { acl?: AclView | null } = {},
   ): Promise<ApproveProposalResult> {
-    return approveSleepProposal(this.#changes, actor, input, options);
+    return approveSleepProposal(this.#changes, actor, input, {
+      ...options,
+      agentWrites: this.#agentWrites,
+    });
   }
 
   /** Rejects a pending proposal without modifying any target concept. */
@@ -1442,7 +1445,10 @@ export class SleepService {
     input: ApproveSafeProposalsInput = {},
     options: { acl?: AclView | null } = {},
   ): Promise<ApproveSafeProposalsResult> {
-    return approveSafeSleepProposals(this.#changes, actor, input, options);
+    return approveSafeSleepProposals(this.#changes, actor, input, {
+      ...options,
+      agentWrites: this.#agentWrites,
+    });
   }
 
   /** Atomically reverts an approved proposal's change and marks the proposal as reverted. */

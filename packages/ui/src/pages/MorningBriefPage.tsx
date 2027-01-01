@@ -14,6 +14,7 @@ import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { formatRelativeTimeLong } from "../lib/format.js";
 import { copyTextToClipboard } from "../lib/onboarding.js";
 import { conceptHref, graphHref, navigateTo } from "../lib/router.js";
+import { safeHref } from "../lib/safe-href.js";
 import type {
   SleepBriefOutput,
   SleepProviderPreset,
@@ -950,7 +951,11 @@ export function MorningBriefPage({
                                 <div key={`${proposal.id}-ev-${evIdx}`}>
                                   <div class="brief-evidence-label">{ev.label}</div>
                                   <div class="brief-evidence-val">
-                                    {ev.href ? <Link href={ev.href}>{ev.value}</Link> : ev.value}
+                                    {ev.href !== undefined && safeHref(ev.href) !== undefined ? (
+                                      <Link href={ev.href}>{ev.value}</Link>
+                                    ) : (
+                                      ev.value
+                                    )}
                                   </div>
                                 </div>
                               ))}

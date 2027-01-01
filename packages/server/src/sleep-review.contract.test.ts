@@ -75,61 +75,64 @@ describe("Morning Brief & sleep_review contract tests", () => {
     });
 
     // Simple ID safe proposal
-    await desk.changes.write("agent:sleeper", {
-      id: "sp-101",
-      type: "SleepProposal",
-      title: "Mark legacy/v01-doc stale",
-      tags: ["sleep", "proposal", "stale"],
-      status: "draft",
-      body: "Unverified for 120 days.",
-      extra: {
-        proposal: {
-          kind: "stale",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["legacy/v01-doc"],
-          why: "Superseded by v0.4 guide.",
+    await desk.changes.transact("agent:sleeper", "sleep", "seed sleep proposal", async (scope) => {
+      await scope.put("sp-101", {
+        type: "SleepProposal",
+        title: "Mark legacy/v01-doc stale",
+        tags: ["sleep", "proposal", "stale"],
+        status: "draft",
+        body: "Unverified for 120 days.",
+        extra: {
+          proposal: {
+            kind: "stale",
+            status: "pending",
+            sleep_id: 1,
+            targets: ["legacy/v01-doc"],
+            why: "Superseded by v0.4 guide.",
+          },
         },
-      },
+      });
     });
 
     // Path-slashed ID proposal targeting human-authored concept
-    await desk.changes.write("agent:sleeper", {
-      id: "sleep/proposals/1",
-      type: "SleepProposal",
-      title: "Update company/pricing wording",
-      tags: ["sleep", "proposal", "rewrite"],
-      status: "draft",
-      body: "Clarify seat tiers.",
-      extra: {
-        proposal: {
-          kind: "rewrite",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["company/pricing"],
-          proposed_body: "Starter: 1 seat.\nTeam: up to 10 seats.",
-          why: "Clarify Team tier cap.",
+    await desk.changes.transact("agent:sleeper", "sleep", "seed sleep proposal", async (scope) => {
+      await scope.put("sleep/proposals/1", {
+        type: "SleepProposal",
+        title: "Update company/pricing wording",
+        tags: ["sleep", "proposal", "rewrite"],
+        status: "draft",
+        body: "Clarify seat tiers.",
+        extra: {
+          proposal: {
+            kind: "rewrite",
+            status: "pending",
+            sleep_id: 1,
+            targets: ["company/pricing"],
+            proposed_body: "Starter: 1 seat.\nTeam: up to 10 seats.",
+            why: "Clarify Team tier cap.",
+          },
         },
-      },
+      });
     });
 
     // Secret-targeted proposal for ACL isolation tests
-    await desk.changes.write("agent:sleeper", {
-      id: "sleep/proposals/secret-1",
-      type: "SleepProposal",
-      title: "Flag secret board plan stale",
-      tags: ["sleep", "proposal", "stale"],
-      status: "draft",
-      body: "Old board plan.",
-      extra: {
-        proposal: {
-          kind: "stale",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["secret/board-plan"],
-          why: "Outdated quarter.",
+    await desk.changes.transact("agent:sleeper", "sleep", "seed sleep proposal", async (scope) => {
+      await scope.put("sleep/proposals/secret-1", {
+        type: "SleepProposal",
+        title: "Flag secret board plan stale",
+        tags: ["sleep", "proposal", "stale"],
+        status: "draft",
+        body: "Old board plan.",
+        extra: {
+          proposal: {
+            kind: "stale",
+            status: "pending",
+            sleep_id: 1,
+            targets: ["secret/board-plan"],
+            why: "Outdated quarter.",
+          },
         },
-      },
+      });
     });
 
     return {

@@ -353,39 +353,53 @@ describe("@loredesk/client", () => {
       body: "Starter: 1 seat.",
       status: "published",
     });
-    await server.desk.changes.write("agent:sleeper", {
-      id: "sleep/proposals/stale-1",
-      type: "SleepProposal",
-      title: "Mark docs/old stale",
-      status: "draft",
-      body: "Old guide",
-      extra: {
-        proposal: {
-          kind: "stale",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["docs/old"],
-          why: "Outdated guide",
-        },
+    await server.desk.changes.transact(
+      "agent:sleeper",
+      "sleep",
+      "seed sleep proposal",
+      async (scope) => {
+        await scope.put("sleep/proposals/stale-1", {
+          type: "SleepProposal",
+          tags: [],
+          title: "Mark docs/old stale",
+          status: "draft",
+          body: "Old guide",
+          extra: {
+            proposal: {
+              kind: "stale",
+              status: "pending",
+              sleep_id: 1,
+              targets: ["docs/old"],
+              why: "Outdated guide",
+            },
+          },
+        });
       },
-    });
-    await server.desk.changes.write("agent:sleeper", {
-      id: "sleep/proposals/rewrite-1",
-      type: "SleepProposal",
-      title: "Update pricing",
-      status: "draft",
-      body: "Pricing update",
-      extra: {
-        proposal: {
-          kind: "rewrite",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["company/pricing"],
-          proposed_body: "Starter: 1 seat.\nTeam: 10 seats.",
-          why: "Add team tier",
-        },
+    );
+    await server.desk.changes.transact(
+      "agent:sleeper",
+      "sleep",
+      "seed sleep proposal",
+      async (scope) => {
+        await scope.put("sleep/proposals/rewrite-1", {
+          type: "SleepProposal",
+          tags: [],
+          title: "Update pricing",
+          status: "draft",
+          body: "Pricing update",
+          extra: {
+            proposal: {
+              kind: "rewrite",
+              status: "pending",
+              sleep_id: 1,
+              targets: ["company/pricing"],
+              proposed_body: "Starter: 1 seat.\nTeam: 10 seats.",
+              why: "Add team tier",
+            },
+          },
+        });
       },
-    });
+    );
 
     const client = createClient({ baseUrl: server.url, actor: "human:patryk" });
 
@@ -416,22 +430,29 @@ describe("@loredesk/client", () => {
     );
 
     // Reject another proposal
-    await server.desk.changes.write("agent:sleeper", {
-      id: "sp-reject-client",
-      type: "SleepProposal",
-      title: "Archive docs/old",
-      status: "draft",
-      body: "Archive",
-      extra: {
-        proposal: {
-          kind: "archive",
-          status: "pending",
-          sleep_id: 1,
-          targets: ["docs/old"],
-          why: "Not needed",
-        },
+    await server.desk.changes.transact(
+      "agent:sleeper",
+      "sleep",
+      "seed sleep proposal",
+      async (scope) => {
+        await scope.put("sp-reject-client", {
+          type: "SleepProposal",
+          tags: [],
+          title: "Archive docs/old",
+          status: "draft",
+          body: "Archive",
+          extra: {
+            proposal: {
+              kind: "archive",
+              status: "pending",
+              sleep_id: 1,
+              targets: ["docs/old"],
+              why: "Not needed",
+            },
+          },
+        });
       },
-    });
+    );
     const rejected = await client.rejectSleepProposal("sp-reject-client", {
       reason: "Keep for now",
     });

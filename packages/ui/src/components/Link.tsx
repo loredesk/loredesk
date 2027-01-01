@@ -1,5 +1,6 @@
 import type { ComponentChildren, CSSProperties, TargetedMouseEvent } from "preact";
 import { navigateTo, withBasePath } from "../lib/router.js";
+import { safeHref } from "../lib/safe-href.js";
 
 export interface LinkProps {
   href: string;
@@ -20,7 +21,16 @@ export function Link({
   onClick,
   children,
 }: LinkProps) {
-  const resolvedHref = withBasePath(href);
+  // #003: unsafe schemes (javascript:, data:, vbscript:, protocol-relative //...) render as plain text.
+  const safe = safeHref(href);
+  if (safe === undefined) {
+    return (
+      <span class={className} style={style} title={title} data-testid={testId}>
+        {children}
+      </span>
+    );
+  }
+  const resolvedHref = withBasePath(safe);
   const handleClick = (event: TargetedMouseEvent<HTMLAnchorElement>) => {
     if (onClick) onClick(event);
     if (
@@ -33,9 +43,9 @@ export function Link({
     ) {
       return;
     }
-    if (href.startsWith("/") && !href.startsWith("//")) {
+    if (safe.startsWith("/") && !safe.startsWith("//")) {
       event.preventDefault();
-      navigateTo(href);
+      navigateTo(safe);
     }
   };
 

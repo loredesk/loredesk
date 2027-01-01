@@ -4,6 +4,25 @@ import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Hono } from "hono";
 
+/**
+ * Content-Security-Policy for the Web UI HTML (#003, defense in depth).
+ * Scripts only from the same origin (blocks inline/javascript: execution), styles allow
+ * inline `style` attributes used by Preact components, images allow the data: favicon and
+ * blob: previews, downloads use blob: object URLs.
+ */
+export const UI_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'",
+].join("; ");
+
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -93,6 +112,9 @@ export function registerStaticUi(
         "content-type": contentType,
         "cache-control": cacheControl,
       };
+      if (contentType === "text/html; charset=utf-8") {
+        headers["content-security-policy"] = UI_CSP;
+      }
       if (contentType === "text/html; charset=utf-8" && !headOnly && options?.setCookie) {
         headers["set-cookie"] = options.setCookie;
       }
@@ -116,6 +138,7 @@ export function registerStaticUi(
     const headers: Record<string, string> = {
       "content-type": "text/html; charset=utf-8",
       "cache-control": "no-cache",
+      "content-security-policy": UI_CSP,
     };
     if (!headOnly && options?.setCookie) {
       headers["set-cookie"] = options.setCookie;
