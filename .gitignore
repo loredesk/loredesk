@@ -14,3 +14,5 @@ examples/slack-receiver/*.tmp
 .loredesk-github-webhook.json
 .loredesk-github-webhook.json.*.tmp
 examples/github-webhook/*.tmp
+.e2e/*
+!.e2e/cache/
