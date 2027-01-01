@@ -484,15 +484,6 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
     return principal;
   };
-  const requireAdminActor = async (c: Context): Promise<string> => {
-    const principal = await actorPrincipalOf(c);
-    if (parseActorId(principal.actor).kind !== "human") {
-      throw new LoredeskError("FORBIDDEN", "Only human admin actors can perform this operation", {
-        actor: principal.actor,
-      });
-    }
-    return principal.actor;
-  };
   const requireUnrestrictedHumanAdmin = async (
     c: Context,
     subject = "webhooks",
@@ -1369,11 +1360,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/actors (admin-only; optional one-time token returned once)
+  // POST /api/v1/actors (unrestricted human admins only; optional one-time token returned once)
   app.post("/api/v1/actors", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "actors");
       const input = AdminCreateActorBodySchema.parse(await parseJsonBody(c.req.raw));
       const result = await desk.actors.createActor(input.id, {
         ...(input.name !== undefined ? { name: input.name } : {}),
@@ -1399,11 +1390,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/actors/:id/tokens (admin-only; issue or rotate bearer token)
+  // POST /api/v1/actors/:id/tokens (unrestricted human admins only; issue or rotate bearer token)
   app.post("/api/v1/actors/:id/tokens", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "actor tokens");
       const id = decodePathParam(c.req.param("id"));
       const input = AdminIssueTokenBodySchema.parse(await parseJsonBody(c.req.raw, true));
       const result = await desk.actors.issueTokenForExisting(id, {
@@ -1428,11 +1419,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // DELETE /api/v1/actors/:id/tokens (admin-only; revoke static & OAuth tokens)
+  // DELETE /api/v1/actors/:id/tokens (unrestricted human admins only; revoke static & OAuth tokens)
   app.delete("/api/v1/actors/:id/tokens", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "actor tokens");
       const id = decodePathParam(c.req.param("id"));
       const result = await desk.actors.revokeTokens(id);
       return c.json(result);
@@ -1441,11 +1432,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // DELETE /api/v1/actors/:id (admin-only; removes or deactivates actor with last-admin protection)
+  // DELETE /api/v1/actors/:id (unrestricted human admins only; removes or deactivates actor with last-admin protection)
   app.delete("/api/v1/actors/:id", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "actors");
       const id = decodePathParam(c.req.param("id"));
       const result = await desk.actors.removeActor(id);
       return c.json(result);
@@ -1465,11 +1456,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/acl (admin-only; create or update path-prefix ACL rule)
+  // POST /api/v1/acl (unrestricted human admins only; create or update path-prefix ACL rule)
   app.post("/api/v1/acl", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "ACL rules");
       const input = AdminCreateAclBodySchema.parse(await parseJsonBody(c.req.raw));
       const rule = await desk.acl.set(input.actor, input.prefix, input.access);
       return c.json(
@@ -1486,11 +1477,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // DELETE /api/v1/acl/:id (admin-only; remove path-prefix ACL rule by encoded rule id)
+  // DELETE /api/v1/acl/:id (unrestricted human admins only; remove path-prefix ACL rule by encoded rule id)
   app.delete("/api/v1/acl/:id", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "ACL rules");
       const rawId = decodePathParam(c.req.param("id"));
       const decoded = decodeAclRuleId(rawId);
       if (decoded === null) {
@@ -1503,11 +1494,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/embed (admin-only; trigger on-demand vector embedding reindex)
+  // POST /api/v1/embed (unrestricted human admins only; trigger on-demand vector embedding reindex)
   app.post("/api/v1/embed", async (c) => {
     setNoStore(c);
     try {
-      await requireAdminActor(c);
+      await requireUnrestrictedHumanAdmin(c, "embeddings");
       const input = AdminEmbedBodySchema.parse(await parseJsonBody(c.req.raw, true));
       if (!desk.embeddings.enabled) {
         throw new LoredeskError(
@@ -2728,11 +2719,11 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
     }
   });
 
-  // POST /api/v1/import?onExisting=skip|update|error&mode=merge|replace&default_type=&default_status=&log=
+  // POST /api/v1/import?onExisting=skip|update|error&mode=merge|replace&default_type=&default_status=&log= (unrestricted human admins only)
   app.post("/api/v1/import", async (c) => {
     setNoStore(c);
     try {
-      const actor = await requireAdminActor(c);
+      const actor = await requireUnrestrictedHumanAdmin(c, "imports");
       const url = new URL(c.req.url);
 
       const rawOnExisting = url.searchParams.get("onExisting");

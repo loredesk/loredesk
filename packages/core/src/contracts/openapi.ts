@@ -1209,7 +1209,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
         },
         post: {
           operationId: "createActor",
-          summary: "Create an actor (human admin only)",
+          summary: "Create an actor (unrestricted human admin only)",
           tags: ["Admin"],
           requestBody: jsonRequestBody("AdminCreateActorBody"),
           responses: {
@@ -1219,7 +1219,7 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             ),
             "400": errorResponseDoc("Invalid actor id or body"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "409": errorResponseDoc("Actor already exists"),
           },
         },
@@ -1227,13 +1227,13 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
       "/api/v1/actors/{id}": {
         delete: {
           operationId: "deleteActor",
-          summary: "Delete or deactivate an actor (human admin only)",
+          summary: "Delete or deactivate an actor (unrestricted human admin only)",
           tags: ["Admin"],
           parameters: [pathParam("id", "Actor id (`human:<slug>` or `agent:<slug>`)")],
           responses: {
             "200": jsonResponse("Actor removal or deactivation result", "AdminDeleteActorOutput"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "404": errorResponseDoc("Actor not found"),
             "409": errorResponseDoc("Cannot remove last active human admin"),
           },
@@ -1242,27 +1242,28 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
       "/api/v1/actors/{id}/tokens": {
         post: {
           operationId: "issueActorToken",
-          summary: "Issue or rotate a bearer token for an actor (human admin only)",
+          summary: "Issue or rotate a bearer token for an actor (unrestricted human admin only)",
           tags: ["Admin"],
           parameters: [pathParam("id", "Actor id")],
           requestBody: jsonRequestBody("AdminIssueTokenBody", false),
           responses: {
             "201": jsonResponse("Issued one-time bearer token", "AdminIssueTokenOutput"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "404": errorResponseDoc("Actor not found"),
             "409": errorResponseDoc("Token already exists when rotate=false"),
           },
         },
         delete: {
           operationId: "revokeActorTokens",
-          summary: "Revoke all bearer and OAuth tokens for an actor (human admin only)",
+          summary:
+            "Revoke all bearer and OAuth tokens for an actor (unrestricted human admin only)",
           tags: ["Admin"],
           parameters: [pathParam("id", "Actor id")],
           responses: {
             "200": jsonResponse("Token revocation summary", "AdminRevokeTokensOutput"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "404": errorResponseDoc("Actor not found"),
           },
         },
@@ -1280,27 +1281,27 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
         },
         post: {
           operationId: "upsertAclRule",
-          summary: "Create or update a path-prefix ACL rule (human admin only)",
+          summary: "Create or update a path-prefix ACL rule (unrestricted human admin only)",
           tags: ["Admin"],
           requestBody: jsonRequestBody("AdminCreateAclBody"),
           responses: {
             "201": jsonResponse("Created or updated ACL rule", "AdminCreateAclOutput"),
             "400": errorResponseDoc("Invalid actor, prefix, or access level"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
           },
         },
       },
       "/api/v1/acl/{id}": {
         delete: {
           operationId: "deleteAclRule",
-          summary: "Delete a path-prefix ACL rule by rule id (human admin only)",
+          summary: "Delete a path-prefix ACL rule by rule id (unrestricted human admin only)",
           tags: ["Admin"],
           parameters: [pathParam("id", "Deterministic base64url ACL rule id")],
           responses: {
             "200": jsonResponse("Deleted ACL rule", "AdminDeleteAclOutput"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "404": errorResponseDoc("ACL rule not found"),
           },
         },
@@ -1308,14 +1309,14 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
       "/api/v1/embed": {
         post: {
           operationId: "reindexEmbeddings",
-          summary: "Trigger on-demand vector embedding reindex (human admin only)",
+          summary: "Trigger on-demand vector embedding reindex (unrestricted human admin only)",
           tags: ["Admin"],
           requestBody: jsonRequestBody("AdminEmbedBody", false),
           responses: {
             "200": jsonResponse("Embedding reindex summary", "AdminEmbedOutput"),
             "400": errorResponseDoc("Invalid input"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required)"),
+            "403": errorResponseDoc("Forbidden (unrestricted human admin required)"),
             "503": errorResponseDoc("Embeddings provider not configured"),
           },
         },
@@ -1801,7 +1802,8 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
       "/api/v1/import": {
         post: {
           operationId: "importBundle",
-          summary: "Import an OKF .tar.gz archive into the desk (human admin only, 10 MiB max)",
+          summary:
+            "Import an OKF .tar.gz archive into the desk (unrestricted human admin only, 10 MiB max)",
           tags: ["Transfer", "Admin"],
           parameters: [
             queryParam(
@@ -1845,7 +1847,9 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             "200": jsonResponse("Import summary", "ImportResult"),
             "400": errorResponseDoc("Invalid archive, path traversal, or invalid query parameter"),
             "401": errorResponseDoc("Unauthorized"),
-            "403": errorResponseDoc("Forbidden (human admin required) or public-read-only"),
+            "403": errorResponseDoc(
+              "Forbidden (unrestricted human admin required) or public-read-only",
+            ),
             "409": errorResponseDoc("Concept already exists when onExisting=error"),
             "413": errorResponseDoc("Archive exceeds 10 MiB limit"),
             "415": errorResponseDoc("Unsupported media type"),

@@ -59,7 +59,7 @@ export function decodeAclRuleId(id: string): { actor: string; prefix: string } |
   }
 }
 
-/** POST /api/v1/actors request body (admin-only). */
+/** POST /api/v1/actors request body (unrestricted human admin only). */
 export const AdminCreateActorBodySchema = z.object({
   id: z.string().min(1),
   name: z.string().trim().min(1).max(200).optional(),
@@ -68,13 +68,13 @@ export const AdminCreateActorBodySchema = z.object({
   token_label: z.string().trim().min(1).max(100).optional(),
 });
 
-/** POST /api/v1/actors/:id/tokens request body (admin-only). */
+/** POST /api/v1/actors/:id/tokens request body (unrestricted human admin only). */
 export const AdminIssueTokenBodySchema = z.object({
   rotate: z.boolean().optional(),
 });
 
 /**
- * POST /api/v1/acl request body (admin-only).
+ * POST /api/v1/acl request body (unrestricted human admin only).
  * Allows empty string `""` for root default ACL rules; non-empty prefixes are validated by `normalizeAclPrefix`.
  */
 export const AdminCreateAclBodySchema = z.object({
@@ -83,7 +83,7 @@ export const AdminCreateAclBodySchema = z.object({
   access: AclAccessSchema,
 });
 
-/** POST /api/v1/embed request body (admin-only). */
+/** POST /api/v1/embed request body (unrestricted human admin only). */
 export const AdminEmbedBodySchema = z.object({
   limit: z.number().int().min(1).max(10_000).optional(),
   force: z.boolean().optional(),
