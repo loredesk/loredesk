@@ -8,7 +8,7 @@ import {
 import type { Clock } from "../clock.js";
 import { decodeMeta } from "../concepts/revisions.js";
 import { ensureActor } from "../concepts/structured.js";
-import { LoredeskError } from "../errors.js";
+import { isLoredeskError, LoredeskError } from "../errors.js";
 import { parseActorId } from "../ids.js";
 import { likeInsensitive, sumInt, utf8ByteLength } from "../storage/dialect.js";
 import type { Storage } from "../storage/types.js";
@@ -130,6 +130,248 @@ export function validateScratchKey(key: unknown): string {
     );
   }
   return key;
+}
+
+interface EstimateState {
+  bytes: number;
+  readonly limit: number;
+  readonly ancestors: Set<object>;
+}
+
+class ScratchEstimateAbort extends Error {}
+
+function isObjectLike(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+/** JSON.stringify string length in UTF-8 bytes, including the surrounding quotes. */
+function jsonStringBytes(value: string, state: EstimateState): void {
+  let bytes = 2;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0x22 || code === 0x5c) {
+      bytes += 2;
+    } else if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 6; // lone leading surrogate is escaped as \uXXXX
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6; // lone trailing surrogate is escaped as \uXXXX
+    } else {
+      bytes += 3;
+    }
+    if (state.bytes + bytes > state.limit) {
+      state.bytes += bytes;
+      return;
+    }
+  }
+  state.bytes += bytes;
+}
+
+function addBytes(state: EstimateState, bytes: number): void {
+  state.bytes += bytes;
+}
+
+function checkLimit(state: EstimateState): void {
+  if (state.bytes > state.limit) throw new ScratchEstimateAbort();
+}
+
+/**
+ * Computes the exact UTF-8 byte length of `JSON.stringify(value)` without building the string,
+ * aborting as soon as the running total exceeds `state.limit`. Uses an explicit stack so deeply
+ * nested values cannot overflow the call stack. Throws whatever `JSON.stringify` would throw
+ * (circular structures, BigInt) as INVALID_ARGUMENT, matching serializeValue.
+ */
+function estimateJsonBytes(root: unknown, limit: number): number {
+  const state: EstimateState = { bytes: 0, limit, ancestors: new Set<object>() };
+
+  type Task =
+    | {
+        kind: "value";
+        value: unknown;
+        holder: Record<string, unknown> | unknown[] | null;
+        key: string;
+      }
+    | { kind: "leave"; holder: object }
+    | { kind: "array"; array: unknown[]; index: number }
+    | {
+        kind: "object";
+        object: Record<string, unknown>;
+        keys: string[];
+        index: number;
+        wrote: boolean;
+      };
+
+  const stack: Task[] = [{ kind: "value", value: root, holder: null, key: "" }];
+  try {
+    while (stack.length > 0) {
+      const task = stack.pop() as Task;
+      if (task.kind === "leave") {
+        state.ancestors.delete(task.holder);
+        continue;
+      }
+      if (task.kind === "array") {
+        if (task.index >= task.array.length) {
+          addBytes(state, 1); // ]
+          state.ancestors.delete(task.array);
+          checkLimit(state);
+          continue;
+        }
+        if (task.index > 0) addBytes(state, 1); // ,
+        stack.push({ kind: "array", array: task.array, index: task.index + 1 });
+        stack.push({
+          kind: "value",
+          value: task.array[task.index],
+          holder: task.array,
+          key: String(task.index),
+        });
+        checkLimit(state);
+        continue;
+      }
+      if (task.kind === "object") {
+        let index = task.index;
+        const wrote = task.wrote;
+        // Skip properties that JSON.stringify omits.
+        while (index < task.keys.length) {
+          const key = task.keys[index] as string;
+          const child = task.object[key];
+          if (child === undefined || typeof child === "function" || typeof child === "symbol") {
+            index++;
+            continue;
+          }
+          break;
+        }
+        if (index >= task.keys.length) {
+          addBytes(state, 1); // }
+          state.ancestors.delete(task.object);
+          checkLimit(state);
+          continue;
+        }
+        const key = task.keys[index] as string;
+        if (wrote) addBytes(state, 1); // ,
+        jsonStringBytes(key, state);
+        addBytes(state, 1); // :
+        checkLimit(state);
+        stack.push({
+          kind: "object",
+          object: task.object,
+          keys: task.keys,
+          index: index + 1,
+          wrote: true,
+        });
+        stack.push({ kind: "value", value: task.object[key], holder: task.object, key });
+        continue;
+      }
+
+      let value = task.value;
+      if (isObjectLike(value)) {
+        const toJSON = (value as { toJSON?: unknown }).toJSON;
+        if (typeof toJSON === "function") {
+          value = (toJSON as (key: string) => unknown).call(value, task.key);
+        }
+      }
+      if (typeof value === "bigint") {
+        throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable");
+      }
+      if (value !== null && typeof value === "object") {
+        if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+          value = (value as { valueOf(): unknown }).valueOf();
+        }
+      }
+
+      switch (typeof value) {
+        case "string":
+          jsonStringBytes(value, state);
+          break;
+        case "number":
+          addBytes(state, Number.isFinite(value) ? String(value).length : 4);
+          break;
+        case "boolean":
+          addBytes(state, value ? 4 : 5);
+          break;
+        case "undefined":
+        case "function":
+        case "symbol":
+          if (Array.isArray(task.holder)) {
+            addBytes(state, 4); // null
+          } else if (task.holder === null) {
+            // Top-level undefined/function/symbol serializes to undefined.
+            throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable");
+          }
+          break;
+        case "object": {
+          if (value === null) {
+            addBytes(state, 4);
+            break;
+          }
+          if (state.ancestors.has(value)) {
+            throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable", {
+              cause: "Converting circular structure to JSON",
+            });
+          }
+          state.ancestors.add(value);
+          if (Array.isArray(value)) {
+            addBytes(state, 1); // [
+            stack.push({ kind: "array", array: value, index: 0 });
+          } else {
+            addBytes(state, 1); // {
+            stack.push({
+              kind: "object",
+              object: value as Record<string, unknown>,
+              keys: Object.keys(value),
+              index: 0,
+              wrote: false,
+            });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      checkLimit(state);
+    }
+  } catch (error) {
+    if (error instanceof ScratchEstimateAbort) return state.bytes;
+    throw error;
+  }
+  return state.bytes;
+}
+
+/**
+ * Rejects a scratch value whose serialized form cannot fit in the byte quota before
+ * `JSON.stringify` materializes it (#032). A single value larger than `maxBytes` can never be
+ * stored, so this preserves the existing SCRATCH_QUOTA outcome while bounding memory and CPU.
+ */
+function assertScratchValueWithinQuota(value: unknown, maxBytes: number): void {
+  if (value === undefined) return; // serializeValue reports the missing value.
+  let estimated: number;
+  try {
+    estimated = estimateJsonBytes(value, maxBytes);
+  } catch (error) {
+    if (isLoredeskError(error)) throw error;
+    throw new LoredeskError("INVALID_ARGUMENT", "Scratch value must be JSON-serialisable", {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+  if (estimated > maxBytes) {
+    throw new LoredeskError(
+      "SCRATCH_QUOTA",
+      `Scratch byte limit exceeded (value exceeds ${maxBytes} bytes)`,
+      { max_bytes: maxBytes, requested_bytes: estimated },
+    );
+  }
 }
 
 function serializeValue(value: unknown): string {
@@ -472,6 +714,7 @@ export class ScratchService {
 
         case "set": {
           const key = validateScratchKey(input.key);
+          assertScratchValueWithinQuota(input.value, this.#maxBytes);
           const serialized = serializeValue(input.value);
           if (scope === "task") {
             if (input.ttl !== undefined) {

@@ -42,6 +42,7 @@ import {
   resolveHttpPrincipal,
   resolvePrincipalAcl,
 } from "../actor.js";
+import { MAX_JSON_BODY_BYTES, readBoundedBodyBytes } from "../bounded-body.js";
 import { isLoopbackOrigin } from "../security.js";
 import { parseWebhookAllowPrivateEnv } from "../webhooks/index.js";
 import { collectServerSleepSecrets, redactSleepSecrets, redactSleepValue } from "./sleep-redact.js";
@@ -80,7 +81,8 @@ function decodePathParam(raw: string): string {
 }
 
 async function parseJsonBody(request: Request, allowEmpty = false): Promise<unknown> {
-  const text = await request.text();
+  const bytes = await readBoundedBodyBytes(request, MAX_JSON_BODY_BYTES, "Request body");
+  const text = new TextDecoder().decode(bytes);
   if (text.trim() === "") {
     if (allowEmpty) return {};
     throw new TypeError("Request body must be valid JSON");
