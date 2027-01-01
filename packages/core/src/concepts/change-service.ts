@@ -126,6 +126,8 @@ export interface ChangeContext {
   /** null for system changes such as lease expiry. */
   actor: string | null;
   at: string;
+  /** Change kind recorded in `changes.kind` (`write`, `import`, `revert`, `sleep`, `task`). */
+  kind: ChangeKind;
 }
 
 export interface CurrentConcept {
@@ -1053,7 +1055,7 @@ export class ChangeService {
           event: async (eventKind, conceptId, payload) => {
             await appendEvent(
               tx,
-              change ?? { id: 0, actor, at: now },
+              change ?? { id: 0, actor, at: now, kind },
               eventKind,
               conceptId,
               payload,
@@ -2956,7 +2958,7 @@ export async function openChange(
     "INSERT INTO changes (at, actor, kind, message, reverts) VALUES (?, ?, ?, ?, ?)",
     [at, actor, kind, message, reverts],
   );
-  return { id: lastInsertRowid, actor, at };
+  return { id: lastInsertRowid, actor, at, kind };
 }
 
 async function appendEvent(
@@ -3021,6 +3023,62 @@ async function emitReadyEvents(
  * Writes one concept state (or a tombstone) inside an open change: revision,
  * concepts row, links, FTS and events. Returns the new version.
  */
+
+const SLEEP_PROPOSAL_TYPE = "SleepProposal";
+
+/**
+ * #016: SleepProposal concepts and their `extra.proposal` lifecycle metadata are owned by
+ * the sleep pipeline. Ordinary writes (`write`, `task`) may not create a SleepProposal,
+ * turn another concept into one, modify or delete an existing one, or squat an id that a
+ * sleep proposal used before (which would otherwise let a later revert resurrect forged
+ * metadata). Sleep transactions record provenance in `sleep_proposal_origins`; bundle
+ * imports (admin-only over REST, local via CLI) may restore proposals and record them too.
+ */
+async function guardSleepProposalIntegrity(
+  tx: Storage,
+  change: ChangeContext,
+  id: string,
+  next: ConceptState | null,
+  current: ConceptRow | undefined,
+): Promise<void> {
+  const kind = change.kind;
+  const touchesProposal =
+    next?.type === SLEEP_PROPOSAL_TYPE || current?.type === SLEEP_PROPOSAL_TYPE;
+  if (kind === "sleep" || kind === "import") {
+    if (
+      next?.type === SLEEP_PROPOSAL_TYPE &&
+      (current === undefined || current.type !== SLEEP_PROPOSAL_TYPE)
+    ) {
+      await tx.run(
+        "INSERT INTO sleep_proposal_origins (concept_id) VALUES (?) ON CONFLICT DO NOTHING",
+        [id],
+      );
+    }
+    return;
+  }
+  if (kind === "revert") return;
+  if (touchesProposal) {
+    throw new LoredeskError(
+      "FORBIDDEN",
+      `SleepProposal concepts are managed by the sleep pipeline; '${id}' cannot be written or deleted directly`,
+      { id, type: SLEEP_PROPOSAL_TYPE },
+    );
+  }
+  if (current === undefined && next !== null) {
+    const reserved = await tx.get<{ concept_id: string }>(
+      "SELECT concept_id FROM sleep_proposal_origins WHERE concept_id = ?",
+      [id],
+    );
+    if (reserved) {
+      throw new LoredeskError(
+        "FORBIDDEN",
+        `'${id}' is reserved for a sleep proposal and cannot be recreated by a regular write`,
+        { id },
+      );
+    }
+  }
+}
+
 export async function putConcept(
   tx: Storage,
   change: ChangeContext,
@@ -3031,6 +3089,8 @@ export async function putConcept(
   readyQueue?: ReadyTransition[],
   emittedEvents?: EventItem[],
 ): Promise<number> {
+  await guardSleepProposalIntegrity(tx, change, id, next, current);
+
   let version: number;
   if (current) version = current.version + 1;
   else {

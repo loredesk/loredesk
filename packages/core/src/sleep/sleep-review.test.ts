@@ -47,31 +47,32 @@ describe("sleep review service (Morning Brief)", () => {
       sleep_id?: number;
     },
   ) {
-    await desk.changes.write("agent:sleeper", {
-      id,
-      type: "SleepProposal",
-      title: opts.title,
-      tags: ["sleep", "proposal", opts.kind],
-      status: "draft",
-      body: opts.body ?? opts.why,
-      extra: {
-        proposal: {
-          kind: opts.kind,
-          status: "pending",
-          sleep_id: opts.sleep_id ?? 1,
-          targets: opts.targets,
-          why: opts.why,
-          ...(opts.proposed_body !== undefined ? { proposed_body: opts.proposed_body } : {}),
-          ...(opts.proposed_title !== undefined ? { proposed_title: opts.proposed_title } : {}),
-          ...(opts.proposed_tags !== undefined ? { proposed_tags: opts.proposed_tags } : {}),
-          ...(opts.merge_from !== undefined ? { merge_from: opts.merge_from } : {}),
-          ...(opts.merge_into !== undefined ? { merge_into: opts.merge_into } : {}),
-          ...(opts.link_src !== undefined ? { link_src: opts.link_src } : {}),
-          ...(opts.link_dst !== undefined ? { link_dst: opts.link_dst } : {}),
-          ...(opts.link_kind !== undefined ? { link_kind: opts.link_kind } : {}),
-          ...(opts.link_weight !== undefined ? { link_weight: opts.link_weight } : {}),
+    await desk.changes.transact("agent:sleeper", "sleep", "seed sleep proposal", async (scope) => {
+      await scope.put(id, {
+        type: "SleepProposal",
+        title: opts.title,
+        tags: ["sleep", "proposal", opts.kind],
+        status: "draft",
+        body: opts.body ?? opts.why,
+        extra: {
+          proposal: {
+            kind: opts.kind,
+            status: "pending",
+            sleep_id: opts.sleep_id ?? 1,
+            targets: opts.targets,
+            why: opts.why,
+            ...(opts.proposed_body !== undefined ? { proposed_body: opts.proposed_body } : {}),
+            ...(opts.proposed_title !== undefined ? { proposed_title: opts.proposed_title } : {}),
+            ...(opts.proposed_tags !== undefined ? { proposed_tags: opts.proposed_tags } : {}),
+            ...(opts.merge_from !== undefined ? { merge_from: opts.merge_from } : {}),
+            ...(opts.merge_into !== undefined ? { merge_into: opts.merge_into } : {}),
+            ...(opts.link_src !== undefined ? { link_src: opts.link_src } : {}),
+            ...(opts.link_dst !== undefined ? { link_dst: opts.link_dst } : {}),
+            ...(opts.link_kind !== undefined ? { link_kind: opts.link_kind } : {}),
+            ...(opts.link_weight !== undefined ? { link_weight: opts.link_weight } : {}),
+          },
         },
-      },
+      });
     });
   }
 
