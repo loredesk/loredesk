@@ -68,6 +68,17 @@ if (init.status !== 0) {
   process.exit(init.status ?? 1);
 }
 
+// Sleep begin/apply/end require a host-granted sleeper role; REST cannot grant it.
+const grantSleeper = spawnSync(
+  process.execPath,
+  [cliBinScript, "actor", "add", "agent:e2e-sleeper", "--role", "sleeper", "--db", dbPath],
+  { cwd: tmpDir, env: cleanEnv, stdio: "inherit" },
+);
+if (grantSleeper.status !== 0) {
+  await rm(tmpDir, { recursive: true, force: true });
+  process.exit(grantSleeper.status ?? 1);
+}
+
 const server = spawn(
   process.execPath,
   [cliBinScript, "--db", dbPath, "--host", "127.0.0.1", "--port", String(port)],

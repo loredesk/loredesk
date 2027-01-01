@@ -19,30 +19,75 @@ test("Workspace views: Graph + filter tree, Agents, History, and Morning brief (
     body: "Concept to trigger a deterministic sleep brief entry.",
   });
 
-  const startSleep = await apiJson<{ run_id?: number; id?: number }>(
+  const sleeper = "agent:e2e-sleeper";
+  const proposalId = `sleep/proposals/${tag}`;
+  const proposalTitle = `Flag ${conceptSlug} stale`;
+
+  const startSleep = await apiJson<{ sleep_id?: number }>(app.baseUrl, "/api/v1/sleeps", {
+    method: "POST",
+    actor: sleeper,
+    body: {},
+  });
+  if (startSleep.status !== 201 || typeof startSleep.data?.sleep_id !== "number") {
+    throw new Error(
+      `Morning brief seed failed to begin sleep (${startSleep.status}): ${JSON.stringify(startSleep.data)}`,
+    );
+  }
+  const sleepId = startSleep.data.sleep_id;
+
+  const applySleep = await apiJson<{ rejected?: unknown[] }>(
     app.baseUrl,
-    "/api/v1/sleeps",
+    `/api/v1/sleeps/${sleepId}`,
     {
-      method: "POST",
-      actor: "sleeper:e2e",
-      body: {},
+      method: "PATCH",
+      actor: sleeper,
+      body: {
+        ops: [
+          {
+            op: "propose",
+            id: proposalId,
+            proposal_kind: "stale",
+            targets: [conceptSlug],
+            title: proposalTitle,
+            body: "Deterministic Morning brief proposal for the Web UI e2e suite.",
+            why: "Seeded so /sleep renders a populated pending brief.",
+          },
+        ],
+      },
     },
   );
-  const runId = startSleep.data?.run_id ?? startSleep.data?.id;
-  if (startSleep.status === 201 && runId !== undefined) {
-    await apiJson(app.baseUrl, `/api/v1/sleeps/${runId}`, {
-      method: "PATCH",
-      actor: "sleeper:e2e",
-      body: {
-        summary: `Deterministic sleep summary ${tag}`,
-        ops: [],
-      },
-    });
-    await browser.reload();
-    await expect(
-      screen.getByText(new RegExp(`Deterministic sleep summary ${tag}|Morning brief`, "i")).first(),
-    ).toBeVisible();
+  if (applySleep.status !== 200 || (applySleep.data?.rejected?.length ?? 0) > 0) {
+    throw new Error(
+      `Morning brief seed failed to apply proposal (${applySleep.status}): ${JSON.stringify(applySleep.data)}`,
+    );
   }
+
+  const endSleep = await apiJson(app.baseUrl, `/api/v1/sleeps/${sleepId}`, {
+    method: "PATCH",
+    actor: sleeper,
+    body: {
+      end: { commit: true, summary: `Deterministic sleep summary ${tag}` },
+    },
+  });
+  if (endSleep.status !== 200) {
+    throw new Error(
+      `Morning brief seed failed to commit sleep (${endSleep.status}): ${JSON.stringify(endSleep.data)}`,
+    );
+  }
+
+  const brief = await apiJson<{
+    counts?: { pending?: number };
+    proposals?: Array<{ title?: string }>;
+  }>(app.baseUrl, "/api/v1/sleep/brief?status=pending", { actor: "human:local" });
+  if (brief.status !== 200 || (brief.data?.counts?.pending ?? 0) < 1) {
+    throw new Error(
+      `Morning brief seed produced no pending proposals (${brief.status}): ${JSON.stringify(brief.data)}`,
+    );
+  }
+
+  await app.open("/sleep");
+  await expect(screen.getByRole("heading", proposalTitle, { level: 2 })).toBeVisible();
+  await expect(screen.getByText("pending", { exact: false }).first()).toBeVisible();
 
   // Graph view + filter tree interaction
   await app.open("/graph");
