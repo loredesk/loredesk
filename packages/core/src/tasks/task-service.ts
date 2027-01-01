@@ -549,7 +549,7 @@ export class TaskService {
         await scope.event("task.assigned", id, { title: input.title, assignee: input.assignee });
       }
       if (parent !== undefined && parent.effective === "done") {
-        await reopenDoneAncestors(scope, parent.current.row.id, id);
+        await reopenDoneAncestors(scope, parent.current.row.id, id, acl);
       }
 
       const result: TaskCreateResult = {
@@ -1125,6 +1125,7 @@ export class TaskService {
           loaded.current.state,
           next,
           readAcl,
+          writeAcl,
         );
         if (unblocked !== undefined) {
           result.unblocked_parent = unblocked;
@@ -1134,12 +1135,12 @@ export class TaskService {
         !isFinished(next.state) &&
         next.parent !== undefined
       ) {
-        await reopenDoneAncestors(scope, next.parent, id);
+        await reopenDoneAncestors(scope, next.parent, id, writeAcl);
       } else if (parentChanged && isFinished(next.state) && next.parent !== undefined) {
-        await maybeAutoComplete(scope, next.parent);
+        await maybeAutoComplete(scope, next.parent, writeAcl);
       }
       if (oldParent !== undefined) {
-        await maybeAutoComplete(scope, oldParent);
+        await maybeAutoComplete(scope, oldParent, writeAcl);
       }
       return result;
     });
@@ -1497,6 +1498,7 @@ export class TaskService {
           loaded.current.state,
           next,
           readAcl,
+          writeAcl,
         );
         return {
           id: input.id,
@@ -1736,6 +1738,7 @@ export class TaskService {
         loaded.current.state,
         next,
         readAcl,
+        writeAcl,
       );
       return {
         id: input.id,
@@ -1824,8 +1827,9 @@ export class TaskService {
     previousConcept: ConceptState,
     completedTask: TaskState,
     readAcl: AclView | null,
+    writeAcl: AclView | null = readAcl,
   ): Promise<string | undefined> {
-    const unblocked = await onTaskFinished(scope, id, completedTask);
+    const unblocked = await onTaskFinished(scope, id, completedTask, writeAcl);
     const visibleUnblocked =
       unblocked !== undefined && (await isTaskReadable(scope, unblocked, readAcl))
         ? unblocked
@@ -2126,12 +2130,18 @@ export class TaskService {
             ? bodyRedactor.redactBody(row.body, row.concept_id)
             : row.body;
           const rawProposal = extractProposedClosureFromSnapshot(row.snapshot);
+          const result =
+            row.result !== null
+              ? isReadOnlyTask
+                ? bodyRedactor.redactBody(row.result, row.concept_id)
+                : row.result
+              : undefined;
           const proposedClosure: ProposedClosure | undefined =
             rawProposal !== undefined && isReadOnlyTask
               ? {
-                  result: bodyRedactor.redactText(rawProposal.result),
+                  result: bodyRedactor.redactBody(rawProposal.result, row.concept_id),
                   ...(rawProposal.comment !== undefined
-                    ? { comment: bodyRedactor.redactText(rawProposal.comment) }
+                    ? { comment: bodyRedactor.redactBody(rawProposal.comment, row.concept_id) }
                     : {}),
                   proposed_by: rawProposal.proposed_by,
                   proposed_at: rawProposal.proposed_at,
@@ -2147,6 +2157,7 @@ export class TaskService {
             title,
             body,
             tags,
+            result,
             proposed_closure: proposedClosure,
             start_date: startDate,
             due_date: dueDate,
@@ -2378,7 +2389,7 @@ export class TaskService {
         if (entry.due_date !== undefined) item.due_date = entry.due_date;
         if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
         if (live && row.lease_until !== null) item.lease_until = row.lease_until;
-        if (row.result !== null) item.result = row.result;
+        if (entry.result !== undefined) item.result = entry.result;
         if (entry.proposed_closure !== undefined) item.proposed_closure = entry.proposed_closure;
         const childStates = childStatesByParent.get(entry.id);
         if (childStates) {
@@ -2514,9 +2525,9 @@ export class TaskService {
       const proposedClosure: ProposedClosure | undefined =
         rawProposal !== undefined && isReadOnlyTask
           ? {
-              result: bodyRedactor.redactText(rawProposal.result),
+              result: bodyRedactor.redactBody(rawProposal.result, row.concept_id),
               ...(rawProposal.comment !== undefined
-                ? { comment: bodyRedactor.redactText(rawProposal.comment) }
+                ? { comment: bodyRedactor.redactBody(rawProposal.comment, row.concept_id) }
                 : {}),
               proposed_by: rawProposal.proposed_by,
               proposed_at: rawProposal.proposed_at,
@@ -2595,7 +2606,11 @@ export class TaskService {
       if (dueDate !== undefined) item.due_date = dueDate;
       if (live && row.lease_owner !== null) item.lease_owner = row.lease_owner;
       if (live && row.lease_until !== null) item.lease_until = row.lease_until;
-      if (row.result !== null) item.result = row.result;
+      if (row.result !== null) {
+        item.result = isReadOnlyTask
+          ? bodyRedactor.redactBody(row.result, row.concept_id)
+          : row.result;
+      }
       if (proposedClosure !== undefined) item.proposed_closure = proposedClosure;
       if (directChildStates.length > 0) {
         const rollup = computeTaskRollup(directChildStates);

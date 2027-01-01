@@ -1558,7 +1558,8 @@ export class ChangeService {
       }
 
       if (draftOnly) {
-        // Prevent draft-only agents from publishing or restoring published states via revert.
+        // Prevent draft-only agents from publishing, deleting, or mutating published concepts
+        // (or published metadata) via revert.
         for (const item of wanted) {
           if (item.state !== null && item.state.status === "published") {
             throw new LoredeskError(
@@ -1566,6 +1567,44 @@ export class ChangeService {
               "Agents may not revert to a published concept in draft-only mode",
               { id: item.id, status: item.state.status },
             );
+          }
+          const liveRow = await tx.get<{ status: ConceptStatus }>(
+            "SELECT status FROM concepts WHERE id = ?",
+            [item.id],
+          );
+          if (liveRow?.status === "published") {
+            throw new LoredeskError(
+              "FORBIDDEN",
+              "Agents may not revert or delete a published concept in draft-only mode",
+              { id: item.id, status: liveRow.status },
+            );
+          }
+        }
+        if (changeId !== undefined) {
+          const metaRows = await tx.all<ChangeMetaRow>(
+            "SELECT * FROM change_meta WHERE change_id = ? ORDER BY id DESC",
+            [changeId],
+          );
+          for (const row of metaRows) {
+            if (row.kind === "link" || row.kind === "salience") {
+              const liveRow = await tx.get<{ status: ConceptStatus }>(
+                "SELECT status FROM concepts WHERE id = ?",
+                [row.src],
+              );
+              if (liveRow?.status === "published") {
+                throw new LoredeskError(
+                  "FORBIDDEN",
+                  "Agents may not revert metadata on a published concept in draft-only mode",
+                  { id: row.src, kind: row.kind, status: liveRow.status },
+                );
+              }
+            } else if (row.kind === "section") {
+              throw new LoredeskError(
+                "FORBIDDEN",
+                "Agents may not revert section metadata in draft-only mode",
+                { section: row.src, kind: row.kind },
+              );
+            }
           }
         }
       }
@@ -2682,11 +2721,11 @@ export async function readConcepts(
         { author: found.author, version: found.version, updated_at: found.at },
         outLinks,
       );
-      if (found.state.task) {
+      if (exposedState.task) {
         concept.task = await historicalTaskFields(
           db,
           id,
-          found.state.task,
+          exposedState.task,
           changeId,
           await allVisibleAt(),
           await getHistoricalVisibility(),
@@ -2751,7 +2790,9 @@ export async function readConcepts(
       { author, version: row.version, updated_at: row.updated_at },
       outLinks,
     );
-    if (state.task) concept.task = await currentTaskFields(db, id, state.task, now, visibility);
+    if (exposedState.task) {
+      concept.task = await currentTaskFields(db, id, exposedState.task, now, visibility);
+    }
     if (input.with_backlinks) {
       const back = await db.all<{ src: string }>(
         `SELECT src

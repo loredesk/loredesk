@@ -318,12 +318,12 @@ export async function renderBundle(
         { author: item.author, version: item.version, updated_at: item.at },
         [],
       );
-      if (item.state.task !== undefined) {
+      if (exportState.task !== undefined) {
         // Leases are operational and not exported in OKF frontmatter.
         if (!histVisibility) {
-          concept.task = { ...item.state.task, ready: true };
+          concept.task = { ...exportState.task, ready: true };
         } else {
-          const task = item.state.task;
+          const task = exportState.task;
           const filteredTask: Concept["task"] = {
             kind: task.kind,
             state: task.state,
@@ -379,8 +379,14 @@ export async function renderBundle(
         { author, version: row.version, updated_at: row.updated_at },
         [],
       );
-      if (state.task !== undefined) {
-        concept.task = await currentTaskFields(storage, row.id, state.task, now, currentVisibility);
+      if (exportState.task !== undefined) {
+        concept.task = await currentTaskFields(
+          storage,
+          row.id,
+          exportState.task,
+          now,
+          currentVisibility,
+        );
       }
       concepts.push(concept);
     }

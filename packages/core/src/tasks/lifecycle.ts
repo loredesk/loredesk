@@ -1,3 +1,5 @@
+import type { AclView } from "../acl/matcher.js";
+import { effectiveConceptStateAccess } from "../acl/visibility.js";
 import type { ChangeScope, ChangeService, CurrentConcept } from "../concepts/change-service.js";
 import { leaseLive, loadTaskRow, type TaskRow } from "../concepts/structured.js";
 import { LoredeskError } from "../errors.js";
@@ -43,18 +45,28 @@ export async function putTask(
   );
 }
 
+function canMutateCascadeTarget(
+  acl: AclView | null | undefined,
+  id: string,
+  state: CurrentConcept["state"],
+): boolean {
+  if (acl === null || acl === undefined) return true;
+  return effectiveConceptStateAccess(acl, id, state) === "write";
+}
+
 /** Cascades after a task is done or cancelled. */
 export async function onTaskFinished(
   scope: ChangeScope,
   id: string,
   task: TaskState,
+  acl?: AclView | null,
 ): Promise<string | undefined> {
   let unblocked: string | undefined;
   if (task.blocks !== undefined) {
-    unblocked = await unblockWaiting(scope, task.blocks, id);
+    unblocked = await unblockWaiting(scope, task.blocks, id, acl);
   }
   if (task.parent !== undefined) {
-    await maybeAutoComplete(scope, task.parent);
+    await maybeAutoComplete(scope, task.parent, acl);
   }
   return unblocked;
 }
@@ -63,8 +75,12 @@ export async function onTaskFinished(
 export async function maybeAutoComplete(
   scope: ChangeScope,
   parentId: string,
+  acl?: AclView | null,
 ): Promise<{ completed: boolean; unblocked?: string }> {
   const parent = await loadTask(scope, parentId);
+  if (!canMutateCascadeTarget(acl, parentId, parent.current.state)) {
+    return { completed: false };
+  }
   if (!canTransition(parent.effective, "auto_complete")) return { completed: false };
   const children = await scope.tx.all<{ state: TaskStateName }>(
     "SELECT state FROM tasks WHERE parent_id = ?",
@@ -80,19 +96,21 @@ export async function maybeAutoComplete(
   delete next.proposed_closure;
   await putTask(scope, parent.current, next, null);
   await scope.event("task.done", parentId, { title: parent.current.row.title, auto: true });
-  const unblocked = await onTaskFinished(scope, parentId, next);
+  const unblocked = await onTaskFinished(scope, parentId, next, acl);
   return unblocked !== undefined ? { completed: true, unblocked } : { completed: true };
 }
 
 /**
  * Reopens a `done` parent and its chain of `done` ancestors back to `open` inside
  * the current transaction. Stops at the first ancestor that is not `done` (including
- * `cancelled`, which is strictly terminal) and guards against cycles.
+ * `cancelled`, which is strictly terminal), at any ancestor the caller cannot write
+ * under ACL, and guards against cycles.
  */
 export async function reopenDoneAncestors(
   scope: ChangeScope,
   startParentId: string,
   byId: string,
+  acl?: AclView | null,
 ): Promise<string[]> {
   const reopened: string[] = [];
   const visited = new Set<string>([byId]);
@@ -100,6 +118,7 @@ export async function reopenDoneAncestors(
   while (currentId !== undefined && !visited.has(currentId)) {
     visited.add(currentId);
     const parent = await loadTask(scope, currentId);
+    if (!canMutateCascadeTarget(acl, currentId, parent.current.state)) break;
     if (!canTransition(parent.effective, "reopen")) break;
     const next: TaskState = {
       ...parent.task,
@@ -124,10 +143,12 @@ export async function unblockWaiting(
   scope: ChangeScope,
   waitingId: string,
   byId: string,
+  acl?: AclView | null,
 ): Promise<string | undefined> {
   const waiting = await scope.load(waitingId);
   const waitingTask = waiting?.state.task;
   if (!waiting || waitingTask?.state !== "blocked") return undefined;
+  if (!canMutateCascadeTarget(acl, waitingId, waiting.state)) return undefined;
   const blockers = await scope.tx.all<{ state: TaskStateName }>(
     "SELECT state FROM tasks WHERE blocks = ?",
     [waitingId],
@@ -136,7 +157,7 @@ export async function unblockWaiting(
   if (blockers.some((b) => !isFinished(b.state))) return undefined;
   await putTask(scope, waiting, { ...waitingTask, state: transition("blocked", "unblock") }, null);
   await scope.event("task.unblocked", waitingId, { title: waiting.row.title, by: byId });
-  await maybeAutoComplete(scope, waitingId);
+  await maybeAutoComplete(scope, waitingId, acl);
   return waitingId;
 }
 

@@ -956,7 +956,7 @@ async function loadPublicTaskIndex(
     }
     if (live && row.lease_owner !== null) record.leaseOwner = row.lease_owner;
     if (live && row.lease_until !== null) record.leaseUntil = row.lease_until;
-    if (row.result !== null) record.result = ctx.redactText(row.result);
+    if (row.result !== null) record.result = ctx.redactMarkdown(row.result, row.concept_id);
     tasks.push(record);
   }
 
@@ -1003,7 +1003,7 @@ async function loadPublicTaskIndex(
     if (fbDueDate !== undefined) record.due_date = fbDueDate;
     if (leaseOwner !== undefined) record.leaseOwner = leaseOwner;
     if (leaseUntil !== undefined) record.leaseUntil = leaseUntil;
-    if (task.result !== undefined) record.result = ctx.redactText(task.result);
+    if (task.result !== undefined) record.result = ctx.redactMarkdown(task.result, fb.id);
     tasks.push(record);
   }
 
@@ -1080,7 +1080,7 @@ async function currentPublicTaskFields(
   }
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
-  if (task.result !== undefined) fields.result = ctx.redactText(task.result);
+  if (task.result !== undefined) fields.result = ctx.redactMarkdown(task.result, id);
 
   if (task.state === "claimed") {
     const row = await loadTaskRow(db, id);
@@ -1147,7 +1147,7 @@ function historicalPublicTaskFields(
   }
   if (task.remind_at !== undefined) fields.remind_at = task.remind_at;
   if (task.recur !== undefined) fields.recur = task.recur;
-  if (task.result !== undefined) fields.result = ctx.redactText(task.result);
+  if (task.result !== undefined) fields.result = ctx.redactMarkdown(task.result, id);
 
   const childStates: TaskStateName[] = [];
   for (const c of allConcepts) {
