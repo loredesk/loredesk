@@ -27,9 +27,8 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - run: pnpm install --frozen-lockfile
 
@@ -60,18 +59,15 @@ jobs:
       - name: Publish loredesk to npm
         working-directory: packages/cli
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
           set -euo pipefail
           # Use pnpm publish so workspace:* devDependencies in packages/cli/package.json
           # are rewritten to resolved versions before packing and publishing with provenance.
+          # npm Trusted Publishing (GitHub Actions OIDC) requires npm CLI >= 11.5.1.
+          node -v && npm -v
           if [ "${DRY_RUN}" = "true" ]; then
             pnpm publish --provenance --access public --no-git-checks --dry-run
           else
-            if [ -z "${NODE_AUTH_TOKEN}" ]; then
-              echo "::error::NPM_TOKEN secret is not configured."
-              exit 1
-            fi
             pnpm publish --provenance --access public --no-git-checks
           fi
