@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.9.0] - 2027-01-01
+## [0.9.0] - 2027-01-02
 
 ### Highlights
 
@@ -18,6 +18,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Relative dates in Projects planning E2E test** (#228): The Projects planning test now computes due dates relative to the current UTC day instead of using fixed December 2026 dates, keeping the overdue filter assertion stable over time.
 - **Glama badge in README** (#227): Added the Glama badge linking to Loredesk's listing in awesome-mcp-servers.
 - **Claude Desktop documentation** (#230): Clarified that `.mcpb` bundles have been attached to GitHub Releases since `v0.8.3`.
+
+### Security
+
+- **Admin REST RBAC hardening** (#236): `/api/v1/actors*`, `/api/v1/acl*`, `/api/v1/embed`, and `/api/v1/import` now require an unrestricted `human:*` admin.
+- **Request, OAuth, and scratch limits** (#237): REST bodies are capped at 10 MiB and OAuth registration/token/authorize/revoke payloads at 64 KiB, including streaming and chunked requests. OAuth `redirect_uris` are bounded, per-IP and database rate limits apply, and scratch quota is enforced before serialization.
+- **UI href/CSP, sleep proposal integrity, and draft-mode approvals** (#238): UI links go through `safeHref` sanitization and responses send `Content-Security-Policy` headers. Sleep proposals record server-verified `sleep_proposal_origins` (migration `025`), merge link rewrites check write ACL, and sleep proposal approvals honor `--agent-writes draft`.
+- **ACL-gated task cascades and read redaction** (#239): Task lifecycle cascades are ACL-gated, revert/meta writes on published concepts honor `--agent-writes draft`, OKF import checks live-state ACL, and `result` / `proposed_closure` are fully redacted across export, `as_of`, task list, and public reads.
+- **Static UI path resolution** (#240): `safeResolve` now rejects Windows traversal, drive letters, UNC paths, and reserved device names.
 
 ## [0.8.3] - 2026-12-26
 
