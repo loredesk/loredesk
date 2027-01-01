@@ -1,6 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { dirname, extname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Hono } from "hono";
 
@@ -60,21 +60,115 @@ export function resolveDefaultUiDir(): string | undefined {
   return undefined;
 }
 
-function safeResolve(root: string, pathname: string): string | undefined {
+export interface SafeResolvePathImpl {
+  readonly sep: string;
+  resolve(...paths: string[]): string;
+  relative(from: string, to: string): string;
+  isAbsolute(path: string): boolean;
+}
+
+const DEFAULT_PATH_IMPL: SafeResolvePathImpl = {
+  sep,
+  resolve,
+  relative,
+  isAbsolute,
+};
+
+// Matches Windows drive prefixes (e.g. "C:", " d:foo") including leading whitespace.
+const WINDOWS_DRIVE_PREFIX = /^\s*[a-zA-Z]:/;
+// Matches Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9).
+const WINDOWS_RESERVED_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function isWindowsReservedDeviceName(segment: string): boolean {
+  const trimmed = segment.trim();
+  const baseName = (trimmed.split(/[.:]/)[0] ?? "").trim();
+  return WINDOWS_RESERVED_DEVICE.test(baseName);
+}
+
+/**
+ * Safely resolves an HTTP request pathname against a static UI root directory.
+ * Rejects traversal, malformed encoding, NUL bytes, backslashes, UNC prefixes,
+ * Windows drive letters, and Windows reserved device names across all platforms.
+ */
+export function safeResolve(
+  root: string,
+  pathname: string,
+  pathImpl: SafeResolvePathImpl = DEFAULT_PATH_IMPL,
+): string | undefined {
+  if (
+    pathname.length === 0 ||
+    pathname.includes("\0") ||
+    pathname.includes("\\") ||
+    pathname.trimStart().startsWith("//")
+  ) {
+    return undefined;
+  }
+
   let decoded: string;
   try {
     decoded = decodeURIComponent(pathname);
   } catch {
     return undefined;
   }
-  if (decoded.includes("\0")) return undefined;
-  const trimmed = decoded.replace(/^\/+/, "");
-  const full = resolve(root, trimmed);
-  const rel = relative(root, full);
-  if (rel.startsWith("..") || rel.includes(`${sep}..`) || rel === "..") {
+
+  if (
+    decoded.length === 0 ||
+    decoded.includes("\0") ||
+    decoded.includes("\\") ||
+    decoded.trimStart().startsWith("//")
+  ) {
     return undefined;
   }
-  return full;
+
+  const withoutLeadingSlash = decoded.startsWith("/") ? decoded.slice(1) : decoded;
+  const trimmed = withoutLeadingSlash.replace(/\/+$/, "");
+  if (trimmed.length === 0) return undefined;
+
+  const segments = trimmed.split("/");
+  for (const segment of segments) {
+    if (segment.length === 0) return undefined;
+    const trimmedSegment = segment.trim();
+    if (
+      trimmedSegment === "." ||
+      trimmedSegment === ".." ||
+      WINDOWS_DRIVE_PREFIX.test(segment) ||
+      isWindowsReservedDeviceName(segment)
+    ) {
+      return undefined;
+    }
+  }
+
+  const resolvedRoot = pathImpl.resolve(root);
+  if (resolvedRoot.length === 0) return undefined;
+  const pathSep = pathImpl.sep;
+  const isWin32 = pathSep === "\\";
+  const resolvedTarget = pathImpl.resolve(resolvedRoot, segments.join(pathSep));
+  if (resolvedTarget.includes("\0")) return undefined;
+
+  const rel = pathImpl.relative(resolvedRoot, resolvedTarget);
+  if (
+    rel === "" ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${pathSep}`) ||
+    (isWin32 && rel.startsWith("../")) ||
+    pathImpl.isAbsolute(rel)
+  ) {
+    return undefined;
+  }
+
+  const normalizeForCompare = (value: string): string =>
+    isWin32 ? value.replaceAll("/", "\\").toLowerCase() : value;
+  const normalizedRoot = normalizeForCompare(resolvedRoot);
+  const normalizedTarget = normalizeForCompare(resolvedTarget);
+  const rootPrefix = normalizedRoot.endsWith(pathSep)
+    ? normalizedRoot
+    : `${normalizedRoot}${pathSep}`;
+  if (!normalizedTarget.startsWith(rootPrefix) || normalizedTarget.length <= rootPrefix.length) {
+    return undefined;
+  }
+
+  return resolvedTarget;
 }
 
 function isRegularFile(path: string): boolean {
