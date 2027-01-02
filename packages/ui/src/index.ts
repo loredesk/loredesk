@@ -48,7 +48,12 @@ export {
   resolveExportFilename,
   triggerBlobDownload,
 } from "./lib/export-bundle.js";
-export { type FormattedChangeLabel, formatChangeLabel } from "./lib/format.js";
+export {
+  type FormattedChangeLabel,
+  formatChangeLabel,
+  formatConceptTypeLabel,
+  formatKnowledgePreview,
+} from "./lib/format.js";
 export {
   type BuildExploreOptions,
   buildExploreGraph,

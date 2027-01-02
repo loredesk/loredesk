@@ -51,6 +51,83 @@ export function stripMarkdownSnippet(input: string): string {
   return parts.join("").replace(/\s+/g, " ").trim();
 }
 
+const ESCAPED_PIPE_PLACEHOLDER = "\uE001";
+const DOUBLE_PIPE_PLACEHOLDER = "\uE000";
+const INLINE_FENCE_BLOCK_RE =
+  /(^|[ \t…])(`{3,}|~{3,})([A-Za-z0-9_+.#-]*)[ \t]+([^\n]*?)[ \t]+\2(?=$|[ \t…])/g;
+const LEADING_FENCE_RE = /(^|…)[ \t]*(?:`{3,}|~{3,})[A-Za-z0-9_+.#-]*(?:[ \t]+|(?=$|…))/g;
+const MID_FENCE_RE = /[ \t]+(?:`{3,}|~{3,})[A-Za-z0-9_+.#-]*(?=\s|$|…)/g;
+const HEADING_HASH_RE = /(^|\n|…[ \t]*)#{1,6}[ \t]+/g;
+const MULTI_TABLE_SEP_RE = /(?:^|(?<=[\s…|]))\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?(?=$|[\s…|])/g;
+const SINGLE_TABLE_SEP_RE =
+  /(?:^|(?<=[\s…]))(?:\|\s*(?::?-{2,}:?|:-+:?|:?-+:)\s*\|?|\|?\s*(?::?-{2,}:?|:-+:?|:?-+:)\s*\|)(?=$|[\s…])/g;
+const TABLE_SEP_CELL_ONLY_RE = /^(?::?-{2,}:?|:-+:?|:?-+:)$/;
+
+/**
+ * Formats a Knowledge search snippet or concept description into clean plain text,
+ * sanitizing leftover Markdown fences, heading hashes, and flattened GFM table pipes.
+ */
+export function formatKnowledgePreview(input: string): string {
+  if (!input) return "";
+
+  const protectedInput = input
+    .replace(/\\\|/g, ESCAPED_PIPE_PLACEHOLDER)
+    .replace(INLINE_FENCE_BLOCK_RE, "$1$4");
+
+  let text = stripMarkdownSnippet(protectedInput);
+
+  // 1. Preserve `||` operators and any remaining escaped `\|`.
+  text = text.replace(/\\\|/g, ESCAPED_PIPE_PLACEHOLDER).replace(/\|\|/g, DOUBLE_PIPE_PLACEHOLDER);
+
+  // 2. Strip leftover code fences (with attached language name) at start, whitespace, or `…`.
+  text = text.replace(LEADING_FENCE_RE, "$1").replace(MID_FENCE_RE, " ");
+
+  // 3. Strip Markdown heading markers `#`..`######` followed by space at start, line start, or after `…`.
+  text = text.replace(HEADING_HASH_RE, "$1");
+
+  // 4. Strip flattened table separator runs.
+  text = text.replace(MULTI_TABLE_SEP_RE, " ").replace(SINGLE_TABLE_SEP_RE, " ");
+
+  // 5–7. Convert tabular pipe text into ` · ` separated cells while preserving `…` edges and single `a|b`.
+  text = text.replace(/\s+/g, " ").trim();
+  if (text === "" || text === "…") return "";
+
+  const hasLeadingEllipsis = text.startsWith("…");
+  const hasTrailingEllipsis = text.endsWith("…");
+  const core = text.slice(hasLeadingEllipsis ? 1 : 0, hasTrailingEllipsis ? -1 : undefined).trim();
+
+  if (core === "") return "";
+
+  const pipeCount = (core.match(/\|/g) ?? []).length;
+  const isTabular =
+    core.startsWith("|") || core.endsWith("|") || /\s\|\s/.test(core) || pipeCount >= 2;
+
+  let result: string;
+  if (isTabular) {
+    const cells = core
+      .split("|")
+      .map((cell) => cell.trim())
+      .filter((cell) => cell.length > 0 && !TABLE_SEP_CELL_ONLY_RE.test(cell));
+    if (cells.length === 0) return "";
+    const joined = cells.join(" · ");
+    result = `${hasLeadingEllipsis ? "…" : ""}${joined}${hasTrailingEllipsis ? "…" : ""}`;
+  } else {
+    result = text;
+  }
+
+  result = result
+    .replaceAll(DOUBLE_PIPE_PLACEHOLDER, "||")
+    .replaceAll(ESCAPED_PIPE_PLACEHOLDER, "|")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return result === "…" ? "" : result;
+}
+
+export function formatConceptTypeLabel(type: string): string {
+  return type.trim().toLowerCase() || "concept";
+}
+
 export function formatTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;

@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "./lib/api.js";
 import { resetHostChromeCache } from "./lib/host-chrome.js";
 import { resetBasePathCache } from "./lib/router.js";
-import type { OrientOutput } from "./lib/types.js";
+import type { Concept, OrientOutput } from "./lib/types.js";
+import { ConceptPage } from "./pages/ConceptPage.js";
 import { HomePage } from "./pages/HomePage.js";
 
 // Minimal zero-dependency DOM shim for mounting HomePage in Node.
@@ -539,6 +540,19 @@ describe("HomePage home-grid layout", () => {
     expect(onboardingSlotBlock).toContain("width: 100%;");
     expect(onboardingSlotBlock).toContain("margin-bottom: 18px;");
 
+    const targetedGridBlock = [
+      ...css.matchAll(/\.knowledge-page\s+\.home-grid:not\(\.home-grid-empty\)\s*\{([^}]*)\}/g),
+    ]
+      .map((m) => m[1] ?? "")
+      .join("\n");
+    expect(targetedGridBlock).toContain("align-items: start;");
+    const targetedSectionsBlock =
+      css.match(
+        /\.knowledge-page\s+\.home-grid:not\(\.home-grid-empty\)\s*>\s*\.home-knowledge-main\s*>\s*\.home-sections-card\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(targetedSectionsBlock).toContain("flex: 0 0 auto;");
+    expect(targetedSectionsBlock).toContain("height: auto;");
+
     const mobileBlocks = extractMediaBlocks(css, "@media (max-width: 860px)");
     expect(mobileBlocks.length).toBeGreaterThan(0);
 
@@ -680,5 +694,303 @@ describe("HomePage home-grid layout", () => {
     await flush();
     expect(root.findByTestId("knowledge-section-filter")?.value).toBe("");
     expect(root.findByTestId("home-sections-card")?.hasClass("is-collapsed")).toBe(false);
+  });
+
+  it("places Browse all concepts in knowledge-filter-meta, formats type badges/select collisions, result counts, and safe previews", async () => {
+    const env = setupEnv();
+    let mode: "empty" | "one" | "many" | "paginated" = "one";
+    const listConcepts = vi.fn(async () => {
+      if (mode === "empty") {
+        return { concepts: [], total: 0, limit: 25, offset: 0, next_offset: null };
+      }
+      if (mode === "one") {
+        return {
+          concepts: [
+            {
+              id: "tasks/t-abc123",
+              type: "Task",
+              title: "Review policy",
+              description: "Fallback description text",
+              tags: [],
+              status: "published" as const,
+              version: 1,
+              updated_at: "2026-12-01T10:00:00.000Z",
+            },
+          ],
+          total: 1,
+          limit: 25,
+          offset: 0,
+          next_offset: null,
+        };
+      }
+      if (mode === "many") {
+        return {
+          concepts: Array.from({ length: 5 }, (_, i) => ({
+            id: `company/doc-${i}`,
+            type: "ADR",
+            title: `Doc ${i}`,
+            description: "Use `<script>alert(1)</script>` safely",
+            tags: [],
+            status: "published" as const,
+            version: 1,
+            updated_at: "2026-12-01T10:00:00.000Z",
+          })),
+          total: 5,
+          limit: 25,
+          offset: 0,
+          next_offset: null,
+        };
+      }
+      return {
+        concepts: Array.from({ length: 25 }, (_, i) => ({
+          id: `company/page-${i}`,
+          type: "Policy",
+          title: `Page ${i}`,
+          tags: [],
+          status: "published" as const,
+          version: 1,
+          updated_at: "2026-12-01T10:00:00.000Z",
+        })),
+        total: 30,
+        limit: 25,
+        offset: 0,
+        next_offset: 25,
+      };
+    });
+    const search = vi.fn(async () => ({
+      hits: [
+        {
+          id: "company/table-doc",
+          type: "Task",
+          title: "Table Doc",
+          description: "Clean fallback description",
+          snippet: "|---|---|",
+          score: 1,
+          status: "published" as const,
+          version: 1,
+          updated_at: "2026-12-01T10:00:00.000Z",
+        },
+        {
+          id: "company/script-doc",
+          type: "ADR",
+          title: "Script Doc",
+          snippet: "Avoid `<script>alert(1)</script>` tags",
+          score: 0.9,
+          status: "published" as const,
+          version: 1,
+          updated_at: "2026-12-01T10:00:00.000Z",
+        },
+      ],
+      total: 2,
+      limit: 25,
+      offset: 0,
+      next_offset: null,
+    }));
+
+    const orient = makeOrient({
+      sections: [{ path: "company", concepts: 5 }],
+      concept_types: ["ADR", "Task", "task"],
+    });
+    const api = {
+      actor: orient.actor,
+      orient: vi.fn(async () => orient),
+      subscribeEvents: vi.fn(() => () => {}),
+      listConcepts,
+      search,
+    } as unknown as ApiClient;
+
+    const root = env.mount(
+      h(HomePage, { api, deskName: "Demo", initialQuery: "", initialFolder: "" }),
+    );
+    await waitFor(
+      () =>
+        Boolean(root.findByTestId("knowledge-filter-meta")) &&
+        root.textContent.includes("company/"),
+    );
+
+    // Browse all concepts lives in knowledge-filter-meta, NOT inside #knowledge-filter-panel
+    const filterPanel = root.findByTestId("knowledge-filter-panel");
+    const filterMeta = root.findByTestId("knowledge-filter-meta");
+    expect(filterPanel?.findByTestId("knowledge-browse-all")).toBeUndefined();
+    expect(filterMeta?.findByTestId("knowledge-browse-all")).toBeDefined();
+    expect(filterMeta?.textContent).toContain("Browse or filter by section, type, or status");
+
+    // Type select disambiguates colliding Task / task while formatting non-colliding ADR -> adr
+    const typeSelect = root.findByTestId("knowledge-type-filter");
+    const optionPairs = (typeSelect?.findAll((el) => el.localName === "option") ?? []).map(
+      (opt) => [opt.getAttribute("value") ?? opt.value, opt.textContent],
+    );
+    expect(optionPairs).toEqual([
+      ["", "All types"],
+      ["ADR", "adr"],
+      ["Task", "task (Task)"],
+      ["task", "task (task)"],
+    ]);
+
+    // Selecting "Task" sends original "Task" value to API, badge renders lowercase "task", count says "1 matching result"
+    if (typeSelect) {
+      typeSelect.value = "Task";
+      typeSelect.dispatchEvent({
+        type: "change",
+        target: typeSelect,
+        currentTarget: typeSelect,
+        defaultPrevented: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await waitFor(
+      () => root.findByTestId("knowledge-filter-count")?.textContent === "1 matching result",
+    );
+    expect(listConcepts).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "Task" }),
+      expect.anything(),
+    );
+    expect(root.findByClass("badge-policy")?.textContent).toBe("task");
+
+    // 5 results -> "5 matching results" and `<script>` rendered as text, not a <script> element
+    mode = "many";
+    if (typeSelect) {
+      typeSelect.value = "ADR";
+      typeSelect.dispatchEvent({
+        type: "change",
+        target: typeSelect,
+        currentTarget: typeSelect,
+        defaultPrevented: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await waitFor(
+      () => root.findByTestId("knowledge-filter-count")?.textContent === "5 matching results",
+    );
+    expect(root.findAll((el) => el.localName === "script")).toHaveLength(0);
+    expect(root.textContent).toContain("Use <script>alert(1)</script> safely");
+
+    // Paginated -> "Showing 25 of 30 matching results"
+    mode = "paginated";
+    if (typeSelect) {
+      typeSelect.value = "task";
+      typeSelect.dispatchEvent({
+        type: "change",
+        target: typeSelect,
+        currentTarget: typeSelect,
+        defaultPrevented: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await waitFor(
+      () =>
+        root.findByTestId("knowledge-filter-count")?.textContent ===
+        "Showing 25 of 30 matching results",
+    );
+
+    // 0 results -> empty state wording "No results match your search or filters."
+    mode = "empty";
+    if (typeSelect) {
+      typeSelect.value = "ADR";
+      typeSelect.dispatchEvent({
+        type: "change",
+        target: typeSelect,
+        currentTarget: typeSelect,
+        defaultPrevented: false,
+        preventDefault() {},
+        stopPropagation() {},
+      });
+    }
+    await waitFor(() => Boolean(root.findByTestId("knowledge-empty-state")));
+    expect(root.findByTestId("knowledge-empty-state")?.textContent).toContain(
+      "No results match your search or filters.",
+    );
+
+    // Search query: empty-after-sanitization snippet falls back to description; `<script>` renders as text
+    const searchRoot = env.mount(
+      h(HomePage, { api, deskName: "Demo", initialQuery: "table", initialFolder: "" }),
+    );
+    await waitFor(
+      () => searchRoot.findAll((el) => el.hasClass("knowledge-result-snippet")).length === 2,
+    );
+    const snippets = searchRoot.findAll((el) => el.hasClass("knowledge-result-snippet"));
+    expect(snippets.map((el) => el.textContent)).toEqual([
+      "Clean fallback description",
+      "Avoid <script>alert(1)</script> tags",
+    ]);
+    expect(searchRoot.findAll((el) => el.localName === "script")).toHaveLength(0);
+  });
+
+  it("ConceptPage hides Mini graph when concept has 0 links and shows it for inbound, outbound, or graph edges", async () => {
+    const env = setupEnv();
+    const baseConcept: Concept = {
+      id: "company/orphan",
+      type: "Task",
+      title: "Orphan Concept",
+      tags: [],
+      status: "published",
+      body: "Body text",
+      extra: {},
+      version: 1,
+      updated_at: "2026-12-01T10:00:00.000Z",
+      links: [],
+      backlinks: [],
+    };
+
+    const mountConcept = async (
+      concept: Concept,
+      graphEdges: { source: string; target: string }[] = [],
+      graphReturnsNull = false,
+    ) => {
+      const api = {
+        actor: "human:alice",
+        readConcept: vi.fn(async () => concept),
+        graph: vi.fn(async () =>
+          graphReturnsNull
+            ? Promise.reject(new Error("graph unavailable"))
+            : {
+                nodes: [{ id: concept.id, type: concept.type, title: concept.title }],
+                edges: graphEdges,
+                truncated: false,
+              },
+        ),
+        history: vi.fn(async () => ({ id: concept.id, revisions: [] })),
+      } as unknown as ApiClient;
+      const root = env.mount(h(ConceptPage, { api, conceptId: concept.id }));
+      await waitFor(() => root.textContent.includes(concept.title ?? concept.id));
+      return root;
+    };
+
+    // 0 links (and self-loop edge ignored): no Mini graph button, Linked from 0 + Graph → remain
+    const orphanRoot = await mountConcept(baseConcept, [
+      { source: "company/orphan", target: "company/orphan" },
+    ]);
+    expect(orphanRoot.textContent).toContain("Linked from 0");
+    expect(orphanRoot.textContent).toContain("No concepts link here yet.");
+    expect(orphanRoot.textContent).toContain("Graph →");
+    expect(orphanRoot.findByClass("concept-mini-graph-toggle")).toBeUndefined();
+    // Lowercase type & status badges in header strip, raw OKF type preserved in Properties panel
+    const metaStrip = orphanRoot.findByClass("concept-meta-strip");
+    expect(metaStrip?.findByClass("badge-policy")?.textContent).toBe("task");
+    expect(metaStrip?.findByClass("badge-published")?.textContent).toBe("published");
+    expect(orphanRoot.findByClass("prop-list")?.textContent).toContain("Task");
+
+    // Inbound-only backlink: Mini graph button shown with aria-expanded="false"
+    const inboundRoot = await mountConcept({ ...baseConcept, backlinks: ["company/other"] });
+    const inboundBtn = inboundRoot.findByClass("concept-mini-graph-toggle");
+    expect(inboundBtn).toBeDefined();
+    expect(inboundBtn?.getAttribute("aria-expanded")).toBe("false");
+
+    // Outbound-only link (even when api.graph() fails/returns null): Mini graph button shown
+    const outboundRoot = await mountConcept(
+      { ...baseConcept, links: ["company/target"] },
+      [],
+      true,
+    );
+    expect(outboundRoot.findByClass("concept-mini-graph-toggle")).toBeDefined();
+
+    // Graph edge only: Mini graph button shown
+    const edgeRoot = await mountConcept(baseConcept, [
+      { source: "company/other", target: "company/orphan" },
+    ]);
+    expect(edgeRoot.findByClass("concept-mini-graph-toggle")).toBeDefined();
   });
 });

@@ -546,7 +546,7 @@ describe("App sidebar and HomePage under external host chrome", () => {
     expect(badge).toBeDefined();
     expect(badge?.textContent).toBe("v0.7.4");
 
-    // Sidebar footer populated with actor row, theme button, and sign out button
+    // Sidebar footer populated with actor row and sign out button, but no duplicate theme toggle
     const footer = root.findByClass("sidebar-footer");
     expect(footer).toBeDefined();
     expect(footer?.findByClass("sidebar-actor-row")).toBeDefined();
@@ -557,7 +557,15 @@ describe("App sidebar and HomePage under external host chrome", () => {
           el.getAttribute("aria-label") === "Dark theme" ||
           el.getAttribute("aria-label") === "Light theme",
       ),
-    ).toBeDefined();
+    ).toBeUndefined();
+
+    // Exactly one page-level theme toggle exists ("Switch to dark theme" or "Switch to light theme")
+    const themeToggles = root.findAll(
+      (el) =>
+        el.getAttribute("aria-label") === "Switch to dark theme" ||
+        el.getAttribute("aria-label") === "Switch to light theme",
+    );
+    expect(themeToggles).toHaveLength(1);
 
     // HomePage shows "Acting as ..." and local onboarding checklist, no host onboarding slot
     expect(root.textContent).toContain("Acting as");

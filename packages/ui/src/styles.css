@@ -192,6 +192,7 @@
   --radius-xs: var(--r-xs);
   --shadow: none;
   --shadow-popover: none;
+  --focus-ring: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 [data-theme="dark"] {
@@ -305,6 +306,7 @@
   /* Flat design invariants */
   --shadow: none;
   --shadow-popover: none;
+  --focus-ring: color-mix(in srgb, var(--accent) 40%, transparent);
 
   color-scheme: dark;
 }
@@ -1876,10 +1878,6 @@ form .btn:not(.btn-sm) {
   border-radius: var(--r-md);
   background: var(--bg-surface);
   transition: border-color var(--motion-fast);
-}
-
-.tasks-search:focus-within {
-  border-color: var(--accent);
 }
 
 .tasks-search-icon {
@@ -13694,10 +13692,13 @@ body {
   text-overflow: ellipsis;
 }
 .vault-model-field .vault-drawer-select:focus-visible,
-.vault-model-field .vault-drawer-input:focus-visible,
-.vault-model-fetch:focus-visible {
+.vault-model-field .vault-drawer-input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+.vault-model-fetch:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
 }
 .vault-model-status {
   margin: 0;
@@ -13963,13 +13964,6 @@ body {
     max-width: 100%;
   }
 
-  .knowledge-filter-bar .tasks-filter-panel.is-open .knowledge-browse-all {
-    grid-column: 1 / -1;
-    min-height: 44px;
-    height: 44px;
-    justify-content: center;
-  }
-
   .knowledge-sections-toggle,
   .knowledge-sections-more,
   .knowledge-results-close,
@@ -13991,5 +13985,339 @@ body {
   .knowledge-sections-grid {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   13. UI polish pass
+   -------------------------------------------------------------------------- */
+
+/* 13.1 Unified focus rings for Knowledge / Tasks search & form inputs */
+.tasks-search:has(> .tasks-search-input:focus) {
+  border-color: var(--accent);
+  border-radius: var(--r-md);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+.tasks-search > input.tasks-search-input:focus,
+.tasks-search > input.tasks-search-input:focus-visible {
+  border: none;
+  border-radius: inherit;
+  outline: none;
+}
+
+:is(input, textarea, select):is(
+  .input,
+  .textarea,
+  .select,
+  .filter-input,
+  .filter-select,
+  .agents-input,
+  .explore-search-input,
+  .graph-tree-filter,
+  .tasks-filter-select,
+  .vault-drawer-input,
+  .vault-drawer-select
+):focus,
+.sidebar-search input:focus,
+.vault-model-field .vault-drawer-select:focus-visible,
+.vault-model-field .vault-drawer-input:focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 0;
+}
+
+@media (forced-colors: active) {
+  .tasks-search:has(> .tasks-search-input:focus),
+  .input:focus,
+  .textarea:focus,
+  .select:focus {
+    outline: 2px solid Highlight;
+    outline-offset: 0;
+  }
+}
+
+/* 13.2 Single "/" shortcut hint when page has local search */
+.shell:has(main #knowledge-search-input, main #tasks-search-input)
+  .sidebar-search
+  .sidebar-search-kbd {
+  display: none;
+}
+
+@media (max-width: 860px), (pointer: coarse) {
+  .sidebar-search .sidebar-search-kbd {
+    display: none;
+  }
+}
+
+/* 13.3 Knowledge filter bar two-row intentional layout */
+.knowledge-page,
+.knowledge-page .home-knowledge-main {
+  container-type: inline-size;
+  container-name: knowledge-area;
+}
+
+.knowledge-filter-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+}
+
+.knowledge-filter-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.knowledge-filter-meta .tasks-filter-count {
+  margin-left: 0;
+  white-space: normal;
+  min-width: 0;
+}
+
+.knowledge-page .btn.knowledge-filter-action {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.knowledge-filter-meta > .knowledge-filter-action {
+  margin-left: auto;
+}
+
+.knowledge-page .btn.knowledge-filter-action:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+@media (min-width: 861px) {
+  .knowledge-filter-bar {
+    display: grid;
+    grid-template-columns:
+      minmax(180px, 1fr) minmax(128px, 180px) minmax(104px, 120px)
+      minmax(116px, 128px) minmax(136px, 150px);
+    gap: 8px;
+    align-items: center;
+  }
+
+  .knowledge-filter-bar > .tasks-search {
+    width: 100%;
+    min-width: 0;
+    height: 32px;
+  }
+
+  .knowledge-filter-bar .tasks-filter-panel {
+    display: contents;
+  }
+
+  .knowledge-filter-bar .tasks-filter-panel .tasks-filter-select {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: 32px;
+    padding: 0 6px;
+    text-overflow: ellipsis;
+  }
+
+  .knowledge-filter-bar > .knowledge-filter-meta {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 861px) {
+  @container knowledge-area (max-width: 759px) {
+    .knowledge-filter-bar {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .knowledge-filter-bar > .tasks-search {
+      grid-column: 1 / -1;
+    }
+  }
+
+  @container knowledge-area (max-width: 539px) {
+    .knowledge-filter-bar {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+}
+
+@media (max-width: 860px) {
+  .knowledge-filter-bar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .knowledge-filter-bar > .tasks-search {
+    grid-column: 1 / -1;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .knowledge-filter-bar > .tasks-filter-toggle {
+    grid-column: 1;
+    grid-row: 2;
+    justify-content: center;
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .knowledge-filter-bar > .knowledge-filter-meta {
+    grid-column: 2;
+    grid-row: 2;
+    justify-content: flex-end;
+  }
+
+  .knowledge-filter-bar > .knowledge-filter-meta:has([data-testid="knowledge-filter-count"]) {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+
+  .knowledge-filter-hint {
+    display: none;
+  }
+
+  .knowledge-filter-bar > .tasks-filter-panel:not(.is-open) {
+    display: none;
+  }
+
+  .knowledge-filter-bar > .tasks-filter-panel.is-open {
+    grid-column: 1 / -1;
+    grid-row: 4;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .knowledge-filter-bar > .tasks-filter-panel.is-open .knowledge-section-select {
+    grid-column: 1 / -1;
+    max-width: 100%;
+  }
+
+  .knowledge-filter-bar .tasks-filter-select,
+  .knowledge-filter-bar > .tasks-search .tasks-search-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .knowledge-page .btn.knowledge-filter-action,
+  .knowledge-filter-bar .tasks-search-clear {
+    height: 44px;
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* 13.4 Sections card without empty vertical stretch */
+.knowledge-page .home-grid:not(.home-grid-empty) {
+  align-items: start;
+}
+
+.knowledge-page .home-grid:not(.home-grid-empty) > .stack {
+  align-self: start;
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.knowledge-page .home-grid:not(.home-grid-empty) > .home-knowledge-main > .home-sections-card {
+  flex: 0 0 auto;
+  height: auto;
+  align-self: stretch;
+}
+
+/* 13.5 Vault Provider / Model alignment */
+.vault-form-grid-models > :is(.vault-field, .vault-field-group) > label:first-child,
+.vault-form-grid-models > .vault-model-field > .vault-model-label-row {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-height: 28px;
+  margin: 0;
+  line-height: 20px;
+}
+
+@media (min-width: 861px) {
+  .vault-form-grid-models .vault-model-label-row > .vault-model-fetch {
+    box-sizing: border-box;
+    height: 28px;
+    min-height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  .vault-form-grid-models > .vault-field > .vault-drawer-select,
+  .vault-form-grid-models > .vault-model-field > .vault-drawer-select {
+    box-sizing: border-box;
+    height: 34px;
+    min-height: 34px;
+    margin: 0;
+  }
+}
+
+@media (max-width: 860px) {
+  .vault-form-grid-models > :is(.vault-field, .vault-field-group) > label:first-child,
+  .vault-form-grid-models > .vault-model-field > .vault-model-label-row {
+    min-height: 44px;
+  }
+
+  .vault-form-grid-models .vault-model-label-row > .vault-model-fetch.vault-model-fetch {
+    box-sizing: border-box;
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+  }
+
+  .vault-form-grid-models .vault-field > :is(.vault-drawer-select, .vault-drawer-input),
+  .vault-form-grid-models .vault-field-group > :is(.vault-drawer-select, .vault-drawer-input) {
+    min-height: 44px;
+    height: 44px;
+    font-size: 16px;
+  }
+}
+
+/* 13.6 Concept mini graph mobile touch target & single theme toggle styling */
+.topbar-theme-btn.topbar-theme-icon-btn,
+.agents-icon-btn.agents-theme-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: var(--r-md);
+}
+
+.topbar-theme-btn.topbar-theme-icon-btn:hover,
+.agents-icon-btn.agents-theme-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+@media (max-width: 860px) {
+  .concept-mini-graph-toggle {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .topbar-theme-btn.topbar-theme-icon-btn,
+  .agents-icon-btn.agents-theme-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 }

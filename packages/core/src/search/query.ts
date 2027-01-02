@@ -3,6 +3,107 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { foldDiacritics } from "./fold.js";
 
 const FRONTMATTER_RE = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(?:`{3,}|~{3,})[ \t]*$/;
+const TABLE_SEP_CELL_RE = /^:?-+:?$/;
+
+function hasUnescapedPipe(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === "\\" && line[i + 1] === "|") {
+      i++;
+      continue;
+    }
+    if (line[i] === "|") return true;
+  }
+  return false;
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  const cells = stripped.split("|");
+  return cells.length > 0 && cells.every((cell) => TABLE_SEP_CELL_RE.test(cell.trim()));
+}
+
+function formatTableRow(line: string): string {
+  const cells: string[] = [];
+  let current = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === "\\" && line[i + 1] === "|") {
+      current += "|";
+      i++;
+    } else if (ch === "|") {
+      cells.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current);
+  return cells
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0)
+    .join(" · ");
+}
+
+function preprocessGfmTables(input: string): string {
+  const lines = input.split(/\r?\n/);
+  const out: string[] = [];
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+
+    if (fenceChar !== null) {
+      out.push(line);
+      const trimmed = line.trim();
+      if (
+        trimmed.length >= fenceLen &&
+        [...trimmed].every((ch) => ch === fenceChar) &&
+        FENCE_CLOSE_RE.test(line)
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "";
+      const rest = fenceMatch[2] ?? "";
+      const ch = marker[0] as "`" | "~";
+      if (ch === "~" || !rest.includes("`")) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+        out.push(line);
+        continue;
+      }
+    }
+
+    const nextLine = lines[i + 1];
+    if (nextLine !== undefined && hasUnescapedPipe(line) && isTableSeparatorLine(nextLine)) {
+      const formattedHeader = formatTableRow(line);
+      if (formattedHeader !== "") out.push(formattedHeader);
+      i += 1;
+      while (i + 1 < lines.length) {
+        const bodyLine = lines[i + 1] ?? "";
+        if (bodyLine.trim() === "" || !hasUnescapedPipe(bodyLine)) break;
+        i += 1;
+        const formattedRow = formatTableRow(bodyLine);
+        if (formattedRow !== "") out.push(formattedRow);
+      }
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  return out.join("\n");
+}
 
 function collectPlainText(node: Root | RootContent | Content, out: string[]): void {
   switch (node.type) {
@@ -46,7 +147,8 @@ function collectPlainText(node: Root | RootContent | Content, out: string[]): vo
 /** Strips YAML frontmatter and Markdown syntax into single-spaced plain text for search snippets. */
 export function stripMarkdownToPlainText(input: string): string {
   const withoutFrontmatter = input.replace(FRONTMATTER_RE, "");
-  const tree = fromMarkdown(withoutFrontmatter);
+  const withoutTables = preprocessGfmTables(withoutFrontmatter);
+  const tree = fromMarkdown(withoutTables);
   const parts: string[] = [];
   collectPlainText(tree, parts);
   return parts.join("").replace(/\s+/g, " ").trim();

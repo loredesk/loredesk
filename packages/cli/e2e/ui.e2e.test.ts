@@ -3162,7 +3162,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     await searchInput.press("Enter");
     await expect
       .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
-      .toBe("Showing 25 of 30 matching concepts");
+      .toBe("Showing 25 of 30 matching results");
 
     const countAfterFirstEnter = searchRequestCount;
     await searchInput.press("Enter");
@@ -3192,7 +3192,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     await page.getByTestId("knowledge-load-more").click();
     await expect
       .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
-      .toBe("30 matching concepts");
+      .toBe("30 matching results");
     expect(await page.locator('[data-testid="home-search-results"] .list-item').count()).toBe(30);
 
     // Two-step Escape: 1st clears query & keeps focus; 2nd blurs
@@ -3219,7 +3219,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     await page.getByTestId("knowledge-status-filter").selectOption("archived");
     await expect
       .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
-      .toBe("1 matching concept");
+      .toBe("1 matching result");
     // Archived-only section "legacy-archive" is now selectable in Section select
     await page.getByTestId("knowledge-section-filter").selectOption("legacy-archive");
     await expect
@@ -3462,6 +3462,119 @@ describeUi("loredesk Web UI browser e2e", () => {
           expect(audit.gridColsCount).toBe(2);
           expect(audit.rightColWidth).toBeGreaterThanOrEqual(298);
           expect(audit.rightColWidth).toBeLessThanOrEqual(385);
+
+          // Single-row Knowledge filter bar & aligned column tops & non-stretched Sections card
+          const polish1440 = await vpPage.evaluate(() => {
+            const g = globalThis as unknown as {
+              getComputedStyle: (el: unknown) => {
+                paddingBottom: string;
+                borderBottomWidth: string;
+              };
+              document: {
+                querySelector: (sel: string) => {
+                  getBoundingClientRect: () => {
+                    top: number;
+                    bottom: number;
+                    height: number;
+                  };
+                  lastElementChild?: {
+                    getBoundingClientRect: () => { bottom: number };
+                  } | null;
+                } | null;
+              };
+            };
+            const selectors = [
+              ".knowledge-filter-bar > .tasks-search",
+              "#knowledge-section-filter",
+              "#knowledge-type-filter",
+              "#knowledge-status-filter",
+              "#knowledge-sort-select",
+            ];
+            const tops = selectors.map((sel) => {
+              const el = g.document.querySelector(sel);
+              return el ? el.getBoundingClientRect().top : Number.NaN;
+            });
+            const leftCol = g.document.querySelector(".home-grid > .home-knowledge-main");
+            const rightCol = g.document.querySelector(".home-grid > .stack:last-child");
+            const sectionsCard = g.document.querySelector('[data-testid="home-sections-card"]');
+            const sectionsBottomGap = (() => {
+              if (!sectionsCard?.lastElementChild) return Number.NaN;
+              const cs = g.getComputedStyle(sectionsCard);
+              const expected =
+                Number.parseFloat(cs.paddingBottom) + Number.parseFloat(cs.borderBottomWidth);
+              const actual =
+                sectionsCard.getBoundingClientRect().bottom -
+                sectionsCard.lastElementChild.getBoundingClientRect().bottom;
+              return Math.abs(actual - expected);
+            })();
+            return {
+              maxTopDelta: Math.max(...tops) - Math.min(...tops),
+              colTopDelta:
+                leftCol && rightCol
+                  ? Math.abs(
+                      leftCol.getBoundingClientRect().top - rightCol.getBoundingClientRect().top,
+                    )
+                  : Number.NaN,
+              sectionsBottomGap,
+            };
+          });
+          expect(
+            polish1440.maxTopDelta,
+            `filter bar 1-row top delta at 1440px (${theme})`,
+          ).toBeLessThanOrEqual(1.5);
+          expect(
+            polish1440.colTopDelta,
+            `left/right column top delta at 1440px (${theme})`,
+          ).toBeLessThanOrEqual(1.5);
+          expect(
+            polish1440.sectionsBottomGap,
+            `Sections card tight bottom fit at 1440px (${theme})`,
+          ).toBeLessThanOrEqual(2);
+
+          // Same 1-row alignment when a long section is selected and when querying multi-result view
+          await vpPage.getByTestId("knowledge-section-filter").selectOption(longNestedSection);
+          await vpPage.getByTestId("home-concepts-results").waitFor({ state: "visible" });
+          const longSectionDelta = await vpPage.evaluate(() => {
+            const g = globalThis as unknown as {
+              document: {
+                querySelector: (sel: string) => {
+                  getBoundingClientRect: () => { top: number };
+                } | null;
+              };
+            };
+            const tops = [
+              ".knowledge-filter-bar > .tasks-search",
+              "#knowledge-section-filter",
+              "#knowledge-type-filter",
+              "#knowledge-status-filter",
+              "#knowledge-sort-select",
+            ].map((s) => g.document.querySelector(s)?.getBoundingClientRect().top ?? Number.NaN);
+            return Math.max(...tops) - Math.min(...tops);
+          });
+          expect(longSectionDelta).toBeLessThanOrEqual(1.5);
+
+          await vpPage.getByTestId("knowledge-filter-clear").click();
+          await vpPage.getByTestId("knowledge-search-input").fill("telemetry");
+          await vpPage.getByTestId("knowledge-search-input").press("Enter");
+          await vpPage.getByTestId("home-search-results").waitFor({ state: "visible" });
+          const queryRowDelta = await vpPage.evaluate(() => {
+            const g = globalThis as unknown as {
+              document: {
+                querySelector: (sel: string) => {
+                  getBoundingClientRect: () => { top: number };
+                } | null;
+              };
+            };
+            const tops = [
+              ".knowledge-filter-bar > .tasks-search",
+              "#knowledge-section-filter",
+              "#knowledge-type-filter",
+              "#knowledge-status-filter",
+              "#knowledge-sort-select",
+            ].map((s) => g.document.querySelector(s)?.getBoundingClientRect().top ?? Number.NaN);
+            return Math.max(...tops) - Math.min(...tops);
+          });
+          expect(queryRowDelta).toBeLessThanOrEqual(1.5);
         } else {
           expect(audit.gridColsCount).toBe(1);
         }
@@ -3487,20 +3600,285 @@ describeUi("loredesk Web UI browser e2e", () => {
             };
             const toggleEl = g.document.querySelector('[data-testid="knowledge-filter-toggle"]');
             const secSel = g.document.querySelector("#knowledge-section-filter");
+            const browseBtn = g.document.querySelector('[data-testid="knowledge-browse-all"]');
             return {
               overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
               toggleH: toggleEl?.getBoundingClientRect().height ?? 0,
               selectH: secSel?.getBoundingClientRect().height ?? 0,
               selectFont: secSel ? Number.parseFloat(g.getComputedStyle(secSel).fontSize) : 0,
+              browseH: browseBtn?.getBoundingClientRect().height ?? 0,
             };
           });
           expect(mobileControls.overflowX).toBeLessThanOrEqual(0);
           expect(mobileControls.toggleH).toBeGreaterThanOrEqual(44);
           expect(mobileControls.selectH).toBeGreaterThanOrEqual(44);
           expect(mobileControls.selectFont).toBeGreaterThanOrEqual(16);
+          expect(mobileControls.browseH).toBeGreaterThanOrEqual(44);
+
+          // Selecting a filter then Clear filters on mobile resets URL & returns focus to search
+          await vpPage.getByTestId("knowledge-status-filter").selectOption("published");
+          await vpPage.getByTestId("knowledge-filter-clear").waitFor({ state: "visible" });
+          await vpPage.getByTestId("knowledge-filter-clear").click();
+          await expect
+            .poll(() => new URL(vpPage.url()).searchParams.get("status"), { timeout: 5_000 })
+            .toBeNull();
+          const focusedMobileClear = await vpPage.evaluate(() => {
+            const g = globalThis as unknown as {
+              document: { activeElement?: { id?: string } | null };
+            };
+            return g.document.activeElement?.id ?? "";
+          });
+          expect(focusedMobileClear).toBe("knowledge-search-input");
         }
         await vpCtx.close();
       }
+    }
+
+    // 7. Polish pass checks: focus ring, single `/` hint, Vault alignment & drawers, Concept Mini graph, single theme toggle
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("knowledge-search-input").waitFor({ state: "visible" });
+
+    // Single `/` hint on `/` (sidebar hint hidden)
+    const homeVisibleKbds = await page.locator(".kbd-hint:visible").count();
+    expect(homeVisibleKbds).toBe(1);
+    expect(await page.locator(".sidebar-search-kbd").isVisible()).toBe(false);
+
+    // Focus via `/` on Knowledge: inner input has outline-style: none, wrapper has 8px radius, solid outline, no box-shadow
+    await page.keyboard.press("/");
+    const homeFocusStyles = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        getComputedStyle: (el: unknown) => {
+          outlineStyle: string;
+          borderRadius: string;
+          boxShadow: string;
+        };
+        document: { querySelector: (sel: string) => unknown };
+      };
+      const wrapper = g.document.querySelector(".knowledge-filter-bar > .tasks-search");
+      const input = g.document.querySelector("#knowledge-search-input");
+      const ws = wrapper ? g.getComputedStyle(wrapper) : null;
+      const is = input ? g.getComputedStyle(input) : null;
+      return {
+        inputOutline: is?.outlineStyle ?? "",
+        wrapperRadius: ws?.borderRadius ?? "",
+        wrapperOutline: ws?.outlineStyle ?? "",
+        wrapperShadow: ws?.boxShadow ?? "",
+      };
+    });
+    expect(homeFocusStyles.inputOutline).toBe("none");
+    expect(homeFocusStyles.wrapperRadius).toBe("8px");
+    expect(homeFocusStyles.wrapperOutline).toBe("solid");
+    expect(homeFocusStyles.wrapperShadow).toBe("none");
+
+    // Same focus ring & single `/` hint on `/tasks`
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("tasks-search-input").waitFor({ state: "visible", timeout: 15_000 });
+    expect(await page.locator(".kbd-hint:visible").count()).toBe(1);
+    expect(await page.locator(".sidebar-search-kbd").isVisible()).toBe(false);
+    await page.keyboard.press("/");
+    const tasksFocusStyles = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        getComputedStyle: (el: unknown) => {
+          outlineStyle: string;
+          borderRadius: string;
+          boxShadow: string;
+        };
+        document: { querySelector: (sel: string) => unknown };
+      };
+      const wrapper = g.document.querySelector(".tasks-search");
+      const input = g.document.querySelector("#tasks-search-input");
+      const ws = wrapper ? g.getComputedStyle(wrapper) : null;
+      const is = input ? g.getComputedStyle(input) : null;
+      return {
+        inputOutline: is?.outlineStyle ?? "",
+        wrapperRadius: ws?.borderRadius ?? "",
+        wrapperOutline: ws?.outlineStyle ?? "",
+        wrapperShadow: ws?.boxShadow ?? "",
+      };
+    });
+    expect(tasksFocusStyles.inputOutline).toBe("none");
+    expect(tasksFocusStyles.wrapperRadius).toBe("8px");
+    expect(tasksFocusStyles.wrapperOutline).toBe("solid");
+    expect(tasksFocusStyles.wrapperShadow).toBe("none");
+
+    // On `/projects`, sidebar `/` hint IS visible and clicking sidebar search + Enter navigates to `/?q=...`
+    await page.goto(`${server.url}/projects`, { waitUntil: "domcontentloaded" });
+    await page.locator(".sidebar-search-kbd").waitFor({ state: "visible" });
+    const sidebarSearch = page.getByLabel("Global search");
+    await sidebarSearch.click();
+    await sidebarSearch.fill("handbook");
+    await sidebarSearch.press("Enter");
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("q"), { timeout: 10_000 })
+      .toBe("handbook");
+
+    // Concept page with 0 links hides Mini graph and uses lowercase badges
+    await page.goto(`${server.url}/concepts/root-handbook`, { waitUntil: "domcontentloaded" });
+    await page.locator(".concept-title").waitFor({ state: "visible" });
+    expect(await page.locator(".concept-mini-graph-toggle").count()).toBe(0);
+    expect(await page.locator(".concept-meta-strip .badge-policy").textContent()).toBe("handbook");
+    expect(await page.locator(".concept-meta-strip .badge-published").textContent()).toBe(
+      "published",
+    );
+
+    // Vault (Settings -> Credentials): aligned Provider/Model selects (incl. Fetch models & Custom model), hidden Add/Edit, single empty webhook action
+    await page.route("**/api/v1/vault/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          cipher: "aes-256-gcm",
+          backend: "keyfile-0600",
+          backend_label: "0600 keyfile",
+          vault_path_hint: "~/.loredesk/vault.enc",
+          vault_permissions: "0600",
+          outside_lore_db: true,
+          excluded_from_clone: true,
+          locked: false,
+        }),
+      });
+    });
+    await page.route("**/api/v1/vault/credentials", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          credentials: [
+            {
+              kind: "sleep_llm",
+              configured: false,
+              stored_in_vault: false,
+              provider: null,
+              base_url: null,
+              model: null,
+              auto_sleep_interval: "24h",
+              requires_secret: false,
+              masked_hint: null,
+              updated_at: null,
+              env_override: { active: false, vars: [] },
+            },
+            {
+              kind: "embeddings_api",
+              configured: false,
+              stored_in_vault: false,
+              provider: null,
+              base_url: null,
+              model: null,
+              requires_secret: false,
+              masked_hint: null,
+              updated_at: null,
+              env_override: { active: false, vars: [] },
+            },
+            {
+              kind: "webhooks",
+              configured: false,
+              items: [],
+              env_override: { active: false, vars: [] },
+            },
+          ],
+        }),
+      });
+    });
+    await page.route("**/api/v1/vault/models", async (route) => {
+      const reqBody = route.request().postDataJSON() as {
+        purpose?: string;
+        provider?: string;
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          purpose: reqBody.purpose ?? "sleep",
+          provider: reqBody.provider ?? "openai",
+          models: [{ id: "model-alpha" }, { id: "model-beta" }],
+          total_unfiltered: 2,
+          filter: "matched",
+          truncated: false,
+          key_source: "provided",
+        }),
+      });
+    });
+
+    await page.goto(`${server.url}/settings?tab=credentials`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("cred-list").waitFor({ state: "visible" });
+    expect(await page.getByTestId("cred-webhooks-add-btn").isVisible()).toBe(true);
+    expect(await page.getByTestId("webhook-add-btn").count()).toBe(0);
+
+    const measureVaultSelectDelta = async (drawerId: string): Promise<number> =>
+      page.evaluate((id: string) => {
+        const g = globalThis as unknown as {
+          document: {
+            querySelectorAll: (sel: string) => Array<{
+              getBoundingClientRect: () => { top: number; bottom: number };
+            }>;
+          };
+        };
+        const selects = [
+          ...g.document.querySelectorAll(
+            `[data-testid="${id}"] .vault-form-grid-models select.vault-drawer-select`,
+          ),
+        ];
+        const first = selects[0];
+        const second = selects[1];
+        if (!first || !second) return Number.NaN;
+        const a = first.getBoundingClientRect();
+        const b = second.getBoundingClientRect();
+        return Math.max(Math.abs(a.top - b.top), Math.abs(a.bottom - b.bottom));
+      }, drawerId);
+
+    for (const [addTestId, drawerTestId] of [
+      ["cred-sleep-add-btn", "drawer-sleep"],
+      ["cred-embeddings-add-btn", "drawer-embeddings"],
+    ] as const) {
+      await page.getByTestId(addTestId).click();
+      await page.getByTestId(drawerTestId).waitFor({ state: "visible" });
+      expect(await page.getByTestId(addTestId).count()).toBe(0);
+      expect(
+        await measureVaultSelectDelta(drawerTestId),
+        `${drawerTestId} Provider/Model select alignment`,
+      ).toBeLessThanOrEqual(1.5);
+
+      // Click Fetch models and verify alignment after button switches to Refresh
+      const fetchBtn = page.locator(`[data-testid="${drawerTestId}"] .vault-model-fetch`);
+      await fetchBtn.click();
+      await expect.poll(() => fetchBtn.textContent(), { timeout: 5_000 }).toBe("Refresh");
+      expect(
+        await measureVaultSelectDelta(drawerTestId),
+        `${drawerTestId} Provider/Model select alignment after Fetch models`,
+      ).toBeLessThanOrEqual(1.5);
+
+      // Switch model picker to Custom model… and confirm selects stay aligned
+      const modelSelect = page.locator(
+        `[data-testid="${drawerTestId}"] .vault-model-field select.vault-drawer-select`,
+      );
+      await modelSelect.selectOption("custom");
+      expect(
+        await measureVaultSelectDelta(drawerTestId),
+        `${drawerTestId} Provider/Model select alignment in Custom mode`,
+      ).toBeLessThanOrEqual(1.5);
+    }
+    await page.unrouteAll();
+
+    // Single visible theme toggle on `/`, `/tasks`, `/concepts/root-handbook`, `/agents` on desktop & mobile
+    const themeToggleSelector =
+      'button[aria-label="Switch to dark theme"], button[aria-label="Switch to light theme"], button[aria-label="Dark theme"], button[aria-label="Light theme"]';
+    for (const [vpWidth, vpHeight] of [
+      [1440, 900],
+      [390, 844],
+    ] as const) {
+      const tCtx = await browser.newContext({ viewport: { width: vpWidth, height: vpHeight } });
+      testCleanups.push(() => tCtx.close());
+      const tPage = await tCtx.newPage();
+      tPage.on("pageerror", (err) => pageErrors.push(err.message));
+      for (const path of ["/", "/tasks", "/concepts/root-handbook", "/agents"]) {
+        await tPage.goto(`${server.url}${path}`, { waitUntil: "domcontentloaded" });
+        await tPage.locator(themeToggleSelector).first().waitFor({ state: "visible" });
+        const visibleCount = await tPage.locator(`${themeToggleSelector}:visible`).count();
+        expect(visibleCount, `theme toggle count on ${path} at ${vpWidth}px`).toBe(1);
+      }
+      await tCtx.close();
     }
 
     expect(pageErrors).toEqual([]);

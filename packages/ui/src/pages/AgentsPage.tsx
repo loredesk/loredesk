@@ -750,7 +750,7 @@ export function AgentsPage({
 
           <button
             type="button"
-            class="agents-icon-btn"
+            class="agents-icon-btn agents-theme-btn"
             aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
             title={isDark ? "Light theme" : "Dark theme"}
             onClick={onToggleTheme}
