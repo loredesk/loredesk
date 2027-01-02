@@ -1284,6 +1284,7 @@ a.sidebar-version-badge:focus-visible {
 .page-body-flush {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
@@ -1297,6 +1298,8 @@ a.sidebar-version-badge:focus-visible {
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
   padding: 16px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .btn {
@@ -1446,6 +1449,7 @@ form .btn:not(.btn-sm) {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .space-between {
@@ -1454,12 +1458,14 @@ form .btn:not(.btn-sm) {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .stack {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .grid-2 {
@@ -1642,6 +1648,8 @@ form .btn:not(.btn-sm) {
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .underline-tabs {
@@ -1702,6 +1710,7 @@ form .btn:not(.btn-sm) {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0;
   background: var(--bg-page);
 }
 
@@ -2056,6 +2065,7 @@ form .btn:not(.btn-sm) {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
   overflow-y: auto;
 }
 
@@ -2131,6 +2141,8 @@ form .btn:not(.btn-sm) {
   flex-direction: column;
   gap: 5px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   text-align: left;
   padding: 12px;
   background: transparent;
@@ -2157,6 +2169,8 @@ form .btn:not(.btn-sm) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .task-card-top-left {
@@ -2184,6 +2198,9 @@ form .btn:not(.btn-sm) {
   font-weight: 500;
   color: var(--text);
   line-height: 1.4;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .task-card-meta {
@@ -2194,12 +2211,17 @@ form .btn:not(.btn-sm) {
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-muted);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .task-card-creator {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--accent-text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .waiting-mini-section {
@@ -2291,6 +2313,8 @@ form .btn:not(.btn-sm) {
   gap: 12px;
   font-size: 12px;
   color: var(--text-muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .task-detail-title {
@@ -2300,6 +2324,8 @@ form .btn:not(.btn-sm) {
   letter-spacing: -0.01em;
   line-height: 1.3;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .chip-row {
@@ -2611,6 +2637,7 @@ form .btn:not(.btn-sm) {
   gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .project-tree-card {
@@ -2618,6 +2645,7 @@ form .btn:not(.btn-sm) {
   border: 1px solid var(--border);
   border-radius: var(--r-lg);
   overflow: visible;
+  min-width: 0;
 }
 
 .tree-row {
@@ -2628,6 +2656,7 @@ form .btn:not(.btn-sm) {
   padding: 11px 16px;
   border-bottom: 1px solid var(--border-soft);
   font-size: 13.5px;
+  min-width: 0;
 }
 
 .tree-row:last-child {
@@ -2691,6 +2720,7 @@ form .btn:not(.btn-sm) {
 
 .tree-task-title {
   color: var(--text);
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3712,6 +3742,7 @@ form .btn:not(.btn-sm) {
 
 .concept-reading-measure {
   max-width: 640px;
+  min-width: 0;
 }
 
 .concept-meta-strip {
@@ -3732,6 +3763,8 @@ form .btn:not(.btn-sm) {
   letter-spacing: -0.02em;
   line-height: 1.2;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .concept-description {
@@ -3739,6 +3772,7 @@ form .btn:not(.btn-sm) {
   font-size: 15px;
   color: var(--text-secondary);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .concept-tags-row {
@@ -4253,7 +4287,7 @@ form .btn:not(.btn-sm) {
 
 .home-grid {
   display: grid;
-  grid-template-columns: 1.55fr 1fr;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
   gap: 18px;
   align-items: stretch;
 }
@@ -4280,6 +4314,8 @@ form .btn:not(.btn-sm) {
   display: block;
   text-align: left;
   width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: var(--bg-surface);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -4306,6 +4342,8 @@ form .btn:not(.btn-sm) {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .list-item:last-child {
@@ -5510,7 +5548,6 @@ form .btn:not(.btn-sm) {
 
   .task-detail-title {
     font-size: 19px;
-    overflow-wrap: break-word;
   }
 
   .blocking-callout {
@@ -5580,7 +5617,7 @@ form .btn:not(.btn-sm) {
 
   .tree-task-title {
     white-space: normal;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
   }
 
   .tree-row-right {
@@ -5612,7 +5649,6 @@ form .btn:not(.btn-sm) {
 
   .concept-title {
     font-size: 24px;
-    overflow-wrap: break-word;
   }
 
   .asof-popover-wrap {
@@ -7870,6 +7906,7 @@ button.date-chip:hover {
   line-height: 1.35;
   font-weight: 600;
   color: var(--text);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -7878,6 +7915,7 @@ button.date-chip:hover {
   font-size: 13.5px;
   line-height: 1.5;
   color: var(--text-body);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -12542,6 +12580,8 @@ button.date-chip:hover {
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .okf-history-sub {

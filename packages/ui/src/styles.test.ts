@@ -233,4 +233,84 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(cellBlock).toContain("border: 1px solid var(--border);");
     expect(cellBlock).toContain("font-variant-numeric: tabular-nums;");
   });
+
+  it("wraps long unbroken tokens cleanly in task cards, detail headings, and concept/project cards without horizontal overflow", () => {
+    const clean = stripCssComments(stylesCss);
+
+    const ruleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const matches = [...clean.matchAll(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`, "g"))];
+      return matches.map((m) => m[1] ?? "").join("\n");
+    };
+
+    // Task list & task cards (left column of My tasks split view + inbox cards)
+    expect(ruleBody(".tasks-page")).toContain("min-width: 0;");
+    expect(ruleBody(".tasks-list-col")).toContain("min-width: 0;");
+
+    const taskCard = ruleBody(".task-card");
+    expect(taskCard).toContain("min-width: 0;");
+
+    const taskCardTitle = ruleBody(".task-card-title");
+    expect(taskCardTitle).toContain("overflow-wrap: anywhere;");
+    expect(taskCardTitle).toContain("min-width: 0;");
+    expect(taskCardTitle).not.toMatch(/word-break\s*:\s*break-all/i);
+
+    const taskCardMeta = ruleBody(".task-card-meta");
+    expect(taskCardMeta).toContain("overflow-wrap: anywhere;");
+    expect(taskCardMeta).toContain("min-width: 0;");
+
+    const inboxCardTitle = ruleBody(".inbox-card-title");
+    expect(inboxCardTitle).toContain("overflow-wrap: anywhere;");
+    expect(inboxCardTitle).toContain("min-width: 0;");
+
+    // Task detail headings (split right pane + standalone concept/task page + history + page title)
+    for (const headingSelector of [
+      ".task-detail-title",
+      ".concept-title",
+      ".okf-history-title",
+      ".page-title",
+    ]) {
+      const decls = ruleBody(headingSelector);
+      expect(decls, `${headingSelector} should enforce overflow-wrap: anywhere`).toContain(
+        "overflow-wrap: anywhere;",
+      );
+      expect(decls, `${headingSelector} should enforce min-width: 0`).toContain("min-width: 0;");
+      expect(decls).not.toMatch(/word-break\s*:\s*break-all/i);
+    }
+
+    // Concept & project cards/rows and flex/grid containers
+    for (const cardSelector of [".card", ".section-card", ".list-item"]) {
+      const decls = ruleBody(cardSelector);
+      expect(decls, `${cardSelector} should enforce overflow-wrap: anywhere`).toContain(
+        "overflow-wrap: anywhere;",
+      );
+      expect(decls, `${cardSelector} should enforce min-width: 0`).toContain("min-width: 0;");
+    }
+
+    for (const containerSelector of [
+      ".page-body-flush",
+      ".row",
+      ".space-between",
+      ".stack",
+      ".project-tree-card",
+      ".tree-row",
+      ".concept-reading-measure",
+    ]) {
+      expect(
+        ruleBody(containerSelector),
+        `${containerSelector} should enforce min-width: 0`,
+      ).toContain("min-width: 0;");
+    }
+
+    expect(ruleBody(".home-grid")).toContain(
+      "grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);",
+    );
+
+    // Project tree row title preserves intentional desktop ellipsis truncation with min-width: 0
+    const treeTaskTitle = ruleBody(".tree-task-title");
+    expect(treeTaskTitle).toContain("min-width: 0;");
+    expect(treeTaskTitle).toContain("white-space: nowrap;");
+    expect(treeTaskTitle).toContain("overflow: hidden;");
+    expect(treeTaskTitle).toContain("text-overflow: ellipsis;");
+  });
 });

@@ -2605,4 +2605,274 @@ describeUi("loredesk Web UI browser e2e", () => {
 
     expect(pageErrors).toEqual([]);
   }, 90_000);
+
+  it("wraps long unbroken tokens in task cards, detail headings, project cards, and concept rows without horizontal overflow", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-title-wrap-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "title-wrap.db");
+
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const humanClient = createClient({ baseUrl: server.url, actor: "human:local" });
+    const longTaskTitle =
+      "Investigate: DuckDB iceberg extension crashes on UPDATE/DELETE/MERGE/iceberg_expire_snapshots (allocator.cpp:279)";
+    const longProjectTitle =
+      "DuckDB/Iceberg/UPDATE/DELETE/MERGE/iceberg_expire_snapshots_stability_project";
+    const longConceptTitle =
+      "Runbook: UPDATE/DELETE/MERGE/iceberg_expire_snapshots_allocator_crash_recovery";
+
+    const project = await humanClient.projectCreate({
+      slug: "duckdb-iceberg-stability",
+      title: longProjectTitle,
+      goal: "Track DuckDB iceberg extension crashes.",
+    });
+
+    const task = await humanClient.taskCreate({
+      title: longTaskTitle,
+      body: "Reproduce crash on `UPDATE/DELETE/MERGE/iceberg_expire_snapshots`.",
+      project: project.id,
+      assignee: "agent:worker",
+      priority: 1,
+    });
+
+    const inboxTask = await humanClient.taskCreate({
+      title: longTaskTitle,
+      body: "Approve crash workaround for `UPDATE/DELETE/MERGE/iceberg_expire_snapshots`.",
+      project: project.id,
+      assignee: "human:local",
+      priority: 1,
+    });
+
+    await humanClient.write({
+      id: "runbooks/iceberg-allocator-crash",
+      type: "Runbook",
+      title: longConceptTitle,
+      body: "Details for allocator.cpp:279.",
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    const measureContainment = async (containerSelector: string, textSelector: string) =>
+      page.evaluate(
+        ({ cSel, tSel }) => {
+          type RectLike = { left: number; right: number; width: number; height: number };
+          type NodeLike = { nodeType: number; textContent: string | null; childNodes: NodeLike[] };
+          type ElLike = NodeLike & {
+            scrollWidth: number;
+            clientWidth: number;
+            getBoundingClientRect: () => RectLike;
+            querySelector: (sel: string) => ElLike | null;
+          };
+          type StyleLike = {
+            paddingRight: string;
+            borderRightWidth: string;
+            overflowWrap: string;
+            wordBreak: string;
+          };
+          const g = globalThis as unknown as {
+            innerWidth: number;
+            getComputedStyle: (el: ElLike) => StyleLike;
+            document: {
+              documentElement: { scrollWidth: number };
+              querySelector: (sel: string) => ElLike | null;
+              createRange: () => {
+                selectNodeContents: (n: NodeLike) => void;
+                getClientRects: () => ArrayLike<RectLike>;
+              };
+            };
+          };
+
+          const container = g.document.querySelector(cSel);
+          if (!container) throw new Error(`Missing container: ${cSel}`);
+          const target = container.querySelector(tSel) ?? g.document.querySelector(tSel);
+          if (!target) throw new Error(`Missing target: ${tSel}`);
+
+          const containerRect = container.getBoundingClientRect();
+          const containerStyle = g.getComputedStyle(container);
+          const containerContentRight =
+            containerRect.right -
+            Number.parseFloat(containerStyle.paddingRight || "0") -
+            Number.parseFloat(containerStyle.borderRightWidth || "0");
+          const targetRect = target.getBoundingClientRect();
+          const targetStyle = g.getComputedStyle(target);
+
+          const textRects: RectLike[] = [];
+          const walk = (node: NodeLike) => {
+            if (node.nodeType === 3 && (node.textContent ?? "").trim().length > 0) {
+              const range = g.document.createRange();
+              range.selectNodeContents(node);
+              const rects = range.getClientRects();
+              for (let i = 0; i < rects.length; i++) {
+                const r = rects[i];
+                if (r && r.width > 0 && r.height > 0) textRects.push(r);
+              }
+              return;
+            }
+            for (let i = 0; i < node.childNodes.length; i++) {
+              const child = node.childNodes[i];
+              if (child) walk(child);
+            }
+          };
+          walk(target);
+
+          const maxTextRight = textRects.reduce((max, r) => Math.max(max, r.right), 0);
+          return {
+            containerRight: containerRect.right,
+            containerContentRight,
+            targetRight: targetRect.right,
+            maxTextRight,
+            textRectCount: textRects.length,
+            overflowWrap: targetStyle.overflowWrap,
+            wordBreak: targetStyle.wordBreak,
+            containerOverflowX: container.scrollWidth - container.clientWidth,
+            pageOverflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+          };
+        },
+        { cSel: containerSelector, tSel: textSelector },
+      );
+
+    // 1. My tasks split view (All tab): left task card title + right detail heading
+    await page.goto(`${server.url}/tasks?tab=all&selected=${encodeURIComponent(task.id)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .locator(".task-card .task-card-title", { hasText: longTaskTitle })
+      .first()
+      .waitFor({ state: "visible", timeout: 20_000 });
+    await page
+      .locator(".task-detail-title", { hasText: longTaskTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+
+    const cardMetrics = await measureContainment(".task-card", ".task-card-title");
+    expect(cardMetrics.overflowWrap).toBe("anywhere");
+    expect(cardMetrics.wordBreak).toBe("normal");
+    expect(cardMetrics.targetRight).toBeLessThanOrEqual(cardMetrics.containerRight);
+    expect(cardMetrics.maxTextRight).toBeLessThanOrEqual(cardMetrics.containerRight);
+    expect(cardMetrics.maxTextRight).toBeLessThanOrEqual(cardMetrics.containerContentRight + 1);
+    expect(cardMetrics.textRectCount).toBeGreaterThan(1);
+    expect(cardMetrics.containerOverflowX).toBeLessThanOrEqual(0);
+    expect(cardMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    const listColOverflowX = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: {
+          querySelector: (sel: string) => { scrollWidth: number; clientWidth: number } | null;
+        };
+      };
+      const el = g.document.querySelector(".tasks-list-col");
+      if (!el) throw new Error("Missing .tasks-list-col");
+      return el.scrollWidth - el.clientWidth;
+    });
+    expect(listColOverflowX).toBeLessThanOrEqual(0);
+
+    const detailMetrics = await measureContainment(".task-detail-col", ".task-detail-title");
+    expect(detailMetrics.overflowWrap).toBe("anywhere");
+    expect(detailMetrics.wordBreak).toBe("normal");
+    expect(detailMetrics.targetRight).toBeLessThanOrEqual(detailMetrics.containerRight);
+    expect(detailMetrics.maxTextRight).toBeLessThanOrEqual(detailMetrics.containerRight);
+    expect(detailMetrics.maxTextRight).toBeLessThanOrEqual(detailMetrics.containerContentRight + 1);
+    expect(detailMetrics.textRectCount).toBeGreaterThan(1);
+    expect(detailMetrics.containerOverflowX).toBeLessThanOrEqual(0);
+    expect(detailMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 1b. My tasks Needs you inbox card
+    await page.goto(`${server.url}/tasks?selected=${encodeURIComponent(inboxTask.id)}`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .locator(".inbox-card .inbox-card-title", { hasText: longTaskTitle })
+      .first()
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const inboxMetrics = await measureContainment(".inbox-card", ".inbox-card-title");
+    expect(inboxMetrics.overflowWrap).toBe("anywhere");
+    expect(inboxMetrics.wordBreak).toBe("normal");
+    expect(inboxMetrics.targetRight).toBeLessThanOrEqual(inboxMetrics.containerRight);
+    expect(inboxMetrics.maxTextRight).toBeLessThanOrEqual(inboxMetrics.containerContentRight + 1);
+    expect(inboxMetrics.containerOverflowX).toBeLessThanOrEqual(0);
+    expect(inboxMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 2. Standalone task/concept page heading
+    await page.goto(`${server.url}/concepts/${task.id}`, { waitUntil: "domcontentloaded" });
+    await page
+      .locator(".concept-title", { hasText: longTaskTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const conceptHeadingMetrics = await measureContainment(".concept-main-col", ".concept-title");
+    expect(conceptHeadingMetrics.overflowWrap).toBe("anywhere");
+    expect(conceptHeadingMetrics.wordBreak).toBe("normal");
+    expect(conceptHeadingMetrics.targetRight).toBeLessThanOrEqual(
+      conceptHeadingMetrics.containerRight,
+    );
+    expect(conceptHeadingMetrics.maxTextRight).toBeLessThanOrEqual(
+      conceptHeadingMetrics.containerContentRight + 1,
+    );
+    expect(conceptHeadingMetrics.textRectCount).toBeGreaterThan(1);
+    expect(conceptHeadingMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 3. Projects list card and project detail page heading
+    await page.goto(`${server.url}/projects`, { waitUntil: "domcontentloaded" });
+    await page
+      .locator(".grid-2 .card strong", { hasText: longProjectTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const projectCardMetrics = await measureContainment(".grid-2 .card", "strong");
+    expect(projectCardMetrics.overflowWrap).toBe("anywhere");
+    expect(projectCardMetrics.wordBreak).toBe("normal");
+    expect(projectCardMetrics.targetRight).toBeLessThanOrEqual(projectCardMetrics.containerRight);
+    expect(projectCardMetrics.maxTextRight).toBeLessThanOrEqual(
+      projectCardMetrics.containerContentRight + 1,
+    );
+    expect(projectCardMetrics.textRectCount).toBeGreaterThan(1);
+    expect(projectCardMetrics.containerOverflowX).toBeLessThanOrEqual(0);
+    expect(projectCardMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    await page.goto(`${server.url}/projects/duckdb-iceberg-stability`, {
+      waitUntil: "domcontentloaded",
+    });
+    await page
+      .locator(".project-title-group .page-title", { hasText: longProjectTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const projectDetailMetrics = await measureContainment(".project-title-group", ".page-title");
+    expect(projectDetailMetrics.overflowWrap).toBe("anywhere");
+    expect(projectDetailMetrics.wordBreak).toBe("normal");
+    expect(projectDetailMetrics.targetRight).toBeLessThanOrEqual(
+      projectDetailMetrics.containerRight,
+    );
+    expect(projectDetailMetrics.maxTextRight).toBeLessThanOrEqual(
+      projectDetailMetrics.containerRight + 1,
+    );
+    expect(projectDetailMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 4. Home page folder concept row
+    await page.goto(`${server.url}/?under=runbooks`, { waitUntil: "domcontentloaded" });
+    await page
+      .locator(".list-item a", { hasText: longConceptTitle })
+      .waitFor({ state: "visible", timeout: 20_000 });
+    const conceptRowMetrics = await measureContainment(".list-item", "a");
+    expect(conceptRowMetrics.overflowWrap).toBe("anywhere");
+    expect(conceptRowMetrics.wordBreak).toBe("normal");
+    expect(conceptRowMetrics.targetRight).toBeLessThanOrEqual(conceptRowMetrics.containerRight);
+    expect(conceptRowMetrics.maxTextRight).toBeLessThanOrEqual(
+      conceptRowMetrics.containerContentRight + 1,
+    );
+    expect(conceptRowMetrics.textRectCount).toBeGreaterThan(1);
+    expect(conceptRowMetrics.containerOverflowX).toBeLessThanOrEqual(0);
+    expect(conceptRowMetrics.pageOverflowX).toBeLessThanOrEqual(0);
+
+    expect(pageErrors).toEqual([]);
+  }, 60_000);
 });
