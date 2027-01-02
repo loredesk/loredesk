@@ -49,15 +49,19 @@ import type {
 import type {
   ChangeSummary,
   ConceptListItem,
+  ConceptSort,
   EventItem,
   ListChangesQuery,
   ListConceptsQuery,
   ListEventsQuery,
   ListTasksOutput,
   ListTasksQuery,
+  PaginatedConceptListOutput,
+  PaginatedSearchOutput,
   ProjectRoadmapInput,
   ProjectSummary,
   ProjectTaskCounts,
+  RestListConceptsQuery,
   TaskListItem,
 } from "./contracts/rest.js";
 import { LoredeskError } from "./errors.js";
@@ -106,6 +110,7 @@ import {
   type PartialRankingWeights,
 } from "./search/ranking.js";
 import type {
+  PaginatedSearchInput,
   SearchDocSnapshot,
   SearchInput,
   SearchResult,
@@ -1395,11 +1400,12 @@ export class PublicReadService {
     return scored.slice(0, ORIENT_KEY_CONCEPTS_LIMIT).map((entry) => entry.item);
   }
 
-  async orient(): Promise<OrientResult> {
+  async orient(options: { includeTypes?: boolean } = {}): Promise<OrientResult> {
     const db = this.#storage;
     const now = this.#clock.now();
     const acl = await loadAnonymousAcl(db);
     const ctx = await loadRedactionContext(db, acl);
+    const includeTypes = options.includeTypes === true;
     const counts = new Map<string, number>();
 
     if (acl === null) {
@@ -1424,6 +1430,25 @@ export class PublicReadService {
       const sections = [...counts.entries()]
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([path, concepts]) => ({ path, concepts }));
+
+      let conceptTypes: string[] | undefined;
+      if (includeTypes) {
+        const typeSet = new Set<string>();
+        const distinctTypes = await db.all<{ type: string }>(
+          "SELECT DISTINCT type FROM concepts WHERE status = 'published'",
+        );
+        for (const row of distinctTypes) {
+          if (row.type !== "") typeSet.add(row.type);
+        }
+        for (const fb of fallbacks) {
+          if (fb.state.status !== "published") continue;
+          if (fb.state.type !== "") typeSet.add(fb.state.type);
+        }
+        conceptTypes = [...typeSet].sort(
+          (a, b) =>
+            a.localeCompare(b, "en", { sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0),
+        );
+      }
 
       const [changes, key_concepts] = await Promise.all([
         db.all<{
@@ -1458,7 +1483,7 @@ export class PublicReadService {
         });
       }
 
-      return {
+      const result: OrientResult = {
         actor: "anonymous",
         sections,
         my_open_tasks: [],
@@ -1467,6 +1492,11 @@ export class PublicReadService {
         recent_changes,
         key_concepts,
       };
+      if (includeTypes) {
+        result.concept_types = conceptTypes ?? [];
+        result.archived_sections = [];
+      }
+      return result;
     }
 
     const visibility = await loadCurrentAclVisibility(db, acl);
@@ -1495,6 +1525,26 @@ export class PublicReadService {
     const sections = [...counts.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([path, concepts]) => ({ path, concepts }));
+
+    let conceptTypes: string[] | undefined;
+    if (includeTypes) {
+      const typeSet = new Set<string>();
+      const allPublishedTypes = await db.all<{ id: string; type: string }>(
+        "SELECT id, type FROM concepts WHERE status = 'published'",
+      );
+      for (const row of allPublishedTypes) {
+        if (!visibility.canReadId(row.id)) continue;
+        if (row.type !== "") typeSet.add(row.type);
+      }
+      for (const fb of fallbacks) {
+        if (fb.state.status !== "published") continue;
+        if (!canReadConceptState(acl, fb.id, fb.state)) continue;
+        if (fb.state.type !== "") typeSet.add(fb.state.type);
+      }
+      conceptTypes = [...typeSet].sort(
+        (a, b) => a.localeCompare(b, "en", { sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0),
+      );
+    }
 
     const key_concepts = await this.#computePublicKeyConcepts(
       db,
@@ -1558,7 +1608,7 @@ export class PublicReadService {
       cursorId = last.id;
     }
 
-    return {
+    const result: OrientResult = {
       actor: "anonymous",
       sections,
       my_open_tasks: [],
@@ -1567,12 +1617,39 @@ export class PublicReadService {
       recent_changes,
       key_concepts,
     };
+    if (includeTypes) {
+      result.concept_types = conceptTypes ?? [];
+      result.archived_sections = [];
+    }
+    return result;
   }
 
   async search(input: SearchInput): Promise<SearchResult> {
     const acl = await loadAnonymousAcl(this.#storage);
     const ctx = await loadRedactionContext(this.#storage, acl);
     return this.#search.search(
+      { ...input, include_drafts: false },
+      {
+        excludeDrafts: true,
+        acl,
+        sanitizeDoc: (id: string, doc: SearchDocSnapshot): SearchDocSnapshot => {
+          const clean: SearchDocSnapshot = {
+            type: doc.type,
+            tags: doc.tags.map((t) => ctx.redactText(t)),
+            body: ctx.redactMarkdown(doc.body, id),
+          };
+          if (doc.title !== undefined) clean.title = ctx.redactText(doc.title);
+          if (doc.description !== undefined) clean.description = ctx.redactText(doc.description);
+          return clean;
+        },
+      },
+    );
+  }
+
+  async searchPaginated(input: PaginatedSearchInput): Promise<PaginatedSearchOutput> {
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    return this.#search.searchPaginated(
       { ...input, include_drafts: false },
       {
         excludeDrafts: true,
@@ -2026,6 +2103,139 @@ export class PublicReadService {
       items.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.id.localeCompare(b.id));
     }
     return items.slice(0, limit);
+  }
+
+  /**
+   * Paginated public-read concept listing (`paginate=true`).
+   * Anonymous callers only ever see published content (including published fallback revisions),
+   * with ACL, redaction, and neutral reads for fallbacks applied before counting, sorting, and slicing.
+   */
+  async listConceptsPaginated(
+    query: RestListConceptsQuery = {},
+  ): Promise<PaginatedConceptListOutput> {
+    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+    const offset = Math.max(0, Math.trunc(query.offset ?? 0));
+    const sort: ConceptSort = query.sort ?? "updated";
+
+    // Anonymous public readers only see published content.
+    if (query.status !== undefined && query.status !== "published") {
+      return { concepts: [], total: 0, limit, offset, next_offset: null };
+    }
+
+    const acl = await loadAnonymousAcl(this.#storage);
+    const ctx = await loadRedactionContext(this.#storage, acl);
+    const visibility = acl ? await loadCurrentAclVisibility(this.#storage, acl) : null;
+
+    const clauses: string[] = ["c.status = 'published'"];
+    const params: (string | number)[] = [];
+    if (query.type !== undefined) {
+      clauses.push("c.type = ?");
+      params.push(query.type);
+    }
+    const normalizedUnder = query.under?.replace(/\/+$/, "");
+    if (normalizedUnder !== undefined && normalizedUnder !== "") {
+      clauses.push("(c.id = ? OR substr(c.id, 1, ?) = ?)");
+      params.push(normalizedUnder, normalizedUnder.length + 1, `${normalizedUnder}/`);
+    }
+    const where = `WHERE ${clauses.join(" AND ")}`;
+
+    type ConceptListRow = {
+      id: string;
+      type: string;
+      title: string | null;
+      description: string | null;
+      tags: string;
+      status: ConceptStatus;
+      author: string | null;
+      version: number;
+      updated_at: string;
+      reads: number | null;
+    };
+
+    const statsJoin = sort === "reads" ? "LEFT JOIN concept_stats s ON s.concept_id = c.id" : "";
+    const readsSelect = sort === "reads" ? ", COALESCE(s.reads, 0) AS reads" : ", 0 AS reads";
+    const rows = await this.#storage.all<ConceptListRow>(
+      `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
+              CASE
+                WHEN ch.kind = 'revert' THEN ch.actor
+                ELSE COALESCE(r.content_author, ch.actor, c.author)
+              END AS author,
+              c.version, c.updated_at${readsSelect}
+       FROM concepts c
+       LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
+       LEFT JOIN changes ch ON ch.id = r.change_id
+       ${statsJoin}
+       ${where}`,
+      params,
+    );
+
+    const byId = new Map<string, { item: ConceptListItem; reads: number }>();
+    for (const row of rows) {
+      if (visibility && !visibility.canReadId(row.id)) continue;
+      const item: ConceptListItem = {
+        id: row.id,
+        type: row.type,
+        tags: (JSON.parse(row.tags) as string[]).map((t) => ctx.redactText(t)),
+        status: row.status,
+        version: row.version,
+        updated_at: row.updated_at,
+      };
+      if (row.title !== null) item.title = ctx.redactText(row.title);
+      if (row.description !== null) item.description = ctx.redactText(row.description);
+      if (row.author !== null) item.author = row.author;
+      byId.set(row.id, { item, reads: Number(row.reads ?? 0) });
+    }
+
+    const fallbacks = await fallbackPublicConcepts(this.#storage);
+    for (const fb of fallbacks) {
+      if (byId.has(fb.id)) continue;
+      if (fb.state.status !== "published") continue;
+      if (acl && !canReadConceptState(acl, fb.id, fb.state)) continue;
+      if (query.type !== undefined && fb.state.type !== query.type) continue;
+      if (
+        normalizedUnder !== undefined &&
+        normalizedUnder !== "" &&
+        fb.id !== normalizedUnder &&
+        !fb.id.startsWith(`${normalizedUnder}/`)
+      ) {
+        continue;
+      }
+      const item: ConceptListItem = {
+        id: fb.id,
+        type: fb.state.type,
+        tags: fb.state.tags.map((t) => ctx.redactText(t)),
+        status: fb.state.status,
+        version: fb.version,
+        updated_at: fb.at,
+      };
+      if (fb.state.title !== undefined) item.title = ctx.redactText(fb.state.title);
+      if (fb.state.description !== undefined) {
+        item.description = ctx.redactText(fb.state.description);
+      }
+      if (fb.author !== null) item.author = fb.author;
+      // Neutral reads value for public fallback revisions (live revision is a draft).
+      byId.set(fb.id, { item, reads: 0 });
+    }
+
+    const entries = [...byId.values()];
+    const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    entries.sort((a, b) => {
+      if (sort === "title") {
+        const aKey = (a.item.title && a.item.title !== "" ? a.item.title : a.item.id).toLowerCase();
+        const bKey = (b.item.title && b.item.title !== "" ? b.item.title : b.item.id).toLowerCase();
+        return cmpStr(aKey, bKey) || cmpStr(a.item.id, b.item.id);
+      }
+      if (sort === "reads") {
+        if (b.reads !== a.reads) return b.reads - a.reads;
+        return cmpStr(b.item.updated_at, a.item.updated_at) || cmpStr(a.item.id, b.item.id);
+      }
+      return cmpStr(b.item.updated_at, a.item.updated_at) || cmpStr(a.item.id, b.item.id);
+    });
+
+    const total = entries.length;
+    const concepts = entries.slice(offset, offset + limit).map((e) => e.item);
+    const next_offset = offset + concepts.length < total ? offset + concepts.length : null;
+    return { concepts, total, limit, offset, next_offset };
   }
 
   async history(id: string): Promise<HistoryEntry[]> {

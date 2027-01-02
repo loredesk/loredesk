@@ -108,6 +108,14 @@ export interface OrientSection {
   description?: string;
 }
 
+export interface OrientArchivedSection {
+  path: string;
+  concepts: number;
+}
+
+export type ConceptSort = "updated" | "title" | "reads";
+export type SearchSort = "relevance" | "updated" | "title" | "reads";
+
 export interface TaskSummary {
   id: string;
   title?: string;
@@ -176,6 +184,8 @@ export interface OrientOutput {
   recent_changes: RecentChange[];
   getting_started?: OrientGettingStarted;
   sleep_brief?: OrientSleepBrief;
+  concept_types?: string[];
+  archived_sections?: OrientArchivedSection[];
 }
 
 export type SleepReviewProposalKind =
@@ -291,10 +301,28 @@ export interface SearchHit {
   description?: string;
   snippet: string;
   score: number;
+  status?: ConceptStatus;
+  updated_at?: string;
+  version?: number;
+  stale?: boolean;
+  needs_confirmation?: boolean;
+  verified_at?: string;
 }
 
 export interface SearchOutput {
   hits: SearchHit[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  next_offset?: number | null;
+}
+
+export interface ConceptListOutput {
+  concepts: ConceptListItem[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  next_offset?: number | null;
 }
 
 export interface ConceptListItem {

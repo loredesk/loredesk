@@ -1440,10 +1440,26 @@ describe("public-read auth mode contract tests", () => {
       { route: "health", path: "/api/v1/health", expectedStatus: 200 },
       { route: "openapi", path: "/api/v1/openapi.json", expectedStatus: 200 },
       { route: "orient", path: "/api/v1/orient", expectedStatus: 200 },
+      { route: "orient", path: "/api/v1/orient?include_types=true", expectedStatus: 200 },
       // search variations
       {
         route: "search",
         path: `/api/v1/search?q=${encodeURIComponent(DRAFT_BODY)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?paginate=true&q=${encodeURIComponent(DRAFT_BODY)}&include_drafts=true`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?paginate=true&q=${encodeURIComponent(DRAFT_TITLE)}&status=draft`,
+        expectedStatus: 200,
+      },
+      {
+        route: "search",
+        path: `/api/v1/search?paginate=true&q=${encodeURIComponent(PENDING_DRAFT_BODY)}&sort=title&limit=25&offset=0`,
         expectedStatus: 200,
       },
       {
@@ -1488,7 +1504,32 @@ describe("public-read auth mode contract tests", () => {
       },
       // concepts list variations
       { route: "concepts", path: "/api/v1/concepts", expectedStatus: 200 },
+      {
+        route: "concepts",
+        path: "/api/v1/concepts?paginate=true&sort=updated&limit=25&offset=0",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts",
+        path: "/api/v1/concepts?paginate=true&sort=title&limit=25&offset=0",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts",
+        path: "/api/v1/concepts?paginate=true&sort=reads&limit=25&offset=0",
+        expectedStatus: 200,
+      },
       { route: "concepts", path: "/api/v1/concepts?status=draft", expectedStatus: 200 },
+      {
+        route: "concepts",
+        path: "/api/v1/concepts?paginate=true&status=draft",
+        expectedStatus: 200,
+      },
+      {
+        route: "concepts",
+        path: "/api/v1/concepts?paginate=true&status=archived",
+        expectedStatus: 200,
+      },
       { route: "concepts", path: "/api/v1/concepts?include_archived=true", expectedStatus: 200 },
       {
         route: "concepts",

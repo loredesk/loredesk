@@ -25,10 +25,13 @@ import type { Clock } from "../clock.js";
 import type {
   ChangeSummary,
   ConceptListItem,
+  ConceptSort,
   EventItem,
   ListChangesQuery,
   ListConceptsQuery,
   ListEventsQuery,
+  PaginatedConceptListOutput,
+  RestListConceptsQuery,
 } from "../contracts/rest.js";
 import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
@@ -2158,6 +2161,19 @@ export class ChangeService {
     query: ListConceptsQuery = {},
     options: { acl?: AclView | null } = {},
   ): Promise<ConceptListItem[]> {
+    const page = await this.listConceptsPaginated(query, options);
+    return page.concepts;
+  }
+
+  /**
+   * Lists concepts with exact server-side total, sorting (`updated | title | reads`),
+   * and offset pagination. ACL visibility and redaction are applied before counting,
+   * sorting, and slicing.
+   */
+  async listConceptsPaginated(
+    query: RestListConceptsQuery = {},
+    options: { acl?: AclView | null } = {},
+  ): Promise<PaginatedConceptListOutput> {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
     if (query.status !== undefined) {
@@ -2179,21 +2195,38 @@ export class ChangeService {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.min(Math.max(Math.trunc(query.limit ?? 100), 1), 500);
+    const offset = Math.max(0, Math.trunc(query.offset ?? 0));
+    const sort: ConceptSort = query.sort ?? "updated";
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
 
+    const orderBySql =
+      sort === "title"
+        ? "LOWER(COALESCE(NULLIF(c.title, ''), c.id)) ASC, c.id ASC"
+        : sort === "reads"
+          ? "COALESCE(s.reads, 0) DESC, c.updated_at DESC, c.id ASC"
+          : "c.updated_at DESC, c.id ASC";
+    const statsJoin = sort === "reads" ? "LEFT JOIN concept_stats s ON s.concept_id = c.id" : "";
+
+    type Row = {
+      id: string;
+      type: string;
+      title: string | null;
+      description: string | null;
+      tags: string;
+      status: ConceptStatus;
+      author: string | null;
+      version: number;
+      updated_at: string;
+      reads?: number | null;
+    };
+
     if (acl === null) {
-      params.push(limit);
-      const rows = await this.#storage.all<{
-        id: string;
-        type: string;
-        title: string | null;
-        description: string | null;
-        tags: string;
-        status: ConceptStatus;
-        author: string | null;
-        version: number;
-        updated_at: string;
-      }>(
+      const countRow = await this.#storage.get<{ cnt: number | string }>(
+        `SELECT COUNT(*) AS cnt FROM concepts c ${where}`,
+        params,
+      );
+      const total = Number(countRow?.cnt ?? 0);
+      const rows = await this.#storage.all<Row>(
         `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
                 CASE
                   WHEN ch.kind = 'revert' THEN ch.actor
@@ -2203,10 +2236,11 @@ export class ChangeService {
          FROM concepts c
          LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
          LEFT JOIN changes ch ON ch.id = r.change_id
-         ${where} ORDER BY c.updated_at DESC, c.id ASC LIMIT ?`,
-        params,
+         ${statsJoin}
+         ${where} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`,
+        [...params, limit, offset],
       );
-      return rows.map((row) => {
+      const concepts = rows.map((row) => {
         const item: ConceptListItem = {
           id: row.id,
           type: row.type,
@@ -2220,35 +2254,30 @@ export class ChangeService {
         if (row.author !== null) item.author = row.author;
         return item;
       });
+      const next_offset = offset + concepts.length < total ? offset + concepts.length : null;
+      return { concepts, total, limit, offset, next_offset };
     }
 
     const visibility = await loadCurrentAclVisibility(this.#storage, acl);
     const bodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl, visibility);
-    const rows = await this.#storage.all<{
-      id: string;
-      type: string;
-      title: string | null;
-      description: string | null;
-      tags: string;
-      status: ConceptStatus;
-      author: string | null;
-      version: number;
-      updated_at: string;
-    }>(
+    const readsSelect = sort === "reads" ? ", COALESCE(s.reads, 0) AS reads" : "";
+    const rows = await this.#storage.all<Row>(
       `SELECT c.id, c.type, c.title, c.description, c.tags, c.status,
               CASE
                 WHEN ch.kind = 'revert' THEN ch.actor
                 ELSE COALESCE(r.content_author, ch.actor, c.author)
               END AS author,
-              c.version, c.updated_at
+              c.version, c.updated_at${readsSelect}
        FROM concepts c
        LEFT JOIN concept_revisions r ON r.concept_id = c.id AND r.version = c.version
        LEFT JOIN changes ch ON ch.id = r.change_id
-       ${where} ORDER BY c.updated_at DESC, c.id ASC`,
+       ${statsJoin}
+       ${where}`,
       params,
     );
-    const visibleRows = rows.filter((row) => visibility.canReadId(row.id)).slice(0, limit);
-    return visibleRows.map((row) => {
+    const entries: { item: ConceptListItem; reads: number }[] = [];
+    for (const row of rows) {
+      if (!visibility.canReadId(row.id)) continue;
       const redact = bodyRedactor?.isReadOnlyLive(row.id) ?? false;
       const item: ConceptListItem = {
         id: row.id,
@@ -2266,8 +2295,27 @@ export class ChangeService {
           redact && bodyRedactor ? bodyRedactor.redactText(row.description) : row.description;
       }
       if (row.author !== null) item.author = row.author;
-      return item;
+      entries.push({ item, reads: Number(row.reads ?? 0) });
+    }
+
+    const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    entries.sort((a, b) => {
+      if (sort === "title") {
+        const aKey = (a.item.title && a.item.title !== "" ? a.item.title : a.item.id).toLowerCase();
+        const bKey = (b.item.title && b.item.title !== "" ? b.item.title : b.item.id).toLowerCase();
+        return cmpStr(aKey, bKey) || cmpStr(a.item.id, b.item.id);
+      }
+      if (sort === "reads") {
+        if (b.reads !== a.reads) return b.reads - a.reads;
+        return cmpStr(b.item.updated_at, a.item.updated_at) || cmpStr(a.item.id, b.item.id);
+      }
+      return cmpStr(b.item.updated_at, a.item.updated_at) || cmpStr(a.item.id, b.item.id);
     });
+
+    const total = entries.length;
+    const concepts = entries.slice(offset, offset + limit).map((e) => e.item);
+    const next_offset = offset + concepts.length < total ? offset + concepts.length : null;
+    return { concepts, total, limit, offset, next_offset };
   }
 
   /** Lists recorded events (e.g. task comments and activity), newest first. */

@@ -1,5 +1,5 @@
 import type { TargetedEvent } from "preact";
-import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   IconAgents,
   IconClose,
@@ -244,6 +244,8 @@ function DeskShell({
   const focusSearchOnOpenRef = useRef(false);
   const mobileNavOpenRef = useRef(false);
   mobileNavOpenRef.current = mobileNavOpen;
+  const routePageRef = useRef<Route["page"]>(route.page);
+  routePageRef.current = route.page;
 
   const closeMobileNav = useCallback(() => {
     focusSearchOnOpenRef.current = false;
@@ -486,7 +488,8 @@ function DeskShell({
   );
 
   // Global keyboard shortcuts: /, g h, g t, g p, g e, ?, Escape
-  useEffect(() => {
+  // Register synchronously with the commit so / works as soon as the page is visible.
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
@@ -511,6 +514,18 @@ function DeskShell({
       if (inInput) return;
 
       if (e.key === "/") {
+        if (routePageRef.current === "home") {
+          const knowledgeSearch = document.getElementById("knowledge-search-input");
+          if (
+            knowledgeSearch instanceof HTMLInputElement &&
+            knowledgeSearch.offsetParent !== null
+          ) {
+            e.preventDefault();
+            knowledgeSearch.focus();
+            knowledgeSearch.select();
+            return;
+          }
+        }
         const taskSearch = document.getElementById("tasks-search-input");
         if (taskSearch instanceof HTMLInputElement && taskSearch.offsetParent !== null) {
           e.preventDefault();

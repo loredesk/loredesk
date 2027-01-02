@@ -5,6 +5,9 @@ import type {
   ChangeSummary,
   Concept,
   ConceptListItem,
+  ConceptListOutput,
+  ConceptSort,
+  ConceptStatus,
   DiffOutput,
   EmbeddingsTestInput,
   EventItem,
@@ -27,6 +30,7 @@ import type {
   ProjectSummary,
   RevertOutput,
   SearchOutput,
+  SearchSort,
   SleepApproveOutput,
   SleepApproveSafeOutput,
   SleepBriefOutput,
@@ -259,22 +263,38 @@ export interface ApiClient {
   exportBundle(): Promise<ExportBundleOutput>;
   getSystemUpdate(options?: { force?: boolean }): Promise<SystemUpdateInfo>;
   triggerSystemUpgrade(targetVersion?: string): Promise<SystemUpgradeResponse>;
-  orient(): Promise<OrientOutput>;
+  orient(
+    params?: { include_types?: boolean },
+    options?: { signal?: AbortSignal },
+  ): Promise<OrientOutput>;
   subscribeEvents(options: SubscribeEventsOptions): () => void;
-  search(params: {
-    query: string;
-    type?: string;
-    under?: string;
-    include_drafts?: boolean;
-    limit?: number;
-  }): Promise<SearchOutput>;
-  listConcepts(params?: {
-    under?: string;
-    type?: string;
-    status?: string;
-    include_archived?: boolean;
-    limit?: number;
-  }): Promise<{ concepts: ConceptListItem[] }>;
+  search(
+    params: {
+      query: string;
+      type?: string;
+      under?: string;
+      status?: ConceptStatus;
+      sort?: SearchSort;
+      include_drafts?: boolean;
+      paginate?: boolean;
+      offset?: number;
+      limit?: number;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<SearchOutput>;
+  listConcepts(
+    params?: {
+      under?: string;
+      type?: string;
+      status?: string;
+      sort?: ConceptSort;
+      include_archived?: boolean;
+      paginate?: boolean;
+      offset?: number;
+      limit?: number;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<ConceptListOutput>;
   readConcept(id: string, opts?: { with_backlinks?: boolean; as_of?: string }): Promise<Concept>;
   writeConcept(input: WriteConceptInput): Promise<WriteConceptOutput>;
   history(id: string): Promise<{ id: string; revisions: HistoryEntry[] }>;
@@ -546,7 +566,16 @@ export function createApiClient(
         body: targetVersion ? { target_version: targetVersion } : {},
       }),
 
-    orient: () => request<OrientOutput>("GET", "/api/v1/orient"),
+    orient: (params, options) => {
+      const qs = new URLSearchParams();
+      if (params?.include_types) qs.set("include_types", "true");
+      const q = qs.toString();
+      return request<OrientOutput>(
+        "GET",
+        `/api/v1/orient${q ? `?${q}` : ""}`,
+        options?.signal !== undefined ? { signal: options.signal } : {},
+      );
+    },
 
     subscribeEvents: (options) => {
       const controller = new AbortController();
@@ -656,28 +685,47 @@ export function createApiClient(
       };
     },
 
-    search: (params) => {
+    search: (params, options) => {
       const qs = new URLSearchParams({ q: params.query });
       if (params.type) qs.set("type", params.type);
       if (params.under) qs.set("under", params.under);
+      if (params.status) qs.set("status", params.status);
+      if (params.sort) qs.set("sort", params.sort);
       if (params.include_drafts !== undefined) {
         qs.set("include_drafts", String(params.include_drafts));
       }
+      if (params.paginate !== undefined) {
+        qs.set("paginate", String(params.paginate));
+      }
+      if (params.offset !== undefined) qs.set("offset", String(params.offset));
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
-      return request<SearchOutput>("GET", `/api/v1/search?${qs.toString()}`);
+      return request<SearchOutput>(
+        "GET",
+        `/api/v1/search?${qs.toString()}`,
+        options?.signal !== undefined ? { signal: options.signal } : {},
+      );
     },
 
-    listConcepts: (params = {}) => {
+    listConcepts: (params = {}, options) => {
       const qs = new URLSearchParams();
       if (params.under) qs.set("under", params.under);
       if (params.type) qs.set("type", params.type);
       if (params.status) qs.set("status", params.status);
+      if (params.sort) qs.set("sort", params.sort);
       if (params.include_archived !== undefined) {
         qs.set("include_archived", String(params.include_archived));
       }
+      if (params.paginate !== undefined) {
+        qs.set("paginate", String(params.paginate));
+      }
+      if (params.offset !== undefined) qs.set("offset", String(params.offset));
       if (params.limit !== undefined) qs.set("limit", String(params.limit));
       const q = qs.toString();
-      return request<{ concepts: ConceptListItem[] }>("GET", `/api/v1/concepts${q ? `?${q}` : ""}`);
+      return request<ConceptListOutput>(
+        "GET",
+        `/api/v1/concepts${q ? `?${q}` : ""}`,
+        options?.signal !== undefined ? { signal: options.signal } : {},
+      );
     },
 
     readConcept: (id, opts = {}) => {

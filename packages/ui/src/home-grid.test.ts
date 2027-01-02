@@ -190,6 +190,28 @@ class FakeElement extends FakeNode {
     this.listeners.get(type.toLowerCase())?.delete(fn);
   }
 
+  dispatchEvent(ev: FakeEvent): boolean {
+    const handlers = this.listeners.get(ev.type.toLowerCase());
+    if (handlers) {
+      for (const fn of handlers) fn.call(this, ev);
+    }
+    return !ev.defaultPrevented;
+  }
+
+  click(): void {
+    const ev: FakeEvent = {
+      type: "click",
+      target: this,
+      currentTarget: this,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    this.dispatchEvent(ev);
+  }
+
   focus(): void {}
   blur(): void {}
   select(): void {}
@@ -567,5 +589,96 @@ describe("HomePage home-grid layout", () => {
       .map((m) => m[1] ?? "")
       .join("\n");
     expect(focusWithin).toContain("outline: 2px solid var(--accent);");
+  });
+
+  it("syncs section tiles and Section select 1:1 with aria-pressed and accessible sr-only description", async () => {
+    const env = setupEnv();
+    const listConcepts = vi.fn(async () => ({
+      concepts: [
+        {
+          id: "projects/hbh/arch/overview",
+          type: "Architecture",
+          title: "Overview",
+          tags: [],
+          status: "published" as const,
+          version: 1,
+          updated_at: "2026-12-01T10:00:00.000Z",
+        },
+      ],
+      total: 1,
+      limit: 25,
+      offset: 0,
+      next_offset: null,
+    }));
+    const orient = makeOrient({
+      sections: [
+        { path: "company", concepts: 2, description: "Company policies" },
+        { path: "projects/hbh/arch", concepts: 5 },
+      ],
+      concept_types: ["Architecture", "Policy"],
+    });
+    const api = {
+      actor: orient.actor,
+      orient: vi.fn(async () => orient),
+      subscribeEvents: vi.fn(() => () => {}),
+      listConcepts,
+    } as unknown as ApiClient;
+
+    const root = env.mount(
+      h(HomePage, { api, deskName: "Demo", initialQuery: "", initialFolder: "" }),
+    );
+    await waitFor(() => root.textContent.includes("company/"));
+
+    // Tile structure: muted parent + bold leaf + sr-only description outside section-card-path
+    const tiles = root.findAll((el) => el.hasClass("section-card"));
+    expect(tiles).toHaveLength(2);
+    const companyTile = tiles[0];
+    const nestedTile = tiles[1];
+    expect(companyTile?.getAttribute("aria-pressed")).toBe("false");
+    expect(companyTile?.getAttribute("title")).toBe("company/\nCompany policies");
+    const descId = companyTile?.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    const descEl = companyTile?.findFirst((el) => el.getAttribute("id") === descId);
+    expect(descEl?.hasClass("sr-only")).toBe(true);
+    expect(descEl?.getAttribute("aria-hidden")).toBe("true");
+    expect(descEl?.textContent).toBe("Company policies");
+    // sr-only description is NOT inside .section-card-path
+    const pathEl = companyTile?.findByClass("section-card-path");
+    expect(pathEl?.textContent).toBe("company/");
+    expect(pathEl?.findFirst((el) => el.hasClass("sr-only"))).toBeUndefined();
+
+    expect(nestedTile?.findByClass("section-card-parent")?.textContent).toBe("projects/hbh/");
+    expect(nestedTile?.findByClass("section-card-leaf")?.textContent).toBe("arch/");
+
+    // Clicking nested tile selects it, updates Section select, and calls paginated listConcepts
+    nestedTile?.click();
+    await waitFor(() => listConcepts.mock.calls.length === 1);
+    const sectionSelect = root.findByTestId("knowledge-section-filter");
+    expect(sectionSelect?.value).toBe("projects/hbh/arch");
+    expect(listConcepts).toHaveBeenCalledWith(
+      expect.objectContaining({
+        under: "projects/hbh/arch",
+        paginate: true,
+        limit: 25,
+        offset: 0,
+      }),
+      expect.objectContaining({ signal: expect.any(Object) }),
+    );
+
+    // Sections card collapsed to single row in active mode; expanding shows selected tile with aria-pressed="true"
+    const sectionsCard = root.findByTestId("home-sections-card");
+    expect(sectionsCard?.hasClass("is-collapsed")).toBe(true);
+    const toggleSections = root.findByTestId("knowledge-sections-toggle");
+    toggleSections?.click();
+    await flush();
+    const updatedNestedTile = root.findAll((el) => el.hasClass("section-card"))[1];
+    expect(updatedNestedTile?.getAttribute("aria-pressed")).toBe("true");
+    expect(updatedNestedTile?.hasClass("selected")).toBe(true);
+
+    // Clicking selected tile again deselects it and returns to default view
+    updatedNestedTile?.click();
+    await flush();
+    expect(root.findByTestId("knowledge-section-filter")?.value).toBe("");
+    expect(root.findByTestId("home-sections-card")?.hasClass("is-collapsed")).toBe(false);
   });
 });
