@@ -37,9 +37,9 @@ export const SLEEP_PROVIDER_PRESETS: Readonly<
     id: "ollama",
     label: "Ollama (Local)",
     baseUrl: "http://localhost:11434/v1",
-    model: "llama3.1",
+    model: "qwen3.5:4b",
     baseUrlPlaceholder: "http://localhost:11434/v1",
-    modelPlaceholder: "llama3.1",
+    modelPlaceholder: "qwen3.5:4b",
     requiresSecret: false,
     placeholder: "",
     helper: "Runs 100% offline — no API key required.",
@@ -48,9 +48,9 @@ export const SLEEP_PROVIDER_PRESETS: Readonly<
     id: "openai",
     label: "OpenAI",
     baseUrl: "https://api.openai.com/v1",
-    model: "gpt-4o-mini",
+    model: "gpt-6-luna",
     baseUrlPlaceholder: "https://api.openai.com/v1",
-    modelPlaceholder: "gpt-4o-mini",
+    modelPlaceholder: "gpt-6-luna",
     requiresSecret: true,
     placeholder: "sk-...",
     helper: "Encrypted locally outside lore.db · never returned to the browser.",
@@ -59,9 +59,9 @@ export const SLEEP_PROVIDER_PRESETS: Readonly<
     id: "anthropic",
     label: "Anthropic",
     baseUrl: "https://api.anthropic.com/v1",
-    model: "claude-3-5-haiku-latest",
+    model: "claude-haiku-5-5",
     baseUrlPlaceholder: "https://api.anthropic.com/v1",
-    modelPlaceholder: "claude-3-5-haiku-latest",
+    modelPlaceholder: "claude-haiku-5-5",
     requiresSecret: true,
     placeholder: "sk-ant-...",
     helper: "Encrypted locally outside lore.db · never returned to the browser.",
@@ -259,7 +259,7 @@ export function buildSleepCliExportCommand(
 ): string {
   const preset = SLEEP_PROVIDER_PRESETS[provider];
   const resolvedBaseUrl = baseUrl.trim() || preset.baseUrl || "http://localhost:11434/v1";
-  const resolvedModel = model.trim() || preset.model || "llama3.1";
+  const resolvedModel = model.trim() || preset.model || "";
   const lines = [
     `export LOREDESK_SLEEP_BASE_URL="${resolvedBaseUrl}"`,
     `export LOREDESK_SLEEP_MODEL="${resolvedModel}"`,

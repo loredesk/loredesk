@@ -42,14 +42,16 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
     expect(SLEEP_PROVIDER_PRESETS.ollama).toMatchObject({
       label: "Ollama (Local)",
       baseUrl: "http://localhost:11434/v1",
-      model: "llama3.1",
+      model: "qwen3.5:4b",
+      modelPlaceholder: "qwen3.5:4b",
       requiresSecret: false,
       helper: "Runs 100% offline — no API key required.",
     });
     expect(SLEEP_PROVIDER_PRESETS.openai).toMatchObject({
       label: "OpenAI",
       baseUrl: "https://api.openai.com/v1",
-      model: "gpt-4o-mini",
+      model: "gpt-6-luna",
+      modelPlaceholder: "gpt-6-luna",
       requiresSecret: true,
       placeholder: "sk-...",
       helper: "Encrypted locally outside lore.db · never returned to the browser.",
@@ -57,7 +59,8 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
     expect(SLEEP_PROVIDER_PRESETS.anthropic).toMatchObject({
       label: "Anthropic",
       baseUrl: "https://api.anthropic.com/v1",
-      model: "claude-3-5-haiku-latest",
+      model: "claude-haiku-5-5",
+      modelPlaceholder: "claude-haiku-5-5",
       requiresSecret: true,
       placeholder: "sk-ant-...",
       helper: "Encrypted locally outside lore.db · never returned to the browser.",
@@ -261,6 +264,11 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
       });
       await api.testEmbeddingsCredential({ use_saved_secret: true });
       await api.testWebhookCredential("wh-1/abc");
+      await api.fetchVaultModels({
+        purpose: "sleep",
+        provider: "openai",
+        base_url: "https://api.openai.com/v1",
+      });
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -302,6 +310,15 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
         url: "http://127.0.0.1:4747/api/v1/vault/credentials/webhook/wh-1%2Fabc/test",
         method: "POST",
         body: JSON.stringify({}),
+      },
+      {
+        url: "http://127.0.0.1:4747/api/v1/vault/models",
+        method: "POST",
+        body: JSON.stringify({
+          purpose: "sleep",
+          provider: "openai",
+          base_url: "https://api.openai.com/v1",
+        }),
       },
     ]);
   });
@@ -427,6 +444,7 @@ describe("Sleep Mode & Encrypted Local Vault UI (Issue #181)", () => {
       "./pages/SettingsPage.tsx",
       "./components/SleepLlmForm.tsx",
       "./components/VaultCredentialsSection.tsx",
+      "./components/VaultModelPicker.tsx",
     ];
     for (const rel of files) {
       const src = readFileSync(new URL(rel, import.meta.url), "utf8");

@@ -1000,6 +1000,7 @@ describe("Encrypted Local Vault & /api/v1/sleep/test contract tests", () => {
       ["DELETE", "/api/v1/vault/credentials/webhook/vwh_1"],
       ["POST", "/api/v1/vault/credentials/embeddings_api/test", {}],
       ["POST", "/api/v1/vault/credentials/webhook/vwh_1/test", {}],
+      ["POST", "/api/v1/vault/models", { purpose: "sleep", provider: "ollama" }],
       ["POST", "/api/v1/sleep/test", {}],
     ];
 

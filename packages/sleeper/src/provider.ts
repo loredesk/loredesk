@@ -12,10 +12,10 @@ export const MIN_MAX_RESPONSE_BYTES = 1_024;
 export const MAX_MAX_RESPONSE_BYTES = 10_485_760;
 
 export const DEFAULT_MODELS: Record<SleeperProviderKind, string> = {
-  openai: "gpt-4o-mini",
-  anthropic: "claude-sonnet-4-5",
-  "openai-compatible": "gpt-4o-mini",
-  ollama: "llama3.2",
+  openai: "gpt-6-luna",
+  anthropic: "claude-haiku-5-5",
+  "openai-compatible": "",
+  ollama: "qwen3.5:4b",
 };
 
 export const DEFAULT_BASE_URLS: Record<SleeperProviderKind, string> = {
@@ -118,6 +118,26 @@ export function isOpenAiReasoningModel(model: string): boolean {
   return OPENAI_REASONING_MODEL_RE.test(model.trim());
 }
 
+/**
+ * Claude 4.7 and newer models reject non-default `temperature` values on Anthropic's Messages API.
+ * Returns true when `temperature` must be omitted from the request payload.
+ */
+export function isAnthropicNoTemperatureModel(model: string): boolean {
+  const lower = model
+    .trim()
+    .toLowerCase()
+    .replace(/^anthropic\//, "");
+  if (!lower.startsWith("claude-")) return false;
+  const match = /^claude-(?:(?:haiku|sonnet|opus)-)?(\d+)(?:[.-](\d+))?(?:$|[-_/.:])/.exec(lower);
+  if (!match) return false;
+  const major = Number.parseInt(match[1] ?? "", 10);
+  const rawMinor = match[2];
+  // Distinguish 1-2 digit minor versions (e.g. 4-7, 5-5) from 8-digit YYYYMMDD date stamps.
+  const minor = rawMinor !== undefined && rawMinor.length <= 2 ? Number.parseInt(rawMinor, 10) : 0;
+  if (!Number.isFinite(major)) return false;
+  return major > 4 || (major === 4 && minor >= 7);
+}
+
 type ParamAdaptation = "max_tokens_to_completion" | "max_completion_to_tokens" | "drop_temperature";
 
 const MAX_PARAM_ADAPTATION_RETRIES = 2;
@@ -188,12 +208,59 @@ function adaptOpenAiPayloadForBadRequest(
   return adapted;
 }
 
-// Approximate USD per 1M tokens for budget guardrails.
-const MODEL_PRICING_PER_MILLION: readonly {
+interface ModelPricingEntry {
   match: RegExp;
   input: number;
   output: number;
-}[] = [
+  longContextThreshold?: number;
+  longContextInput?: number;
+  longContextOutput?: number;
+}
+
+// Approximate USD per 1M tokens for budget guardrails (with long-context tier thresholds).
+const MODEL_PRICING_PER_MILLION: readonly ModelPricingEntry[] = [
+  {
+    match: /^gpt-6-luna\b/i,
+    input: 0.1,
+    output: 0.5,
+    longContextThreshold: 272_000,
+    longContextInput: 0.2,
+    longContextOutput: 0.75,
+  },
+  {
+    match: /^gpt-6\.1-terra\b/i,
+    input: 1.0,
+    output: 5.0,
+    longContextThreshold: 272_000,
+    longContextInput: 2.0,
+    longContextOutput: 7.5,
+  },
+  {
+    match: /^gpt-6\.2-sol\b/i,
+    input: 2.0,
+    output: 10.0,
+    longContextThreshold: 272_000,
+    longContextInput: 4.0,
+    longContextOutput: 15.0,
+  },
+  {
+    match: /^gpt-6\.3-astra\b/i,
+    input: 8.0,
+    output: 40.0,
+    longContextThreshold: 272_000,
+    longContextInput: 16.0,
+    longContextOutput: 60.0,
+  },
+  {
+    match: /^claude-haiku-5-5\b/i,
+    input: 0.1,
+    output: 0.5,
+    longContextThreshold: 100_000,
+    longContextInput: 0.5,
+    longContextOutput: 2.5,
+  },
+  { match: /^claude-sonnet-5-6\b/i, input: 2.0, output: 10.0 },
+  { match: /^claude-opus-5-6\b/i, input: 4.0, output: 20.0 },
   { match: /^gpt-4o-mini\b/i, input: 0.15, output: 0.6 },
   { match: /^gpt-4o\b/i, input: 2.5, output: 10.0 },
   { match: /^gpt-4\.1-mini\b/i, input: 0.4, output: 1.6 },
@@ -214,12 +281,20 @@ export function estimateUsageCostUsd(
   if (provider === "ollama") return 0;
   const safePrompt = Math.max(0, Number.isFinite(promptTokens) ? promptTokens : 0);
   const safeCompletion = Math.max(0, Number.isFinite(completionTokens) ? completionTokens : 0);
-  const pricing = MODEL_PRICING_PER_MILLION.find((p) => p.match.test(model)) ?? {
-    input: 1.0,
-    output: 3.0,
-  };
-  const usd =
-    (safePrompt / 1_000_000) * pricing.input + (safeCompletion / 1_000_000) * pricing.output;
+  const matchedPricing = MODEL_PRICING_PER_MILLION.find((p) => p.match.test(model));
+  const useLongContext =
+    matchedPricing !== undefined &&
+    matchedPricing.longContextThreshold !== undefined &&
+    safePrompt > matchedPricing.longContextThreshold &&
+    matchedPricing.longContextInput !== undefined &&
+    matchedPricing.longContextOutput !== undefined;
+  const inputRate = useLongContext
+    ? (matchedPricing.longContextInput ?? matchedPricing.input)
+    : (matchedPricing?.input ?? 1.0);
+  const outputRate = useLongContext
+    ? (matchedPricing.longContextOutput ?? matchedPricing.output)
+    : (matchedPricing?.output ?? 3.0);
+  const usd = (safePrompt / 1_000_000) * inputRate + (safeCompletion / 1_000_000) * outputRate;
   return Math.round(usd * 1_000_000) / 1_000_000;
 }
 
@@ -374,7 +449,12 @@ export function resolveProviderConfig(
 
   const baseUrl = validateProviderBaseUrl(rawBaseUrl, secrets);
   const model =
-    nonEmpty(options.model) ?? nonEmpty(env.LOREDESK_LLM_MODEL) ?? DEFAULT_MODELS[provider];
+    nonEmpty(options.model) ??
+    nonEmpty(env.LOREDESK_LLM_MODEL) ??
+    nonEmpty(DEFAULT_MODELS[provider]);
+  if (model === undefined) {
+    throw new SleeperConfigError("INVALID_CONFIG", "Model is required.");
+  }
 
   const timeoutMs = clampBoundedInt(
     options.timeoutMs,
@@ -676,7 +756,9 @@ export function createLlmProvider(
         payload = {
           model: config.model,
           max_tokens: request.maxTokens ?? 2048,
-          temperature: request.temperature ?? 0,
+          ...(isAnthropicNoTemperatureModel(config.model)
+            ? {}
+            : { temperature: request.temperature ?? 0 }),
           system: request.system,
           messages: [{ role: "user", content: request.user }],
         };

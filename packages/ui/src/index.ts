@@ -15,6 +15,10 @@ export {
 } from "./components/Markdown.js";
 export { OssCloudBanner, type OssCloudBannerProps } from "./components/OssCloudBanner.js";
 export {
+  VaultModelPicker,
+  type VaultModelPickerProps,
+} from "./components/VaultModelPicker.js";
+export {
   type CanonicalAgentStatus,
   type DeriveUnifiedAgentStatusesInput,
   deriveUnifiedAgentStatuses,
@@ -188,6 +192,20 @@ export {
   vaultBackendPillVariant,
   vaultBackendShortName,
 } from "./lib/vault.js";
+export {
+  type CuratedModelOption,
+  dedupeProviderModels,
+  findMatchingCuratedModelId,
+  formatSafeOllamaAddress,
+  formatVaultModelFetchError,
+  formatVaultModelFetchSuccess,
+  getCuratedModelsFor,
+  getDefaultModelFor,
+  matchOllamaModelId,
+  matchVaultModelId,
+  VAULT_EMBEDDING_MODEL_CATALOG,
+  VAULT_SLEEP_MODEL_CATALOG,
+} from "./lib/vault-models.js";
 export {
   type BriefFilterKey,
   type BriefViewState,

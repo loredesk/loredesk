@@ -55,10 +55,10 @@ export const DEFAULT_SLEEP_BASE_URLS: Readonly<Record<VaultSleepProvider, string
 };
 
 export const DEFAULT_SLEEP_MODELS: Readonly<Record<VaultSleepProvider, string>> = {
-  ollama: "llama3.1",
-  openai: "gpt-4o-mini",
-  anthropic: "claude-3-5-haiku-latest",
-  custom: "gpt-4o-mini",
+  ollama: "qwen3.5:4b",
+  openai: "gpt-6-luna",
+  anthropic: "claude-haiku-5-5",
+  custom: "",
 };
 
 const SLEEP_ENV_VARS = [

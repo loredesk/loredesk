@@ -33,6 +33,7 @@ import {
 } from "../lib/vault.js";
 import { IconChevronDown, IconLock } from "./Icons.js";
 import { TurningPages } from "./TurningPages.js";
+import { VaultModelPicker } from "./VaultModelPicker.js";
 
 export interface VaultCredentialsSectionProps {
   api: ApiClient;
@@ -136,6 +137,9 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
   const [sleepProvider, setSleepProvider] = useState<SleepProviderPreset>("openai");
   const [sleepModel, setSleepModel] = useState(SLEEP_PROVIDER_PRESETS.openai.model);
   const [sleepBaseUrl, setSleepBaseUrl] = useState(SLEEP_PROVIDER_PRESETS.openai.baseUrl);
+  const [sleepDrafts, setSleepDrafts] = useState<
+    Partial<Record<SleepProviderPreset, { model: string; baseUrl: string }>>
+  >({});
   const [sleepSecret, setSleepSecret] = useState("");
   const [sleepSchedule, setSleepSchedule] = useState<AutoSleepInterval>("24h");
   const [sleepSaving, setSleepSaving] = useState(false);
@@ -148,12 +152,16 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
   const [embProvider, setEmbProvider] = useState("openai");
   const [embModel, setEmbModel] = useState(DEFAULT_EMB_OPENAI_MODEL);
   const [embBaseUrl, setEmbBaseUrl] = useState(DEFAULT_EMB_OPENAI_BASE_URL);
+  const [embDrafts, setEmbDrafts] = useState<
+    Partial<Record<string, { model: string; baseUrl: string }>>
+  >({});
   const [embSecret, setEmbSecret] = useState("");
   const [embSaving, setEmbSaving] = useState(false);
   const [embTesting, setEmbTesting] = useState(false);
   const [embRemoving, setEmbRemoving] = useState(false);
   const [embTestResult, setEmbTestResult] = useState<SleepTestResponse | null>(null);
   const [embError, setEmbError] = useState<string | null>(null);
+  const [pickerResetKey, setPickerResetKey] = useState(0);
 
   // Webhook drawer + test state
   const [webhookChannel, setWebhookChannel] = useState<VaultWebhookChannel>("slack");
@@ -215,6 +223,9 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
     setSleepError(null);
     setEmbError(null);
     setWebhookError(null);
+    setSleepDrafts({});
+    setEmbDrafts({});
+    setPickerResetKey((k) => k + 1);
   };
 
   // --- Sleep Mode handlers ---
@@ -226,22 +237,34 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
     }
     const provider: SleepProviderPreset = sleepCred?.provider ?? "openai";
     const preset = SLEEP_PROVIDER_PRESETS[provider];
+    const initialModel = sleepCred?.model ?? preset.model;
+    const initialBaseUrl = sleepCred?.base_url ?? preset.baseUrl;
     setSleepProvider(provider);
-    setSleepModel(sleepCred?.model ?? preset.model);
-    setSleepBaseUrl(sleepCred?.base_url ?? preset.baseUrl);
+    setSleepModel(initialModel);
+    setSleepBaseUrl(initialBaseUrl);
+    setSleepDrafts({ [provider]: { model: initialModel, baseUrl: initialBaseUrl } });
     setSleepSecret("");
     setSleepSchedule(sleepCred?.auto_sleep_interval ?? "24h");
     setSleepError(null);
     setConfirmRemove(null);
+    setPickerResetKey((k) => k + 1);
     setOpenDrawer("sleep");
   };
 
   const handleSleepProviderChange = (next: SleepProviderPreset) => {
+    const savedDraft = sleepDrafts[next];
+    setSleepDrafts((prev) => ({
+      ...prev,
+      [sleepProvider]: { model: sleepModel, baseUrl: sleepBaseUrl },
+    }));
     setSleepProvider(next);
     setSleepSecret("");
     setSleepError(null);
     const preset = SLEEP_PROVIDER_PRESETS[next];
-    if (sleepCred?.configured && sleepCred.provider === next) {
+    if (savedDraft !== undefined) {
+      setSleepBaseUrl(savedDraft.baseUrl);
+      setSleepModel(savedDraft.model);
+    } else if (sleepCred?.configured && sleepCred.provider === next) {
       setSleepBaseUrl(sleepCred.base_url ?? preset.baseUrl);
       setSleepModel(sleepCred.model ?? preset.model);
     } else {
@@ -301,6 +324,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
       return;
     }
 
+    setPickerResetKey((k) => k + 1);
     setSleepSaving(true);
     setSleepError(null);
     try {
@@ -329,6 +353,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
 
   const handleSleepRemove = async () => {
     if (sleepRemoving || sleepSaving) return;
+    setPickerResetKey((k) => k + 1);
     setSleepRemoving(true);
     setSleepError(null);
     try {
@@ -356,21 +381,33 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
         ? rawProvider
         : "custom";
     const defaults = defaultEmbDefaultsFor(provider);
+    const initialModel = embCred?.model ?? defaults.model;
+    const initialBaseUrl = embCred?.base_url ?? defaults.baseUrl;
     setEmbProvider(provider);
-    setEmbModel(embCred?.model ?? defaults.model);
-    setEmbBaseUrl(embCred?.base_url ?? defaults.baseUrl);
+    setEmbModel(initialModel);
+    setEmbBaseUrl(initialBaseUrl);
+    setEmbDrafts({ [provider]: { model: initialModel, baseUrl: initialBaseUrl } });
     setEmbSecret("");
     setEmbError(null);
     setConfirmRemove(null);
+    setPickerResetKey((k) => k + 1);
     setOpenDrawer("embeddings");
   };
 
   const handleEmbProviderChange = (next: string) => {
+    const savedDraft = embDrafts[next];
+    setEmbDrafts((prev) => ({
+      ...prev,
+      [embProvider]: { model: embModel, baseUrl: embBaseUrl },
+    }));
     setEmbProvider(next);
     setEmbSecret("");
     setEmbError(null);
     const defaults = defaultEmbDefaultsFor(next);
-    if (embCred?.configured && (embCred.provider ?? "").trim().toLowerCase() === next) {
+    if (savedDraft !== undefined) {
+      setEmbBaseUrl(savedDraft.baseUrl);
+      setEmbModel(savedDraft.model);
+    } else if (embCred?.configured && (embCred.provider ?? "").trim().toLowerCase() === next) {
       setEmbBaseUrl(embCred.base_url ?? defaults.baseUrl);
       setEmbModel(embCred.model ?? defaults.model);
     } else {
@@ -378,6 +415,16 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
       setEmbModel(defaults.model);
     }
   };
+
+  const normalizedEmbProvider: SleepProviderPreset =
+    embProvider === "openai" || embProvider === "ollama" ? embProvider : "custom";
+  const resolvedEmbPickerBaseUrl =
+    embBaseUrl.trim() || defaultEmbDefaultsFor(normalizedEmbProvider).baseUrl;
+  const showEmbReembedHint = Boolean(
+    embCred?.configured &&
+      ((embCred.provider ?? "").trim().toLowerCase() !== embProvider.trim().toLowerCase() ||
+        (embCred.model ?? "").trim() !== embModel.trim()),
+  );
 
   const resolvedEmbBaseUrl =
     embBaseUrl.trim() || defaultEmbDefaultsFor(embProvider).baseUrl || DEFAULT_EMB_OPENAI_BASE_URL;
@@ -435,6 +482,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
       return;
     }
 
+    setPickerResetKey((k) => k + 1);
     setEmbSaving(true);
     setEmbError(null);
     try {
@@ -462,6 +510,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
 
   const handleEmbeddingsRemove = async () => {
     if (embRemoving || embSaving) return;
+    setPickerResetKey((k) => k + 1);
     setEmbRemoving(true);
     setEmbError(null);
     try {
@@ -1004,7 +1053,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                 </p>
               )}
 
-              <div class="vault-form-grid">
+              <div class="vault-form-grid vault-form-grid-models">
                 <div class="vault-field">
                   <label class="vault-drawer-label" for={`${baseId}-sleep-provider`}>
                     Provider
@@ -1024,21 +1073,19 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                   </select>
                 </div>
 
-                <div class="vault-field">
-                  <label class="vault-drawer-label" for={`${baseId}-sleep-model`}>
-                    Model
-                  </label>
-                  <input
-                    id={`${baseId}-sleep-model`}
-                    class="vault-drawer-input mono"
-                    type="text"
-                    value={sleepModel}
-                    placeholder={SLEEP_PROVIDER_PRESETS[sleepProvider].modelPlaceholder}
-                    autocomplete="off"
-                    spellcheck={false}
-                    onInput={(e) => setSleepModel(e.currentTarget.value)}
-                  />
-                </div>
+                <VaultModelPicker
+                  idPrefix={`${baseId}-sleep-model`}
+                  purpose="sleep"
+                  purposeLabel="Sleep Mode"
+                  provider={sleepProvider}
+                  baseUrl={resolvedSleepBaseUrl}
+                  apiKey={sleepSecret}
+                  value={sleepModel}
+                  onChange={setSleepModel}
+                  api={api}
+                  readOnly={readOnly}
+                  resetKey={pickerResetKey}
+                />
 
                 {showSleepBaseUrl && (
                   <div class="vault-field full">
@@ -1265,7 +1312,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                 </p>
               )}
 
-              <div class="vault-form-grid">
+              <div class="vault-form-grid vault-form-grid-models">
                 <div class="vault-field">
                   <label class="vault-drawer-label" for={`${baseId}-emb-provider`}>
                     Provider
@@ -1282,23 +1329,24 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                   </select>
                 </div>
 
-                <div class="vault-field">
-                  <label class="vault-drawer-label" for={`${baseId}-emb-model`}>
-                    Model
-                  </label>
-                  <input
-                    id={`${baseId}-emb-model`}
-                    class="vault-drawer-input mono"
-                    type="text"
-                    value={embModel}
-                    placeholder={
-                      embProvider === "ollama" ? DEFAULT_EMB_OLLAMA_MODEL : DEFAULT_EMB_OPENAI_MODEL
-                    }
-                    autocomplete="off"
-                    spellcheck={false}
-                    onInput={(e) => setEmbModel(e.currentTarget.value)}
-                  />
-                </div>
+                <VaultModelPicker
+                  idPrefix={`${baseId}-emb-model`}
+                  purpose="embeddings"
+                  purposeLabel="Embeddings"
+                  provider={normalizedEmbProvider}
+                  baseUrl={resolvedEmbPickerBaseUrl}
+                  apiKey={embSecret}
+                  value={embModel}
+                  onChange={setEmbModel}
+                  api={api}
+                  readOnly={readOnly}
+                  resetKey={pickerResetKey}
+                  extraHint={
+                    showEmbReembedHint
+                      ? "Changing the embedding model may require re-embedding existing knowledge."
+                      : null
+                  }
+                />
 
                 {showEmbBaseUrl && (
                   <div class="vault-field full">

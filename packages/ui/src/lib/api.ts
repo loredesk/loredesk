@@ -60,6 +60,8 @@ import type {
   VaultCredentialsResponse,
   VaultDeleteCredentialResponse,
   VaultEmbeddingsApiCredential,
+  VaultFetchModelsInput,
+  VaultFetchModelsOutput,
   VaultPutEmbeddingsApiInput,
   VaultPutSleepLlmInput,
   VaultPutWebhookInput,
@@ -103,6 +105,7 @@ export class ApiError extends Error {
   readonly code: string;
   readonly details: Record<string, unknown> | undefined;
   readonly retryAfter: number | undefined;
+  readonly statusCode: number | undefined;
 
   constructor(
     status: number,
@@ -110,6 +113,7 @@ export class ApiError extends Error {
     message: string,
     details?: Record<string, unknown>,
     retryAfter?: number,
+    statusCode?: number,
   ) {
     super(message);
     this.name = "ApiError";
@@ -117,6 +121,7 @@ export class ApiError extends Error {
     this.code = code;
     this.details = details;
     this.retryAfter = retryAfter;
+    this.statusCode = statusCode;
   }
 }
 
@@ -400,6 +405,10 @@ export interface ApiClient {
   testSleepConnection(body?: SleepTestInput): Promise<SleepTestResponse>;
   testEmbeddingsCredential(body?: EmbeddingsTestInput): Promise<SleepTestResponse>;
   testWebhookCredential(id: string): Promise<WebhookTestResponse>;
+  fetchVaultModels(
+    body: VaultFetchModelsInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<VaultFetchModelsOutput>;
   getGitSync(): Promise<GitSyncConfigSummary>;
   updateGitSync(input: GitSyncConfigInput): Promise<GitSyncConfigSummary>;
   runGitSync(): Promise<GitSyncRunResult>;
@@ -448,14 +457,23 @@ export function createApiClient(
     let code = "HTTP_ERROR";
     let message = res.statusText ? `HTTP ${res.status} ${res.statusText}` : `HTTP ${res.status}`;
     let details: Record<string, unknown> | undefined;
+    let statusCode: number | undefined;
     try {
       const parsed = (await res.json()) as {
-        error?: { code?: string; message?: string; details?: Record<string, unknown> };
+        error?: {
+          code?: string;
+          message?: string;
+          details?: Record<string, unknown>;
+          status_code?: number;
+        };
       };
       if (parsed.error?.code && parsed.error.message) {
         code = parsed.error.code;
         message = parsed.error.message;
         details = parsed.error.details;
+        if (typeof parsed.error.status_code === "number") {
+          statusCode = parsed.error.status_code;
+        }
       }
     } catch {
       // Non-JSON response
@@ -469,7 +487,7 @@ export function createApiClient(
       if (code === "HTTP_ERROR") code = "RATE_LIMITED";
       message = formatRateLimitMessage(retryAfter);
     }
-    return new ApiError(res.status, code, message, details, retryAfter);
+    return new ApiError(res.status, code, message, details, retryAfter, statusCode);
   }
 
   async function request<T>(
@@ -1014,6 +1032,12 @@ export function createApiClient(
         `/api/v1/vault/credentials/webhook/${encodeURIComponent(id)}/test`,
         { body: {} },
       ),
+
+    fetchVaultModels: (body, options) =>
+      request<VaultFetchModelsOutput>("POST", "/api/v1/vault/models", {
+        body,
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      }),
 
     getGitSync: () => request<GitSyncConfigSummary>("GET", "/api/v1/git-sync"),
 
