@@ -612,7 +612,7 @@ function DeskShell({
   );
   const pendingClosuresCount = useMemo(
     () =>
-      readOnly
+      readOnly || !actor.startsWith("human:")
         ? 0
         : shellTasks.filter(
             (t) =>

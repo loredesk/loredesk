@@ -51,6 +51,12 @@ import {
   withBasePath,
 } from "../lib/router.js";
 import {
+  isTaskActivelyBlocking,
+  resolveBlockingCallout,
+  resolveInboxCardActions,
+  resolveTaskDetailPanels,
+} from "../lib/task-detail-state.js";
+import {
   buildSortedProjectOptions,
   countActiveFacetFilters,
   doesTaskMatchActiveFilters,
@@ -376,6 +382,9 @@ export function MyTasksPage({
   const [directTaskError, setDirectTaskError] = useState<string | null>(null);
   const selectedIdRef = useRef<string | undefined>(selectedId);
   selectedIdRef.current = selectedId;
+  const [relatedTasksById, setRelatedTasksById] = useState<Record<string, TaskListItem | null>>({});
+  const [relatedRefreshSeq, setRelatedRefreshSeq] = useState(0);
+  const selectedTaskBlocksRef = useRef<string | undefined>(undefined);
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [actors, setActors] = useState<ActorSummary[]>([]);
@@ -669,6 +678,23 @@ export function MyTasksPage({
 
   const allTasks = unfilteredTasks;
 
+  const taskMap = useMemo(() => {
+    const map = new Map<string, TaskListItem>();
+    for (const t of unfilteredTasks) map.set(t.id, t);
+    return map;
+  }, [unfilteredTasks]);
+
+  const resolveDependentTask = useCallback(
+    (blocksId?: string): TaskListItem | undefined => {
+      if (!blocksId) return undefined;
+      const inLoaded = taskMap.get(blocksId);
+      if (inLoaded) return inLoaded;
+      const cached = relatedTasksById[blocksId];
+      return cached ?? undefined;
+    },
+    [taskMap, relatedTasksById],
+  );
+
   const projectFilterOptions = useMemo(
     () => buildSortedProjectOptions(projects, projectFilter),
     [projects, projectFilter],
@@ -848,30 +874,60 @@ export function MyTasksPage({
         }
 
         // If a directly-fetched ?selected= task is still outside the loaded pages on a silent refresh,
-        // re-fetch it so detail panel mutations stay up to date.
+        // re-fetch it so detail panel mutations stay up to date. Also refresh the selected task's
+        // dependent (`blocks`) task when it is outside the loaded page so blocking banners stay accurate.
         const currentSelectedId = selectedIdRef.current;
-        if (opts?.silent && currentSelectedId && !findTaskById(tasksRes.tasks, currentSelectedId)) {
-          try {
-            const refreshed = await api.getTask(currentSelectedId);
-            if (selectedIdRef.current === currentSelectedId) {
-              setDirectTask(refreshed);
-              setDirectTaskStatus("found");
-              setDirectTaskError(null);
-            }
-          } catch (directErr: unknown) {
-            if (selectedIdRef.current === currentSelectedId) {
-              if (
-                directErr instanceof ApiError &&
-                (directErr.status === 404 || directErr.code === "NOT_FOUND")
-              ) {
-                setDirectTask(null);
-                setDirectTaskStatus("not_found");
-                setDirectTaskError(null);
-              } else {
-                setDirectTaskError(formatApiError(directErr, { includeCode: true }));
-              }
-            }
-          }
+        const currentBlocksId = selectedTaskBlocksRef.current;
+        const directRefreshPromise =
+          opts?.silent && currentSelectedId && !findTaskById(tasksRes.tasks, currentSelectedId)
+            ? api
+                .getTask(currentSelectedId, { signal: controller.signal })
+                .then((refreshed) => {
+                  if (selectedIdRef.current === currentSelectedId) {
+                    setDirectTask(refreshed);
+                    setDirectTaskStatus("found");
+                    setDirectTaskError(null);
+                  }
+                })
+                .catch((directErr: unknown) => {
+                  if (isAbortError(directErr)) return;
+                  if (selectedIdRef.current === currentSelectedId) {
+                    if (
+                      directErr instanceof ApiError &&
+                      (directErr.status === 404 || directErr.code === "NOT_FOUND")
+                    ) {
+                      setDirectTask(null);
+                      setDirectTaskStatus("not_found");
+                      setDirectTaskError(null);
+                    } else {
+                      setDirectTaskError(formatApiError(directErr, { includeCode: true }));
+                    }
+                  }
+                })
+            : Promise.resolve();
+
+        const dependentRefreshPromise =
+          opts?.silent && currentBlocksId && !findTaskById(tasksRes.tasks, currentBlocksId)
+            ? api
+                .getTask(currentBlocksId, { signal: controller.signal })
+                .then((refreshedDep) => {
+                  if (seq !== fetchSeqRef.current) return;
+                  setRelatedTasksById((prev) => ({ ...prev, [currentBlocksId]: refreshedDep }));
+                })
+                .catch((depErr: unknown) => {
+                  if (isAbortError(depErr) || seq !== fetchSeqRef.current) return;
+                  if (
+                    depErr instanceof ApiError &&
+                    (depErr.status === 404 || depErr.code === "NOT_FOUND")
+                  ) {
+                    setRelatedTasksById((prev) => ({ ...prev, [currentBlocksId]: null }));
+                  }
+                })
+            : Promise.resolve();
+
+        await Promise.all([directRefreshPromise, dependentRefreshPromise]);
+        if (seq === fetchSeqRef.current) {
+          setRelatedRefreshSeq((n) => n + 1);
         }
       } catch (err: unknown) {
         if (isAbortError(err) || seq !== fetchSeqRef.current) return;
@@ -1040,8 +1096,11 @@ export function MyTasksPage({
   const unfilteredWaitingCount = globalNeedsYouCount ?? needsYouCount;
 
   const pendingClosures = useMemo(
-    () => sortedNeedsYou.filter((t) => Boolean(t.proposed_closure)),
-    [sortedNeedsYou],
+    () =>
+      api.actor.startsWith("human:")
+        ? sortedNeedsYou.filter((t) => Boolean(t.proposed_closure))
+        : [],
+    [sortedNeedsYou, api.actor],
   );
 
   const regularNeedsYou = useMemo(
@@ -1076,8 +1135,10 @@ export function MyTasksPage({
   );
 
   const blockingCount = useMemo(
-    () => sortedNeedsYou.filter((t) => Boolean(t.blocks)).length,
-    [sortedNeedsYou],
+    () =>
+      sortedNeedsYou.filter((t) => isTaskActivelyBlocking(t, resolveDependentTask(t.blocks)))
+        .length,
+    [sortedNeedsYou, resolveDependentTask],
   );
 
   const waitingOnAgentsTasks = useMemo(
@@ -1318,6 +1379,8 @@ export function MyTasksPage({
     return findTaskById(allTasks, activeId) ?? tabTasks[0];
   }, [selectedId, activeId, allTasks, unfilteredTasks, directTask, tabTasks]);
 
+  selectedTaskBlocksRef.current = selectedTask?.blocks;
+
   const selectedConcept = selectedTask ? (conceptCache[selectedTask.id] ?? null) : null;
 
   const projectMap = useMemo(() => {
@@ -1325,12 +1388,6 @@ export function MyTasksPage({
     for (const p of projects) map.set(p.id, p);
     return map;
   }, [projects]);
-
-  const taskMap = useMemo(() => {
-    const map = new Map<string, TaskListItem>();
-    for (const t of unfilteredTasks) map.set(t.id, t);
-    return map;
-  }, [unfilteredTasks]);
 
   const effectiveTasksForPulse = useMemo(
     () => unfilteredTasks.filter((t) => !hiddenInboxIds.has(t.id)),
@@ -1348,10 +1405,30 @@ export function MyTasksPage({
     [unifiedAgentStatuses, actors, effectiveTasksForPulse, readOnly, api.actor],
   );
 
-  const decisionOptions = useMemo(() => {
-    const explicit = extractTaskOptions(selectedConcept?.extra);
-    return explicit.length > 0 ? explicit : ["Approve", "Decline"];
-  }, [selectedConcept?.extra]);
+  const explicitTaskOptions = useMemo(
+    () => extractTaskOptions(selectedConcept?.extra),
+    [selectedConcept?.extra],
+  );
+
+  const detailPanels = useMemo(
+    () =>
+      selectedTask
+        ? resolveTaskDetailPanels({
+            task: selectedTask,
+            viewerActor: api.actor,
+            readOnly,
+            explicitOptions: explicitTaskOptions,
+          })
+        : null,
+    [selectedTask, api.actor, readOnly, explicitTaskOptions],
+  );
+
+  const decisionOptions = detailPanels?.decisionOptions ?? [];
+  const decisionOptionsKey = decisionOptions.join("\0");
+
+  useEffect(() => {
+    setSelectedOption(decisionOptions[0] ?? "");
+  }, [selectedTask?.id, decisionOptionsKey]);
 
   // Reset inline other-actions disclosure whenever selected task changes
   useEffect(() => {
@@ -1383,8 +1460,6 @@ export function MyTasksPage({
       });
 
     const populateLinks = (concept: Concept) => {
-      const explicit = extractTaskOptions(concept.extra);
-      setSelectedOption(explicit[0] ?? "Approve");
       const links = [...new Set(concept.links)].filter(
         (id) => id !== selectedTask.id && id !== selectedTask.project,
       );
@@ -1423,7 +1498,6 @@ export function MyTasksPage({
         .catch(() => {
           if (alive) {
             setLinkedMeta([]);
-            setSelectedOption("Approve");
           }
         });
     }
@@ -1546,7 +1620,13 @@ export function MyTasksPage({
   const triggerQuickAction = useCallback(
     (task: TaskListItem, action: "approve" | "reject" | "dismiss", resultLabel?: string) => {
       if (readOnly || busy) return;
-      if (action !== "dismiss" && (!task.ready || task.state === "blocked")) return;
+      const cardActions = resolveInboxCardActions({
+        task,
+        viewerActor: api.actor,
+        readOnly,
+        decisionOptions: optionsMap.get(task.id),
+      });
+      if (action === "dismiss" ? !cardActions.canDismiss : !cardActions.canApproveOrReject) return;
 
       if (pendingUndoRef.current) {
         void commitPendingUndo();
@@ -1593,7 +1673,7 @@ export function MyTasksPage({
         void commitPendingUndo();
       }, UNDO_COMMIT_DELAY_MS);
     },
-    [readOnly, busy, commitPendingUndo, replyOpenId, filteredNeedsYou],
+    [readOnly, busy, api.actor, optionsMap, commitPendingUndo, replyOpenId, filteredNeedsYou],
   );
 
   const handleUndo = useCallback(() => {
@@ -1689,6 +1769,13 @@ export function MyTasksPage({
   const submitInlineReply = useCallback(
     async (task: TaskListItem) => {
       if (readOnly || busy) return;
+      const cardActions = resolveInboxCardActions({
+        task,
+        viewerActor: api.actor,
+        readOnly,
+        decisionOptions: optionsMap.get(task.id),
+      });
+      if (!cardActions.canAnswer) return;
       const draft = (replyDrafts[task.id] ?? "").trim();
       if (!draft) return;
 
@@ -1737,6 +1824,7 @@ export function MyTasksPage({
     [
       readOnly,
       busy,
+      optionsMap,
       replyDrafts,
       commitPendingUndo,
       api,
@@ -1813,18 +1901,28 @@ export function MyTasksPage({
         if (prevTask) selectTask(prevTask.id);
       } else if (e.key === "a" && activeCard) {
         const opts = optionsMap.get(activeCard.id);
-        if (
-          isApprovalTask(activeCard, opts) === "approval" &&
-          activeCard.ready &&
-          activeCard.state !== "blocked"
-        ) {
+        const cardActions = resolveInboxCardActions({
+          task: activeCard,
+          viewerActor: api.actor,
+          readOnly,
+          decisionOptions: opts,
+        });
+        if (cardActions.canApproveOrReject) {
           e.preventDefault();
           const { approveLabel } = getApprovalActionLabels(opts);
           triggerQuickAction(activeCard, "approve", approveLabel);
         }
       } else if (e.key === "r" && activeCard) {
-        e.preventDefault();
-        openInlineReply(activeCard.id);
+        const cardActions = resolveInboxCardActions({
+          task: activeCard,
+          viewerActor: api.actor,
+          readOnly,
+          decisionOptions: optionsMap.get(activeCard.id),
+        });
+        if (cardActions.canAnswer) {
+          e.preventDefault();
+          openInlineReply(activeCard.id);
+        }
       } else if (e.key === "c" && activeCard) {
         const count = activeCard.comment_count ?? (activeCard.latest_comment ? 1 : 0);
         if (count > 0) {
@@ -1832,14 +1930,21 @@ export function MyTasksPage({
           toggleComments(activeCard);
         }
       } else if (e.key === "x" && activeCard) {
-        e.preventDefault();
         const opts = optionsMap.get(activeCard.id);
-        if (isApprovalTask(activeCard, opts) === "approval") {
-          if (activeCard.ready && activeCard.state !== "blocked") {
+        const cardActions = resolveInboxCardActions({
+          task: activeCard,
+          viewerActor: api.actor,
+          readOnly,
+          decisionOptions: opts,
+        });
+        if (cardActions.isApproval) {
+          if (cardActions.canApproveOrReject) {
+            e.preventDefault();
             const { rejectLabel } = getApprovalActionLabels(opts);
             triggerQuickAction(activeCard, "reject", rejectLabel);
           }
-        } else {
+        } else if (cardActions.canDismiss) {
+          e.preventDefault();
           triggerQuickAction(activeCard, "dismiss");
         }
       }
@@ -1849,6 +1954,7 @@ export function MyTasksPage({
   }, [
     tab,
     readOnly,
+    api.actor,
     replyOpenId,
     filteredNeedsYou,
     selectedTask?.id,
@@ -1862,46 +1968,32 @@ export function MyTasksPage({
 
   const formatErr = (err: unknown): string => formatApiError(err, { includeCode: true });
 
-  // Non-inbox detail handlers (preserved for full parity on Waiting on agents / Created by me / Done / All)
-  const isAssignedToOther =
-    selectedTask !== undefined &&
-    selectedTask.assignee !== undefined &&
-    selectedTask.assignee !== api.actor;
+  // Non-inbox detail handlers (derived via pure resolveTaskDetailPanels helper)
+  const isAssignedToOther = detailPanels?.isAssignedToOther ?? false;
+  const isClaimedByOther = detailPanels?.isClaimedByOther ?? false;
+  const isClaimedByMe = detailPanels?.isClaimedByViewer ?? false;
+  const isFinished = detailPanels?.isFinished ?? false;
+  const hasPendingClosure = detailPanels?.hasPendingClosure ?? false;
+  const canClaim = detailPanels?.canClaim ?? false;
+  const canReassign = detailPanels?.canReassign ?? false;
+  const canCompleteOrCancel = detailPanels?.canCompleteOrCancel ?? false;
 
-  const isClaimedByOther =
-    selectedTask !== undefined &&
-    selectedTask.state === "claimed" &&
-    selectedTask.lease_owner !== undefined &&
-    selectedTask.lease_owner !== api.actor;
-
-  const isClaimedByMe =
-    selectedTask !== undefined &&
-    selectedTask.state === "claimed" &&
-    selectedTask.lease_owner === api.actor;
-
-  const isFinished = selectedTask !== undefined && isFinishedTask(selectedTask);
-  const hasPendingClosure = Boolean(selectedTask?.proposed_closure);
-
-  const canClaim =
-    selectedTask !== undefined &&
-    selectedTask.state === "open" &&
-    selectedTask.ready &&
-    !isAssignedToOther;
-
-  const canCompleteOrCancel =
-    selectedTask !== undefined && !isFinished && !isAssignedToOther && !isClaimedByOther;
+  const effectiveChosenOption =
+    detailPanels?.decisionMode === "decision"
+      ? decisionOptions.includes(selectedOption)
+        ? selectedOption
+        : (decisionOptions[0] ?? "")
+      : "";
 
   const canSubmitDecision =
     selectedTask !== undefined &&
-    canCompleteOrCancel &&
-    selectedTask.state !== "blocked" &&
-    selectedTask.ready &&
-    (selectedOption.trim() !== "" || noteText.trim() !== "");
+    Boolean(detailPanels?.showDecisionCard) &&
+    (effectiveChosenOption.trim() !== "" || noteText.trim() !== "");
 
   const submitAnswer = async () => {
     if (!selectedTask || !canSubmitDecision || busy) return;
     const note = noteText.trim();
-    const chosen = selectedOption.trim();
+    const chosen = effectiveChosenOption.trim();
     const combinedResult = chosen && note ? `${chosen}\n\n${note}` : chosen || note;
     if (!combinedResult) {
       setError("Please select a decision or write a note before sending.");
@@ -2077,7 +2169,19 @@ export function MyTasksPage({
     }
   };
 
-  const blockedTask = selectedTask?.blocks ? taskMap.get(selectedTask.blocks) : undefined;
+  const blockedTask = resolveDependentTask(selectedTask?.blocks);
+  const blockingCallout = useMemo(
+    () =>
+      selectedTask
+        ? resolveBlockingCallout({
+            task: selectedTask,
+            dependentTask: blockedTask,
+            viewerActor: api.actor,
+            readOnly,
+          })
+        : null,
+    [selectedTask, blockedTask, api.actor, readOnly],
+  );
   const projectRecord = selectedTask?.project ? projectMap.get(selectedTask.project) : undefined;
   const tabCountsUnknown =
     loadError !== null || (loading && tabCounts === null && unfilteredTasks.length === 0);
@@ -2088,6 +2192,53 @@ export function MyTasksPage({
         filteredNeedsYou[0] ??
         pendingClosures[0])
       : undefined;
+
+  // Fetch dependent (`blocks`) tasks via GET /api/v1/tasks/{id} whenever they are not present in the
+  // loaded page (e.g. different tab or pagination), and keep them fresh after mutations/reopens.
+  const neededBlockedIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (selectedTask?.blocks && !taskMap.has(selectedTask.blocks)) {
+      ids.add(selectedTask.blocks);
+    }
+    if (selectedInboxTask?.blocks && !taskMap.has(selectedInboxTask.blocks)) {
+      ids.add(selectedInboxTask.blocks);
+    }
+    if (tab === "needs_you") {
+      for (const t of filteredNeedsYou.slice(0, PREFETCH_INBOX_LIMIT)) {
+        if (t.blocks && !taskMap.has(t.blocks)) {
+          ids.add(t.blocks);
+        }
+      }
+    }
+    return [...ids].sort();
+  }, [selectedTask?.blocks, selectedInboxTask?.blocks, tab, filteredNeedsYou, taskMap]);
+  const neededBlockedIdsKey = neededBlockedIds.join("\0");
+
+  useEffect(() => {
+    if (neededBlockedIds.length === 0) return;
+    const controller = new AbortController();
+    let alive = true;
+
+    for (const depId of neededBlockedIds) {
+      api
+        .getTask(depId, { signal: controller.signal })
+        .then((fetched) => {
+          if (!alive) return;
+          setRelatedTasksById((prev) => ({ ...prev, [depId]: fetched }));
+        })
+        .catch((err: unknown) => {
+          if (!alive || isAbortError(err)) return;
+          if (err instanceof ApiError && (err.status === 404 || err.code === "NOT_FOUND")) {
+            setRelatedTasksById((prev) => ({ ...prev, [depId]: null }));
+          }
+        });
+    }
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [api, neededBlockedIdsKey, selectedTask?.state, selectedTask?.updated_at, relatedRefreshSeq]);
 
   useEffect(() => {
     railRef.current?.scrollTo({ top: 0 });
@@ -2110,9 +2261,7 @@ export function MyTasksPage({
     ? projectMap.get(selectedInboxTask.project)
     : undefined;
 
-  const selectedInboxBlocked = selectedInboxTask?.blocks
-    ? taskMap.get(selectedInboxTask.blocks)
-    : undefined;
+  const selectedInboxBlocked = resolveDependentTask(selectedInboxTask?.blocks);
 
   const showDeepLinkResolvedBanner =
     selectedTask !== undefined &&
@@ -2227,6 +2376,130 @@ export function MyTasksPage({
     const outsideIsProjectOnly = isSelectedOutsideFilters && isOnlyProjectFilter;
     const outsideIsActiveFilters = isSelectedOutsideFilters && !isOnlyProjectFilter;
 
+    const renderOtherActionsDisclosure = () => (
+      <div class="task-other-actions" data-testid="task-other-actions">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm task-other-actions-toggle"
+          aria-expanded={otherActionsOpen}
+          onClick={() => setOtherActionsOpen((v) => !v)}
+        >
+          {otherActionsOpen ? "Hide other actions ▴" : "Other actions ▾"}
+        </button>
+        {otherActionsOpen && (
+          <div class="task-other-actions-panel">
+            <form class="stack" style={{ gap: "10px" }} onSubmit={handleReplyWithoutClosing}>
+              <div class="field" style={{ marginBottom: 0 }}>
+                <label for="task-other-note-input">
+                  {selectedTask.created_by.startsWith("agent:") ? "Note for the agent" : "Note"}
+                </label>
+                <textarea
+                  id="task-other-note-input"
+                  class="textarea"
+                  style={{ minHeight: "64px" }}
+                  placeholder="Add context or feedback without closing the task..."
+                  value={noteText}
+                  disabled={busy}
+                  onInput={(e) => setNoteText(e.currentTarget.value)}
+                />
+              </div>
+              <div class="decision-actions">
+                <button type="submit" class="btn" disabled={busy || noteText.trim() === ""}>
+                  Reply without closing
+                </button>
+                {canReassign && (
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={busy}
+                    onClick={() => setShowReassign((v) => !v)}
+                  >
+                    Reassign
+                  </button>
+                )}
+                {canClaim && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={handleClaim}
+                  >
+                    Claim
+                  </button>
+                )}
+                {isClaimedByMe && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    disabled={busy}
+                    onClick={handleRelease}
+                  >
+                    Release claim
+                  </button>
+                )}
+                {canCompleteOrCancel && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    style={{ color: "var(--danger)" }}
+                    disabled={busy}
+                    onClick={handleCancel}
+                  >
+                    Cancel task
+                  </button>
+                )}
+              </div>
+              {showReassign && canReassign && (
+                <div
+                  class="row"
+                  style={{
+                    borderTop: "1px solid var(--border)",
+                    paddingTop: "12px",
+                    flexWrap: "nowrap",
+                  }}
+                >
+                  <input
+                    id="task-other-reassign-input"
+                    class="input mono"
+                    list="loredesk-actors-list-other"
+                    placeholder="human:patryk or agent:sales"
+                    value={reassignTo}
+                    disabled={busy}
+                    onInput={(e) => setReassignTo(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
+                      }
+                    }}
+                  />
+                  <datalist id="loredesk-actors-list-other">
+                    {actors.map((a) => (
+                      <option key={a.id} value={a.id} />
+                    ))}
+                  </datalist>
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={busy || reassignTo.trim() === ""}
+                    onClick={(e) =>
+                      void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
+                    }
+                  >
+                    Apply
+                  </button>
+                </div>
+              )}
+            </form>
+          </div>
+        )}
+      </div>
+    );
+
+    const showUnblocksHint = isTaskActivelyBlocking(selectedTask, blockedTask, {
+      requireKnownBlocked: true,
+    });
+
     return (
       <div class="task-detail-inner">
         {showOutsideNotice && (
@@ -2335,139 +2608,36 @@ export function MyTasksPage({
         <ProposedClosureBanner
           task={selectedTask}
           api={api}
+          viewerActor={api.actor}
           readOnly={readOnly}
           nowMs={nowMs}
           onChanged={handleClosureChanged}
         />
 
-        {!readOnly && !isFinished && hasPendingClosure && (
-          <div class="task-other-actions" data-testid="task-other-actions">
-            <button
-              type="button"
-              class="btn btn-ghost btn-sm task-other-actions-toggle"
-              aria-expanded={otherActionsOpen}
-              onClick={() => setOtherActionsOpen((v) => !v)}
-            >
-              {otherActionsOpen ? "Hide other actions ▴" : "Other actions ▾"}
-            </button>
-            {otherActionsOpen && (
-              <div class="task-other-actions-panel">
-                <form class="stack" style={{ gap: "10px" }} onSubmit={handleReplyWithoutClosing}>
-                  <div class="field" style={{ marginBottom: 0 }}>
-                    <label for="task-other-note-input">Note for the agent</label>
-                    <textarea
-                      id="task-other-note-input"
-                      class="textarea"
-                      style={{ minHeight: "64px" }}
-                      placeholder="Add context or feedback without closing the task..."
-                      value={noteText}
-                      disabled={busy}
-                      onInput={(e) => setNoteText(e.currentTarget.value)}
-                    />
-                  </div>
-                  <div class="decision-actions">
-                    <button type="submit" class="btn" disabled={busy || noteText.trim() === ""}>
-                      Reply without closing
-                    </button>
-                    <button
-                      type="button"
-                      class="btn"
-                      disabled={busy}
-                      onClick={() => setShowReassign((v) => !v)}
-                    >
-                      Reassign
-                    </button>
-                    {selectedTask.state === "open" && canClaim && (
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        disabled={busy}
-                        onClick={handleClaim}
-                      >
-                        Claim
-                      </button>
-                    )}
-                    {isClaimedByMe && (
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        disabled={busy}
-                        onClick={handleRelease}
-                      >
-                        Release claim
-                      </button>
-                    )}
-                    {canCompleteOrCancel && (
-                      <button
-                        type="button"
-                        class="btn btn-ghost btn-sm"
-                        style={{ color: "var(--danger)" }}
-                        disabled={busy}
-                        onClick={handleCancel}
-                      >
-                        Cancel task
-                      </button>
-                    )}
-                  </div>
-                  {showReassign && (
-                    <div
-                      class="row"
-                      style={{
-                        borderTop: "1px solid var(--border)",
-                        paddingTop: "12px",
-                        flexWrap: "nowrap",
-                      }}
-                    >
-                      <input
-                        id="task-other-reassign-input"
-                        class="input mono"
-                        list="loredesk-actors-list-other"
-                        placeholder="human:patryk or agent:sales"
-                        value={reassignTo}
-                        disabled={busy}
-                        onInput={(e) => setReassignTo(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>);
-                          }
-                        }}
-                      />
-                      <datalist id="loredesk-actors-list-other">
-                        {actors.map((a) => (
-                          <option key={a.id} value={a.id} />
-                        ))}
-                      </datalist>
-                      <button
-                        type="button"
-                        class="btn"
-                        disabled={busy || reassignTo.trim() === ""}
-                        onClick={(e) =>
-                          void handleReassign(e as unknown as TargetedEvent<HTMLFormElement>)
-                        }
-                      >
-                        Apply
-                      </button>
-                    </div>
-                  )}
-                </form>
-              </div>
-            )}
-          </div>
-        )}
+        {detailPanels?.showOtherActions && hasPendingClosure && renderOtherActionsDisclosure()}
 
-        {selectedTask.blocks && (
-          <div class="blocking-callout">
+        {blockingCallout?.variant === "blocking" && (
+          <div class="blocking-callout" data-testid="blocking-callout">
             <span class="blocking-callout-left">
               <IconClockAlert size={16} />
               <span>
-                <strong class="mono">{selectedTask.created_by}</strong> is waiting. Its task{" "}
-                {blockedTask?.title ? `“${blockedTask.title}”` : selectedTask.blocks} is blocked
-                until you answer.
+                <strong class="mono">{blockingCallout.waitingActor}</strong>{" "}
+                {blockingCallout.message}
               </span>
             </span>
-            <Link href={tasksHref(selectedTask.blocks)} class="blocking-callout-id">
-              {shortTaskId(selectedTask.blocks)}
+            <Link href={tasksHref(blockingCallout.targetId)} class="blocking-callout-id">
+              {blockingCallout.targetShortId}
+            </Link>
+          </div>
+        )}
+
+        {blockingCallout?.variant === "related" && (
+          <div class="related-task-callout" data-testid="related-task-callout">
+            <span class="related-task-callout-left">
+              <span>{blockingCallout.message}</span>
+            </span>
+            <Link href={tasksHref(blockingCallout.targetId)} class="related-task-callout-id">
+              {blockingCallout.targetShortId}
             </Link>
           </div>
         )}
@@ -2531,46 +2701,62 @@ export function MyTasksPage({
           </div>
         )}
 
-        {/* Decision card (shown only when there is no active proposed closure) */}
-        {!readOnly && !isFinished && !hasPendingClosure && (
-          <form class="decision-card" onSubmit={handleAnswerSubmit}>
-            <div class="decision-heading">Your decision</div>
-
-            <div class="decision-options">
-              {decisionOptions.map((opt) => {
-                const active = selectedOption === opt;
-                return (
-                  <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
-                    <input
-                      type="radio"
-                      name="task-decision"
-                      class="decision-radio-native"
-                      value={opt}
-                      checked={active}
-                      disabled={busy}
-                      onChange={() => setSelectedOption(opt)}
-                    />
-                    <span class="decision-radio" aria-hidden="true" />
-                    <span>{opt}</span>
-                  </label>
-                );
-              })}
+        {/* Decision / Answer card (shown only for actionable pending tasks assigned to the current human viewer) */}
+        {detailPanels?.showDecisionCard && (
+          <form
+            class="decision-card"
+            data-testid="decision-card"
+            data-decision-mode={detailPanels.decisionMode}
+            onSubmit={handleAnswerSubmit}
+          >
+            <div class="decision-heading">
+              {detailPanels.decisionMode === "decision" ? "Your decision" : "Your answer"}
             </div>
 
+            {detailPanels.decisionMode === "decision" && decisionOptions.length > 0 && (
+              <div class="decision-options">
+                {decisionOptions.map((opt) => {
+                  const active = effectiveChosenOption === opt;
+                  return (
+                    <label key={opt} class={`decision-option${active ? " selected" : ""}`}>
+                      <input
+                        type="radio"
+                        name="task-decision"
+                        class="decision-radio-native"
+                        value={opt}
+                        checked={active}
+                        disabled={busy}
+                        onChange={() => setSelectedOption(opt)}
+                      />
+                      <span class="decision-radio" aria-hidden="true" />
+                      <span>{opt}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
             <div class="field" style={{ marginBottom: 0 }}>
-              <label for="task-answer-input">Note for the agent</label>
+              <label for="task-answer-input">
+                {detailPanels.decisionMode === "answer"
+                  ? "Answer"
+                  : selectedTask.created_by.startsWith("agent:")
+                    ? "Note for the agent"
+                    : "Note"}
+              </label>
               <textarea
                 id="task-answer-input"
                 class="textarea"
                 style={{ minHeight: "64px" }}
-                placeholder="Add context or instructions for the agent..."
-                value={noteText}
-                disabled={
-                  busy ||
-                  !canCompleteOrCancel ||
-                  selectedTask.state === "blocked" ||
-                  !selectedTask.ready
+                placeholder={
+                  detailPanels.decisionMode === "answer"
+                    ? selectedTask.created_by.startsWith("agent:")
+                      ? "Write your answer for the agent..."
+                      : "Write your answer..."
+                    : "Add context or instructions for the agent..."
                 }
+                value={noteText}
+                disabled={busy}
                 onInput={(e) => setNoteText(e.currentTarget.value)}
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -2586,15 +2772,17 @@ export function MyTasksPage({
                 <button type="submit" class="btn btn-primary" disabled={busy || !canSubmitDecision}>
                   Send answer
                 </button>
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={busy}
-                  onClick={() => setShowReassign((v) => !v)}
-                >
-                  Reassign
-                </button>
-                {selectedTask.state === "open" && canClaim && (
+                {canReassign && (
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={busy}
+                    onClick={() => setShowReassign((v) => !v)}
+                  >
+                    Reassign
+                  </button>
+                )}
+                {canClaim && (
                   <button
                     type="button"
                     class="btn btn-ghost btn-sm"
@@ -2627,7 +2815,7 @@ export function MyTasksPage({
                 )}
               </div>
               <span class="decision-hint">
-                {selectedTask.blocks && (
+                {selectedTask.blocks && showUnblocksHint && (
                   <>
                     <span class="decision-hint-text">
                       Unblocks {shortTaskId(selectedTask.blocks)}
@@ -2644,7 +2832,7 @@ export function MyTasksPage({
               </span>
             </div>
 
-            {showReassign && (
+            {showReassign && canReassign && (
               <div
                 class="row"
                 style={{
@@ -2687,6 +2875,8 @@ export function MyTasksPage({
             )}
           </form>
         )}
+
+        {detailPanels?.showOtherActions && !hasPendingClosure && renderOtherActionsDisclosure()}
 
         {/* Activity & Comment */}
         <div class="activity-section">
@@ -3393,7 +3583,14 @@ export function MyTasksPage({
                               : [];
                         const draft = replyDrafts[task.id] ?? "";
                         const taskProject = task.project ? projectMap.get(task.project) : undefined;
-                        const taskBlocked = task.blocks ? taskMap.get(task.blocks) : undefined;
+                        const taskBlocked = resolveDependentTask(task.blocks);
+                        const cardActivelyBlocking = isTaskActivelyBlocking(task, taskBlocked);
+                        const cardActions = resolveInboxCardActions({
+                          task,
+                          viewerActor: api.actor,
+                          readOnly,
+                          decisionOptions: taskOpts,
+                        });
                         const cardLinks = cached
                           ? [...new Set(cached.links)].filter(
                               (id) => id !== task.id && id !== task.project,
@@ -3401,7 +3598,7 @@ export function MyTasksPage({
                           : [];
                         const questionPreview = stripMarkdownSnippet(task.body);
                         const quickChips = buildQuickReplyChips(cached?.extra);
-                        const canCompleteNow = task.ready && task.state !== "blocked";
+                        const canCompleteNow = cardActions.canAnswer;
 
                         return (
                           <article
@@ -3428,7 +3625,7 @@ export function MyTasksPage({
                             <div class="inbox-card-top">
                               <div class="inbox-card-agent-group">
                                 <span
-                                  class={`inbox-status-dot ${task.blocks ? "blocked" : "accent"}`}
+                                  class={`inbox-status-dot ${cardActivelyBlocking ? "blocked" : "accent"}`}
                                   aria-hidden="true"
                                 />
                                 <span class="inbox-agent-id">{task.created_by}</span>
@@ -3459,7 +3656,8 @@ export function MyTasksPage({
                                 )}
                                 {task.blocks && (
                                   <span class="inbox-blocking-chip">
-                                    Blocks <span class="mono">{shortTaskId(task.blocks)}</span>
+                                    {cardActivelyBlocking ? "Blocks" : "Related"}{" "}
+                                    <span class="mono">{shortTaskId(task.blocks)}</span>
                                     {taskBlocked?.title ? ` · ${taskBlocked.title}` : ""}
                                   </span>
                                 )}
@@ -3499,10 +3697,16 @@ export function MyTasksPage({
                               </div>
                             )}
 
-                            {!canCompleteNow && (
+                            {cardActions.isClaimedByOther ? (
                               <div class="inbox-dep-note">
-                                Waiting on dependencies before this task can be completed.
+                                Currently claimed by <span class="mono">{task.lease_owner}</span>.
                               </div>
+                            ) : (
+                              (!task.ready || task.state === "blocked") && (
+                                <div class="inbox-dep-note">
+                                  Waiting on dependencies before this task can be completed.
+                                </div>
+                              )
                             )}
 
                             <button
@@ -3581,12 +3785,12 @@ export function MyTasksPage({
                             {/* Row 4 & 5: Either 1-tap action bar or flat inline reply composer */}
                             {!isReplyOpen ? (
                               <div class="inbox-card-actions">
-                                {kind === "approval" ? (
+                                {kind === "approval" && cardActions.isHumanViewer ? (
                                   <>
                                     <button
                                       type="button"
                                       class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
-                                      disabled={busy || !canCompleteNow}
+                                      disabled={busy || !cardActions.canApproveOrReject}
                                       onClick={() =>
                                         triggerQuickAction(task, "approve", approveLabel)
                                       }
@@ -3599,7 +3803,7 @@ export function MyTasksPage({
                                     <button
                                       type="button"
                                       class="btn inbox-action-btn inbox-btn-grow"
-                                      disabled={busy || !canCompleteNow}
+                                      disabled={busy || !cardActions.canAnswer}
                                       onClick={() => openInlineReply(task.id)}
                                     >
                                       <span>Answer</span>
@@ -3610,7 +3814,7 @@ export function MyTasksPage({
                                     <button
                                       type="button"
                                       class="btn inbox-action-btn inbox-btn-danger-outline"
-                                      disabled={busy || !canCompleteNow}
+                                      disabled={busy || !cardActions.canApproveOrReject}
                                       onClick={() =>
                                         triggerQuickAction(task, "reject", rejectLabel)
                                       }
@@ -3623,7 +3827,7 @@ export function MyTasksPage({
                                     <button
                                       type="button"
                                       class="btn btn-primary inbox-action-btn inbox-btn-grow-lg"
-                                      disabled={busy || !canCompleteNow}
+                                      disabled={busy || !cardActions.canAnswer}
                                       onClick={() => openInlineReply(task.id)}
                                     >
                                       <span>Answer</span>
@@ -3634,7 +3838,7 @@ export function MyTasksPage({
                                     <button
                                       type="button"
                                       class="btn inbox-action-btn inbox-btn-muted-outline"
-                                      disabled={busy}
+                                      disabled={busy || !cardActions.canDismiss}
                                       onClick={() => triggerQuickAction(task, "dismiss")}
                                     >
                                       <span>Dismiss</span>
@@ -3778,7 +3982,11 @@ export function MyTasksPage({
                         )}
                         {selectedInboxTask.blocks && (
                           <>
-                            <dt>Blocks</dt>
+                            <dt>
+                              {isTaskActivelyBlocking(selectedInboxTask, selectedInboxBlocked)
+                                ? "Blocks"
+                                : "Related task"}
+                            </dt>
                             <dd>
                               <Link href={tasksHref(selectedInboxTask.blocks)}>
                                 {shortTaskId(selectedInboxTask.blocks)}
@@ -3906,7 +4114,7 @@ export function MyTasksPage({
                         <div class="task-card-title">{t.title ?? t.id}</div>
                         <div class="task-card-meta">
                           <span class="task-card-creator">{t.created_by}</span>
-                          {t.blocks && (
+                          {isTaskActivelyBlocking(t, resolveDependentTask(t.blocks)) && (
                             <>
                               <span>·</span>
                               <span>blocks 1 task</span>
