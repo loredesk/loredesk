@@ -1,8 +1,8 @@
 # Roadmap
 
-This page summarizes what has shipped in Loredesk through **v0.8.3** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
+This page summarizes what has shipped in Loredesk through **v0.9.0** (see [CHANGELOG.md](CHANGELOG.md)) and what is planned next. It follows the [Roadmap section of the specification](docs/spec.md#roadmap). Planned items are not available yet, and their order or scope can change. Loredesk does not attach dates to planned work.
 
-## Shipped (v0.1 – v0.8.3)
+## Shipped (v0.1 – v0.9.0)
 
 All of the capabilities below are shipped and available in [`loredesk`](https://www.npmjs.com/package/loredesk) (`npx loredesk`):
 
@@ -68,13 +68,16 @@ All of the capabilities below are shipped and available in [`loredesk`](https://
 - **Reopening done tasks (v0.8.2):** reopening `done` tasks with `task_update(state: "open")` (`done` → `open`, `task.reopened`) with cascading reopen of `done` ancestors in the same transaction, and attaching children to a `done` parent via `task_create` / `task_update`, which auto-reopens the parent and its `done` ancestors when the child is unfinished, while `cancelled` stays terminal and is still rejected as a parent.
 - **Server-side My tasks tabs & counts (v0.8.3):** optional `tab`, `tab_actor`, and `include_tab_counts` (`tab_counts`) on `task_list` / `GET /api/v1/tasks`, applied before pagination, so the **My tasks** tabs, their counts, and per-tab **Load more** stay correct beyond 100 tasks; the sidebar **My tasks** badge matches the `Needs you` tab 1:1 (including `blocked` tasks assigned to you); the app shell and project views paginate through all tasks instead of stopping at 200 / 500. Also updated npm `homepage` / description and MCP Registry `websiteUrl` to `https://loredesk.ai`.
 
-## Planned (not shipped yet)
-
-The following items from the specification have not shipped yet and are not assigned to a specific version:
+### v0.9.0 (released)
 
 - **OKF frontmatter export of salience and link weights/kinds:** preserve `concept_stats.salience` and `link_meta` weights/kinds in exported OKF bundles.
-- **Additional notification channels out of the box:** Telegram, ntfy, and email notifications with reply-to-answer for human tasks (Slack, Discord, and generic webhooks already ship).
+- **Additional notification channels out of the box:** Telegram, ntfy, and email notifications with reply-to-answer for human tasks
 - **Git sync:** automatically mirror an exported OKF bundle to a Git repository on publish (CI import/export already ships via `action.yml`).
+- **Light & dark Web UI style refresh:** calm editorial styling for both themes, without changing UX or layout.
+
+## Planned (not shipped yet)
+
+There are currently no planned open items from the specification roadmap. See [GitHub issues](https://github.com/loredesk/loredesk/issues) for further work.
 
 ## Help wanted
 

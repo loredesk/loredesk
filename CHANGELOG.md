@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Highlights
+
+- **Git sync of OKF exports on publish** (#232): Optional one-way mirror that automatically commits and pushes the exported OKF v0.2 bundle to a configured Git repository, branch, and `subdir` whenever knowledge is published. Overlapping syncs are serialized and coalesced, stale files inside the mirrored scope are removed, unchanged bundles produce no empty commit, and drafts are excluded by default. Configurable from Web UI Settings, `loredesk git-sync`, and admin-only REST; authentication tokens are write-only and credentials are redacted from errors and output. Adds SQLite and PostgreSQL migration `024_git_sync.sql`. See [docs/git-sync.md](docs/git-sync.md).
+- **Telegram, ntfy & email notifications with reply-to-answer** (#231): Built-in notification channels for human tasks alongside Slack, Discord, and generic webhooks, configurable through environment variables, CLI, or REST. Telegram and ntfy support verified webhooks, and email uses a built-in SMTP client. Verified, deduplicated replies answer human tasks and unblock waiting agents, with credential redaction and SSRF protection. Adds SQLite and PostgreSQL migration `023_notification_channels.sql`. See [docs/notifications.md](docs/notifications.md).
+- **OKF frontmatter export & round-trip import of `loredesk.salience` and `loredesk.links`** (#230): Current-state OKF exports preserve non-default concept salience and outgoing link weights and kinds in frontmatter, and imports restore them. Older OKF v0.1/v0.2 bundles without these fields remain importable and leave existing metadata unchanged. Anonymous public bundles and historical `as_of` exports omit these internal fields.
+- **Light & dark Web UI style refresh** (#233): Refreshed both color themes with calm editorial styling, without changing UX or layout.
+- **Wrapped task titles and wider Concept reading width** (#241): Long unbroken task titles wrap on task cards, and the Concept page uses the available reading width so wide Markdown tables fit without clipping.
+- **Fluid Knowledge layout with Search & Filter** (#242): Knowledge uses a fluid layout with single-line section tiles and a Search & Filter bar. Opt-in `paginate=true` on `GET /api/v1/concepts` and `GET /api/v1/search` returns exact totals without changing legacy responses.
+- **Vault curated model picker and live model discovery** (#243): Settings → Vault adds a curated model picker and live discovery through `POST /api/v1/vault/models` for OpenAI-compatible `/v1/models` and Ollama `/api/tags`.
+- **UI polish pass** (#244): Subtle rounded focus rings, a single-row Knowledge filter bar, GFM table snippet cleanup, lowercase type badges, aligned Vault labels, a single `/` hint, no duplicate sidebar theme toggle, and a hidden empty Mini graph label.
+- **Reset buffered read stats on sleep & stabilized CI tests** (#229): Committing a sleep cycle now resets `concept_stats.reads_since_sleep` to `0`, including buffered or in-flight reads recorded before the commit, while preserving total `reads` and `last_read_at`. Stabilized the importer security, sleep read-statistics, and search ranking benchmark tests.
+- **Relative dates in Projects planning E2E test** (#228): The Projects planning test now computes due dates relative to the current UTC day instead of using fixed December 2026 dates, keeping the overdue filter assertion stable over time.
+- **Glama badge in README** (#227): Added the Glama badge linking to Loredesk's listing in awesome-mcp-servers.
+- **Claude Desktop documentation** (#230): Clarified that `.mcpb` bundles have been attached to GitHub Releases since `v0.8.3`.
+
+### Security
+
+- **Admin REST RBAC hardening** (#236): `/api/v1/actors*`, `/api/v1/acl*`, `/api/v1/embed`, and `/api/v1/import` now require an unrestricted `human:*` admin.
+- **Request, OAuth, and scratch limits** (#237): REST bodies are capped at 10 MiB and OAuth registration/token/authorize/revoke payloads at 64 KiB, including streaming and chunked requests. OAuth `redirect_uris` are bounded, per-IP and database rate limits apply, and scratch quota is enforced before serialization.
+- **UI href/CSP, sleep proposal integrity, and draft-mode approvals** (#238): UI links go through `safeHref` sanitization and responses send `Content-Security-Policy` headers. Sleep proposals record server-verified `sleep_proposal_origins` (migration `025`), merge link rewrites check write ACL, and sleep proposal approvals honor `--agent-writes draft`.
+- **ACL-gated task cascades and read redaction** (#239): Task lifecycle cascades are ACL-gated, revert/meta writes on published concepts honor `--agent-writes draft`, OKF import checks live-state ACL, and `result` / `proposed_closure` are fully redacted across export, `as_of`, task list, and public reads.
+- **Static UI path resolution** (#240): `safeResolve` now rejects Windows traversal, drive letters, UNC paths, and reserved device names.
+
 ## [0.8.3] - 2026-12-26
 
 ### Highlights

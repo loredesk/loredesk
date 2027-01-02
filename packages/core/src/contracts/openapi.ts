@@ -114,7 +114,7 @@ import {
   WebhookTestOutputSchema,
 } from "./webhooks.js";
 
-const DEFAULT_OPENAPI_VERSION = "0.8.3";
+const DEFAULT_OPENAPI_VERSION = "0.9.0";
 
 const HealthOutputSchema = z.object({
   ok: z.literal(true),
@@ -206,7 +206,7 @@ const ImportResultSchema = z.object({
 const RestSleepPatchOutputSchema = z.union([SleepApplyOutputSchema, SleepEndOutputSchema]);
 
 export interface OpenApiOptions {
-  /** API version string placed in `info.version` (defaults to `"0.8.3"`). */
+  /** API version string placed in `info.version` (defaults to `"0.9.0"`). */
   version?: string;
 }
 
