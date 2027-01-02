@@ -2631,7 +2631,7 @@ describeUi("loredesk Web UI browser e2e", () => {
     const longProjectTitle =
       "DuckDB/Iceberg/UPDATE/DELETE/MERGE/iceberg_expire_snapshots_stability_project";
     const longConceptTitle =
-      "Runbook: UPDATE/DELETE/MERGE/iceberg_expire_snapshots_allocator_crash_recovery";
+      "Runbook: UPDATE/DELETE/MERGE/iceberg_expire_snapshots_allocator_crash_recovery_with_a_very_long_unbroken_identifier_for_fluid_layout_wrap";
 
     const project = await humanClient.projectCreate({
       slug: "duckdb-iceberg-stability",
@@ -2864,7 +2864,10 @@ describeUi("loredesk Web UI browser e2e", () => {
         hasText: longConceptTitle,
       })
       .waitFor({ state: "visible", timeout: 20_000 });
-    const conceptRowMetrics = await measureContainment(".list-item", "a");
+    const conceptRowMetrics = await measureContainment(
+      '.list-item:has(a[href="/concepts/runbooks/iceberg-allocator-crash"])',
+      "a",
+    );
     expect(conceptRowMetrics.overflowWrap).toBe("anywhere");
     expect(conceptRowMetrics.wordBreak).toBe("normal");
     expect(conceptRowMetrics.targetRight).toBeLessThanOrEqual(conceptRowMetrics.containerRight);
@@ -3029,4 +3032,477 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(mobile390.wrapRight).toBeLessThanOrEqual(mobile390.mainColRight + 1);
     expect(mobile390.pageOverflowX).toBeLessThanOrEqual(0);
   }, 60_000);
+
+  it("Knowledge fluid layout, single-line section tiles, search/filter bar, keyboard, URL history, late responses, and responsive light/dark audit", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-knowledge-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "knowledge.db");
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const client = createClient({ baseUrl: server.url, actor: "human:local" });
+
+    // Seed >12 sections (including long nested paths), multiple OKF types, draft, archived-only section, root concept, and >25 searchable concepts
+    const longNestedSection = "projects/hbh-czyszczenie-danych/architektura";
+    await client.write({
+      id: `${longNestedSection}/overview`,
+      type: "Architecture",
+      title: "HBH Architecture Overview",
+      body: "Detailed architecture overview for HBH data cleanup.",
+      status: "published",
+    });
+    await client.write({
+      id: "company/pricing",
+      type: "Policy",
+      title: "Pricing Policy",
+      body: "Standard pricing policy with 10% discount cap.",
+      status: "published",
+    });
+    await client.write({
+      id: "company/draft-pricing",
+      type: "ADR",
+      title: "Draft Pricing ADR",
+      body: "Draft pricing notes for Q4.",
+      status: "draft",
+    });
+    await client.write({
+      id: "legacy-archive/old-doc",
+      type: "LegacySpec",
+      title: "Legacy Archived Spec",
+      body: "Archived specification for old pricing flow.",
+      status: "archived",
+    });
+    await client.write({
+      id: "root-handbook",
+      type: "Handbook",
+      title: "Root Desk Handbook",
+      body: "Root concept with no folder segment.",
+      status: "published",
+    });
+
+    // Seed 12 additional sections so total sections > 12 (tests desktop 12 / mobile 6 clamp)
+    for (let i = 1; i <= 12; i++) {
+      const slug = `sec-${String(i).padStart(2, "0")}`;
+      await client.write({
+        id: `${slug}/doc-1`,
+        type: "Guide",
+        title: `Section ${slug} Guide`,
+        body: `Content for ${slug}.`,
+        status: "published",
+      });
+    }
+
+    // Seed 30 concepts matching "telemetry" to test >25 pagination & Load more
+    for (let i = 1; i <= 30; i++) {
+      const pad = String(i).padStart(2, "0");
+      await client.write({
+        id: `telemetry/node-${pad}`,
+        type: "TelemetryDoc",
+        title: `Telemetry Pipeline ${pad}`,
+        body: `Telemetry metrics collector specification ${pad}.`,
+        status: "published",
+      });
+    }
+
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.getByRole("heading", { level: 1, name: "Knowledge" }).waitFor({ state: "visible" });
+    await page.getByTestId("knowledge-sections-grid").waitFor({ state: "visible" });
+
+    // 1. Default desktop clamping: 12 visible section tiles + "Show all N sections" button
+    const visibleTileCountDefault = await page
+      .locator(".knowledge-sections-grid .section-card:visible")
+      .count();
+    expect(visibleTileCountDefault).toBe(12);
+    const showAllBtn = page.getByTestId("knowledge-sections-more");
+    await showAllBtn.waitFor({ state: "visible" });
+    expect(await showAllBtn.textContent()).toMatch(/^Show all \d+ sections$/);
+    await showAllBtn.click();
+    expect(await showAllBtn.textContent()).toBe("Show fewer");
+    expect(
+      await page.locator(".knowledge-sections-grid .section-card:visible").count(),
+    ).toBeGreaterThan(12);
+    await showAllBtn.click();
+    expect(await page.locator(".knowledge-sections-grid .section-card:visible").count()).toBe(12);
+
+    // 2. `/` shortcut focuses #knowledge-search-input on Home, Enter submits without duplicate, two-step Escape clears then blurs
+    await page.keyboard.press("/");
+    const focusedOnHome = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(focusedOnHome).toBe("knowledge-search-input");
+
+    const searchInput = page.getByTestId("knowledge-search-input");
+    let searchRequestCount = 0;
+    const onRequest = (req: { url: () => string }) => {
+      if (req.url().includes("/api/v1/search?")) searchRequestCount += 1;
+    };
+    page.on("request", onRequest);
+
+    await searchInput.fill("telemetry");
+    await searchInput.press("Enter");
+    await expect
+      .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
+      .toBe("Showing 25 of 30 matching concepts");
+
+    const countAfterFirstEnter = searchRequestCount;
+    await searchInput.press("Enter");
+    await page.waitForTimeout(350);
+    expect(searchRequestCount).toBe(countAfterFirstEnter);
+    page.off("request", onRequest);
+
+    // In active mode: results card comes BEFORE collapsed Sections card in DOM order
+    const domOrderOk = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: {
+          querySelector: (
+            sel: string,
+          ) => { compareDocumentPosition: (other: unknown) => number } | null;
+        };
+      };
+      const results = g.document.querySelector('[data-testid="home-search-results"]');
+      const sections = g.document.querySelector('[data-testid="home-sections-card"]');
+      if (!results || !sections) return false;
+      // Node.DOCUMENT_POSITION_FOLLOWING === 4
+      return (results.compareDocumentPosition(sections) & 4) !== 0;
+    });
+    expect(domOrderOk).toBe(true);
+    expect(await page.getByTestId("knowledge-sections-toggle").textContent()).toBe("Show sections");
+
+    // Load more loads remaining 5 hits (total 30, no duplicates)
+    await page.getByTestId("knowledge-load-more").click();
+    await expect
+      .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
+      .toBe("30 matching concepts");
+    expect(await page.locator('[data-testid="home-search-results"] .list-item').count()).toBe(30);
+
+    // Two-step Escape: 1st clears query & keeps focus; 2nd blurs
+    await searchInput.focus();
+    await searchInput.press("Escape");
+    expect(await searchInput.inputValue()).toBe("");
+    const activeAfterFirstEsc = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(activeAfterFirstEsc).toBe("knowledge-search-input");
+    await searchInput.press("Escape");
+    const activeAfterSecondEsc = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(activeAfterSecondEsc).not.toBe("knowledge-search-input");
+
+    // 3. Filters, status=archived merging archived_sections, Browse all concepts, Clear filters, reload, legacy ?under= rewrite, and Back/Forward
+    await page.getByTestId("knowledge-status-filter").selectOption("archived");
+    await expect
+      .poll(() => page.getByTestId("knowledge-filter-count").textContent(), { timeout: 10_000 })
+      .toBe("1 matching concept");
+    // Archived-only section "legacy-archive" is now selectable in Section select
+    await page.getByTestId("knowledge-section-filter").selectOption("legacy-archive");
+    await expect
+      .poll(() => page.getByTestId("home-concepts-results").textContent(), { timeout: 10_000 })
+      .toContain("Legacy Archived Spec");
+
+    // Reload preserves URL state
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("home-concepts-results").waitFor({ state: "visible" });
+    expect(await page.getByTestId("knowledge-status-filter").inputValue()).toBe("archived");
+    expect(await page.getByTestId("knowledge-section-filter").inputValue()).toBe("legacy-archive");
+
+    // Clear filters resets state and returns focus to #knowledge-search-input
+    await page.getByTestId("knowledge-filter-clear").click();
+    expect(page.url()).toBe(`${server.url}/`);
+    const focusedAfterClear = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(focusedAfterClear).toBe("knowledge-search-input");
+
+    // Browse all concepts sets ?sort=updated and includes root concept
+    await page.getByTestId("knowledge-browse-all").click();
+    await expect.poll(() => page.url(), { timeout: 5_000 }).toBe(`${server.url}/?sort=updated`);
+    await page.getByTestId("home-concepts-results").waitFor({ state: "visible" });
+
+    // Legacy ?under=company rewrites to ?section=company via replaceState and Back/Forward restores state
+    await page.goto(`${server.url}/?under=company`, { waitUntil: "domcontentloaded" });
+    await expect.poll(() => page.url(), { timeout: 5_000 }).toBe(`${server.url}/?section=company`);
+    await page.getByTestId("home-concepts-results").waitFor({ state: "visible" });
+    await page.goBack({ waitUntil: "domcontentloaded" });
+    await expect.poll(() => page.url(), { timeout: 5_000 }).toBe(`${server.url}/?sort=updated`);
+    await page.goForward({ waitUntil: "domcontentloaded" });
+    await expect.poll(() => page.url(), { timeout: 5_000 }).toBe(`${server.url}/?section=company`);
+
+    // 4. Late/out-of-order response after changing query must NOT overwrite newer results
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    let slowSeen = false;
+    await page.route("**/api/v1/search?*", async (route) => {
+      const reqUrl = route.request().url();
+      if (reqUrl.includes("q=pricing") && !slowSeen) {
+        slowSeen = true;
+        await slowGate;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            hits: [
+              {
+                id: "company/stale-slow-hit",
+                type: "Policy",
+                title: "STALE SLOW RESPONSE",
+                snippet: "Should never appear",
+                score: 1,
+                status: "published",
+                updated_at: "2026-12-01T10:00:00.000Z",
+                version: 1,
+              },
+            ],
+            total: 1,
+            limit: 25,
+            offset: 0,
+            next_offset: null,
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${server.url}/`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("knowledge-search-input").waitFor({ state: "visible" });
+    await page.getByTestId("knowledge-search-input").fill("pricing");
+    await page.getByTestId("knowledge-search-input").press("Enter");
+    await expect.poll(() => slowSeen, { timeout: 5_000 }).toBe(true);
+
+    // Immediately change query to "handbook" before slow "pricing" returns
+    await page.getByTestId("knowledge-search-input").fill("handbook");
+    await page.getByTestId("knowledge-search-input").press("Enter");
+    await expect
+      .poll(() => page.getByTestId("home-search-results").textContent(), { timeout: 10_000 })
+      .toContain("Root Desk Handbook");
+
+    // Now release the stale slow response and confirm it is ignored
+    releaseSlow();
+    await page.waitForTimeout(250);
+    expect(await page.getByTestId("home-search-results").textContent()).toContain(
+      "Root Desk Handbook",
+    );
+    expect(await page.getByTestId("home-search-results").textContent()).not.toContain(
+      "STALE SLOW RESPONSE",
+    );
+    await page.unrouteAll();
+
+    // Client-side navigation away from Knowledge must preserve the destination's filters.
+    await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        window: {
+          history: { pushState(state: unknown, title: string, url: string): void };
+          dispatchEvent(event: unknown): void;
+        };
+        PopStateEvent: new (type: string) => unknown;
+      };
+      g.window.history.pushState(null, "", "/tasks?project=projects%2Fdemo&state=open");
+      g.window.dispatchEvent(new g.PopStateEvent("popstate"));
+    });
+    await page.getByTestId("tasks-search-input").waitFor({ state: "visible", timeout: 15_000 });
+    await expect
+      .poll(() => new URL(page.url()).search, { timeout: 5_000 })
+      .toBe("?project=projects%2Fdemo&state=open");
+    await page.goBack({ waitUntil: "domcontentloaded" });
+    await page.getByTestId("home-search-results").waitFor({ state: "visible", timeout: 15_000 });
+    await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        window: {
+          history: { pushState(state: unknown, title: string, url: string): void };
+          dispatchEvent(event: unknown): void;
+        };
+        PopStateEvent: new (type: string) => unknown;
+      };
+      g.window.history.pushState(null, "", "/tasks?q=open&state=open");
+      g.window.dispatchEvent(new g.PopStateEvent("popstate"));
+    });
+    await page.getByTestId("tasks-search-input").waitFor({ state: "visible", timeout: 15_000 });
+    // Use task-owned query keys: MyTasksPage sanitizes unknown params such as `status`/`sort` on mount.
+    await expect
+      .poll(() => new URL(page.url()).search, { timeout: 5_000 })
+      .toBe("?q=open&state=open");
+
+    // 5. `/` shortcut still works on /tasks
+    await page.goto(`${server.url}/tasks`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("tasks-search-input").waitFor({ state: "visible", timeout: 15_000 });
+    await page.keyboard.press("/");
+    const focusedOnTasks = await page.evaluate(() => {
+      const g = globalThis as unknown as {
+        document: { activeElement?: { id?: string } | null };
+      };
+      return g.document.activeElement?.id ?? "";
+    });
+    expect(focusedOnTasks).toBe("tasks-search-input");
+
+    // 6. Responsive & Light/Dark layout audit at 1920, 1440, 1024, 390 px
+    for (const theme of ["light", "dark"] as const) {
+      for (const width of [1920, 1440, 1024, 390] as const) {
+        const vpCtx = await browser.newContext({
+          viewport: { width, height: width === 390 ? 844 : 900 },
+        });
+        testCleanups.push(() => vpCtx.close());
+        const vpPage = await vpCtx.newPage();
+        vpPage.on("pageerror", (err) => pageErrors.push(err.message));
+
+        await vpPage.goto(`${server.url}/?theme=${theme}`, { waitUntil: "domcontentloaded" });
+        await vpPage.getByTestId("knowledge-sections-grid").waitFor({ state: "visible" });
+        // Expand all sections to verify the long nested path tile too
+        const moreBtn = vpPage.getByTestId("knowledge-sections-more");
+        if ((await moreBtn.count()) > 0 && (await moreBtn.isVisible())) {
+          await moreBtn.click();
+        }
+
+        const audit = await vpPage.evaluate(() => {
+          const g = globalThis as unknown as {
+            innerWidth: number;
+            getComputedStyle: (el: unknown) => { fontSize: string; gridTemplateColumns: string };
+            document: {
+              documentElement: { scrollWidth: number };
+              querySelector: (sel: string) => {
+                getBoundingClientRect: () => {
+                  width: number;
+                  height: number;
+                  top: number;
+                  bottom: number;
+                };
+              } | null;
+              querySelectorAll: (sel: string) => Array<{
+                getBoundingClientRect: () => {
+                  width: number;
+                  height: number;
+                  top: number;
+                  bottom: number;
+                };
+                querySelector: (sel: string) => {
+                  getBoundingClientRect: () => {
+                    width: number;
+                    height: number;
+                    top: number;
+                    bottom: number;
+                  };
+                } | null;
+              }>;
+            };
+          };
+          const pageEl = g.document.querySelector(".knowledge-page");
+          const gridEl = g.document.querySelector(".home-grid");
+          const rightCol = g.document.querySelector(".home-grid > .stack:last-child");
+          const tiles = [...g.document.querySelectorAll(".knowledge-sections-grid .section-card")];
+          const tileHeights = tiles.map((t) => Math.round(t.getBoundingClientRect().height));
+          const sameLineCounters = tiles.every((t) => {
+            const path = t.querySelector(".section-card-path");
+            const count = t.querySelector(".section-card-count");
+            if (!path || !count) return false;
+            const pr = path.getBoundingClientRect();
+            const cr = count.getBoundingClientRect();
+            const pMid = (pr.top + pr.bottom) / 2;
+            const cMid = (cr.top + cr.bottom) / 2;
+            return Math.abs(pMid - cMid) <= 4;
+          });
+          const searchEl = g.document.querySelector("#knowledge-search-input");
+          return {
+            overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+            pageWidth: pageEl?.getBoundingClientRect().width ?? 0,
+            rightColWidth: rightCol?.getBoundingClientRect().width ?? 0,
+            gridColsCount: gridEl
+              ? g.getComputedStyle(gridEl).gridTemplateColumns.trim().split(/\s+/).length
+              : 0,
+            tileHeights,
+            sameLineCounters,
+            searchHeight: searchEl?.getBoundingClientRect().height ?? 0,
+            searchFontSize: searchEl ? Number.parseFloat(g.getComputedStyle(searchEl).fontSize) : 0,
+          };
+        });
+
+        expect(audit.overflowX, `overflow at ${width}px (${theme})`).toBeLessThanOrEqual(0);
+        expect(audit.sameLineCounters, `single-line counters at ${width}px (${theme})`).toBe(true);
+        const minH = Math.min(...audit.tileHeights);
+        const maxH = Math.max(...audit.tileHeights);
+        expect(maxH - minH, `uniform tile heights at ${width}px (${theme})`).toBeLessThanOrEqual(2);
+        expect(minH).toBeGreaterThanOrEqual(44);
+
+        if (width === 1920) {
+          expect(audit.pageWidth).toBeGreaterThan(1500);
+          expect(audit.gridColsCount).toBe(2);
+          expect(audit.rightColWidth).toBeGreaterThanOrEqual(300);
+          expect(audit.rightColWidth).toBeLessThanOrEqual(385);
+        } else if (width === 1440) {
+          expect(audit.gridColsCount).toBe(2);
+          expect(audit.rightColWidth).toBeGreaterThanOrEqual(298);
+          expect(audit.rightColWidth).toBeLessThanOrEqual(385);
+        } else {
+          expect(audit.gridColsCount).toBe(1);
+        }
+
+        if (width === 390) {
+          expect(audit.searchHeight).toBeGreaterThanOrEqual(44);
+          expect(audit.searchFontSize).toBeGreaterThanOrEqual(16);
+          const toggle = vpPage.getByTestId("knowledge-filter-toggle");
+          await toggle.waitFor({ state: "visible" });
+          await toggle.click();
+          await vpPage.getByTestId("knowledge-filter-panel").waitFor({ state: "visible" });
+
+          const mobileControls = await vpPage.evaluate(() => {
+            const g = globalThis as unknown as {
+              innerWidth: number;
+              getComputedStyle: (el: unknown) => { fontSize: string };
+              document: {
+                documentElement: { scrollWidth: number };
+                querySelector: (sel: string) => {
+                  getBoundingClientRect: () => { height: number; width: number };
+                } | null;
+              };
+            };
+            const toggleEl = g.document.querySelector('[data-testid="knowledge-filter-toggle"]');
+            const secSel = g.document.querySelector("#knowledge-section-filter");
+            return {
+              overflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+              toggleH: toggleEl?.getBoundingClientRect().height ?? 0,
+              selectH: secSel?.getBoundingClientRect().height ?? 0,
+              selectFont: secSel ? Number.parseFloat(g.getComputedStyle(secSel).fontSize) : 0,
+            };
+          });
+          expect(mobileControls.overflowX).toBeLessThanOrEqual(0);
+          expect(mobileControls.toggleH).toBeGreaterThanOrEqual(44);
+          expect(mobileControls.selectH).toBeGreaterThanOrEqual(44);
+          expect(mobileControls.selectFont).toBeGreaterThanOrEqual(16);
+        }
+        await vpCtx.close();
+      }
+    }
+
+    expect(pageErrors).toEqual([]);
+  }, 180_000);
 });

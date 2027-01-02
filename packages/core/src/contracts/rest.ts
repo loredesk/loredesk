@@ -13,7 +13,12 @@ import {
 import { DEFAULT_GRAPH_LIMIT, MAX_GRAPH_LIMIT, MAX_LOCAL_DEPTH } from "../graph/graph-service.js";
 import { MAX_SLEEP_PROPOSALS_LIMIT } from "../sleep/review.js";
 import { AclAccessSchema, AclRuleSchema } from "./acl.js";
-import { ConceptStatusSchema, ProposedClosureSchema, TaskStateNameSchema } from "./common.js";
+import {
+  ConceptStatusSchema,
+  ProposedClosureSchema,
+  SearchHitSchema,
+  TaskStateNameSchema,
+} from "./common.js";
 import {
   ActorSummarySchema,
   ActorsOutputSchema,
@@ -36,6 +41,7 @@ import {
   EventsOutputSchema,
   FieldChangeSchema,
   HistoryEntrySchema,
+  OrientOutputSchema,
   ProjectListOutputSchema,
   ProjectRoadmapEpicSchema,
   ProjectRoadmapInputSchema,
@@ -45,6 +51,8 @@ import {
   RevertOutputSchema,
   RevertToolInputSchema,
   RoadmapItemSchema,
+  SearchInputSchema,
+  SearchOutputSchema,
   SleepApproveOutputSchema,
   SleepApproveSafeOutputSchema,
   SleepBriefOutputSchema,
@@ -271,6 +279,73 @@ export const ListTasksOutputSchema = TaskListOutputSchema;
 export const ListEventsQuerySchema = EventsInputSchema;
 export const ListEventsOutputSchema = EventsOutputSchema;
 export const ListActorsOutputSchema = ActorsOutputSchema;
+
+// --- Knowledge REST search, filter, sort, and pagination extensions (opt-in) ---
+
+export const CONCEPT_SORTS = ["updated", "title", "reads"] as const;
+export const ConceptSortSchema = z.enum(CONCEPT_SORTS);
+
+export const SEARCH_SORTS = ["relevance", "updated", "title", "reads"] as const;
+export const SearchSortSchema = z.enum(SEARCH_SORTS);
+
+export const RestOrientQuerySchema = z.object({
+  include_types: z.boolean().optional(),
+});
+
+export const OrientArchivedSectionSchema = z.object({
+  path: z.string(),
+  concepts: z.number().int().nonnegative(),
+});
+
+export const RestOrientOutputSchema = OrientOutputSchema.extend({
+  concept_types: z.array(z.string()).optional(),
+  archived_sections: z.array(OrientArchivedSectionSchema).optional(),
+});
+
+export const RestListConceptsQuerySchema = ConceptListInputSchema.extend({
+  paginate: z.boolean().optional(),
+  offset: z.number().int().min(0).optional(),
+  sort: ConceptSortSchema.optional(),
+});
+
+export const PaginatedConceptListOutputSchema = z.object({
+  concepts: z.array(ConceptListItemSchema),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().min(1).max(500),
+  offset: z.number().int().nonnegative(),
+  next_offset: z.number().int().nonnegative().nullable(),
+});
+
+export const RestSearchQuerySchema = SearchInputSchema.extend({
+  paginate: z.boolean().optional(),
+  offset: z.number().int().min(0).optional(),
+  status: ConceptStatusSchema.optional(),
+  sort: SearchSortSchema.optional(),
+});
+
+export const PaginatedSearchHitSchema = SearchHitSchema.extend({
+  status: ConceptStatusSchema,
+  updated_at: z.string(),
+  version: z.number().int().min(1),
+});
+
+export const PaginatedSearchOutputSchema = z.object({
+  hits: z.array(PaginatedSearchHitSchema),
+  total: z.number().int().nonnegative(),
+  limit: z.number().int().min(1).max(50),
+  offset: z.number().int().nonnegative(),
+  next_offset: z.number().int().nonnegative().nullable(),
+});
+
+export const RestSearchOutputUnionSchema = z.union([
+  SearchOutputSchema,
+  PaginatedSearchOutputSchema,
+]);
+
+export const RestListConceptsOutputUnionSchema = z.union([
+  ListConceptsOutputSchema,
+  PaginatedConceptListOutputSchema,
+]);
 
 // --- Graph (REST / Web UI only, never exposed as an MCP tool) ---
 
@@ -646,6 +721,16 @@ export type GraphOutput = z.infer<typeof GraphOutputSchema>;
 export type ListConceptsQuery = z.infer<typeof ListConceptsQuerySchema>;
 export type ConceptListItem = z.infer<typeof ConceptListItemSchema>;
 export type ListConceptsOutput = z.infer<typeof ListConceptsOutputSchema>;
+export type ConceptSort = z.infer<typeof ConceptSortSchema>;
+export type SearchSort = z.infer<typeof SearchSortSchema>;
+export type RestOrientQuery = z.infer<typeof RestOrientQuerySchema>;
+export type OrientArchivedSection = z.infer<typeof OrientArchivedSectionSchema>;
+export type RestOrientOutput = z.infer<typeof RestOrientOutputSchema>;
+export type RestListConceptsQuery = z.infer<typeof RestListConceptsQuerySchema>;
+export type PaginatedConceptListOutput = z.infer<typeof PaginatedConceptListOutputSchema>;
+export type RestSearchQuery = z.infer<typeof RestSearchQuerySchema>;
+export type PaginatedSearchHit = z.infer<typeof PaginatedSearchHitSchema>;
+export type PaginatedSearchOutput = z.infer<typeof PaginatedSearchOutputSchema>;
 export type ProjectTaskCounts = z.infer<typeof ProjectTaskCountsSchema>;
 export type ProjectSummary = z.infer<typeof ProjectSummarySchema>;
 export type ListProjectsOutput = z.infer<typeof ListProjectsOutputSchema>;

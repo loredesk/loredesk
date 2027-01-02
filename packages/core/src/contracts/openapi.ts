@@ -35,7 +35,10 @@ import {
   ListEventsOutputSchema,
   ListProjectsOutputSchema,
   ListTasksOutputSchema,
+  PaginatedConceptListOutputSchema,
+  PaginatedSearchOutputSchema,
   ProjectRoadmapOutputSchema,
+  RestOrientOutputSchema,
   RestSleepPatchBodySchema,
   RestSleepProposalApproveBodySchema,
   RestSleepProposalBulkApproveBodySchema,
@@ -321,9 +324,12 @@ const COMPONENT_SCHEMAS: Readonly<Record<string, z.ZodType>> = {
   ErrorEnvelope: ErrorEnvelopeSchema,
   HealthOutput: HealthOutputSchema,
   OrientOutput: OrientOutputSchema,
+  RestOrientOutput: RestOrientOutputSchema,
   SearchOutput: SearchOutputSchema,
+  PaginatedSearchOutput: PaginatedSearchOutputSchema,
   Concept: ConceptSchema,
   ListConceptsOutput: ListConceptsOutputSchema,
+  PaginatedConceptListOutput: PaginatedConceptListOutputSchema,
   RestWriteBody: RestWriteBodySchema,
   WriteOutput: WriteOutputSchema,
   ConceptHistoryOutput: ConceptHistoryOutputSchema,
@@ -534,8 +540,16 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
           operationId: "orient",
           summary: "Orient snapshot for the calling actor",
           tags: ["Knowledge"],
+          parameters: [
+            queryParam(
+              "include_types",
+              { type: "boolean" },
+              "Include sorted distinct visible concept_types and archived_sections",
+            ),
+          ],
           responses: {
-            "200": jsonResponse("Actor orientation snapshot", "OrientOutput"),
+            "200": jsonResponse("Actor orientation snapshot", "RestOrientOutput"),
+            "400": errorResponseDoc("Invalid query parameter"),
             "401": errorResponseDoc("Unauthorized"),
           },
         },
@@ -551,11 +565,39 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
             queryParam("tags", { type: "string" }, "Comma-separated tags (all required)"),
             queryParam("under", { type: "string" }, "Limit to concepts under a folder prefix"),
             queryParam("include_drafts", { type: "boolean" }, "Include draft concepts"),
+            queryParam(
+              "status",
+              { type: "string", enum: ["draft", "published", "archived"] },
+              "Filter by exact concept status (takes precedence over include_drafts for authenticated callers)",
+            ),
+            queryParam(
+              "sort",
+              { type: "string", enum: ["relevance", "updated", "title", "reads"] },
+              "Sort order (default relevance)",
+            ),
+            queryParam(
+              "paginate",
+              { type: "boolean" },
+              "Return paginated envelope { hits, total, limit, offset, next_offset } with exact total and literal ID/title matches (cannot be combined with as_of)",
+            ),
+            queryParam("offset", { type: "integer", minimum: 0 }, "Zero-based pagination offset"),
             queryParam("limit", { type: "integer", minimum: 1, maximum: 50 }, "Max hits"),
             queryParam("as_of", { type: "string" }, "Historical change id, tag, or ISO date"),
           ],
           responses: {
-            "200": jsonResponse("Search results", "SearchOutput"),
+            "200": {
+              description: "Search results (paginated when paginate=true)",
+              content: {
+                "application/json": {
+                  schema: {
+                    oneOf: [
+                      { $ref: "#/components/schemas/SearchOutput" },
+                      { $ref: "#/components/schemas/PaginatedSearchOutput" },
+                    ],
+                  },
+                },
+              },
+            },
             "400": errorResponseDoc("Invalid query parameter"),
             "401": errorResponseDoc("Unauthorized"),
           },
@@ -579,10 +621,33 @@ export function generateOpenApiSpec(options: OpenApiOptions = {}): OpenApiDocume
               { type: "boolean" },
               "Include archived concepts when status is omitted",
             ),
+            queryParam(
+              "sort",
+              { type: "string", enum: ["updated", "title", "reads"] },
+              "Sort order (default updated)",
+            ),
+            queryParam(
+              "paginate",
+              { type: "boolean" },
+              "Return paginated envelope { concepts, total, limit, offset, next_offset }",
+            ),
+            queryParam("offset", { type: "integer", minimum: 0 }, "Zero-based pagination offset"),
             queryParam("limit", { type: "integer", minimum: 1, maximum: 500 }, "Max concepts"),
           ],
           responses: {
-            "200": jsonResponse("Concept list", "ListConceptsOutput"),
+            "200": {
+              description: "Concept list (paginated when paginate=true)",
+              content: {
+                "application/json": {
+                  schema: {
+                    oneOf: [
+                      { $ref: "#/components/schemas/ListConceptsOutput" },
+                      { $ref: "#/components/schemas/PaginatedConceptListOutput" },
+                    ],
+                  },
+                },
+              },
+            },
             "400": errorResponseDoc("Invalid query parameter"),
             "401": errorResponseDoc("Unauthorized"),
           },

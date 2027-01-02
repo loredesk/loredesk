@@ -35,7 +35,6 @@ import {
   isPublicReadTool,
   isSleeperConfiguredFromEnv,
   ListChangesQuerySchema,
-  ListConceptsQuerySchema,
   ListEventsQuerySchema,
   ListTasksQuerySchema,
   LocalVaultStore,
@@ -46,7 +45,10 @@ import {
   parseActorId,
   parseRawRfc5322Email,
   RestAgentCoordinationQuerySchema,
+  RestListConceptsQuerySchema,
+  RestOrientQuerySchema,
   RestProjectRoadmapQuerySchema,
+  RestSearchQuerySchema,
   RestSleepBriefQuerySchema,
   RestSleepPatchBodySchema,
   RestSleepProposalApproveBodySchema,
@@ -64,7 +66,6 @@ import {
   RevertInputSchema,
   renderBundle,
   ScratchInputSchema,
-  SearchInputSchema,
   SLACK_SIGNATURE_HEADER,
   SLACK_TIMESTAMP_HEADER,
   SleepBeginInputSchema,
@@ -523,15 +524,21 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
   app.get("/api/v1/orient", async (c) => {
     try {
       const principal = await principalOf(c);
+      const url = new URL(c.req.url);
+      const query = RestOrientQuerySchema.parse({
+        include_types: parseBoolParam(url.searchParams.get("include_types") ?? undefined),
+      });
+      const orientOpts = query.include_types === true ? { includeTypes: true } : {};
       if (principal.kind === "anonymous") {
         assertPublicReadAllowed("orient");
-        return c.json(await desk.publicRead.orient());
+        return c.json(await desk.publicRead.orient(orientOpts));
       }
       const acl = await resolvePrincipalAcl(principal, desk);
       return c.json(
         await desk.inbox.orient(principal.actor, {
           acl,
           sleeperConfigured: await isSleeperConfigured(),
+          ...orientOpts,
         }),
       );
     } catch (error) {
@@ -551,7 +558,7 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
           .map((s) => s.trim())
           .filter((s) => s !== ""),
       );
-      const input = SearchInputSchema.parse({
+      const input = RestSearchQuerySchema.parse({
         query: q,
         type: url.searchParams.get("type") ?? undefined,
         tags: rawTags.length > 0 ? rawTags : undefined,
@@ -559,37 +566,75 @@ export function registerRestRoutes(app: Hono, options: RegisterRestOptions): voi
         include_drafts: parseBoolParam(url.searchParams.get("include_drafts") ?? undefined),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
         as_of: url.searchParams.get("as_of") ?? undefined,
+        paginate: parseBoolParam(url.searchParams.get("paginate") ?? undefined),
+        offset: parseIntParam("offset", url.searchParams.get("offset") ?? undefined),
+        status: nonEmptyParam(url.searchParams.get("status")),
+        sort: nonEmptyParam(url.searchParams.get("sort")),
       });
+      if (input.paginate === true) {
+        if (input.as_of !== undefined) {
+          throw new LoredeskError(
+            "INVALID_INPUT",
+            "Paginated search ('paginate=true') cannot be combined with 'as_of'",
+          );
+        }
+        const { paginate: _paginate, ...paginatedInput } = input;
+        if (principal.kind === "anonymous") {
+          assertPublicReadAllowed("search");
+          return c.json(await desk.publicRead.searchPaginated(stripUndefined(paginatedInput)));
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        return c.json(await desk.search.searchPaginated(stripUndefined(paginatedInput), { acl }));
+      }
+      const {
+        paginate: _paginate,
+        offset: _offset,
+        status: _status,
+        sort: _sort,
+        ...legacyInput
+      } = input;
       if (principal.kind === "anonymous") {
         assertPublicReadAllowed("search");
-        return c.json(await desk.publicRead.search(stripUndefined(input)));
+        return c.json(await desk.publicRead.search(stripUndefined(legacyInput)));
       }
       const acl = await resolvePrincipalAcl(principal, desk);
-      return c.json(await desk.search.search(stripUndefined(input), { acl }));
+      return c.json(await desk.search.search(stripUndefined(legacyInput), { acl }));
     } catch (error) {
       return errorResponse(c, error);
     }
   });
 
-  // GET /api/v1/concepts?under=&type=&status=&include_archived=&limit=
+  // GET /api/v1/concepts?under=&type=&status=&include_archived=&limit=&paginate=&offset=&sort=
   app.get("/api/v1/concepts", async (c) => {
     try {
       const principal = await principalOf(c);
       const url = new URL(c.req.url);
-      const query = ListConceptsQuerySchema.parse({
+      const query = RestListConceptsQuerySchema.parse({
         under: nonEmptyParam(url.searchParams.get("under")),
         type: nonEmptyParam(url.searchParams.get("type")),
         status: nonEmptyParam(url.searchParams.get("status")),
         include_archived: parseBoolParam(url.searchParams.get("include_archived") ?? undefined),
         limit: parseIntParam("limit", url.searchParams.get("limit") ?? undefined),
+        paginate: parseBoolParam(url.searchParams.get("paginate") ?? undefined),
+        offset: parseIntParam("offset", url.searchParams.get("offset") ?? undefined),
+        sort: nonEmptyParam(url.searchParams.get("sort")),
       });
+      if (query.paginate === true) {
+        if (principal.kind === "anonymous") {
+          assertPublicReadAllowed("concept_list");
+          return c.json(await desk.publicRead.listConceptsPaginated(stripUndefined(query)));
+        }
+        const acl = await resolvePrincipalAcl(principal, desk);
+        return c.json(await desk.changes.listConceptsPaginated(stripUndefined(query), { acl }));
+      }
+      const { paginate: _paginate, offset: _offset, sort: _sort, ...legacyQuery } = query;
       if (principal.kind === "anonymous") {
         assertPublicReadAllowed("concept_list");
-        const concepts = await desk.publicRead.listConcepts(stripUndefined(query));
+        const concepts = await desk.publicRead.listConcepts(stripUndefined(legacyQuery));
         return c.json({ concepts });
       }
       const acl = await resolvePrincipalAcl(principal, desk);
-      const concepts = await desk.changes.listConcepts(stripUndefined(query), { acl });
+      const concepts = await desk.changes.listConcepts(stripUndefined(legacyQuery), { acl });
       return c.json({ concepts });
     } catch (error) {
       return errorResponse(c, error);

@@ -18,6 +18,8 @@ import {
   publicConceptsAt,
   resolveAsOf,
 } from "../concepts/asof.js";
+import type { PaginatedSearchHit, PaginatedSearchOutput, SearchSort } from "../contracts/rest.js";
+import { LoredeskError } from "../errors.js";
 import type { ConceptStatus } from "../frontmatter.js";
 import { type Dialect, jsonArrayContains } from "../storage/dialect.js";
 import type { SqlValue, Storage } from "../storage/types.js";
@@ -78,6 +80,12 @@ export interface SearchInput {
   as_of?: string;
 }
 
+export interface PaginatedSearchInput extends SearchInput {
+  status?: ConceptStatus;
+  sort?: SearchSort;
+  offset?: number;
+}
+
 export interface SearchHit {
   id: string;
   type: string;
@@ -107,6 +115,8 @@ export interface RetrievalRequest {
   terms: string[];
   filters: SearchFilters;
   limit: number;
+  /** When true, lexical retrievers return all matching visible ids without top-k truncation. */
+  unbounded?: boolean;
   /** Optional portable SQL ACL predicate for alias `c.id`, applied before `LIMIT`. */
   aclSql?: SqlPredicate;
   /** Optional ACL visibility filter applied before top-k truncation (for non-SQL retrievers). */
@@ -199,7 +209,7 @@ function pgTrigramRankExpr(terms: readonly string[]): { sql: string; params: Sql
 export function ftsWordRetriever(storage: Storage): Retriever {
   return {
     name: "fts-word",
-    async retrieve({ terms, filters, limit, aclSql, isVisible }) {
+    async retrieve({ terms, filters, limit, unbounded, aclSql, isVisible }) {
       if (storage.dialect === "postgres") {
         const exactQuery = pgExactTsQuery(terms);
         const stemQuery = pgStemTsQuery(terms);
@@ -221,24 +231,25 @@ export function ftsWordRetriever(storage: Storage): Retriever {
           for (const row of rows) {
             if (!isVisible(row.id)) continue;
             out.push(row.id);
-            if (out.length >= limit) break;
+            if (!unbounded && out.length >= limit) break;
           }
           return out;
         }
         const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+        const limitClause = unbounded ? "" : " LIMIT ?";
         const params: SqlValue[] = [
           stemQuery,
           ...where.params,
           ...(aclSql ? aclSql.params : []),
           exactQuery,
           stemQuery,
-          limit,
+          ...(unbounded ? [] : [limit]),
         ];
         const rows = await storage.all<{ id: string }>(
           `SELECT c.id FROM concept_fts f
            JOIN concepts c ON c.id = f.concept_id
            WHERE f.search_tsv @@ to_tsquery('simple', ?) AND ${where.sql}${aclClause}
-           ORDER BY ${orderBy} LIMIT ?`,
+           ORDER BY ${orderBy}${limitClause}`,
           params,
         );
         const ids = rows.map((r) => r.id);
@@ -260,18 +271,24 @@ export function ftsWordRetriever(storage: Storage): Retriever {
         for (const row of rows) {
           if (!isVisible(row.id)) continue;
           out.push(row.id);
-          if (out.length >= limit) break;
+          if (!unbounded && out.length >= limit) break;
         }
         return out;
       }
       const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
-      const params: SqlValue[] = [match, ...where.params, ...(aclSql ? aclSql.params : []), limit];
+      const limitClause = unbounded ? "" : " LIMIT ?";
+      const params: SqlValue[] = [
+        match,
+        ...where.params,
+        ...(aclSql ? aclSql.params : []),
+        ...(unbounded ? [] : [limit]),
+      ];
       const rows = await storage.all<{ id: string }>(
         `SELECT c.id FROM concepts_fts f
          JOIN concept_search cs ON cs.rid = f.rowid
          JOIN concepts c ON c.id = cs.concept_id
          WHERE concepts_fts MATCH ? AND ${where.sql}${aclClause}
-         ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+         ORDER BY bm25(concepts_fts, ${BM25_WEIGHTS}), c.id${limitClause}`,
         params,
       );
       const ids = rows.map((r) => r.id);
@@ -284,7 +301,7 @@ export function ftsWordRetriever(storage: Storage): Retriever {
 export function ftsTrigramRetriever(storage: Storage): Retriever {
   return {
     name: "fts-trigram",
-    async retrieve({ terms, filters, limit, aclSql, isVisible }) {
+    async retrieve({ terms, filters, limit, unbounded, aclSql, isVisible }) {
       const long = terms.filter((t) => [...t].length >= 3);
       if (storage.dialect === "postgres") {
         const grams = [...new Set(long.flatMap(trigramsOf))];
@@ -310,33 +327,34 @@ export function ftsTrigramRetriever(storage: Storage): Retriever {
             visibleScanned++;
             if (trigramCoverage(long, row.full_text) >= TRIGRAM_MIN_COVERAGE) {
               out.push(row.id);
-              if (out.length >= limit) break;
+              if (!unbounded && out.length >= limit) break;
             }
-            if (visibleScanned >= scanCap) break;
+            if (!unbounded && visibleScanned >= scanCap) break;
           }
           return out;
         }
         const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+        const limitClause = unbounded ? "" : " LIMIT ?";
         const rows = await storage.all<{ id: string; full_text: string }>(
           `SELECT c.id, f.full_text FROM concept_fts f
            JOIN concepts c ON c.id = f.concept_id
            WHERE ${likeClause} AND ${where.sql}${aclClause}
-           ORDER BY ${orderBy} LIMIT ?`,
+           ORDER BY ${orderBy}${limitClause}`,
           [
             ...likeParams,
             ...where.params,
             ...(aclSql ? aclSql.params : []),
             ...rank.params,
-            limit * 2,
+            ...(unbounded ? [] : [limit * 2]),
           ],
         );
-        return rows
+        const matched = rows
           .filter((row) => {
             if (isVisible && !isVisible(row.id)) return false;
             return trigramCoverage(long, row.full_text) >= TRIGRAM_MIN_COVERAGE;
           })
-          .slice(0, limit)
           .map((r) => r.id);
+        return unbounded ? matched : matched.slice(0, limit);
       }
       const match = trigramMatchExpression(long);
       if (match === undefined) return [];
@@ -359,35 +377,36 @@ export function ftsTrigramRetriever(storage: Storage): Retriever {
           const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
           if (trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE) {
             out.push(row.id);
-            if (out.length >= limit) break;
+            if (!unbounded && out.length >= limit) break;
           }
-          if (visibleScanned >= scanCap) break;
+          if (!unbounded && visibleScanned >= scanCap) break;
         }
         return out;
       }
       const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+      const limitClause = unbounded ? "" : " LIMIT ?";
       const params: SqlValue[] = [
         match,
         ...where.params,
         ...(aclSql ? aclSql.params : []),
-        limit * 2,
+        ...(unbounded ? [] : [limit * 2]),
       ];
       const rows = await storage.all<Doc>(
         `SELECT c.id, c.title, c.description, c.tags, c.body FROM concepts_fts_tri f
          JOIN concept_search cs ON cs.rid = f.rowid
          JOIN concepts c ON c.id = cs.concept_id
          WHERE concepts_fts_tri MATCH ? AND ${where.sql}${aclClause}
-         ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id LIMIT ?`,
+         ORDER BY bm25(concepts_fts_tri, ${BM25_WEIGHTS}), c.id${limitClause}`,
         params,
       );
-      return rows
+      const matched = rows
         .filter((row) => {
           if (isVisible && !isVisible(row.id)) return false;
           const text = docText({ ...row, tags: JSON.parse(row.tags) as string[] }).join("\n");
           return trigramCoverage(long, text) >= TRIGRAM_MIN_COVERAGE;
         })
-        .slice(0, limit)
         .map((r) => r.id);
+      return unbounded ? matched : matched.slice(0, limit);
     },
   };
 }
@@ -410,16 +429,16 @@ export function memoryRetrievers(concepts: readonly HistoricalConcept[]): Retrie
       body: c.state.body,
     }),
   }));
-  const rank = (scored: { id: string; score: number }[], limit: number) =>
-    scored
+  const rank = (scored: { id: string; score: number }[], limit: number, unbounded?: boolean) => {
+    const sorted = scored
       .filter((s) => s.score > 0)
-      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
-      .slice(0, limit)
-      .map((s) => s.id);
+      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+    return (unbounded ? sorted : sorted.slice(0, limit)).map((s) => s.id);
+  };
   return [
     {
       name: "memory-word",
-      async retrieve({ terms, filters, limit }) {
+      async retrieve({ terms, filters, limit, unbounded }) {
         const scored = docs
           .filter((d) => matchesFilters(d, filters))
           .map((d) => {
@@ -437,12 +456,12 @@ export function memoryRetrievers(concepts: readonly HistoricalConcept[]): Retrie
             });
             return { id: d.id, score };
           });
-        return rank(scored, limit);
+        return rank(scored, limit, unbounded);
       },
     },
     {
       name: "memory-trigram",
-      async retrieve({ terms, filters, limit }) {
+      async retrieve({ terms, filters, limit, unbounded }) {
         const long = terms.filter((t) => [...t].length >= 3);
         if (long.length === 0) return [];
         const scored = docs
@@ -456,7 +475,7 @@ export function memoryRetrievers(concepts: readonly HistoricalConcept[]): Retrie
             );
             return { id: d.id, score };
           });
-        return rank(scored, limit);
+        return rank(scored, limit, unbounded);
       },
     },
   ];
@@ -555,6 +574,34 @@ function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly str
   return false;
 }
 
+function docMatchesLiteral(id: string, doc: SearchDocSnapshot, literalNeedle: string): boolean {
+  if (literalNeedle === "") return false;
+  if (normalizeText(id).includes(literalNeedle)) return true;
+  if (doc.title !== undefined && normalizeText(doc.title).includes(literalNeedle)) return true;
+  return false;
+}
+
+interface PaginatedDocRow {
+  id: string;
+  type: string;
+  title: string | null;
+  description: string | null;
+  tags: string;
+  body: string;
+  status: ConceptStatus;
+  updated_at: string;
+  version: number;
+  reads: number | null;
+}
+
+interface PaginatedDocEntry {
+  doc: SearchDocSnapshot;
+  status: ConceptStatus;
+  updated_at: string;
+  version: number;
+  reads: number;
+}
+
 /**
  * Lexical search over two indexes (whole words and trigrams) fused with
  * Reciprocal Rank Fusion and blended with freshness, salience, confidence,
@@ -563,6 +610,8 @@ function docMatchesTerms(id: string, doc: SearchDocSnapshot, terms: readonly str
 export class SearchService {
   readonly #storage: Storage;
   readonly #clock: Clock;
+  readonly #lexicalRetrievers: Retriever[];
+  readonly #extraRetrievers: Retriever[];
   readonly #retrievers: Retriever[];
   readonly #rankingWeights?: PartialRankingWeights;
 
@@ -577,11 +626,12 @@ export class SearchService {
     if (options.rankingWeights !== undefined) {
       this.#rankingWeights = options.rankingWeights;
     }
-    this.#retrievers = [
+    this.#lexicalRetrievers = [
       ftsWordRetriever(options.storage),
       ftsTrigramRetriever(options.storage),
-      ...(options.extraRetrievers ?? []),
     ];
+    this.#extraRetrievers = [...(options.extraRetrievers ?? [])];
+    this.#retrievers = [...this.#lexicalRetrievers, ...this.#extraRetrievers];
   }
 
   async search(input: SearchInput, options: SearchOptions = {}): Promise<SearchResult> {
@@ -814,6 +864,460 @@ export class SearchService {
       hits.push(hit);
     }
     return { hits };
+  }
+
+  /**
+   * Paginated search mode (`paginate=true`): collects all unbounded lexical hits plus
+   * literal ID/title substring matches (and existing bounded extra/vector retrievers),
+   * deduplicates, applies ACL and redaction BEFORE counting `total`, sorting, and slicing.
+   * Rejects `as_of`.
+   */
+  async searchPaginated(
+    input: PaginatedSearchInput,
+    options: SearchOptions = {},
+  ): Promise<PaginatedSearchOutput> {
+    if (input.as_of !== undefined) {
+      throw new LoredeskError(
+        "INVALID_INPUT",
+        "Paginated search ('paginate=true') cannot be combined with 'as_of'",
+      );
+    }
+    const excludeDrafts = options.excludeDrafts ?? false;
+    const sanitizeDoc = options.sanitizeDoc;
+    const applyRankingBoost = options.applyRankingBoost ?? true;
+    const effectiveWeights: PartialRankingWeights | undefined =
+      this.#rankingWeights !== undefined || options.rankingWeights !== undefined
+        ? { ...this.#rankingWeights, ...options.rankingWeights }
+        : undefined;
+    const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    const limit = Math.min(
+      Math.max(Math.trunc(input.limit ?? DEFAULT_SEARCH_LIMIT), 1),
+      MAX_SEARCH_LIMIT,
+    );
+    const offset = Math.max(0, Math.trunc(input.offset ?? 0));
+    const sort: SearchSort = input.sort ?? "relevance";
+
+    const terms = parseQuery(input.query);
+    if (terms.length === 0) {
+      return { hits: [], total: 0, limit, offset, next_offset: null };
+    }
+
+    // Anonymous public-read callers only ever see published content.
+    let statuses: ConceptStatus[];
+    if (excludeDrafts) {
+      if (input.status !== undefined && input.status !== "published") {
+        return { hits: [], total: 0, limit, offset, next_offset: null };
+      }
+      statuses = ["published"];
+    } else if (input.status !== undefined) {
+      statuses = [input.status];
+    } else {
+      statuses = (input.include_drafts ?? false) ? ["published", "draft"] : ["published"];
+    }
+
+    const filters: SearchFilters = {
+      statuses,
+      tags: input.tags ?? [],
+    };
+    if (input.type !== undefined) filters.type = input.type;
+    if (input.under !== undefined) filters.under = input.under.replace(/\/+$/, "");
+
+    let isVisible: ((id: string) => boolean) | undefined;
+    let aclSql: SqlPredicate | undefined;
+    let aclBodyRedactor: AclBodyRedactor | undefined;
+    if (acl) {
+      const visibility = await loadCurrentAclVisibility(this.#storage, acl);
+      isVisible = visibility.canReadId;
+      if (acl.rules.length <= ACL_SQL_MAX_RULES) {
+        aclSql = aclReadableConceptSql(acl, "c.id");
+      }
+      if (!sanitizeDoc) {
+        aclBodyRedactor = await loadCurrentAclBodyRedactor(this.#storage, acl, visibility);
+      }
+    }
+
+    let fallbackConcepts: Map<string, HistoricalConcept> | undefined;
+    let fallbackRetrievers: Retriever[] = [];
+    if (excludeDrafts) {
+      const rawFallbacks = (await fallbackPublicConcepts(this.#storage)).filter(
+        (c) => c.state.status === "published",
+      );
+      const fallbacks = acl
+        ? rawFallbacks.filter((c) => canReadConceptState(acl, c.id, c.state))
+        : rawFallbacks;
+      if (fallbacks.length > 0) {
+        fallbackRetrievers = memoryRetrievers(fallbacks);
+        fallbackConcepts = new Map(fallbacks.map((c) => [c.id, c]));
+        if (isVisible) {
+          const baseVisible = isVisible;
+          isVisible = (id) => fallbackConcepts?.has(id) || baseVisible(id);
+        }
+      }
+    }
+
+    const unboundedRequest: RetrievalRequest = {
+      query: input.query,
+      terms,
+      filters,
+      limit: CANDIDATES,
+      unbounded: true,
+      ...(aclSql ? { aclSql } : {}),
+      ...(isVisible ? { isVisible } : {}),
+    };
+    const boundedRequest: RetrievalRequest = {
+      query: input.query,
+      terms,
+      filters,
+      limit: CANDIDATES,
+      ...(aclSql ? { aclSql } : {}),
+      ...(isVisible ? { isVisible } : {}),
+    };
+
+    const literalNeedle = normalizeText(input.query.trim());
+    const [lexicalLists, extraLists, literalMatches] = await Promise.all([
+      Promise.all(
+        [...this.#lexicalRetrievers, ...fallbackRetrievers].map((r) =>
+          r.retrieve(unboundedRequest),
+        ),
+      ),
+      Promise.all(this.#extraRetrievers.map((r) => r.retrieve(boundedRequest))),
+      this.#retrieveLiteralMatches(literalNeedle, filters, aclSql, isVisible, fallbackConcepts),
+    ]);
+
+    const rawLists = [...lexicalLists, ...extraLists];
+    const lists = isVisible ? rawLists.map((list) => list.filter((id) => isVisible(id))) : rawLists;
+    const fusedMap = reciprocalRankFusion(lists);
+
+    // Add literal ID/title substring matches below exact ID and FTS lexical matches.
+    const exactIdSet = literalMatches.exactIds;
+    literalMatches.literalIds.forEach((id, idx) => {
+      if (isVisible && !isVisible(id)) return;
+      if (!fusedMap.has(id)) {
+        fusedMap.set(id, 1 / (1000 + idx + 1));
+      }
+    });
+
+    if (fusedMap.size === 0) {
+      return { hits: [], total: 0, limit, offset, next_offset: null };
+    }
+
+    const allIds = [...fusedMap.keys()];
+    const liveIds = fallbackConcepts ? allIds.filter((id) => !fallbackConcepts.has(id)) : allIds;
+    const [signals, liveDocs] = await Promise.all([
+      this.#loadRankingSignals(liveIds, acl, isVisible, excludeDrafts),
+      this.#currentPaginatedDocs(liveIds),
+    ]);
+
+    const now = this.#clock.now();
+    interface VerifiedCandidate {
+      id: string;
+      doc: SearchDocSnapshot;
+      status: ConceptStatus;
+      updated_at: string;
+      version: number;
+      reads: number;
+      isExactId: boolean;
+      baseScore: number;
+      blendedScore: number;
+      evaluation: ConceptRankingEvaluation;
+    }
+
+    const verified: VerifiedCandidate[] = [];
+    for (const [id, baseScore] of fusedMap.entries()) {
+      const fb = fallbackConcepts?.get(id);
+      let entry: PaginatedDocEntry | undefined;
+      if (fb !== undefined) {
+        const fbDoc: SearchDocSnapshot = {
+          type: fb.state.type,
+          tags: fb.state.tags,
+          body: fb.state.body,
+        };
+        if (fb.state.title !== undefined) fbDoc.title = fb.state.title;
+        if (fb.state.description !== undefined) fbDoc.description = fb.state.description;
+        entry = {
+          doc: fbDoc,
+          status: fb.state.status,
+          updated_at: fb.at,
+          version: fb.version,
+          // Neutral reads for public fallback concepts (live revision is a draft).
+          reads: 0,
+        };
+      } else {
+        entry = liveDocs.get(id);
+      }
+      if (!entry) continue;
+
+      const rawDoc = entry.doc;
+      let doc = rawDoc;
+      if (sanitizeDoc) {
+        doc = sanitizeDoc(id, rawDoc);
+        const tagsChanged =
+          doc.tags.length !== rawDoc.tags.length ||
+          doc.tags.some((t, idx) => t !== rawDoc.tags[idx]);
+        if (
+          doc.body !== rawDoc.body ||
+          doc.title !== rawDoc.title ||
+          doc.description !== rawDoc.description ||
+          tagsChanged
+        ) {
+          if (!docMatchesTerms(id, doc, terms) && !docMatchesLiteral(id, doc, literalNeedle)) {
+            continue;
+          }
+        }
+      } else if (aclBodyRedactor?.isReadOnlyLive(id)) {
+        const redactedBody = aclBodyRedactor.redactBody(rawDoc.body, id);
+        const redactedTitle =
+          rawDoc.title !== undefined ? aclBodyRedactor.redactText(rawDoc.title) : undefined;
+        const redactedDescription =
+          rawDoc.description !== undefined
+            ? aclBodyRedactor.redactText(rawDoc.description)
+            : undefined;
+        if (
+          redactedBody !== rawDoc.body ||
+          redactedTitle !== rawDoc.title ||
+          redactedDescription !== rawDoc.description
+        ) {
+          doc = { ...rawDoc, body: redactedBody };
+          if (redactedTitle !== undefined) doc.title = redactedTitle;
+          if (redactedDescription !== undefined) doc.description = redactedDescription;
+          if (!docMatchesTerms(id, doc, terms) && !docMatchesLiteral(id, doc, literalNeedle)) {
+            continue;
+          }
+        }
+      }
+
+      let evaluation: ConceptRankingEvaluation;
+      if (fb !== undefined) {
+        evaluation = evaluateConceptRanking(
+          {
+            type: fb.state.type,
+            status: fb.state.status,
+            author: fb.author,
+            tags: fb.state.tags,
+            extra: fb.state.extra,
+            updatedAt: fb.at,
+            salience: DEFAULT_RANK_SALIENCE,
+            reads: 0,
+            linkCount: 0,
+            lastReadAt: null,
+            now,
+          },
+          effectiveWeights,
+        );
+      } else {
+        const loaded = signals.get(id);
+        const row = loaded?.row;
+        evaluation = evaluateConceptRanking(
+          {
+            type: row?.type ?? null,
+            status: row?.status ?? null,
+            author: row?.author ?? null,
+            tags: row ? parseTagsJson(row.tags) : null,
+            extra: row ? parseExtraJson(row.extra) : null,
+            updatedAt: row?.updated_at ?? null,
+            salience: row?.salience ?? null,
+            reads: row?.reads ?? null,
+            linkCount: loaded?.linkCount ?? 0,
+            lastReadAt: row?.last_read_at ?? null,
+            now,
+          },
+          effectiveWeights,
+        );
+      }
+      const isExactId = exactIdSet.has(id);
+      const rawBlended = applyRankingBoost ? blendSearchScore(baseScore, evaluation) : baseScore;
+      const blendedScore = isExactId ? rawBlended + 1 : rawBlended;
+
+      verified.push({
+        id,
+        doc,
+        status: entry.status,
+        updated_at: entry.updated_at,
+        version: entry.version,
+        reads: entry.reads,
+        isExactId,
+        baseScore,
+        blendedScore,
+        evaluation,
+      });
+    }
+
+    const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+    if (sort === "updated") {
+      verified.sort((a, b) => cmpStr(b.updated_at, a.updated_at) || cmpStr(a.id, b.id));
+    } else if (sort === "title") {
+      verified.sort((a, b) => {
+        const aKey = (a.doc.title && a.doc.title !== "" ? a.doc.title : a.id).toLowerCase();
+        const bKey = (b.doc.title && b.doc.title !== "" ? b.doc.title : b.id).toLowerCase();
+        return cmpStr(aKey, bKey) || cmpStr(a.id, b.id);
+      });
+    } else if (sort === "reads") {
+      verified.sort(
+        (a, b) => b.reads - a.reads || cmpStr(b.updated_at, a.updated_at) || cmpStr(a.id, b.id),
+      );
+    } else {
+      verified.sort((a, b) => {
+        if (a.isExactId !== b.isExactId) return a.isExactId ? -1 : 1;
+        if (b.blendedScore !== a.blendedScore) return b.blendedScore - a.blendedScore;
+        if (b.baseScore !== a.baseScore) return b.baseScore - a.baseScore;
+        return cmpStr(a.id, b.id);
+      });
+    }
+
+    const total = verified.length;
+    const page = verified.slice(offset, offset + limit);
+    const hits: PaginatedSearchHit[] = page.map((item) => {
+      const hit: PaginatedSearchHit = {
+        id: item.id,
+        type: item.doc.type,
+        snippet: makeSnippet(terms, item.doc.body, item.doc.description),
+        score: Math.round(item.blendedScore * 1e6) / 1e6,
+        status: item.status,
+        updated_at: item.updated_at,
+        version: item.version,
+        stale: item.evaluation.stale,
+        needs_confirmation: item.evaluation.needs_confirmation,
+      };
+      if (item.doc.title !== undefined) hit.title = item.doc.title;
+      if (item.doc.description !== undefined) hit.description = item.doc.description;
+      if (item.evaluation.verified_at !== undefined) {
+        hit.verified_at = item.evaluation.verified_at;
+      }
+      return hit;
+    });
+    const next_offset = offset + hits.length < total ? offset + hits.length : null;
+    return { hits, total, limit, offset, next_offset };
+  }
+
+  async #retrieveLiteralMatches(
+    literalNeedle: string,
+    filters: SearchFilters,
+    aclSql: SqlPredicate | undefined,
+    isVisible: ((id: string) => boolean) | undefined,
+    fallbackConcepts: Map<string, HistoricalConcept> | undefined,
+  ): Promise<{ exactIds: Set<string>; literalIds: string[] }> {
+    const exactIds = new Set<string>();
+    if (literalNeedle === "") return { exactIds, literalIds: [] };
+
+    const where = filterSql(this.#storage.dialect, filters);
+    const aclClause = aclSql ? ` AND (${aclSql.sql})` : "";
+    const idMatches: string[] = [];
+    const titleMatches: string[] = [];
+    const seen = new Set<string>();
+
+    if (this.#storage.dialect === "postgres") {
+      const pattern = `%${escapeLikePattern(literalNeedle)}%`;
+      const rows = await this.#storage.all<{ id: string; id_text: string }>(
+        `SELECT c.id, f.id_text FROM concept_fts f
+         JOIN concepts c ON c.id = f.concept_id
+         WHERE (f.id_text LIKE ? ESCAPE '\\' OR f.title_text LIKE ? ESCAPE '\\')
+           AND ${where.sql}${aclClause}
+         ORDER BY c.id ASC`,
+        [pattern, pattern, ...where.params, ...(aclSql ? aclSql.params : [])],
+      );
+      for (const row of rows) {
+        if (isVisible && !isVisible(row.id)) continue;
+        seen.add(row.id);
+        if (row.id_text === literalNeedle) {
+          exactIds.add(row.id);
+          idMatches.push(row.id);
+        } else if (row.id_text.includes(literalNeedle)) {
+          idMatches.push(row.id);
+        } else {
+          titleMatches.push(row.id);
+        }
+      }
+    } else {
+      const rows = await this.#storage.all<{ id: string; title: string | null }>(
+        `SELECT c.id, c.title FROM concepts c
+         WHERE ${where.sql}${aclClause}
+         ORDER BY c.id ASC`,
+        [...where.params, ...(aclSql ? aclSql.params : [])],
+      );
+      for (const row of rows) {
+        if (isVisible && !isVisible(row.id)) continue;
+        const normId = normalizeText(row.id);
+        if (normId === literalNeedle) {
+          exactIds.add(row.id);
+          idMatches.push(row.id);
+          seen.add(row.id);
+        } else if (normId.includes(literalNeedle)) {
+          idMatches.push(row.id);
+          seen.add(row.id);
+        } else if (row.title !== null && normalizeText(row.title).includes(literalNeedle)) {
+          titleMatches.push(row.id);
+          seen.add(row.id);
+        }
+      }
+    }
+
+    if (fallbackConcepts) {
+      for (const fb of fallbackConcepts.values()) {
+        if (seen.has(fb.id)) continue;
+        if (
+          !matchesFilters(
+            {
+              id: fb.id,
+              type: fb.state.type,
+              tags: fb.state.tags,
+              status: fb.state.status,
+            },
+            filters,
+          )
+        ) {
+          continue;
+        }
+        const normId = normalizeText(fb.id);
+        if (normId === literalNeedle) {
+          exactIds.add(fb.id);
+          idMatches.push(fb.id);
+        } else if (normId.includes(literalNeedle)) {
+          idMatches.push(fb.id);
+        } else if (
+          fb.state.title !== undefined &&
+          normalizeText(fb.state.title).includes(literalNeedle)
+        ) {
+          titleMatches.push(fb.id);
+        }
+      }
+    }
+
+    idMatches.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    titleMatches.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return { exactIds, literalIds: [...idMatches, ...titleMatches] };
+  }
+
+  async #currentPaginatedDocs(ids: readonly string[]): Promise<Map<string, PaginatedDocEntry>> {
+    const out = new Map<string, PaginatedDocEntry>();
+    if (ids.length === 0) return out;
+    for (let i = 0; i < ids.length; i += SIGNAL_QUERY_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SIGNAL_QUERY_CHUNK_SIZE);
+      const rows = await this.#storage.all<PaginatedDocRow>(
+        `SELECT c.id, c.type, c.title, c.description, c.tags, c.body, c.status, c.updated_at, c.version,
+                COALESCE(s.reads, 0) AS reads
+         FROM concepts c
+         LEFT JOIN concept_stats s ON s.concept_id = c.id
+         WHERE c.id IN (${chunk.map(() => "?").join(", ")})`,
+        chunk,
+      );
+      for (const row of rows) {
+        const doc: SearchDocSnapshot = {
+          type: row.type,
+          tags: parseTagsJson(row.tags),
+          body: row.body,
+        };
+        if (row.title !== null) doc.title = row.title;
+        if (row.description !== null) doc.description = row.description;
+        out.set(row.id, {
+          doc,
+          status: row.status,
+          updated_at: row.updated_at,
+          version: row.version,
+          reads: Number(row.reads ?? 0),
+        });
+      }
+    }
+    return out;
   }
 
   async #loadRankingSignals(

@@ -110,6 +110,11 @@ export interface OrientKeyConcept {
   verified_at?: string;
 }
 
+export interface OrientArchivedSection {
+  path: string;
+  concepts: number;
+}
+
 export interface OrientResult {
   actor: string;
   sections: OrientSection[];
@@ -120,6 +125,8 @@ export interface OrientResult {
   key_concepts?: OrientKeyConcept[];
   getting_started?: OrientGettingStarted;
   sleep_brief?: OrientSleepBrief;
+  concept_types?: string[];
+  archived_sections?: OrientArchivedSection[];
 }
 
 interface EventRow {
@@ -720,12 +727,13 @@ export class InboxService {
 
   async orient(
     actor: string,
-    options: { acl?: AclView | null; sleeperConfigured?: boolean } = {},
+    options: { acl?: AclView | null; sleeperConfigured?: boolean; includeTypes?: boolean } = {},
   ): Promise<OrientResult> {
     parseActorId(actor);
     await expireExpiredLeases(this.#changes);
     const now = this.#clock.now();
     const acl = hasReadRestrictions(options.acl) ? options.acl : null;
+    const includeTypes = options.includeTypes === true;
     return this.#storage.transaction(async (tx) => {
       const visibility = acl ? await loadCurrentAclVisibility(tx, acl) : undefined;
       // Every folder prefix (top-level and nested) containing non-archived concepts,
@@ -758,6 +766,50 @@ export class InboxService {
           if (description !== undefined) section.description = description;
           return section;
         });
+
+      let conceptTypes: string[] | undefined;
+      let archivedSections: OrientArchivedSection[] | undefined;
+      if (includeTypes) {
+        const typeSet = new Set<string>();
+        if (visibility) {
+          const allConceptTypes = await tx.all<{ id: string; type: string }>(
+            "SELECT id, type FROM concepts",
+          );
+          for (const row of allConceptTypes) {
+            if (!visibility.canReadId(row.id)) continue;
+            if (row.type !== "") typeSet.add(row.type);
+          }
+        } else {
+          const distinctTypes = await tx.all<{ type: string }>(
+            "SELECT DISTINCT type FROM concepts",
+          );
+          for (const row of distinctTypes) {
+            if (row.type !== "") typeSet.add(row.type);
+          }
+        }
+        conceptTypes = [...typeSet].sort(
+          (a, b) =>
+            a.localeCompare(b, "en", { sensitivity: "base" }) || (a < b ? -1 : a > b ? 1 : 0),
+        );
+
+        const archivedRows = await tx.all<{ id: string }>(
+          `SELECT id FROM concepts WHERE ${stringPosition(tx.dialect, "id", "'/'")} > 0 AND status = 'archived'`,
+        );
+        const archivedCounts = new Map<string, number>();
+        for (const { id } of archivedRows) {
+          if (visibility && !visibility.canReadId(id)) continue;
+          let idx = id.indexOf("/");
+          while (idx !== -1) {
+            const prefix = id.slice(0, idx);
+            archivedCounts.set(prefix, (archivedCounts.get(prefix) ?? 0) + 1);
+            idx = id.indexOf("/", idx + 1);
+          }
+        }
+        archivedSections = [...archivedCounts.entries()]
+          .filter(([path]) => !sectionCounts.has(path))
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([path, concepts]) => ({ path, concepts }));
+      }
       const tasks = await tx.all<{
         concept_id: string;
         title: string | null;
@@ -1003,6 +1055,12 @@ export class InboxService {
         if (sleep_brief !== undefined) {
           result.sleep_brief = sleep_brief;
         }
+        if (conceptTypes !== undefined) {
+          result.concept_types = conceptTypes;
+        }
+        if (archivedSections !== undefined) {
+          result.archived_sections = archivedSections;
+        }
         return result;
       }
 
@@ -1073,6 +1131,12 @@ export class InboxService {
       }
       if (sleep_brief !== undefined) {
         result.sleep_brief = sleep_brief;
+      }
+      if (conceptTypes !== undefined) {
+        result.concept_types = conceptTypes;
+      }
+      if (archivedSections !== undefined) {
+        result.archived_sections = archivedSections;
       }
       return result;
     });

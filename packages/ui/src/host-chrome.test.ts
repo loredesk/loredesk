@@ -407,7 +407,7 @@ function mockTokenDeskFetch(): void {
         headers: { "content-type": "application/json" },
       });
     }
-    if (url.endsWith("/api/v1/orient")) {
+    if (url.includes("/api/v1/orient")) {
       return new Response(JSON.stringify(orient), {
         status: 200,
         headers: { "content-type": "application/json" },
