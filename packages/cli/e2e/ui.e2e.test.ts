@@ -2860,7 +2860,9 @@ describeUi("loredesk Web UI browser e2e", () => {
     // 4. Home page folder concept row
     await page.goto(`${server.url}/?under=runbooks`, { waitUntil: "domcontentloaded" });
     await page
-      .locator(".list-item a", { hasText: longConceptTitle })
+      .locator('.list-item a[href="/concepts/runbooks/iceberg-allocator-crash"]', {
+        hasText: longConceptTitle,
+      })
       .waitFor({ state: "visible", timeout: 20_000 });
     const conceptRowMetrics = await measureContainment(".list-item", "a");
     expect(conceptRowMetrics.overflowWrap).toBe("anywhere");
@@ -2874,5 +2876,157 @@ describeUi("loredesk Web UI browser e2e", () => {
     expect(conceptRowMetrics.pageOverflowX).toBeLessThanOrEqual(0);
 
     expect(pageErrors).toEqual([]);
+  }, 60_000);
+
+  it("renders a 6-column Markdown Pass summary table on a Concept page without desktop horizontal overflow while staying mobile-safe", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-concept-table-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "concept-table.db");
+
+    runNpx(packed.tarball, ["init", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const humanClient = createClient({ baseUrl: server.url, actor: "human:local" });
+    await humanClient.write({
+      id: "dream-journal/2026-04-12",
+      type: "Note",
+      title: "Dream Journal — 2026-04-12",
+      body: [
+        "loredesk-sleeper consolidated desk using anthropic/claude-sonnet-4-20250514.",
+        "",
+        "### Pass summary",
+        "",
+        "| Pass | Inspected | Proposed | Skipped (existing) | LLM calls | Tokens |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| contradictions | 12 | 2 | 1 | 3 | 4200 |",
+        "| gaps | 8 | 1 | 0 | 2 | 2850 |",
+        "| staleness (budget reached) | 0 | 0 | 0 | 0 | 0 |",
+        "",
+        "Totals: 3 proposed, 7050 tokens, est. $0.0421 USD.",
+        "",
+        "```json",
+        '{"pass": "contradictions", "inspected": 12, "proposed": 2, "skipped_existing": 1, "llm_calls": 3, "tokens": 4200}',
+        "```",
+      ].join("\n"),
+    });
+
+    const conceptUrl = `${server.url}/concepts/dream-journal/2026-04-12`;
+    const activeBrowser = browser;
+
+    const measureConceptTable = async (viewport: { width: number; height: number }) => {
+      const ctx = await activeBrowser.newContext({ viewport });
+      testCleanups.push(() => ctx.close());
+      const page = await ctx.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+
+      await page.goto(conceptUrl, { waitUntil: "domcontentloaded" });
+      await page
+        .locator(".concept-title", { hasText: "Dream Journal — 2026-04-12" })
+        .waitFor({ state: "visible", timeout: 20_000 });
+      await page.locator(".md-table-wrap table").waitFor({ state: "visible", timeout: 20_000 });
+
+      const metrics = await page.evaluate(() => {
+        type RectLike = { left: number; right: number; width: number; height: number };
+        type ElLike = {
+          scrollWidth: number;
+          clientWidth: number;
+          getBoundingClientRect: () => RectLike;
+          querySelector: (sel: string) => ElLike | null;
+          querySelectorAll: (sel: string) => ArrayLike<ElLike>;
+        };
+        const g = globalThis as unknown as {
+          innerWidth: number;
+          getComputedStyle: (el: ElLike) => { overflowX: string };
+          document: {
+            documentElement: { scrollWidth: number };
+            querySelector: (sel: string) => ElLike | null;
+          };
+        };
+
+        const mainCol = g.document.querySelector(".concept-main-col");
+        const measure = g.document.querySelector(".concept-reading-measure");
+        const wrap = g.document.querySelector(".md-table-wrap");
+        const table = wrap?.querySelector("table") ?? null;
+        const codeBlock = g.document.querySelector(".markdown pre.md-code-block");
+        if (!mainCol || !measure || !wrap || !table || !codeBlock) {
+          throw new Error("Missing expected ConceptPage table layout elements");
+        }
+
+        const headers = Array.from(table.querySelectorAll("thead th"));
+        const firstThRect = headers[0]?.getBoundingClientRect();
+        const lastThRect = headers[headers.length - 1]?.getBoundingClientRect();
+        const mainColRect = mainCol.getBoundingClientRect();
+        const measureRect = measure.getBoundingClientRect();
+        const wrapRect = wrap.getBoundingClientRect();
+        const tableRect = table.getBoundingClientRect();
+        const codeRect = codeBlock.getBoundingClientRect();
+
+        return {
+          headerCount: headers.length,
+          mainColRight: mainColRect.right,
+          measureWidth: measureRect.width,
+          wrapLeft: wrapRect.left,
+          wrapRight: wrapRect.right,
+          wrapClientWidth: wrap.clientWidth,
+          wrapScrollWidth: wrap.scrollWidth,
+          wrapOverflowXStyle: g.getComputedStyle(wrap).overflowX,
+          tableWidth: tableRect.width,
+          codeWidth: codeRect.width,
+          firstColLeft: firstThRect?.left ?? 0,
+          lastColRight: lastThRect?.right ?? 0,
+          pageOverflowX: g.document.documentElement.scrollWidth - g.innerWidth,
+        };
+      });
+
+      expect(pageErrors).toEqual([]);
+      return metrics;
+    };
+
+    // 1. Desktop 1280px: 6-column Pass summary table fits without horizontal overflow and uses >640px container
+    const desktop1280 = await measureConceptTable({ width: 1280, height: 900 });
+    expect(desktop1280.headerCount).toBe(6);
+    expect(desktop1280.measureWidth).toBeGreaterThan(680);
+    expect(desktop1280.wrapClientWidth).toBeGreaterThan(680);
+    expect(desktop1280.wrapClientWidth).toBeGreaterThanOrEqual(desktop1280.measureWidth - 2);
+    expect(desktop1280.wrapScrollWidth).toBeLessThanOrEqual(desktop1280.wrapClientWidth);
+    expect(desktop1280.tableWidth).toBeLessThanOrEqual(desktop1280.wrapClientWidth + 1);
+    expect(desktop1280.firstColLeft).toBeGreaterThanOrEqual(desktop1280.wrapLeft - 1);
+    expect(desktop1280.lastColRight).toBeLessThanOrEqual(desktop1280.wrapRight + 1);
+    expect(desktop1280.codeWidth).toBeGreaterThanOrEqual(desktop1280.measureWidth - 2);
+    expect(desktop1280.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 2. Desktop 1440px: expands smoothly to fill the wider column with zero table or page overflow
+    const desktop1440 = await measureConceptTable({ width: 1440, height: 900 });
+    expect(desktop1440.headerCount).toBe(6);
+    expect(desktop1440.measureWidth).toBeGreaterThan(800);
+    expect(desktop1440.measureWidth).toBeGreaterThan(desktop1280.measureWidth + 80);
+    expect(desktop1440.wrapClientWidth).toBeGreaterThan(800);
+    expect(desktop1440.wrapClientWidth).toBeGreaterThanOrEqual(desktop1440.measureWidth - 2);
+    expect(desktop1440.wrapScrollWidth).toBeLessThanOrEqual(desktop1440.wrapClientWidth);
+    expect(desktop1440.tableWidth).toBeLessThanOrEqual(desktop1440.wrapClientWidth + 1);
+    expect(desktop1440.firstColLeft).toBeGreaterThanOrEqual(desktop1440.wrapLeft - 1);
+    expect(desktop1440.lastColRight).toBeLessThanOrEqual(desktop1440.wrapRight + 1);
+    expect(desktop1440.codeWidth).toBeGreaterThanOrEqual(desktop1440.measureWidth - 2);
+    expect(desktop1440.pageOverflowX).toBeLessThanOrEqual(0);
+
+    // 3. Mobile 390px: zero page horizontal overflow and .md-table-wrap stays scroll-safe
+    const mobile390 = await measureConceptTable({ width: 390, height: 844 });
+    expect(mobile390.headerCount).toBe(6);
+    expect(mobile390.wrapOverflowXStyle).toBe("auto");
+    expect(mobile390.wrapScrollWidth).toBeGreaterThan(mobile390.wrapClientWidth);
+    expect(mobile390.wrapRight).toBeLessThanOrEqual(mobile390.mainColRight + 1);
+    expect(mobile390.pageOverflowX).toBeLessThanOrEqual(0);
   }, 60_000);
 });

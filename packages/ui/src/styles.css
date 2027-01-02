@@ -3724,7 +3724,7 @@ form .btn:not(.btn-sm) {
 
 .concept-page-wrap {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 332px;
+  grid-template-columns: minmax(0, 1fr) clamp(280px, 23vw, 332px);
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -3736,13 +3736,25 @@ form .btn:not(.btn-sm) {
 }
 
 .concept-main-col {
-  padding: 32px 48px 64px;
+  padding: 32px clamp(20px, 2.5vw, 40px) 64px;
   min-width: 0;
 }
 
 .concept-reading-measure {
-  max-width: 640px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+}
+
+.concept-reading-measure
+  :where(
+    .concept-description,
+    .markdown > p,
+    .markdown > ul,
+    .markdown > ol,
+    .markdown > blockquote
+  ) {
+  max-width: 78ch;
 }
 
 .concept-meta-strip {
@@ -4005,7 +4017,7 @@ form .btn:not(.btn-sm) {
 
 .markdown th,
 .markdown td {
-  padding: 7px 12px;
+  padding: 7px 10px;
   border: 1px solid var(--border);
   text-align: left;
   white-space: nowrap;
@@ -5123,7 +5135,7 @@ form .btn:not(.btn-sm) {
     grid-template-columns: 1fr;
   }
   .concept-page-wrap {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .concept-side-col {
     border-left: none;

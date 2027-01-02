@@ -313,4 +313,41 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(treeTaskTitle).toContain("overflow: hidden;");
     expect(treeTaskTitle).toContain("text-overflow: ellipsis;");
   });
+
+  it("gives ConceptPage a fluid reading container for wide tables and code blocks while keeping prose readable and mobile scroll-safe", () => {
+    const clean = stripCssComments(stylesCss);
+
+    const pageWrapBlock = clean.match(/\.concept-page-wrap\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(pageWrapBlock).toContain(
+      "grid-template-columns: minmax(0, 1fr) clamp(280px, 23vw, 332px);",
+    );
+    expect(pageWrapBlock).toContain("min-width: 0;");
+
+    const mainColBlock = clean.match(/\.concept-main-col\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(mainColBlock).toContain("min-width: 0;");
+    expect(mainColBlock).toContain("padding: 32px clamp(20px, 2.5vw, 40px) 64px;");
+
+    const measureBlock = clean.match(/\.concept-reading-measure\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(measureBlock).toContain("width: 100%;");
+    expect(measureBlock).toContain("max-width: 100%;");
+    expect(measureBlock).toContain("min-width: 0;");
+    expect(measureBlock).not.toContain("max-width: 640px");
+
+    const proseMeasureMatch = clean.match(
+      /\.concept-reading-measure\s+:where\(\s*\.concept-description,\s*\.markdown\s*>\s*p,\s*\.markdown\s*>\s*ul,\s*\.markdown\s*>\s*ol,\s*\.markdown\s*>\s*blockquote\s*\)\s*\{([^}]*)\}/,
+    );
+    expect(proseMeasureMatch).not.toBeNull();
+    expect(proseMeasureMatch?.[1]).toContain("max-width: 78ch;");
+
+    // Safety net for narrow viewports: table wrapper keeps overflow-x: auto and <=1080px grid stays minmax(0, 1fr)
+    const tableWrapBlock = clean.match(/\.md-table-wrap\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(tableWrapBlock).toContain("overflow-x: auto;");
+    expect(tableWrapBlock).toContain("max-width: 100%;");
+
+    const tabletMediaIdx = clean.indexOf("@media (max-width: 1080px)");
+    expect(tabletMediaIdx).toBeGreaterThan(-1);
+    const tabletSlice = clean.slice(tabletMediaIdx, tabletMediaIdx + 500);
+    expect(tabletSlice).toContain(".concept-page-wrap");
+    expect(tabletSlice).toContain("grid-template-columns: minmax(0, 1fr);");
+  });
 });
