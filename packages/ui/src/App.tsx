@@ -12,7 +12,6 @@ import {
   IconProjects,
   IconSearch,
   IconSettings,
-  IconSun,
   LoredeskLogo,
 } from "./components/Icons.js";
 import { Link } from "./components/Link.js";
@@ -717,7 +716,9 @@ function DeskShell({
                 value={globalSearch}
                 onInput={(e) => setGlobalSearch(e.currentTarget.value)}
               />
-              <span class="kbd-hint">/</span>
+              <span class="kbd-hint sidebar-search-kbd" aria-hidden="true">
+                /
+              </span>
             </div>
           </form>
 
@@ -1004,16 +1005,6 @@ function DeskShell({
                       </span>
                     </div>
                   )}
-
-                  <button
-                    type="button"
-                    class="sidebar-icon-btn"
-                    title={isDark ? "Light theme" : "Dark theme"}
-                    aria-label={isDark ? "Light theme" : "Dark theme"}
-                    onClick={onToggleTheme}
-                  >
-                    {isDark ? <IconSun /> : <IconMoon size={14} />}
-                  </button>
 
                   <button
                     type="button"

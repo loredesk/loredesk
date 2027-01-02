@@ -8,7 +8,11 @@ import { Markdown } from "../components/Markdown.js";
 import { type BreadcrumbItem, TopBar } from "../components/TopBar.js";
 import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
-import { formatRelativeTime, formatRelativeTimeLong } from "../lib/format.js";
+import {
+  formatConceptTypeLabel,
+  formatRelativeTime,
+  formatRelativeTimeLong,
+} from "../lib/format.js";
 import {
   type ConceptTab,
   conceptHref,
@@ -46,10 +50,6 @@ export interface ConceptPageProps {
 
 type ConceptMode = "view" | "edit" | "history";
 type DiffDisplayMode = "unified" | "split";
-
-function capitalize(str: string): string {
-  return str ? str.charAt(0).toUpperCase() + str.slice(1) : str;
-}
 
 function formatVersionCount(count: number): string {
   return count === 1 ? "1 version" : `All ${count} versions`;
@@ -811,6 +811,13 @@ export function ConceptPage({
   const extraEntries = Object.entries(concept.extra);
   const fromActorLabel = fromRevision?.actor ?? "system";
   const toActorLabel = toRevision?.actor ?? "system";
+  const hasConceptLinks =
+    concept.links.length > 0 ||
+    (concept.backlinks?.length ?? 0) > 0 ||
+    (graphData?.edges ?? []).some(
+      (edge) =>
+        edge.source !== edge.target && (edge.source === concept.id || edge.target === concept.id),
+    );
 
   return (
     <div class="page-body-flush">
@@ -859,8 +866,10 @@ export function ConceptPage({
             {mode === "view" && (
               <>
                 <div class="concept-meta-strip">
-                  <span class="badge badge-policy">{concept.type}</span>
-                  <span class={`badge badge-${concept.status}`}>{capitalize(concept.status)}</span>
+                  <span class="badge badge-policy">{formatConceptTypeLabel(concept.type)}</span>
+                  <span class={`badge badge-${concept.status}`}>
+                    {concept.status.toLowerCase()}
+                  </span>
                   <span class="mono">{concept.id}</span>
                   <span>·</span>
                   <span>
@@ -1476,41 +1485,46 @@ export function ConceptPage({
                 </div>
               )}
 
-              <div class="space-between" style={{ fontSize: "12px", alignItems: "flex-start" }}>
-                {concept.links.length > 0 ? (
-                  <details style={{ fontSize: "12px", minWidth: 0 }}>
-                    <summary class="muted" style={{ cursor: "pointer" }}>
-                      Outbound ({concept.links.length})
-                    </summary>
-                    <div class="stack" style={{ gap: "4px", marginTop: "6px" }}>
-                      {concept.links.map((id) => (
-                        <Link key={id} href={conceptHref(id)} class="mono">
-                          {id}
-                        </Link>
-                      ))}
+              {hasConceptLinks && (
+                <>
+                  <div class="space-between" style={{ fontSize: "12px", alignItems: "flex-start" }}>
+                    {concept.links.length > 0 ? (
+                      <details style={{ fontSize: "12px", minWidth: 0 }}>
+                        <summary class="muted" style={{ cursor: "pointer" }}>
+                          Outbound ({concept.links.length})
+                        </summary>
+                        <div class="stack" style={{ gap: "4px", marginTop: "6px" }}>
+                          {concept.links.map((id) => (
+                            <Link key={id} href={conceptHref(id)} class="mono">
+                              {id}
+                            </Link>
+                          ))}
+                        </div>
+                      </details>
+                    ) : (
+                      <span />
+                    )}
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-sm concept-mini-graph-toggle"
+                      style={{ padding: "0", fontSize: "12px" }}
+                      aria-expanded={showLocalGraph}
+                      onClick={() => setShowLocalGraph((v) => !v)}
+                    >
+                      {showLocalGraph ? "Hide mini graph" : "Mini graph"}
+                    </button>
+                  </div>
+                  {showLocalGraph && (
+                    <div>
+                      <LocalGraphPanel
+                        api={api}
+                        conceptId={concept.id}
+                        isDark={isDark}
+                        onNavigate={(id) => navigateTo(conceptHref(id))}
+                      />
                     </div>
-                  </details>
-                ) : (
-                  <span />
-                )}
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-sm"
-                  style={{ padding: "0", fontSize: "12px" }}
-                  onClick={() => setShowLocalGraph((v) => !v)}
-                >
-                  {showLocalGraph ? "Hide mini graph" : "Mini graph"}
-                </button>
-              </div>
-              {showLocalGraph && (
-                <div>
-                  <LocalGraphPanel
-                    api={api}
-                    conceptId={concept.id}
-                    isDark={isDark}
-                    onNavigate={(id) => navigateTo(conceptHref(id))}
-                  />
-                </div>
+                  )}
+                </>
               )}
             </section>
 

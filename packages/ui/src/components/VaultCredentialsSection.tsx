@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from "preact/hooks";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import type {
   AutoSleepInterval,
@@ -58,6 +58,96 @@ const SLEEP_SCHEDULE_ORDER: readonly { value: AutoSleepInterval; label: string }
 function formatRowProviderName(provider: string | null | undefined): string {
   if ((provider ?? "").toLowerCase() === "ollama") return "Ollama (local)";
   return formatProviderDisplayName(provider);
+}
+
+function findByTestId(root: HTMLElement | null, testId: string): HTMLElement | null {
+  if (!root) return null;
+  if (typeof root.querySelector === "function") {
+    const escaped = testId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const found = root.querySelector<HTMLElement>(`[data-testid="${escaped}"]`);
+    if (found) return found;
+  }
+  const stack: Node[] = [...root.childNodes];
+  while (stack.length > 0) {
+    const node = stack.shift();
+    if (node?.nodeType !== 1) continue;
+    const el = node as HTMLElement;
+    if (el.getAttribute("data-testid") === testId) return el;
+    if (el.childNodes.length > 0) stack.unshift(...el.childNodes);
+  }
+  return null;
+}
+
+function findFirstFocusableField(root: HTMLElement | null): HTMLElement | null {
+  if (!root) return null;
+  if (typeof root.querySelector === "function") {
+    try {
+      const found = root.querySelector<HTMLElement>(
+        'select:not(:disabled), input:not(:disabled):not([type="hidden"]), textarea:not(:disabled)',
+      );
+      if (found) return found;
+    } catch {
+      // Fallback for minimal test DOM shims without :not() selector support.
+    }
+  }
+  const stack: Node[] = [...root.childNodes];
+  while (stack.length > 0) {
+    const node = stack.shift();
+    if (node?.nodeType !== 1) continue;
+    const el = node as HTMLElement;
+    const tag = el.tagName.toLowerCase();
+    const isDisabled =
+      ("disabled" in el && Boolean((el as HTMLInputElement).disabled)) ||
+      el.hasAttribute("disabled");
+    const isHidden = tag === "input" && el.getAttribute("type") === "hidden";
+    if ((tag === "select" || tag === "input" || tag === "textarea") && !isDisabled && !isHidden) {
+      return el;
+    }
+    if (el.childNodes.length > 0) stack.unshift(...el.childNodes);
+  }
+  return null;
+}
+
+function drawerTestIdFor(drawer: Exclude<ActiveDrawer, null>): string {
+  if (drawer === "sleep") return "drawer-sleep";
+  if (drawer === "embeddings") return "drawer-embeddings";
+  if (drawer === "webhook-new") return "drawer-webhook-new";
+  return `drawer-webhook-${drawer.slice("webhook:".length)}`;
+}
+
+function focusReturnTrigger(
+  root: HTMLElement | null,
+  closedDrawer: Exclude<ActiveDrawer, null>,
+  webhookCount: number,
+): boolean {
+  const candidates: string[] = [];
+  if (closedDrawer === "sleep") {
+    candidates.push("cred-sleep-edit-btn", "cred-sleep-add-btn");
+  } else if (closedDrawer === "embeddings") {
+    candidates.push("cred-embeddings-edit-btn", "cred-embeddings-add-btn");
+  } else if (closedDrawer === "webhook-new") {
+    if (webhookCount > 0) {
+      candidates.push("webhook-add-btn", "cred-webhooks-add-btn");
+    } else {
+      candidates.push("cred-webhooks-add-btn", "webhook-add-btn");
+    }
+  } else {
+    const webhookId = closedDrawer.slice("webhook:".length);
+    candidates.push(
+      `cred-webhook-edit-${webhookId}`,
+      webhookCount > 0 ? "webhook-add-btn" : "cred-webhooks-add-btn",
+      "cred-webhooks-add-btn",
+      "webhook-add-btn",
+    );
+  }
+  for (const id of candidates) {
+    const el = findByTestId(root, id);
+    if (el && typeof el.focus === "function") {
+      el.focus();
+      return true;
+    }
+  }
+  return false;
 }
 
 function formatEnvVarsList(vars: readonly string[]): string {
@@ -216,6 +306,58 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
   const embCred: VaultEmbeddingsApiCredential | null = findEmbeddingsCredential(credentials);
   const webhooksCred: VaultWebhooksCredential | null = findWebhooksCredential(credentials);
   const webhookItems: VaultWebhookMetadata[] = webhooksCred?.items ?? [];
+
+  const credListRef = useRef<HTMLElement | null>(null);
+  const hasMountedDrawerEffectRef = useRef(false);
+  const prevDrawerRef = useRef<ActiveDrawer>(null);
+  const lastClosedDrawerRef = useRef<Exclude<ActiveDrawer, null> | null>(null);
+
+  useLayoutEffect(() => {
+    const prev = prevDrawerRef.current;
+    prevDrawerRef.current = openDrawer;
+
+    if (!hasMountedDrawerEffectRef.current) {
+      hasMountedDrawerEffectRef.current = true;
+      return;
+    }
+
+    const root = credListRef.current;
+    if (!root) return;
+
+    if (openDrawer !== null) {
+      lastClosedDrawerRef.current = null;
+      if (openDrawer !== prev) {
+        const drawerEl = findByTestId(root, drawerTestIdFor(openDrawer));
+        const firstField = findFirstFocusableField(drawerEl);
+        if (firstField && typeof firstField.focus === "function") {
+          firstField.focus();
+        }
+      }
+      return;
+    }
+
+    if (prev !== null) {
+      lastClosedDrawerRef.current = prev;
+      focusReturnTrigger(root, prev, webhookItems.length);
+      return;
+    }
+
+    // After save/remove reloads credentials (closeAllDrawers -> loadVault), restore focus
+    // when the previously focused trigger unmounted and focus dropped back to body.
+    const pending = lastClosedDrawerRef.current;
+    if (pending !== null) {
+      const doc = typeof document !== "undefined" ? document : null;
+      const active = doc?.activeElement ?? null;
+      const isLostToBody =
+        !active ||
+        active === doc?.body ||
+        (typeof active.isConnected === "boolean" && !active.isConnected);
+      if (isLostToBody) {
+        focusReturnTrigger(root, pending, webhookItems.length);
+      }
+      lastClosedDrawerRef.current = null;
+    }
+  }, [openDrawer, credentials, webhookItems.length]);
 
   const closeAllDrawers = () => {
     setOpenDrawer(null);
@@ -952,7 +1094,12 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
         <span class="vault-section-label">Credentials</span>
       </div>
 
-      <section class="cred-list" aria-label="Stored credentials" data-testid="cred-list">
+      <section
+        ref={credListRef}
+        class="cred-list"
+        aria-label="Stored credentials"
+        data-testid="cred-list"
+      >
         {/* Row 1: Sleep Mode */}
         <div class="cred-item" data-testid="cred-row-sleep">
           <div class="cred-row">
@@ -1000,40 +1147,48 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
               )}
             </div>
 
-            <div class={`cred-actions${sleepCred?.configured ? "" : " single"}`}>
-              {sleepCred?.configured ? (
-                <>
-                  <button
-                    type="button"
-                    class="vault-btn vault-btn-ghost"
-                    disabled={sleepTesting}
-                    onClick={() => void handleSleepTest()}
-                    data-testid="cred-sleep-test-btn"
-                  >
-                    {sleepTesting ? "Testing…" : "Test"}
-                  </button>
-                  <button
-                    type="button"
-                    class="vault-btn vault-btn-secondary"
-                    aria-expanded={openDrawer === "sleep"}
-                    onClick={openSleepDrawer}
-                    data-testid="cred-sleep-edit-btn"
-                  >
-                    Edit
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  class="vault-btn vault-btn-secondary"
-                  aria-expanded={openDrawer === "sleep"}
-                  onClick={openSleepDrawer}
-                  data-testid="cred-sleep-add-btn"
-                >
-                  Add
-                </button>
-              )}
-            </div>
+            {(sleepCred?.configured || openDrawer !== "sleep") && (
+              <div
+                class={`cred-actions${!sleepCred?.configured || openDrawer === "sleep" ? " single" : ""}`}
+              >
+                {sleepCred?.configured ? (
+                  <>
+                    <button
+                      type="button"
+                      class="vault-btn vault-btn-ghost"
+                      disabled={sleepTesting}
+                      onClick={() => void handleSleepTest()}
+                      data-testid="cred-sleep-test-btn"
+                    >
+                      {sleepTesting ? "Testing…" : "Test"}
+                    </button>
+                    {openDrawer !== "sleep" && (
+                      <button
+                        type="button"
+                        class="vault-btn vault-btn-secondary"
+                        aria-expanded={false}
+                        onClick={openSleepDrawer}
+                        data-testid="cred-sleep-edit-btn"
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  openDrawer !== "sleep" && (
+                    <button
+                      type="button"
+                      class="vault-btn vault-btn-secondary"
+                      aria-expanded={false}
+                      onClick={openSleepDrawer}
+                      data-testid="cred-sleep-add-btn"
+                    >
+                      Add
+                    </button>
+                  )
+                )}
+              </div>
+            )}
           </div>
 
           {openDrawer === "sleep" && (
@@ -1259,40 +1414,48 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
               )}
             </div>
 
-            <div class={`cred-actions${embCred?.configured ? "" : " single"}`}>
-              {embCred?.configured ? (
-                <>
-                  <button
-                    type="button"
-                    class="vault-btn vault-btn-ghost"
-                    disabled={embTesting}
-                    onClick={() => void handleEmbeddingsTest()}
-                    data-testid="cred-embeddings-test-btn"
-                  >
-                    {embTesting ? "Testing…" : "Test"}
-                  </button>
-                  <button
-                    type="button"
-                    class="vault-btn vault-btn-secondary"
-                    aria-expanded={openDrawer === "embeddings"}
-                    onClick={openEmbeddingsDrawer}
-                    data-testid="cred-embeddings-edit-btn"
-                  >
-                    Edit
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  class="vault-btn vault-btn-secondary"
-                  aria-expanded={openDrawer === "embeddings"}
-                  onClick={openEmbeddingsDrawer}
-                  data-testid="cred-embeddings-add-btn"
-                >
-                  Add
-                </button>
-              )}
-            </div>
+            {(embCred?.configured || openDrawer !== "embeddings") && (
+              <div
+                class={`cred-actions${!embCred?.configured || openDrawer === "embeddings" ? " single" : ""}`}
+              >
+                {embCred?.configured ? (
+                  <>
+                    <button
+                      type="button"
+                      class="vault-btn vault-btn-ghost"
+                      disabled={embTesting}
+                      onClick={() => void handleEmbeddingsTest()}
+                      data-testid="cred-embeddings-test-btn"
+                    >
+                      {embTesting ? "Testing…" : "Test"}
+                    </button>
+                    {openDrawer !== "embeddings" && (
+                      <button
+                        type="button"
+                        class="vault-btn vault-btn-secondary"
+                        aria-expanded={false}
+                        onClick={openEmbeddingsDrawer}
+                        data-testid="cred-embeddings-edit-btn"
+                      >
+                        Edit
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  openDrawer !== "embeddings" && (
+                    <button
+                      type="button"
+                      class="vault-btn vault-btn-secondary"
+                      aria-expanded={false}
+                      onClick={openEmbeddingsDrawer}
+                      data-testid="cred-embeddings-add-btn"
+                    >
+                      Add
+                    </button>
+                  )
+                )}
+              </div>
+            )}
           </div>
 
           {openDrawer === "embeddings" && (
@@ -1482,17 +1645,19 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                   <span>Not configured</span>
                 </div>
               </div>
-              <div class="cred-actions single">
-                <button
-                  type="button"
-                  class="vault-btn vault-btn-secondary"
-                  aria-expanded={openDrawer === "webhook-new"}
-                  onClick={openAddWebhookDrawer}
-                  data-testid="cred-webhooks-add-btn"
-                >
-                  Add
-                </button>
-              </div>
+              {openDrawer !== "webhook-new" && (
+                <div class="cred-actions single">
+                  <button
+                    type="button"
+                    class="vault-btn vault-btn-secondary"
+                    aria-expanded={false}
+                    onClick={openAddWebhookDrawer}
+                    data-testid="cred-webhooks-add-btn"
+                  >
+                    Add
+                  </button>
+                </div>
+              )}
             </div>
 
             {openDrawer === "webhook-new" && renderWebhookDrawer(null)}
@@ -1546,7 +1711,7 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                     </div>
                   </div>
 
-                  <div class="cred-actions">
+                  <div class={`cred-actions${isEditing ? " single" : ""}`}>
                     <button
                       type="button"
                       class="vault-btn vault-btn-ghost"
@@ -1556,15 +1721,17 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
                     >
                       {isTesting ? "Testing…" : "Test"}
                     </button>
-                    <button
-                      type="button"
-                      class="vault-btn vault-btn-secondary"
-                      aria-expanded={isEditing}
-                      onClick={() => openEditWebhookDrawer(item)}
-                      data-testid={`cred-webhook-edit-${item.id}`}
-                    >
-                      Edit
-                    </button>
+                    {!isEditing && (
+                      <button
+                        type="button"
+                        class="vault-btn vault-btn-secondary"
+                        aria-expanded={false}
+                        onClick={() => openEditWebhookDrawer(item)}
+                        data-testid={`cred-webhook-edit-${item.id}`}
+                      >
+                        Edit
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1578,25 +1745,29 @@ export function VaultCredentialsSection({ api, readOnly = false }: VaultCredenti
         {webhookItems.length > 0 && openDrawer === "webhook-new" && renderWebhookDrawer(null)}
 
         {/* Quiet List Footer */}
-        <div class="vault-list-footer">
-          <button
-            type="button"
-            class="add-link-btn"
-            aria-expanded={openDrawer === "webhook-new"}
-            onClick={openAddWebhookDrawer}
-            data-testid="webhook-add-btn"
-          >
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path
-                d="M8 3.2v9.6M3.2 8h9.6"
-                stroke="currentColor"
-                stroke-width="1.4"
-                stroke-linecap="round"
-              />
-            </svg>
-            <span>Add webhook</span>
-          </button>
-        </div>
+        {webhookItems.length > 0 &&
+          !String(openDrawer ?? "").startsWith("webhook:") &&
+          openDrawer !== "webhook-new" && (
+            <div class="vault-list-footer">
+              <button
+                type="button"
+                class="add-link-btn"
+                aria-expanded={false}
+                onClick={openAddWebhookDrawer}
+                data-testid="webhook-add-btn"
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M8 3.2v9.6M3.2 8h9.6"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <span>Add webhook</span>
+              </button>
+            </div>
+          )}
       </section>
     </div>
   );

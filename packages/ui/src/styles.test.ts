@@ -350,4 +350,42 @@ describe("styles.css design invariants & dark mode palette", () => {
     expect(tabletSlice).toContain(".concept-page-wrap");
     expect(tabletSlice).toContain("grid-template-columns: minmax(0, 1fr);");
   });
+
+  it("applies single rounded focus ring on Knowledge/Tasks search wrapper and removes inner input outline", () => {
+    const clean = stripCssComments(stylesCss);
+
+    const rootBlock = clean.match(/:root\s*\{([^}]*)\}/)?.[1] ?? "";
+    const darkBlock = clean.match(/\[data-theme="dark"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(rootBlock).toContain(
+      "--focus-ring: color-mix(in srgb, var(--accent) 28%, transparent);",
+    );
+    expect(darkBlock).toContain(
+      "--focus-ring: color-mix(in srgb, var(--accent) 40%, transparent);",
+    );
+
+    // Old :focus-within rule removed in favor of :has(> .tasks-search-input:focus)
+    expect(clean).not.toMatch(/\.tasks-search:focus-within\s*\{/);
+
+    const wrapperFocus =
+      clean.match(/\.tasks-search:has\(>\s*\.tasks-search-input:focus\)\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(wrapperFocus).toContain("border-color: var(--accent);");
+    expect(wrapperFocus).toContain("border-radius: var(--r-md);");
+    expect(wrapperFocus).toContain("outline: 2px solid var(--focus-ring);");
+    expect(wrapperFocus).toContain("outline-offset: 0;");
+
+    const innerInputFocus =
+      clean.match(
+        /\.tasks-search\s*>\s*input\.tasks-search-input:focus,\s*\.tasks-search\s*>\s*input\.tasks-search-input:focus-visible\s*\{([^}]*)\}/,
+      )?.[1] ?? "";
+    expect(innerInputFocus).toContain("border: none;");
+    expect(innerInputFocus).toContain("border-radius: inherit;");
+    expect(innerInputFocus).toContain("outline: none;");
+
+    // Zero non-none box-shadow and zero gradients across the full stylesheet
+    const nonNoneShadows = [...clean.matchAll(/box-shadow\s*:\s*([^;]+);/gi)]
+      .map((m) => (m[1] ?? "").trim().toLowerCase())
+      .filter((v) => v !== "none");
+    expect(nonNoneShadows).toEqual([]);
+    expect(clean).not.toMatch(/\b(?:linear|radial|conic)-gradient\s*\(/i);
+  });
 });

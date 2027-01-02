@@ -8,10 +8,11 @@ import { TurningPages } from "../components/TurningPages.js";
 import { type ApiClient, formatApiError } from "../lib/api.js";
 import {
   formatChangeLabel,
+  formatConceptTypeLabel,
+  formatKnowledgePreview,
   formatRelativeTimeLong,
   shortPriorityLabel,
   shortTaskId,
-  stripMarkdownSnippet,
 } from "../lib/format.js";
 import { isExternalHostChrome } from "../lib/host-chrome.js";
 import {
@@ -748,6 +749,21 @@ export function HomePage({
     return list;
   }, [orient, filters.type]);
 
+  const typeSelectItems = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const t of typeSelectOptions) {
+      const label = formatConceptTypeLabel(t);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return typeSelectOptions.map((t) => {
+      const label = formatConceptTypeLabel(t);
+      return {
+        value: t,
+        label: (counts.get(label) ?? 0) > 1 ? `${label} (${t})` : label,
+      };
+    });
+  }, [typeSelectOptions]);
+
   const effectiveQuery = searchInput.trim();
   const hasQuery = effectiveQuery !== "";
   const effectiveSort = effectiveKnowledgeSort({ ...filters, q: effectiveQuery });
@@ -838,6 +854,7 @@ export function HomePage({
           id="knowledge-section-filter"
           data-testid="knowledge-section-filter"
           aria-label="Filter by section"
+          title={filters.section ? `${filters.section}/` : "All sections"}
           class={`tasks-filter-select knowledge-section-select${filters.section !== "" ? " is-active" : ""}`}
           value={filters.section}
           onChange={(e) => handleFacetChange({ section: e.currentTarget.value })}
@@ -859,9 +876,9 @@ export function HomePage({
           onChange={(e) => handleFacetChange({ type: e.currentTarget.value })}
         >
           <option value="">All types</option>
-          {typeSelectOptions.map((t) => (
-            <option key={t} value={t}>
-              {t}
+          {typeSelectItems.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
             </option>
           ))}
         </select>
@@ -907,21 +924,10 @@ export function HomePage({
           <option value="title">Title A–Z</option>
           <option value="reads">Most read</option>
         </select>
-
-        {!isActive && (
-          <button
-            type="button"
-            class="btn btn-ghost knowledge-browse-all"
-            data-testid="knowledge-browse-all"
-            onClick={handleBrowseAll}
-          >
-            Browse all concepts
-          </button>
-        )}
       </div>
 
-      {isActive && (
-        <>
+      <div class="knowledge-filter-meta" data-testid="knowledge-filter-meta">
+        {isActive ? (
           <span
             class="tasks-filter-count"
             data-testid="knowledge-filter-count"
@@ -931,16 +937,29 @@ export function HomePage({
           >
             {filterCountLabel}
           </span>
+        ) : (
+          <span class="knowledge-filter-hint">Browse or filter by section, type, or status</span>
+        )}
+        {isActive ? (
           <button
             type="button"
-            class="tasks-filter-clear btn btn-ghost"
+            class="btn tasks-filter-clear knowledge-filter-action"
             data-testid="knowledge-filter-clear"
             onClick={handleClearAll}
           >
             Clear filters
           </button>
-        </>
-      )}
+        ) : (
+          <button
+            type="button"
+            class="btn knowledge-browse-all knowledge-filter-action"
+            data-testid="knowledge-browse-all"
+            onClick={handleBrowseAll}
+          >
+            Browse all concepts
+          </button>
+        )}
+      </div>
     </form>
   );
 
@@ -1015,42 +1034,50 @@ export function HomePage({
             class="tasks-filter-empty knowledge-filter-empty"
             data-testid="knowledge-empty-state"
           >
-            <p class="tasks-filter-empty-title">No concepts match your search or filters.</p>
-            <button type="button" class="btn btn-ghost tasks-filter-clear" onClick={handleClearAll}>
+            <p class="tasks-filter-empty-title">No results match your search or filters.</p>
+            <button
+              type="button"
+              class="btn tasks-filter-clear knowledge-filter-action"
+              onClick={handleClearAll}
+            >
               Clear filters
             </button>
           </div>
         )
       ) : results !== null ? (
         <div>
-          {results.map((item) => (
-            <div key={item.id} class="list-item">
-              <div class="space-between knowledge-result-row-top">
-                <Link href={conceptHref(item.id)} class="knowledge-result-title">
-                  {item.title ?? item.id}
-                </Link>
-                <div class="row knowledge-result-badges" style={{ gap: "6px" }}>
-                  <span class="badge badge-policy">{item.type}</span>
-                  <span class={`badge badge-${item.status}`}>{item.status}</span>
+          {results.map((item) => {
+            let preview = formatKnowledgePreview(
+              effectiveQuery !== "" && item.snippet ? item.snippet : (item.description ?? ""),
+            );
+            if (preview === "" && item.description) {
+              preview = formatKnowledgePreview(item.description);
+            }
+            return (
+              <div key={item.id} class="list-item">
+                <div class="space-between knowledge-result-row-top">
+                  <Link href={conceptHref(item.id)} class="knowledge-result-title">
+                    {item.title ?? item.id}
+                  </Link>
+                  <div class="row knowledge-result-badges" style={{ gap: "6px" }}>
+                    <span class="badge badge-policy">{formatConceptTypeLabel(item.type)}</span>
+                    <span class={`badge badge-${item.status}`}>{item.status}</span>
+                  </div>
                 </div>
+                <div class="space-between muted knowledge-result-meta">
+                  <span class="mono knowledge-result-path">{item.id}</span>
+                  {item.updated_at ? (
+                    <span class="knowledge-result-time">
+                      {formatRelativeTimeLong(item.updated_at)}
+                    </span>
+                  ) : (
+                    <span class="mono">v{item.version}</span>
+                  )}
+                </div>
+                {preview !== "" && <div class="knowledge-result-snippet">{preview}</div>}
               </div>
-              <div class="space-between muted knowledge-result-meta">
-                <span class="mono knowledge-result-path">{item.id}</span>
-                {item.updated_at ? (
-                  <span class="knowledge-result-time">
-                    {formatRelativeTimeLong(item.updated_at)}
-                  </span>
-                ) : (
-                  <span class="mono">v{item.version}</span>
-                )}
-              </div>
-              {effectiveQuery !== "" && item.snippet ? (
-                <div class="knowledge-result-snippet">{stripMarkdownSnippet(item.snippet)}</div>
-              ) : item.description ? (
-                <div class="knowledge-result-snippet">{item.description}</div>
-              ) : null}
-            </div>
-          ))}
+            );
+          })}
 
           {loadMoreError && (
             <div
@@ -1520,5 +1547,5 @@ export function HomePage({
 }
 
 function resultNoun(count: number): string {
-  return count === 1 ? "concept" : "concepts";
+  return count === 1 ? "result" : "results";
 }

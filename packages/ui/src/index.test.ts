@@ -21,6 +21,8 @@ import {
 import {
   buildTimelineTicks,
   formatChangeLabel,
+  formatConceptTypeLabel,
+  formatKnowledgePreview,
   isValidActorId,
   priorityLabel,
   stripMarkdownSnippet,
@@ -130,6 +132,60 @@ describe("@loredesk/ui", () => {
     expect(plain).not.toContain("```");
     expect(plain).not.toContain("../company/pricing.md");
     expect(plain).not.toContain("type: Policy");
+  });
+
+  it("formats Knowledge previews cleanly (tables, fences, headings, operators, redacted, script text)", () => {
+    // Truncated pipe snippet from spec
+    expect(
+      formatKnowledgePreview("…journal | 12 | 1 | 6 | 0 | Completed | Notes for the team…"),
+    ).toBe("…journal · 12 · 1 · 6 · 0 · Completed · Notes for the team…");
+
+    // Full GFM table & table without outer pipes & alignment separators
+    expect(
+      formatKnowledgePreview(
+        ["## Status", "| Type | Done |", "| :--- | ---: |", "| journal | 12 |"].join("\n"),
+      ),
+    ).toBe("Status · Type · Done · journal · 12");
+    expect(formatKnowledgePreview(["Type | Done", ":--- | ---:", "journal | 12"].join("\n"))).toBe(
+      "Type · Done journal · 12",
+    );
+
+    // Empty cells dropped; separator-only or ellipsis-only returns ""
+    expect(formatKnowledgePreview("| A |  | C |")).toBe("A · C");
+    expect(formatKnowledgePreview("|---|---|")).toBe("");
+    expect(formatKnowledgePreview("…|---|---|…")).toBe("");
+    expect(formatKnowledgePreview("…")).toBe("");
+
+    // Logical OR `||`, escaped `\|`, and single token pipe `a|b` preserved
+    expect(formatKnowledgePreview("Use foo || bar in guards")).toBe("Use foo || bar in guards");
+    expect(formatKnowledgePreview("| Expr | Status |\n| --- | --- |\n| a || b | ok |")).toBe(
+      "Expr · Status · a || b · ok",
+    );
+    expect(formatKnowledgePreview("Keep a \\| b literal")).toBe("Keep a | b literal");
+    expect(formatKnowledgePreview("Bitwise a|b operator")).toBe("Bitwise a|b operator");
+
+    // Leftover code fences stripped while preserving code body
+    expect(formatKnowledgePreview("…```ts const x = 1; ```…")).toBe("…const x = 1;…");
+    expect(formatKnowledgePreview("…```ts const x = 1;")).toBe("…const x = 1;");
+    expect(formatKnowledgePreview("~~~bash echo hi ~~~")).toBe("echo hi");
+
+    // Heading hashes stripped only with following space; #123 and C# preserved
+    expect(formatKnowledgePreview("…## Section heading")).toBe("…Section heading");
+    expect(formatKnowledgePreview("#123 tracking C# guide")).toBe("#123 tracking C# guide");
+
+    // Redacted marker & script inside inline code kept as plain text
+    expect(formatKnowledgePreview("[redacted]")).toBe("[redacted]");
+    expect(formatKnowledgePreview("Use `<script>alert(1)</script>` safely")).toBe(
+      "Use <script>alert(1)</script> safely",
+    );
+  });
+
+  it("normalizes concept type labels to lowercase with concept fallback", () => {
+    expect(formatConceptTypeLabel("Task")).toBe("task");
+    expect(formatConceptTypeLabel("ADR")).toBe("adr");
+    expect(formatConceptTypeLabel("  Runbook  ")).toBe("runbook");
+    expect(formatConceptTypeLabel("")).toBe("concept");
+    expect(formatConceptTypeLabel("   ")).toBe("concept");
   });
 
   it("uses unambiguous ?view=history and ?view=diff query params in UI API client", async () => {

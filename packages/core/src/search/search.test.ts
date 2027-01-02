@@ -11,6 +11,7 @@ import {
   pgStemTsQuery,
   reciprocalRankFusion,
   stemPrefix,
+  stripMarkdownToPlainText,
   trigramCoverage,
 } from "./query.js";
 import { ftsTrigramRetriever, type Retriever, SearchService } from "./search-service.js";
@@ -97,6 +98,50 @@ describe("query helpers", () => {
     ].join("\n");
     const mdSnippet = makeSnippet(["discount"], mdBody, undefined, 200);
     expect(mdSnippet).toBe("Pricing Rules Max discount: 10% (see Policy) echo approved");
+  });
+
+  it("sanitizes GFM tables in stripMarkdownToPlainText and makeSnippet while preserving fenced code blocks", () => {
+    const fullTable = ["## Status", "| Type | Done |", "| :--- | ---: |", "| journal | 12 |"].join(
+      "\n",
+    );
+    expect(stripMarkdownToPlainText(fullTable)).toBe("Status Type · Done journal · 12");
+
+    // Table without outer pipes
+    const noOuterPipes = ["Type | Done", ":--- | ---:", "journal | 12"].join("\n");
+    expect(stripMarkdownToPlainText(noOuterPipes)).toBe("Type · Done journal · 12");
+
+    // Empty cells and fully-empty table rows are dropped; escaped \| stays literal |
+    const sparseTable = [
+      "| Expr | Note | Extra |",
+      "| --- | :---: | ---: |",
+      "| a \\| b |  | ok |",
+      "|  |  |  |",
+      "| x \\|\\| y | guard |  |",
+    ].join("\n");
+    expect(stripMarkdownToPlainText(sparseTable)).toBe(
+      "Expr · Note · Extra a | b · ok x || y · guard",
+    );
+
+    // Tables inside backtick or tilde fenced code blocks are skipped by the table sanitizer
+    const fencedBackticks = [
+      "```txt",
+      "| col1 | col2 |",
+      "| --- | --- |",
+      "| raw | cell |",
+      "```",
+    ].join("\n");
+    expect(stripMarkdownToPlainText(fencedBackticks)).toBe(
+      "| col1 | col2 | | --- | --- | | raw | cell |",
+    );
+
+    const fencedTildes = ["~~~md", "A | B", "--- | ---", "1 | 2", "~~~"].join("\n");
+    expect(stripMarkdownToPlainText(fencedTildes)).toBe("A | B --- | --- 1 | 2");
+
+    // Fallback to description also strips GFM tables
+    const descTable = ["| Key | Value |", "| --- | --- |", "| owner | alice |"].join("\n");
+    expect(makeSnippet(["nonexistent"], "Plain body", descTable, 200)).toBe(
+      "Key · Value owner · alice",
+    );
   });
 });
 
