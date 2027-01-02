@@ -3883,4 +3883,266 @@ describeUi("loredesk Web UI browser e2e", () => {
 
     expect(pageErrors).toEqual([]);
   }, 180_000);
+
+  it("hides stale blocking callout after answering (fetching dependent title via GET /tasks/:id), hides Approve/Decline on agent tasks, and keeps valid human approvals actionable", async () => {
+    if (!packed || !browser) {
+      throw new Error("Expected packed CLI and browser to be initialized in beforeAll");
+    }
+
+    const workDir = await mkdtemp(join(tmpdir(), "loredesk-ui-task-panels-e2e-"));
+    testCleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const dbPath = join(workDir, "desk.db");
+
+    runNpx(packed.tarball, ["init", "--template", "business", "--db", dbPath, "--json"], {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+
+    const server: StartedServer = await startPackedServer(packed.tarball, dbPath, {
+      cwd: workDir,
+      env: packed.npxEnv,
+    });
+    testCleanups.push(() => server.stop());
+
+    const agentClient = createClient({ baseUrl: server.url, actor: "agent:coder" });
+    const ctoClient = createClient({ baseUrl: server.url, actor: "human:cto" });
+
+    const agentTaskTitle = "Implement EU invoice currency export";
+    const agentTask = await agentClient.taskCreate({
+      title: agentTaskTitle,
+      body: "Export EU customer invoices in the chosen default currency.",
+      assignee: "agent:coder",
+    });
+
+    const questionTitle = "Which currency should EU invoices default to?";
+    const questionTask = await agentClient.taskCreate({
+      title: questionTitle,
+      body: "Should EU customer invoices default to EUR or USD?",
+      assignee: "human:cto",
+      blocks: agentTask.id,
+      priority: 1,
+    });
+    expect(questionTask.blocked_parent).toBe(agentTask.id);
+
+    const approvalTitle = "Approve 15% enterprise renewal discount";
+    const approvalTask = await agentClient.taskCreate({
+      title: approvalTitle,
+      body: "Approve 15% discount for 2-year renewal?",
+      assignee: "human:cto",
+      priority: 1,
+    });
+
+    const multiBlockedTitle = "Ship multi-region tax rules";
+    const multiBlockedAgentTask = await agentClient.taskCreate({
+      title: multiBlockedTitle,
+      body: "Depends on two human answers before proceeding.",
+      assignee: "agent:coder",
+    });
+    const multiQ1 = await agentClient.taskCreate({
+      title: "Confirm VAT reverse-charge wording",
+      body: "Is standard EU VAT reverse-charge text acceptable?",
+      assignee: "human:cto",
+      blocks: multiBlockedAgentTask.id,
+    });
+    await agentClient.taskCreate({
+      title: "Confirm UK invoice footer",
+      body: "Which company registration number goes in the UK footer?",
+      assignee: "human:cto",
+      blocks: multiBlockedAgentTask.id,
+    });
+
+    const unassignedTask = await agentClient.taskCreate({
+      title: "Audit billing retry queue",
+      body: "Check failed invoice webhook retries.",
+    });
+
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    testCleanups.push(() => context.close());
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    // (a) Active blocking question in split detail view shows active blocking callout with dependent title
+    // and free-form answer card (no Approve / Decline radios)
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(questionTask.id)}&tab=all&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: questionTitle })
+      .waitFor({ state: "visible" });
+    const activeCallout = page.getByTestId("blocking-callout");
+    await activeCallout.waitFor({ state: "visible" });
+    expect(await activeCallout.textContent()).toContain(
+      `agent:coder is waiting. Its task “${agentTaskTitle}” is blocked until you answer.`,
+    );
+
+    const questionDecisionCard = page.getByTestId("decision-card");
+    await questionDecisionCard.waitFor({ state: "visible" });
+    expect(await questionDecisionCard.getAttribute("data-decision-mode")).toBe("answer");
+    expect(await questionDecisionCard.locator(".decision-heading").textContent()).toBe(
+      "Your answer",
+    );
+    expect(await questionDecisionCard.locator('input[name="task-decision"]').count()).toBe(0);
+
+    // (b) Opening the agent's blocked task as human:cto must NOT show Your decision / Approve / Decline
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(agentTask.id)}&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: agentTaskTitle })
+      .waitFor({ state: "visible" });
+    expect(await page.locator(".meta-chip", { hasText: "Blocked" }).count()).toBeGreaterThan(0);
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+    expect(await page.locator(".decision-heading", { hasText: "Your decision" }).count()).toBe(0);
+    expect(await page.locator(".decision-option").count()).toBe(0);
+    await page.locator(".banner-warn", { hasText: "Assigned to agent:coder" }).waitFor({
+      state: "visible",
+    });
+    await page.locator("#task-comment-input").waitFor({ state: "visible" });
+
+    // (c) Answer the blocking question via the UI -> agentTask unblocks to open & stale banner disappears
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(questionTask.id)}&tab=all&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page.getByTestId("blocking-callout").waitFor({ state: "visible" });
+    await page.locator("#task-answer-input").fill("Use EUR for all EU customer invoices.");
+    await page.getByRole("button", { name: "Send answer" }).click();
+
+    await page.getByTestId("related-task-callout").waitFor({ state: "visible" });
+    expect(await page.getByTestId("blocking-callout").count()).toBe(0);
+    expect(await page.locator(".blocking-callout").count()).toBe(0);
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+    expect(await page.getByTestId("related-task-callout").textContent()).toContain(
+      `Previously blocked “${agentTaskTitle}” — now open.`,
+    );
+
+    const refreshedAgentTask = await agentClient.readConcept(agentTask.id);
+    expect(refreshedAgentTask.task?.state).toBe("open");
+
+    // Deep-link to the answered question directly (lands on Done tab where open agentTask is NOT in taskMap):
+    // UI must fetch agentTask via GET /api/v1/tasks/{id}, resolve its title, and never show stale blocking banner
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(questionTask.id)}&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: questionTitle })
+      .waitFor({ state: "visible" });
+    await expect
+      .poll(async () => (await page.getByTestId("related-task-callout").textContent()) ?? "", {
+        timeout: 10_000,
+      })
+      .toContain(`Previously blocked “${agentTaskTitle}” — now open.`);
+    expect(await page.getByTestId("blocking-callout").count()).toBe(0);
+    expect(await page.getByText(/is blocked until you answer/i).count()).toBe(0);
+
+    // (d) Opening the agent's task when open and when claimed as human:cto must NOT show Approve / Decline
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(agentTask.id)}&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: agentTaskTitle })
+      .waitFor({ state: "visible" });
+    expect(await page.locator(".meta-chip", { hasText: "Open" }).count()).toBeGreaterThan(0);
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+    expect(await page.locator(".decision-option").count()).toBe(0);
+
+    await agentClient.taskClaim({ id: agentTask.id });
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(agentTask.id)}&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: agentTaskTitle })
+      .waitFor({ state: "visible" });
+    expect(await page.locator(".meta-chip", { hasText: "Claimed" }).count()).toBeGreaterThan(0);
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+    expect(await page.locator(".decision-option").count()).toBe(0);
+
+    // (e) Multiple blockers: answering one question while another remains open shows accurate past-tense note
+    await ctoClient.taskClaim({ id: multiQ1.id });
+    await ctoClient.taskUpdate({
+      id: multiQ1.id,
+      state: "done",
+      result: "Yes, use standard VAT text.",
+    });
+    await page.goto(`${server.url}/tasks?selected=${encodeURIComponent(multiQ1.id)}&as=human:cto`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect
+      .poll(async () => (await page.getByTestId("related-task-callout").textContent()) ?? "", {
+        timeout: 10_000,
+      })
+      .toContain(`Previously blocked “${multiBlockedTitle}” — still blocked on another task.`);
+    expect(await page.getByTestId("blocking-callout").count()).toBe(0);
+
+    // (f) Valid pending human approval assigned to human:cto still renders Your decision with Approve / Decline
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(approvalTask.id)}&tab=all&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: approvalTitle })
+      .waitFor({ state: "visible" });
+    const approvalCard = page.getByTestId("decision-card");
+    await approvalCard.waitFor({ state: "visible" });
+    expect(await approvalCard.getAttribute("data-decision-mode")).toBe("decision");
+    expect(await approvalCard.locator(".decision-heading").textContent()).toBe("Your decision");
+    expect(await approvalCard.locator(".decision-option", { hasText: "Approve" }).count()).toBe(1);
+    expect(await approvalCard.locator(".decision-option", { hasText: "Decline" }).count()).toBe(1);
+    expect(await page.getByTestId("task-other-actions").count()).toBe(0);
+
+    // Viewing the same pending approval as a different human hides the decision card
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(approvalTask.id)}&tab=all&as=human:other`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: approvalTitle })
+      .waitFor({ state: "visible" });
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+
+    // (g) Generic open unassigned task hides Approve / Decline until claimed, then shows completion card so human can complete it
+    await page.goto(
+      `${server.url}/tasks?selected=${encodeURIComponent(unassignedTask.id)}&tab=all&as=human:cto`,
+      { waitUntil: "domcontentloaded" },
+    );
+    await page
+      .locator(".task-detail-title", { hasText: "Audit billing retry queue" })
+      .waitFor({ state: "visible" });
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+    const otherActions = page.getByTestId("task-other-actions");
+    await otherActions.waitFor({ state: "visible" });
+    await otherActions.getByRole("button", { name: /Other actions/ }).click();
+    await otherActions.getByRole("button", { name: "Reassign" }).waitFor({ state: "visible" });
+    await otherActions.getByRole("button", { name: "Cancel task" }).waitFor({ state: "visible" });
+    await otherActions.getByRole("button", { name: "Claim" }).click();
+
+    const claimedCard = page.getByTestId("decision-card");
+    await claimedCard.waitFor({ state: "visible" });
+    expect(await claimedCard.getAttribute("data-decision-mode")).toBe("answer");
+    expect(await claimedCard.locator(".decision-option").count()).toBe(0);
+    await page.locator("#task-answer-input").fill("Checked retries; queue is healthy.");
+    await page.getByRole("button", { name: "Send answer" }).click();
+    await claimedCard.waitFor({ state: "detached" });
+    await page
+      .locator(".banner-success", { hasText: "Checked retries; queue is healthy." })
+      .waitFor({ state: "visible" });
+    expect((await ctoClient.readConcept(unassignedTask.id)).task?.state).toBe("done");
+    expect(await page.getByTestId("decision-card").count()).toBe(0);
+
+    expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
+    expect(pageErrors, `Unexpected page errors: ${pageErrors.join("\n")}`).toEqual([]);
+  }, 120_000);
 });

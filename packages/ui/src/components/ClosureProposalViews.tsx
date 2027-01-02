@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { type ApiClient, ApiError, formatApiError } from "../lib/api.js";
 import { formatRelativeTime, shortTaskId } from "../lib/format.js";
+import { resolveProposedClosurePermissions } from "../lib/task-detail-state.js";
 import type { ProposedClosure, TaskApproveClosureInput, TaskListItem } from "../lib/types.js";
 
 const NOTICE_AUTO_HIDE_MS = 4000;
@@ -559,6 +560,7 @@ export function PendingClosuresCard({
 export interface ProposedClosureBannerProps {
   task: TaskListItem;
   api: Pick<ApiClient, "approveTaskClosure" | "dismissTaskClosure">;
+  viewerActor?: string;
   readOnly?: boolean;
   nowMs?: number;
   onChanged?: () => Promise<void> | void;
@@ -568,6 +570,7 @@ export interface ProposedClosureBannerProps {
 export function ProposedClosureBanner({
   task,
   api,
+  viewerActor,
   readOnly = false,
   nowMs,
   onChanged,
@@ -575,6 +578,11 @@ export function ProposedClosureBanner({
 }: ProposedClosureBannerProps) {
   const proposal = isOpenForClosureProposal(task) ? (task.proposed_closure ?? null) : null;
   const proposalKey = proposal ? `${task.id}@${proposal.proposed_at}` : null;
+  const { canApprove, canDismiss } = resolveProposedClosurePermissions({
+    task,
+    ...(viewerActor !== undefined ? { viewerActor } : {}),
+    readOnly,
+  });
 
   const [resolvedKey, setResolvedKey] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -601,7 +609,7 @@ export function ProposedClosureBanner({
 
   const handleApprove = useCallback(
     async (body: TaskApproveClosureInput = {}) => {
-      if (readOnly || actionBusy !== null || !proposal || !proposalKey) return;
+      if (!canApprove || actionBusy !== null || !proposal || !proposalKey) return;
       const shortId = shortTaskId(task.id);
       setActionBusy("approving");
       try {
@@ -625,11 +633,11 @@ export function ProposedClosureBanner({
         setActionBusy(null);
       }
     },
-    [readOnly, actionBusy, proposal, proposalKey, task.id, api, showNotice, onChanged],
+    [canApprove, actionBusy, proposal, proposalKey, task.id, api, showNotice, onChanged],
   );
 
   const handleConfirmDismiss = useCallback(async () => {
-    if (readOnly || actionBusy !== null || !proposal || !proposalKey) return;
+    if (!canDismiss || actionBusy !== null || !proposal || !proposalKey) return;
     const shortId = shortTaskId(task.id);
     setActionBusy("dismissing");
     try {
@@ -650,7 +658,7 @@ export function ProposedClosureBanner({
     } finally {
       setActionBusy(null);
     }
-  }, [readOnly, actionBusy, proposal, proposalKey, task.id, api, showNotice, onChanged]);
+  }, [canDismiss, actionBusy, proposal, proposalKey, task.id, api, showNotice, onChanged]);
 
   if (!showBanner && notice === null) {
     return null;
@@ -687,49 +695,55 @@ export function ProposedClosureBanner({
             <p class="closure-detail-text">{proposal.result}</p>
             {proposal.comment && <p class="closure-detail-note">Note: {proposal.comment}</p>}
 
-            {!readOnly && (
+            {(canApprove || canDismiss) && (
               <div class="closure-detail-actions">
-                <button
-                  type="button"
-                  class="btn btn-primary closure-btn"
-                  disabled={busy}
-                  onClick={() => void handleApprove({})}
-                >
-                  {actionBusy === "approving" ? "Approving…" : "Approve"}
-                </button>
-                <button
-                  type="button"
-                  class="btn closure-btn closure-btn-secondary"
-                  disabled={busy}
-                  onClick={() => {
-                    setDismissing(false);
-                    if (editing) {
+                {canApprove && (
+                  <>
+                    <button
+                      type="button"
+                      class="btn btn-primary closure-btn"
+                      disabled={busy}
+                      onClick={() => void handleApprove({})}
+                    >
+                      {actionBusy === "approving" ? "Approving…" : "Approve"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn closure-btn closure-btn-secondary"
+                      disabled={busy}
+                      onClick={() => {
+                        setDismissing(false);
+                        if (editing) {
+                          setEditing(false);
+                        } else {
+                          setEditResult(proposal.result);
+                          setEditComment(proposal.comment ?? "");
+                          setEditing(true);
+                        }
+                      }}
+                    >
+                      {editing ? "Close" : "Edit"}
+                    </button>
+                  </>
+                )}
+                {canDismiss && (
+                  <button
+                    type="button"
+                    class="btn btn-ghost closure-btn closure-btn-ghost"
+                    disabled={busy}
+                    onClick={() => {
                       setEditing(false);
-                    } else {
-                      setEditResult(proposal.result);
-                      setEditComment(proposal.comment ?? "");
-                      setEditing(true);
-                    }
-                  }}
-                >
-                  {editing ? "Close" : "Edit"}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost closure-btn closure-btn-ghost"
-                  disabled={busy}
-                  onClick={() => {
-                    setEditing(false);
-                    setDismissing((v) => !v);
-                  }}
-                >
-                  Dismiss
-                </button>
+                      setDismissing((v) => !v);
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {dismissing && !readOnly && (
+          {dismissing && canDismiss && (
             <section
               class="closure-dismiss-strip"
               aria-label="Confirm dismiss"
@@ -757,7 +771,7 @@ export function ProposedClosureBanner({
             </section>
           )}
 
-          {editing && !readOnly && (
+          {editing && canApprove && (
             <section
               class="closure-edit-drawer"
               aria-label="Edit proposed resolution"

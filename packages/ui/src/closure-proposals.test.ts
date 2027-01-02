@@ -890,6 +890,44 @@ describe("ProposedClosureBanner", () => {
     expect(dom.container.findButton("Edit")).toBeUndefined();
     expect(dom.container.findButton("Dismiss")).toBeUndefined();
   });
+
+  it("hides action buttons when viewerActor is another human or an agent", async () => {
+    const dom = installFakeDom();
+    activeTeardown = dom.teardown;
+    const { api } = makeMockApi();
+
+    render(
+      h(ProposedClosureBanner, {
+        task: makeProposalTask({ assignee: "human:patryk" }),
+        api,
+        viewerActor: "human:other",
+        nowMs: FIXED_NOW_MS,
+      }),
+      dom.container as unknown as Element,
+    );
+    await flush();
+
+    expect(dom.container.findByTestId("proposed-closure-banner")).toBeDefined();
+    expect(dom.container.findButton("Approve")).toBeUndefined();
+    expect(dom.container.findButton("Edit")).toBeUndefined();
+    expect(dom.container.findButton("Dismiss")).toBeUndefined();
+
+    render(
+      h(ProposedClosureBanner, {
+        task: makeProposalTask({ assignee: "agent:coder" }),
+        api,
+        viewerActor: "agent:coder",
+        nowMs: FIXED_NOW_MS,
+      }),
+      dom.container as unknown as Element,
+    );
+    await flush();
+
+    expect(dom.container.findByTestId("proposed-closure-banner")).toBeDefined();
+    expect(dom.container.findButton("Approve")).toBeUndefined();
+    expect(dom.container.findButton("Edit")).toBeUndefined();
+    expect(dom.container.findButton("Dismiss")).toBeUndefined();
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -1630,6 +1630,35 @@ form .btn:not(.btn-sm) {
   flex-shrink: 0;
 }
 
+.related-task-callout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.related-task-callout-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.related-task-callout-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent-link);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* ===========================
    Page Headers & Tabs
    =========================== */
@@ -5560,13 +5589,15 @@ form .btn:not(.btn-sm) {
     font-size: 19px;
   }
 
-  .blocking-callout {
+  .blocking-callout,
+  .related-task-callout {
     flex-wrap: wrap;
     align-items: flex-start;
     gap: 8px;
   }
 
-  .blocking-callout-left {
+  .blocking-callout-left,
+  .related-task-callout-left {
     overflow-wrap: anywhere;
   }
 
@@ -8839,7 +8870,8 @@ button.date-chip:hover {
   .tasks-page .task-detail-col .btn,
   .tasks-page .linked-chip,
   .tasks-page .decision-option,
-  .tasks-page .blocking-callout-id {
+  .tasks-page .blocking-callout-id,
+  .tasks-page .related-task-callout-id {
     min-height: 44px;
   }
 }
@@ -13609,7 +13641,8 @@ body {
 .banner-success,
 .banner-error,
 .inbox-dep-note,
-.blocking-callout {
+.blocking-callout,
+.related-task-callout {
   border-radius: var(--r-md);
   border-color: var(--hairline);
 }

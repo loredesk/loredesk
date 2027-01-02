@@ -174,6 +174,25 @@ export {
   shouldShowSalienceBar,
 } from "./lib/salience.js";
 export {
+  type BlockingCalloutState,
+  type BlockingCalloutVariant,
+  type InboxCardActionState,
+  isActiveTaskState,
+  isFinishedTaskState,
+  isTaskActivelyBlocking,
+  type ProposedClosurePermissions,
+  type ResolveBlockingCalloutInput,
+  type ResolveInboxCardActionsInput,
+  type ResolveProposedClosurePermissionsInput,
+  type ResolveTaskDetailPanelsInput,
+  resolveBlockingCallout,
+  resolveInboxCardActions,
+  resolveProposedClosurePermissions,
+  resolveTaskDetailPanels,
+  type TaskDecisionMode,
+  type TaskDetailPanelsState,
+} from "./lib/task-detail-state.js";
+export {
   AUTO_SLEEP_OPTIONS,
   type AutoSleepOption,
   buildSleepCliExportCommand,
