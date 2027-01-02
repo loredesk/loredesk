@@ -13669,3 +13669,69 @@ body {
     padding: 16px;
   }
 }
+
+.vault-model-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.vault-model-fetch {
+  border: 1px solid var(--hairline);
+  flex: 0 0 auto;
+}
+.vault-model-fetch[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: progress;
+}
+.vault-model-field .vault-drawer-select,
+.vault-model-field .vault-drawer-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.vault-model-field .vault-drawer-select:focus-visible,
+.vault-model-field .vault-drawer-input:focus-visible,
+.vault-model-fetch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.vault-model-status {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.vault-model-status:empty {
+  display: none;
+}
+.vault-model-status.is-error {
+  color: var(--danger);
+}
+.vault-form-grid.vault-form-grid-models,
+.vault-form-grid-2.vault-form-grid-models {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+@media (max-width: 768px) {
+  .vault-form-grid.vault-form-grid-models,
+  .vault-form-grid-2.vault-form-grid-models {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vault-model-field.vault-model-field .vault-drawer-select,
+  .vault-model-field.vault-model-field .vault-drawer-input {
+    width: 100%;
+    height: 44px;
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .vault-model-fetch.vault-model-fetch {
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

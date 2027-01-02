@@ -24,6 +24,40 @@ export const VAULT_CREDENTIAL_MUTATION_KINDS = ["sleep_llm", "embeddings_api", "
 export type VaultCredentialMutationKind = (typeof VAULT_CREDENTIAL_MUTATION_KINDS)[number];
 export const VaultCredentialMutationKindSchema = z.enum(VAULT_CREDENTIAL_MUTATION_KINDS);
 
+export const VAULT_MODEL_PURPOSES = ["sleep", "embeddings"] as const;
+export type VaultModelPurpose = (typeof VAULT_MODEL_PURPOSES)[number];
+export const VaultModelPurposeSchema = z.enum(VAULT_MODEL_PURPOSES);
+
+export const VAULT_MODEL_FILTER_MODES = ["matched", "fallback"] as const;
+export type VaultModelFilterMode = (typeof VAULT_MODEL_FILTER_MODES)[number];
+export const VaultModelFilterModeSchema = z.enum(VAULT_MODEL_FILTER_MODES);
+
+export const VAULT_MODEL_KEY_SOURCES = ["provided", "saved", "none"] as const;
+export type VaultModelKeySource = (typeof VAULT_MODEL_KEY_SOURCES)[number];
+export const VaultModelKeySourceSchema = z.enum(VAULT_MODEL_KEY_SOURCES);
+
+export const VAULT_FETCH_MODELS_ERROR_CODES = [
+  "INVALID_INPUT",
+  "BASE_URL_REQUIRED",
+  "UNSUPPORTED_PROVIDER",
+  "API_KEY_REQUIRED",
+  "SAVED_KEY_MISMATCH",
+  "SSRF_BLOCKED",
+  "RATE_LIMITED",
+  "TIMEOUT",
+  "PROVIDER_UNAUTHORIZED",
+  "PROVIDER_FORBIDDEN",
+  "PROVIDER_NOT_FOUND",
+  "PROVIDER_RATE_LIMITED",
+  "PROVIDER_REDIRECT",
+  "PROVIDER_UNREACHABLE",
+  "PROVIDER_ERROR",
+  "PROVIDER_INVALID_RESPONSE",
+  "RESPONSE_TOO_LARGE",
+] as const;
+export type VaultFetchModelsErrorCode = (typeof VAULT_FETCH_MODELS_ERROR_CODES)[number];
+export const VaultFetchModelsErrorCodeSchema = z.enum(VAULT_FETCH_MODELS_ERROR_CODES);
+
 export const VaultKeyBackendSchema = z.enum(VAULT_KEY_BACKENDS);
 
 // --- Stored (encrypted-at-rest) schemas ---
@@ -124,6 +158,17 @@ export const VaultEmbeddingsTestInputSchema = z
   })
   .strict();
 export type VaultEmbeddingsTestInput = z.infer<typeof VaultEmbeddingsTestInputSchema>;
+
+export const VaultFetchModelsInputSchema = z
+  .object({
+    purpose: VaultModelPurposeSchema,
+    provider: VaultSleepProviderSchema,
+    api_key: z.string().max(4096).optional(),
+    base_url: z.string().max(2048).optional(),
+    use_saved_key: z.boolean().optional(),
+  })
+  .strict();
+export type VaultFetchModelsInput = z.infer<typeof VaultFetchModelsInputSchema>;
 
 // --- REST / Service Output schemas (NEVER contain raw secrets or raw webhook URLs) ---
 
@@ -249,3 +294,47 @@ export const VaultWebhookTestOutputSchema = z.union([
   }),
 ]);
 export type VaultWebhookTestOutput = z.infer<typeof VaultWebhookTestOutputSchema>;
+
+// Reject ASCII control characters (U+0000..U+001F, U+007F) in returned model metadata.
+function hasNoControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  return true;
+}
+
+export const VaultModelItemSchema = z
+  .object({
+    id: z.string().min(1).max(256).refine(hasNoControlChars, "Control characters are not allowed"),
+    display_name: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine(hasNoControlChars, "Control characters are not allowed")
+      .optional(),
+  })
+  .strict();
+export type VaultModelItem = z.infer<typeof VaultModelItemSchema>;
+
+export const VaultFetchModelsOutputSchema = z.object({
+  ok: z.literal(true),
+  purpose: VaultModelPurposeSchema,
+  provider: VaultSleepProviderSchema,
+  models: z.array(VaultModelItemSchema).max(1000),
+  total_unfiltered: z.number().int().nonnegative(),
+  filter: VaultModelFilterModeSchema,
+  truncated: z.boolean(),
+  key_source: VaultModelKeySourceSchema,
+});
+export type VaultFetchModelsOutput = z.infer<typeof VaultFetchModelsOutputSchema>;
+
+export const VaultFetchModelsErrorOutputSchema = z.object({
+  ok: z.literal(false),
+  error: z.object({
+    code: VaultFetchModelsErrorCodeSchema,
+    message: z.string().min(1),
+    status_code: z.number().int().optional(),
+  }),
+});
+export type VaultFetchModelsErrorOutput = z.infer<typeof VaultFetchModelsErrorOutputSchema>;

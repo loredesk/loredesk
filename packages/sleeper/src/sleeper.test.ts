@@ -5,7 +5,9 @@ import {
   createLlmProvider,
   createLocalDeskAdapter,
   deterministicProposalId,
+  estimateUsageCostUsd,
   formatSleeperRunReport,
+  isAnthropicNoTemperatureModel,
   isOpenAiReasoningModel,
   parseStrictJsonObject,
   redactSleeperSecrets,
@@ -126,7 +128,7 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
   it("auto-detects providers from env in priority order", () => {
     expect(resolveProviderConfig({}, { OPENAI_API_KEY: "sk-test123456" })).toMatchObject({
       provider: "openai",
-      model: "gpt-4o-mini",
+      model: "gpt-6-luna",
       baseUrl: "https://api.openai.com/v1",
     });
 
@@ -137,7 +139,7 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
       ),
     ).toMatchObject({
       provider: "anthropic",
-      model: "claude-sonnet-4-5",
+      model: "claude-haiku-5-5",
       baseUrl: "https://api.anthropic.com",
     });
 
@@ -154,9 +156,16 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
 
     expect(resolveProviderConfig({}, { OLLAMA_HOST: "http://127.0.0.1:11434" })).toMatchObject({
       provider: "ollama",
-      model: "llama3.2",
+      model: "qwen3.5:4b",
       baseUrl: "http://127.0.0.1:11434/v1",
     });
+
+    expect(() =>
+      resolveProviderConfig(
+        { provider: "openai-compatible", baseUrl: "http://127.0.0.1:8000/v1" },
+        {},
+      ),
+    ).toThrowError(new SleeperConfigError("INVALID_CONFIG", "Model is required."));
   });
 
   it("rejects non-http(s) URL schemes and embedded URL credentials with redacted error", () => {
@@ -214,7 +223,7 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
     const openAiHeaders = (capturedInit?.headers ?? {}) as Record<string, string>;
     expect(openAiHeaders.authorization).toBe("Bearer sk-openai-secret-1111");
     expect(JSON.parse(String(capturedInit?.body))).toMatchObject({
-      model: "gpt-4o-mini",
+      model: "gpt-6-luna",
       response_format: { type: "json_object" },
     });
     expect(res1.usage.prompt_tokens).toBe(100);
@@ -273,6 +282,7 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
         {
           provider: "openai-compatible",
           baseUrl: "https://llm.example.test/v1",
+          model: "custom-model",
           apiKey: "sk-never-forward-me-9999",
         },
         {},
@@ -415,9 +425,18 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
       expect(isOpenAiReasoningModel(model)).toBe(false);
     }
 
-    // OpenAI sends max_completion_tokens (never max_tokens) for gpt-6.2-sol and gpt-4o;
-    // reasoning models omit temperature, gpt-4o keeps temperature: 0.
-    for (const reasoningModel of ["gpt-6.2-sol", "gpt-5", "o1", "o3-mini", "o4-mini"]) {
+    // OpenAI sends max_completion_tokens (never max_tokens) and omits temperature
+    // for all four curated GPT-6 models and other reasoning models; gpt-4o keeps temperature: 0.
+    for (const reasoningModel of [
+      "gpt-6-luna",
+      "gpt-6.1-terra",
+      "gpt-6.2-sol",
+      "gpt-6.3-astra",
+      "gpt-5",
+      "o1",
+      "o3-mini",
+      "o4-mini",
+    ]) {
       let capturedBody: Record<string, unknown> | undefined;
       const cfg = resolveProviderConfig(
         { provider: "openai", model: reasoningModel, apiKey: "sk-openai-reasoning-1111" },
@@ -479,6 +498,103 @@ describe("loredesk-sleeper provider config and HTTP adapter", () => {
       expect(capturedBody?.temperature).toBe(0);
       expect(capturedBody?.response_format).toEqual({ type: "json_object" });
     }
+  });
+
+  it("omits temperature for Claude 4.7+ models while preserving it for older saved Claude models", async () => {
+    for (const newerModel of [
+      "claude-opus-4-7",
+      "claude-sonnet-4-7-20260501",
+      "claude-haiku-5-5",
+      "claude-sonnet-5-6",
+      "claude-opus-5-6",
+      "anthropic/claude-opus-5-6",
+      "claude-4.7-sonnet",
+    ]) {
+      expect(isAnthropicNoTemperatureModel(newerModel), newerModel).toBe(true);
+      let capturedBody: Record<string, unknown> | undefined;
+      const cfg = resolveProviderConfig(
+        { provider: "anthropic", model: newerModel, apiKey: "sk-ant-test-newer-1111" },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              id: "msg_1",
+              model: newerModel,
+              content: [{ type: "text", text: '{"ok":true}' }],
+              usage: { input_tokens: 100, output_tokens: 20 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      await provider.completeJson({ system: "sys", user: "usr", temperature: 0.2 });
+      expect(capturedBody).not.toHaveProperty("temperature");
+      expect(capturedBody?.model).toBe(newerModel);
+    }
+
+    for (const olderModel of [
+      "claude-3-5-haiku-latest",
+      "claude-3-5-sonnet-20241022",
+      "claude-3-7-sonnet-20250219",
+      "claude-sonnet-4-20250514",
+      "claude-sonnet-4-5",
+      "claude-sonnet-4-6",
+      "claude-opus-4-6",
+    ]) {
+      expect(isAnthropicNoTemperatureModel(olderModel), olderModel).toBe(false);
+      let capturedBody: Record<string, unknown> | undefined;
+      const cfg = resolveProviderConfig(
+        { provider: "anthropic", model: olderModel, apiKey: "sk-ant-test-older-2222" },
+        {},
+      );
+      const provider = createLlmProvider(cfg, {
+        fetch: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              id: "msg_2",
+              model: olderModel,
+              content: [{ type: "text", text: '{"ok":true}' }],
+              usage: { input_tokens: 100, output_tokens: 20 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+      await provider.completeJson({ system: "sys", user: "usr" });
+      expect(capturedBody?.temperature).toBe(0);
+    }
+  });
+
+  it("estimates usage costs accurately for new GPT-6 and Claude 5.x models including long-context tiers and legacy entries", () => {
+    // OpenAI GPT-6 short context (<= 272k input tokens)
+    expect(estimateUsageCostUsd("openai", "gpt-6-luna", 100_000, 0)).toBe(0.01);
+    expect(estimateUsageCostUsd("openai", "gpt-6-luna", 0, 100_000)).toBe(0.05);
+    expect(estimateUsageCostUsd("openai", "gpt-6.1-terra", 100_000, 100_000)).toBe(0.6);
+    expect(estimateUsageCostUsd("openai", "gpt-6.2-sol", 100_000, 100_000)).toBe(1.2);
+    expect(estimateUsageCostUsd("openai", "gpt-6.3-astra", 100_000, 100_000)).toBe(4.8);
+
+    // OpenAI GPT-6 long context (> 272k input tokens)
+    expect(estimateUsageCostUsd("openai", "gpt-6-luna", 1_000_000, 0)).toBe(0.2);
+    expect(estimateUsageCostUsd("openai", "gpt-6-luna", 300_000, 100_000)).toBe(0.135);
+    expect(estimateUsageCostUsd("openai", "gpt-6.3-astra", 300_000, 100_000)).toBe(10.8);
+
+    // Anthropic Claude 5.x (including claude-opus-5-6 matched BEFORE generic /^claude-opus/)
+    expect(estimateUsageCostUsd("anthropic", "claude-haiku-5-5", 50_000, 50_000)).toBe(0.03);
+    expect(estimateUsageCostUsd("anthropic", "claude-haiku-5-5", 200_000, 100_000)).toBe(0.35);
+    expect(estimateUsageCostUsd("anthropic", "claude-sonnet-5-6", 100_000, 100_000)).toBe(1.2);
+    expect(estimateUsageCostUsd("anthropic", "claude-opus-5-6", 100_000, 100_000)).toBe(2.4);
+
+    // Legacy entries preserved
+    expect(estimateUsageCostUsd("openai", "gpt-4o-mini", 1_000_000, 1_000_000)).toBe(0.75);
+    expect(estimateUsageCostUsd("anthropic", "claude-3-5-haiku-latest", 1_000_000, 1_000_000)).toBe(
+      4.8,
+    );
+    expect(estimateUsageCostUsd("anthropic", "claude-opus-4-1", 100_000, 100_000)).toBe(9);
+    expect(estimateUsageCostUsd("ollama", "qwen3.5:4b", 1_000_000, 1_000_000)).toBe(0);
   });
 
   it("performs bounded 400 parameter adaptation for max_completion_tokens, max_tokens, and temperature", async () => {

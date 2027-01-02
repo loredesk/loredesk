@@ -46,6 +46,7 @@ import { MAX_JSON_BODY_BYTES, readBoundedBodyBytes } from "../bounded-body.js";
 import { isLoopbackOrigin } from "../security.js";
 import { parseWebhookAllowPrivateEnv } from "../webhooks/index.js";
 import { collectServerSleepSecrets, redactSleepSecrets, redactSleepValue } from "./sleep-redact.js";
+import { handleVaultModelsPost } from "./vault-models.js";
 
 const PROBE_TIMEOUT_MS = 10_000;
 
@@ -403,6 +404,7 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
 
   const { desk, authMode, defaultActor, getVault, env } = options;
   const fetchImpl = options.sleepTestFetch ?? globalThis.fetch;
+  const inFlightModelFetches = new Set<string>();
   const actorOptions = {
     authMode,
     defaultActor,
@@ -509,6 +511,24 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
       return redactAndRespondError(c, error);
     }
   });
+
+  // POST /api/v1/vault/models
+  app.post("/api/v1/vault/models", async (c) =>
+    handleVaultModelsPost(c, {
+      getVault,
+      env,
+      requireVaultAdmin,
+      redactAndRespondError,
+      ...(options.sleepTestFetch !== undefined ? { sleepTestFetch: options.sleepTestFetch } : {}),
+      ...(options.sleepTestLookup !== undefined
+        ? { sleepTestLookup: options.sleepTestLookup }
+        : {}),
+      ...(options.sleepTestAllowPrivate !== undefined
+        ? { sleepTestAllowPrivate: options.sleepTestAllowPrivate }
+        : {}),
+      inFlightSlots: inFlightModelFetches,
+    }),
+  );
 
   // POST /api/v1/vault/credentials/embeddings_api/test
   app.post("/api/v1/vault/credentials/embeddings_api/test", async (c) => {
@@ -810,11 +830,14 @@ export function registerVaultRoutes(app: Hono, options: RegisterVaultRoutesOptio
         DEFAULT_SLEEP_BASE_URLS[provider];
       const model =
         nonEmpty(body.model) ??
-        (resolvedMatches ? resolved.model : undefined) ??
-        DEFAULT_SLEEP_MODELS[provider];
+        (resolvedMatches ? nonEmpty(resolved.model) : undefined) ??
+        nonEmpty(DEFAULT_SLEEP_MODELS[provider]);
 
       if (!baseUrl || baseUrl.trim() === "") {
         throw new LoredeskError("INVALID_INPUT", "Provider base_url is required");
+      }
+      if (model === undefined) {
+        throw new LoredeskError("INVALID_INPUT", "Model is required.");
       }
 
       const effectiveSecret = resolveSleepTestSecret({

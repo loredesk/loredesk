@@ -377,6 +377,7 @@ describe("public-read auth mode contract tests", () => {
       ["DELETE", "/api/v1/vault/credentials/webhook/vwh_missing"],
       ["POST", "/api/v1/vault/credentials/embeddings_api/test", {}],
       ["POST", "/api/v1/vault/credentials/webhook/vwh_missing/test", {}],
+      ["POST", "/api/v1/vault/models", { purpose: "sleep", provider: "ollama" }],
     ];
     const appWithVault = createApp({
       desk,

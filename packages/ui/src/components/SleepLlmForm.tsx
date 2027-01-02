@@ -20,6 +20,7 @@ import {
 } from "../lib/vault.js";
 import { IconEye, IconEyeOff } from "./Icons.js";
 import { Link } from "./Link.js";
+import { VaultModelPicker } from "./VaultModelPicker.js";
 
 export interface SleepLlmFormProps {
   api: ApiClient;
@@ -107,6 +108,7 @@ export function SleepLlmForm({
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [testResult, setTestResult] = useState<SleepTestResponse | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pickerResetKey, setPickerResetKey] = useState(0);
 
   const currentPreset = SLEEP_PROVIDER_PRESETS[provider];
   const currentDraft = drafts[provider];
@@ -128,6 +130,7 @@ export function SleepLlmForm({
 
   const handleSelectPreset = (next: SleepProviderPreset) => {
     setProvider(next);
+    setSecretInput("");
     setTestResult(null);
     setFormError(null);
     setShowSecret(false);
@@ -186,7 +189,7 @@ export function SleepLlmForm({
       return;
     }
     if (!model) {
-      setFormError("Model name is required.");
+      setFormError("Model is required.");
       return;
     }
     const trimmedSecret = secretInput.trim();
@@ -195,6 +198,7 @@ export function SleepLlmForm({
       return;
     }
 
+    setPickerResetKey((k) => k + 1);
     setSaving(true);
     setFormError(null);
     try {
@@ -224,6 +228,7 @@ export function SleepLlmForm({
 
   const handleRemove = async () => {
     if (removing || saving) return;
+    setPickerResetKey((k) => k + 1);
     setRemoving(true);
     setFormError(null);
     try {
@@ -300,7 +305,7 @@ export function SleepLlmForm({
         </p>
       </div>
 
-      <div class="vault-form-grid-2">
+      <div class="vault-form-grid-2 vault-form-grid-models">
         <div class="vault-field-group">
           <label class="vault-field-label" for={`${baseId}-base-url`}>
             Base URL
@@ -317,22 +322,22 @@ export function SleepLlmForm({
             data-testid="sleep-input-base-url"
           />
         </div>
-        <div class="vault-field-group">
-          <label class="vault-field-label" for={`${baseId}-model`}>
-            Model
-          </label>
-          <input
-            id={`${baseId}-model`}
-            class="input mono vault-input"
-            type="text"
-            value={currentDraft.model}
-            placeholder={currentPreset.modelPlaceholder}
-            autocomplete="off"
-            spellcheck={false}
-            onInput={(e) => updateDraftField("model", e.currentTarget.value)}
-            data-testid="sleep-input-model"
-          />
-        </div>
+        <VaultModelPicker
+          idPrefix={`${baseId}-sleep-model`}
+          purpose="sleep"
+          purposeLabel="Sleep Mode"
+          provider={provider}
+          baseUrl={currentDraft.baseUrl}
+          apiKey={secretInput}
+          value={currentDraft.model}
+          onChange={(next) => updateDraftField("model", next)}
+          api={api}
+          resetKey={pickerResetKey}
+          containerClass="vault-field-group vault-model-field"
+          labelClass="vault-field-label"
+          selectClass="vault-drawer-select"
+          inputClass="vault-drawer-input mono"
+        />
       </div>
 
       {showApiKey && (
@@ -490,7 +495,10 @@ export function SleepLlmForm({
             type="button"
             class="btn"
             disabled={saving || removing}
-            onClick={onCancel}
+            onClick={() => {
+              setPickerResetKey((k) => k + 1);
+              onCancel();
+            }}
             data-testid="sleep-cancel-btn"
           >
             Cancel

@@ -1845,6 +1845,7 @@ The same operations over HTTP for your own runtime or scripts.
 | `POST` | `/api/v1/sleep/proposals/{id}/reject` | reject proposal without modifying any target concept (`{ reason? }`); denied anonymously (`403 PUBLIC_READ_ONLY`) |
 | `POST` | `/api/v1/sleep/proposals/{id}/revert` | atomically revert an approved proposal (`{ log? }`); denied anonymously (`403 PUBLIC_READ_ONLY`) |
 | `POST` | `/api/v1/sleep/run` | trigger a local consolidation sleep pass (requires a `human:*` actor or `sleeper` role plus unrestricted full-desk ACL, else `403 FORBIDDEN` checked before config/in-progress; `409 SLEEP_IN_PROGRESS` when a sleep is running, `422 SLEEPER_NOT_CONFIGURED` when unconfigured; strictly redacts all API keys, tokens, Bearer headers, URL userinfo, and sensitive query params from responses and error messages; denied anonymously with `403 PUBLIC_READ_ONLY`) |
+| `POST` | `/api/v1/vault/models` | fetch live provider model list for Sleep Mode or Embeddings (`{ purpose, provider, base_url?, api_key?, use_saved_key? }`, strict 16 KiB body cap, `Cache-Control: no-store`, local vault only + unrestricted `human:*` admin + CSRF; validates Base URL and final URL via SSRF policy + `validateEmbeddingBaseUrl()` for embeddings, uses IP-pinned GET transport without redirects, 8s overall timeout, 1 MiB total response limit, max 1 active fetch per actor and purpose (`429 RATE_LIMITED`), reuses only same-purpose/same-provider/same-origin Vault keys (never env keys), maps upstream auth/provider errors to `502` with `error.code` and optional `status_code`, and strips/redacts secrets) |
 | `GET` | `/api/v1/export?as_of=&include_drafts=` | `export` (OKF bundle as `.tar.gz`, at any point in history) |
 | `POST` | `/api/v1/import?onExisting=&mode=&default_type=&default_status=&log=` | import an OKF `.tar.gz` archive (unrestricted `human:*` admin only; `Cache-Control: no-store`; `Content-Type: application/gzip`, `application/x-gzip`, or `application/octet-stream`; streaming 10 MiB hard limit returning `413 PAYLOAD_TOO_LARGE`; `onExisting=skip\|update\|error` default `update`, `409 VERSION_CONFLICT` on `error`; `mode=merge\|replace` default `merge`, where `replace` tombstones existing concepts not present in the archive inside the same atomic revertible change and reports `deleted` when `> 0`; validates tar checksums, path traversal, symlinks/devices, duplicates, and gzip bombs returning `400 INVALID_INPUT`) |
 | `GET` | `/api/v1/graph?center=&depth=&as_of=&folders=&types=&include_archived=&limit=` | nodes and weighted links for the graph views (UI only, not an MCP tool) |
@@ -2260,14 +2261,14 @@ loredesk-sleeper --desk http://localhost:4747 --token $SLEEPER_TOKEN --once --dr
 
 | Provider | Default model | Default base URL | Auth env var |
 |---|---|---|---|
-| `openai` | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
-| `anthropic` | `claude-sonnet-4-5` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
-| `openai-compatible` | `gpt-4o-mini` | `LOREDESK_LLM_BASE_URL` / `--base-url` (required) | optional `LOREDESK_LLM_API_KEY` / `OPENAI_API_KEY` |
-| `ollama` | `llama3.2` | `OLLAMA_HOST` or `http://127.0.0.1:11434/v1` | none required |
+| `openai` | `gpt-6-luna` | `https://api.openai.com/v1` | `OPENAI_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
+| `anthropic` | `claude-haiku-5-5` | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` (or `LOREDESK_LLM_API_KEY`) |
+| `openai-compatible` | required (`LOREDESK_LLM_MODEL` / `--model`) | `LOREDESK_LLM_BASE_URL` / `--base-url` (required) | optional `LOREDESK_LLM_API_KEY` / `OPENAI_API_KEY` |
+| `ollama` | `qwen3.5:4b` | `OLLAMA_HOST` or `http://127.0.0.1:11434/v1` | none required |
 
 Auto-detection order when `--provider` is omitted: `LOREDESK_LLM_PROVIDER` → `--base-url` / `LOREDESK_LLM_BASE_URL` (`openai-compatible`) → `ANTHROPIC_API_KEY` (`anthropic`) → `OPENAI_API_KEY` (`openai`) → `OLLAMA_HOST` (`ollama`). When nothing is configured, the sleeper fails fast before opening a sleep cycle with `NO_PROVIDER_CONFIGURED` and actionable setup guidance.
 
-Request parameters: the `openai` provider sends `max_completion_tokens` (never `max_tokens`) and omits `temperature` for OpenAI reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`, `gpt-6*`), while other OpenAI-shaped providers default to `max_tokens` with `temperature`; on HTTP `400` responses rejecting `max_tokens`, `max_completion_tokens`, or `temperature`, the client performs bounded parameter fallback (at most 2 retries, each adaptation applied at most once).
+Request parameters: the `openai` provider sends `max_completion_tokens` (never `max_tokens`) and omits `temperature` for OpenAI reasoning models (`o1*`, `o3*`, `o4*`, `gpt-5*`, `gpt-6*`), while other OpenAI-shaped providers default to `max_tokens` with `temperature`; on HTTP `400` responses rejecting `max_tokens`, `max_completion_tokens`, or `temperature`, the client performs bounded parameter fallback (at most 2 retries, each adaptation applied at most once). The `anthropic` provider omits `temperature` for Claude 4.7 and newer models (including `claude-haiku-5-5`, `claude-sonnet-5-6`, and `claude-opus-5-6`) while keeping `temperature` for older models.
 
 ### Modes & options
 

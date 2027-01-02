@@ -1004,6 +1004,33 @@ export type VaultAutoSleepInterval = AutoSleepInterval;
 
 export type VaultWebhookChannel = "slack" | "discord" | "telegram" | "ntfy" | "email" | "generic";
 export type VaultCredentialMutationKind = "sleep_llm" | "embeddings_api" | "webhook";
+export type VaultModelPurpose = "sleep" | "embeddings";
+export type VaultModelFilterMode = "matched" | "fallback";
+export type VaultModelKeySource = "provided" | "saved" | "none";
+
+export interface VaultModelItem {
+  id: string;
+  display_name?: string;
+}
+
+export interface VaultFetchModelsInput {
+  purpose: VaultModelPurpose;
+  provider: SleepProviderPreset;
+  api_key?: string;
+  base_url?: string;
+  use_saved_key?: boolean;
+}
+
+export interface VaultFetchModelsOutput {
+  ok: true;
+  purpose: VaultModelPurpose;
+  provider: SleepProviderPreset;
+  models: VaultModelItem[];
+  total_unfiltered: number;
+  filter: VaultModelFilterMode;
+  truncated: boolean;
+  key_source: VaultModelKeySource;
+}
 
 export interface VaultStatus {
   ok: true;

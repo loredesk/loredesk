@@ -173,7 +173,7 @@ export function MorningBriefPage({
   }>({
     provider: "ollama",
     baseUrl: "http://localhost:11434/v1",
-    model: "llama3.1",
+    model: "qwen3.5:4b",
   });
 
   const initialExpandDoneRef = useRef(false);
